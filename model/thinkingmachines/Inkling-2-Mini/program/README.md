@@ -25,6 +25,12 @@ up to eight tokens using the same expert across the whole live packet. Both
 expert projections read this work list and write to the original token and
 choice. Each quantized weight packet can serve all occupied rows of its panel.
 
+The down projections return to token and choice order. All 2,304 channels of
+a token share its eight F32 router gains. Each lane weights eight BF16 expert
+values for one channel and rounds the sum once to BF16. A workgroup owns 64
+consecutive channels, so a single token provides 36 independent workgroups.
+Larger packets reuse the resident grid.
+
 For `n` live rows, the plan holds 128 temporary counts and 128 lists of up to
 `n` packed row/choice indices. The public work list starts at word
 `128 + 128 * n` with the panel count. A ten-word panel contains the expert
