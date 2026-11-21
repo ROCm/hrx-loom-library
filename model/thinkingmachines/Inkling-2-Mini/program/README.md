@@ -37,3 +37,11 @@ For `n` live rows, the plan holds 128 temporary counts and 128 lists of up to
 ID, its number of occupied rows, and eight packed indices. Reserving
 `128 + n` panels covers all eight assignments per row plus per-expert
 rounding. The empty and single-token paths leave this storage untouched.
+
+The recurrent core combines the current layer's residual mixture with a
+message from the previous pass. Each loop controller projects their
+independently normalized concatenation to 64 values. The two F32 mixture
+buffers store 2,304 channels and an aligned four-float trailer per token.
+The first trailer value holds the inverse RMS. The projection reads the
+original `[64, 4608]` F32 checkpoint tensor and shares each weight row
+across up to four live tokens.

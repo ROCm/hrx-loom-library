@@ -1,0 +1,97 @@
+// Each input row has two nonzero channels and its own normalization trailer.
+// Four weight lookups per output give the full dot product exactly, including
+// the final partial round of the 256-thread packed reduction.
+func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
+
+kernel.decl @inkling_control_down(%rows: index, %compute_units: i32) launch(%epoch: buffer, %current: buffer, %message: buffer, %weight: buffer, %output: buffer)
+
+command.def @project() launch(%epoch: buffer, %current: buffer, %message: buffer, %weight: buffer, %output: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %units = target.execution.unit.count : index
+  %word = index.cast %units : index to i32
+  kernel.launch @inkling_control_down[%rows, %word](%epoch, %current, %message, %weight, %output) : [index, i32](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @mixtures(%trial: index, %epoch: buffer, %current: buffer, %message: buffer) {
+  %counts = vector.constanti [0, 1, 4, 5, 7] : vector<5xi32>
+  %count = vector.extract %counts[%trial] : vector<5xi32> -> i32
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  view.store %count, %header[0] : i32, view<1xi32>
+  %x = buffer.view %current[%origin] : buffer -> view<8x2308xf32>
+  %m = buffer.view %message[%origin] : buffer -> view<8x2308xf32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %capacity = index.constant 8 : index
+  %middle = index.constant 1025 : index
+  %unit = scalar.constant 1.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %twice = scalar.constant 2.0 : f32
+  %quarter = scalar.constant 0.25 : f32
+  scf.for %row = [%begin to %capacity step %step] {
+    %row_word = index.cast %row : index to i32
+    %value = scalar.sitofp %row_word : i32 to f32
+    %a = scalar.addf %value, %unit : f32
+    %b = scalar.addf %value, %twice : f32
+    %channel = index.add %row, %middle : index
+    view.store %a, %x[%row, %row] : f32, view<8x2308xf32>
+    view.store %unit, %x[%row, 2303] : f32, view<8x2308xf32>
+    view.store %half, %x[%row, 2304] : f32, view<8x2308xf32>
+    view.store %quarter, %m[%row, %channel] : f32, view<8x2308xf32>
+    view.store %b, %m[%row, 2302] : f32, view<8x2308xf32>
+    view.store %twice, %m[%row, 2304] : f32, view<8x2308xf32>
+  }
+  func.return
+}
+
+func.def @rank_reference(%epoch: buffer, %current: buffer, %message: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %count = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %rows = index.assume %count [range(%count, 0, 8)] : index
+  %weights = buffer.view %weight[%origin] : buffer -> view<64x4608xf32>
+  %values = buffer.view %output[%origin] : buffer -> view<[%rows]x64xf32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %rank = index.constant 64 : index
+  %message_peak = index.constant 3329 : index
+  %unit = scalar.constant 1.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %twice = scalar.constant 2.0 : f32
+  scf.for %row = [%begin to %rows step %step] {
+    %word = index.cast %row : index to i32
+    %value = scalar.sitofp %word : i32 to f32
+    %a = scalar.addf %value, %unit : f32
+    %b = scalar.addf %value, %twice : f32
+    %current_gain = scalar.mulf %a, %half : f32
+    %message_gain = scalar.mulf %b, %twice : f32
+    %mc = index.add %message_peak, %row : index
+    scf.for %column = [%begin to %rank step %step] {
+      %w0 = view.load %weights[%column, %row] : view<64x4608xf32> -> f32
+      %w1 = view.load %weights[%column, 2303] : view<64x4608xf32> -> f32
+      %w2 = view.load %weights[%column, %mc] : view<64x4608xf32> -> f32
+      %w3 = view.load %weights[%column, 4606] : view<64x4608xf32> -> f32
+      %ends = scalar.addf %w1, %w2 : f32
+      %x = scalar.mulf %ends, %half : f32
+      %y = scalar.fmaf %current_gain, %w0, %x : f32
+      %sum = scalar.fmaf %message_gain, %w3, %y : f32
+      view.store %sum, %values[%row, %column] : f32, view<[%rows]x64xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @project_both_mixtures {
+  check.trial[5](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    %current = check.generate.fill value(0.0) : tensor<8x2308xf32>
+    %message = check.generate.fill value(0.0) : tensor<8x2308xf32>
+    check.generate<@mixtures>(%trial, %epoch, %current, %message) : (index, tensor<1xi32>, tensor<8x2308xf32>, tensor<8x2308xf32>) -> ()
+    %weight = check.generate.iota offset(-1.0) step(0.125) period(23) : tensor<64x4608xf32>
+    %output = check.generate.fill value(-200.0) : tensor<8x64xf32>
+    check.compare<@project, @rank_reference>(%epoch, %current, %message, %weight, %output) : (tensor<1xi32>, tensor<8x2308xf32>, tensor<8x2308xf32>, tensor<64x4608xf32>, tensor<8x64xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(0.0) rtol(0.0) nan(different) : tensor<8x64xf32>, tensor<8x64xf32>
+    }
+  }
+  check.return
+}
