@@ -45,3 +45,11 @@ buffers store 2,304 channels and an aligned four-float trailer per token.
 The first trailer value holds the inverse RMS. The projection reads the
 original `[64, 4608]` F32 checkpoint tensor and shares each weight row
 across up to four live tokens.
+
+Two `[2304, 64]` F32 matrices turn those 64 values into a gain and a forget
+gate per channel. The output combines the original mixtures as
+`(1 - tanh(forget)) * current + tanh(gain) * message`. Short packets split
+each dot product across a subgroup. On longer packets a workgroup stages
+both weight panels once and processes successive groups of 16 tokens. Each
+lane computes four complete output elements. Both kernels use the same
+live row count to select their work.
