@@ -1,0 +1,85 @@
+// The target and the DSpark anchor share a normalized token embedding. One
+// workgroup gathers a Q8_0 row, retains it across the RMS reduction, and
+// publishes the weighted BF16 result. Image features and learned draft masks
+// enter the decoder in hidden space and bypass this token lookup.
+
+func.decl @ggml_q8_0_word(%input: buffer, %row_byte_base: offset, %block: index, %word_in_block: index) -> (vector<4xi8>, f32)
+
+func.def readonly inline @inkling_live_rows(%live: buffer) -> (index) {
+  %origin = index.constant 0 : offset
+  %count = buffer.view %live[%origin] : buffer -> view<1xi32>
+  %word = view.load %count[0] : view<1xi32> -> i32
+  %n = index.cast %word : i32 to index
+  %rows = index.assume %n [ge(%n, 0)] : index
+  func.return %rows : index
+}
+
+kernel.def @inkling_token_embedding(%live: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %resident = index.mul %units, %c4 : index
+  %workers = index.min %rows, %resident : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %ids = buffer.view %tokens[%origin] : buffer -> view<[%rows]xi32>
+  %weights = buffer.view %gamma[%origin] : buffer -> view<2304xf32>
+  %first = kernel.workgroup.id<x> : index
+  %stride = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %words_per_block = index.constant 8 : index
+  %packets = index.constant 9 : index
+  %threads = index.constant 64 : index
+  %table_stride = index.constant 2448 : offset
+  %hidden_stride = index.constant 4608 : offset
+  %width = scalar.constant 2304.0 : f32
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %sum_init = vector.splatf 0.0 : vector<4xf32>
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<9x4xf32>
+  scf.for %row = [%first to %rows step %stride] {
+    %token = view.load %ids[%row] : view<[%rows]xi32> -> i32
+    %index = index.cast %token : i32 to index
+    %id = index.assume %index [range(%index, 0, 200057)] : index
+    %source = index.scale %id, %table_stride : index, offset -> offset
+    %dest = index.scale %row, %hidden_stride : index, offset -> offset
+    %output = buffer.view %hidden[%dest] : buffer -> view<2304xbf16>
+    %values, %squares = scf.for %packet = [%begin to %packets step %step](%bank = %empty : vector<9x4xf32>, %sum = %sum_init : vector<4xf32>) -> (vector<9x4xf32>, vector<4xf32>) unroll {
+      %ordinal = index.madd %packet, %threads, %lane : index
+      %block = index.div %ordinal, %words_per_block : index
+      %within = index.rem %ordinal, %words_per_block : index
+      %codes, %scale = func.call @ggml_q8_0_word(%table, %source, %block, %within) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
+      %expanded = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
+      %factor = vector.splat %scale : vector<4xf32>
+      %value = vector.mulf %expanded, %factor : vector<4xf32>
+      %next = vector.insert %value into %bank[%packet] : vector<4xf32>, vector<9x4xf32>
+      %square = vector.mulf %value, %value : vector<4xf32>
+      %accumulated = vector.addf %sum, %square : vector<4xf32>
+      scf.yield %next, %accumulated : vector<9x4xf32>, vector<4xf32>
+    }
+    %partial = vector.reduce<addf> %squares, %c0_f32 : vector<4xf32>, f32
+    %total = kernel.workgroup.reduce<addf> %partial : f32
+    %mean = scalar.divf %total, %width : f32
+    %biased = scalar.addf %mean, %epsilon : f32
+    %inv_rms = scalar.rsqrtf<afn> %biased : f32
+    %norm = vector.splat %inv_rms : vector<4xf32>
+    scf.for %packet = [%begin to %packets step %step] unroll {
+      %ordinal = index.madd %packet, %threads, %lane : index
+      %start = index.mul %ordinal, %c4 : index
+      %g = vector.load %weights[%start] : view<2304xf32> -> vector<4xf32>
+      %value = vector.extract %values[%packet] : vector<9x4xf32> -> vector<4xf32>
+      %normalized = vector.mulf %value, %norm : vector<4xf32>
+      %weighted = vector.mulf %normalized, %g : vector<4xf32>
+      %result = vector.fptrunc %weighted : vector<4xf32> to vector<4xbf16>
+      vector.store %result, %output[%start] : vector<4xbf16>, view<2304xbf16>
+    }
+  }
+  kernel.return
+}
