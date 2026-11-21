@@ -45,6 +45,13 @@ on wave64. One subgroup reduces an output channel, masking absent blocks and
 tail channels before reads. The launch can dispatch fewer token rows than
 the supplied buffer capacity without touching the remaining rows.
 
+BF16 projection rows consume the original Q8 codes exactly, accumulate each
+K32 dot in F32, and apply the block scale in F32. The panel dot decodes a
+weight block once and reuses it across consecutive live input rows. The
+caller supplies the activation range, scale and code byte strides, and row
+capacity. A final partial panel reads only live inputs. The single-row form
+uses the same accumulation order with one accumulator.
+
 Cohort forms accept a row-bank extent fixed by model composition before JIT.
 Q5 raw/channel8 schedules decode each weight packet before applying it to all
 rows. Q6 Q8 schedules support 16 or 32 lanes per block, and Q6 F32 schedules
