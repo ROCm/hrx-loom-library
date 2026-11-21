@@ -6,10 +6,12 @@ The token embedding reads the original GGML Q8_0 vocabulary and the F32
 use the same function. A learned mask and an encoded image already supply
 hidden vectors.
 
-The embedding launch takes its live row count from a device buffer. The
-enclosing command can replay it with a new count and can skip it by writing
-zero. One workgroup carries an entire row through the reduction and stores
-only the final vector.
+The command samples the live row count from the device packet once and
+passes that value to the kernel launch configurations. Loom computes their
+indirect workgroup counts together. Replaying the command with a new packet
+changes the work without compiling another kernel. Zero live rows skip the
+embedding. A single row skips expert panel construction. Each embedding
+workgroup retains a whole row through normalization and stores its result.
 
 The attention input projection reads the five original Q8_0 matrices in one
 launch. It writes 8,576 BF16 values per live token in query, key, value,
