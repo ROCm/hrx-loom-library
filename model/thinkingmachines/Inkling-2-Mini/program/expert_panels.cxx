@@ -5,7 +5,7 @@
 #include <loomcxx/target.h>
 
 namespace kernel = loom::kernel;
-using Epoch = loom::type::buffer<const unsigned>;
+using Index = loom::type::index;
 
 constexpr unsigned experts = 128;
 constexpr unsigned choices = 8;
@@ -14,9 +14,8 @@ constexpr unsigned panel_width = 8;
 // Both contractions consume records {expert, length, row_slot[8]}. The packed
 // row_slot is the original token index times eight plus its router choice.
 // A singleton goes straight from the router to the two contractions.
-static kernel::configuration row_groups(Epoch epoch) {
-  unsigned rows = loom::view::load(loom::buffer::view<1>(epoch, {}), 0);
-  return {{rows > 1 ? experts : 0u, 1, 1}, {loom::target::subgroup::size(), 1, 1}};
+static kernel::configuration row_groups(Index rows) {
+  return {{rows > Index{1} ? experts : 0u, 1, 1}, {loom::target::subgroup::size(), 1, 1}};
 }
 
 [[loom::kernel(row_groups)]] void inkling_expert_rows(const unsigned* epoch, const unsigned* routes, unsigned* plan) {
@@ -42,9 +41,8 @@ static kernel::configuration row_groups(Epoch epoch) {
   if (!lane) plan[expert] = count;
 }
 
-static kernel::configuration panel_group(Epoch epoch) {
-  unsigned rows = loom::view::load(loom::buffer::view<1>(epoch, {}), 0);
-  return {{rows > 1 ? 1u : 0u, 1, 1}, {experts, 1, 1}};
+static kernel::configuration panel_group(Index rows) {
+  return {{rows > Index{1} ? 1u : 0u, 1, 1}, {experts, 1, 1}};
 }
 
 [[loom::kernel(panel_group)]] void inkling_expert_panels(const unsigned* epoch, unsigned* plan) {
