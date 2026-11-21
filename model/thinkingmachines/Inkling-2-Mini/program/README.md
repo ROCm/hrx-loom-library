@@ -53,3 +53,19 @@ each dot product across a subgroup. On longer packets a workgroup stages
 both weight panels once and processes successive groups of 16 tokens. Each
 lane computes four complete output elements. Both kernels use the same
 live row count to select their work.
+
+DSpark consumes target features from visits 5, 23, 41, and 48. Each committed
+token supplies four 2,304-element BF16 rows. A learned four-way softmax mixes
+those rows for each of the three draft attention layers and the recurrent
+vocabulary head. Each consumer has its own RMS normalization weights.
+
+Each draft attention layer projects its mixture into 1,024 keys and 1,024
+values using original Q8_0 weights. Eight live rows share each weight packet.
+The projector can read one matrix or concatenate two matrices with separate
+origins. A split at the full output width selects a single matrix.
+
+The cache stores the trained values and the normalized, rotary-encoded keys
+in the committed token's physical page. The logical sequence position sets
+the rotation, even when neighboring tokens occupy discontiguous pages. Each
+layer writes 2,048 BF16 elements within the token stride supplied by the
+caller. The same phases and page destinations serve all three layers.
