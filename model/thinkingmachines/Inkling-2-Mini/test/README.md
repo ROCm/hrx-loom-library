@@ -12,3 +12,9 @@ and the unused tail of a partially filled panel preserve the output sentinel.
 ```sh
 python dev.py test --target=//model/thinkingmachines/Inkling-2-Mini/test/... -- --config=amdgpu
 ```
+
+The draft context scenario sends two sessions to different physical pages.
+Four distinct features and sparse Q8 weights give independent expectations
+for every published key, value, and recurrent feature. The single-matrix
+projection is checked alongside the pair. The same command covers empty,
+singleton, and partial eight-row panels, including untouched cache layers.
