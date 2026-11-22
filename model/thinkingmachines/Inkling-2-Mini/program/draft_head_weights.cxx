@@ -1,0 +1,61 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include <loomcxx/kernel.h>
+#include <loomcxx/target.h>
+#include <stdfloat>
+
+namespace kernel = loom::kernel;
+using BFloat = std::bfloat16_t;
+using Index = loom::type::index;
+using Size = __SIZE_TYPE__;
+
+constexpr unsigned hidden_channels = 2304;
+constexpr unsigned markov_rank = 256;
+constexpr unsigned threads = 128;
+
+static kernel::configuration transpose_grid(unsigned compute_units) {
+  return {{8 * compute_units, 1, 1}, {threads, 1, 1}};
+}
+
+// The checkpoint maps a recurrent vector to hidden channels. The weight
+// contraction reads one contiguous hidden-channel row per rank coordinate.
+[[loom::kernel(transpose_grid)]] void inkling_draft_fold_transpose(const BFloat* projection, BFloat* channels) {
+  constexpr unsigned packets = markov_rank / threads;
+  unsigned lane = kernel::workitem::id.x;
+  for (unsigned packet = kernel::workgroup::id.x; packet < hidden_channels * packets; packet += unsigned(kernel::workgroup::count.x)) {
+    unsigned channel = packet / packets;
+    unsigned coordinate = (packet % packets) * threads + lane;
+    channels[coordinate * hidden_channels + channel] = projection[channel * markov_rank + coordinate];
+  }
+}
+
+static kernel::configuration bias_grid(Index words, unsigned compute_units) {
+  unsigned rows = static_cast<long long>(words);
+  unsigned groups = (rows + 3) / 4;
+  unsigned budget = 8 * compute_units;
+  return {{groups < budget ? groups : budget, 1, 1}, {4 * loom::target::subgroup::size(), 1, 1}};
+}
+
+// One subgroup contracts a Q8_0 word row with the trained FP32 bias. Only
+// tokenizer-addressable words receive entries in the derived BF16 table.
+[[loom::kernel(bias_grid)]] void inkling_draft_fold_bias(unsigned words, const unsigned char* head, const float* bias, BFloat* result) {
+  constexpr unsigned block_channels = 32;
+  constexpr unsigned block_bytes = 34;
+  constexpr unsigned row_bytes = hidden_channels / block_channels * block_bytes;
+  unsigned lane = kernel::subgroup::lane_id();
+  unsigned width = kernel::subgroup::size();
+  unsigned first = 4 * unsigned(kernel::workgroup::id.x) + unsigned(kernel::subgroup::id());
+  for (unsigned word = first; word < words; word += 4 * unsigned(kernel::workgroup::count.x)) {
+    const unsigned char* row = head + Size(word) * row_bytes;
+    float sum = 0.f;
+    for (unsigned channel = lane; channel < hidden_channels; channel += width) {
+      const unsigned char* block = row + channel / block_channels * block_bytes;
+      float scale = float(*reinterpret_cast<const _Float16*>(block));
+      float code = float(reinterpret_cast<const signed char*>(block + 2)[channel % block_channels]);
+      sum += code * scale * bias[channel];
+    }
+    float projected = kernel::subgroup::reduce::addf(sum);
+    if (!lane) result[word] = BFloat(projected);
+  }
+}

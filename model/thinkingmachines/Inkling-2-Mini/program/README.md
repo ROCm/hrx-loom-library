@@ -69,3 +69,11 @@ in the committed token's physical page. The logical sequence position sets
 the rotation, even when neighboring tokens occupy discontiguous pages. Each
 layer writes 2,048 BF16 elements within the token stride supplied by the
 caller. The same phases and page destinations serve all three layers.
+
+The trained recurrent head adds a 256-coordinate correction to the draft
+vocabulary scores. At model preparation the target's original Q8 vocabulary
+matrix projects the learned hidden-output weights and bias once. The two BF16
+tables contain one contiguous rank row and one bias per tokenizer entry. This
+lets each proposal apply its recurrent correction without rereading the
+2,304-channel target vocabulary matrix. Its base scores already come from
+the shared projection across live draft positions.
