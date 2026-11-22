@@ -86,6 +86,14 @@ target anchor and starts with zero state. Subsequent steps read the prior
 selection and its BF16 state. Each step produces the state for the next
 proposal and a separate latent for vocabulary scoring.
 
+The greedy scorer needs both the winning token and the runner-up score to
+decide whether to propose another token. During preparation, the model stores
+one conservative BF16 row length alongside each learned vocabulary bias.
+At proposal time, 64 interleaved vocabulary shards each nominate a token from
+the base scores and bias. Rescoring these nominees gives a lower bound on the
+runner-up. The row length bounds the correction for every remaining token,
+including tokens that could tie that runner-up.
+
 For `n` active sessions the depth buffer holds `n` proposal counts followed
 by `n` offsets into the packed proposal features. A session can use zero
 through seven positions. Its FP32 projection results, BF16 states, and

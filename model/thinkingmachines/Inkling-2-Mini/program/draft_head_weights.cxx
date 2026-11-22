@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #include <loomcxx/kernel.h>
+#include <loomcxx/math.h>
 #include <loomcxx/target.h>
+#include <loomcxx/vector.h>
 #include <stdfloat>
 
 namespace kernel = loom::kernel;
@@ -57,5 +59,30 @@ static kernel::configuration bias_grid(Index words, unsigned compute_units) {
     }
     float projected = kernel::subgroup::reduce::addf(sum);
     if (!lane) result[word] = BFloat(projected);
+  }
+}
+
+// The first plane holds the learned biases. The second holds upper bounds
+// on the Euclidean lengths of the published BF16 rows. A recurrent state
+// can then bound its dot product with any word before fetching the row.
+[[loom::kernel(bias_grid)]] void inkling_draft_word_norms(unsigned words, const BFloat* folded, BFloat* statistics) {
+  using Packet = BFloat __attribute__((ext_vector_type(8)));
+  using Sums = float __attribute__((ext_vector_type(4)));
+  constexpr unsigned packets = markov_rank / 8;
+  unsigned lane = kernel::subgroup::lane_id();
+  unsigned width = kernel::subgroup::size();
+  unsigned first = 4 * unsigned(kernel::workgroup::id.x) + unsigned(kernel::subgroup::id());
+  for (unsigned word = first; word < words; word += 4 * unsigned(kernel::workgroup::count.x)) {
+    const Packet* row = reinterpret_cast<const Packet*>(folded) + Size(word) * packets;
+    float sum = 0.f;
+    for (unsigned packet = lane; packet < packets; packet += width) {
+      Packet values = row[packet];
+      Sums pairs = loom::vector::dot2f(values, values, Sums{});
+      sum += loom::vector::reduce::addf(pairs, 0.f);
+    }
+    float length = loom::scalar::approximate::sqrtf(kernel::subgroup::reduce::addf(sum));
+    // BF16 round-to-nearest alone can round down by almost 1/256.
+    // The one-percent margin also covers the 256-term FP32 reduction.
+    if (!lane) statistics[words + word] = BFloat(length * 1.01f + 1.e-5f);
   }
 }
