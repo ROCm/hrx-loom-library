@@ -73,10 +73,12 @@ caller. The same phases and page destinations serve all three layers.
 The trained recurrent head adds a 256-coordinate correction to the draft
 vocabulary scores. At model preparation the target's original Q8 vocabulary
 matrix projects the learned hidden-output weights and bias once. The two BF16
-tables contain one contiguous rank row and one bias per tokenizer entry. This
-lets each proposal apply its recurrent correction without rereading the
-2,304-channel target vocabulary matrix. Its base scores already come from
-the shared projection across live draft positions.
+tables contain one contiguous rank row and one bias per tokenizer entry.
+The service stage `@inkling_prepare_draft_head` binds the trained projection
+and bias from the draft checkpoint and the shared Q8 head from the target.
+This fold covers the 200,058 tokenizer entries. Each proposal reads the
+256-coefficient row for the correction. The shared projection across live
+draft positions supplies its base scores.
 
 The recurrent step conditions each proposal on the preceding token. The
 joint projection reads the committed target feature once per output
