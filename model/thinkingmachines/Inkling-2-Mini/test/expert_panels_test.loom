@@ -2,13 +2,15 @@
 // Every expert spans a full panel plus a singleton, regardless of token order.
 func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
 
+func.decl pure @inkling_use_expert_matrix(%rows: index, %scored: index) -> (i1)
+
 func.decl readonly @inkling_expert_panel_count(%rows: index, %plan: buffer) -> (index)
 
 func.decl readonly @inkling_load_expert_panel(%rows: index, %ordinal: index, %routes: buffer, %plan: buffer) -> (index, index, vector<8xi32>)
 
 kernel.decl @inkling_expert_rows(%rows: index) launch(%epoch: buffer, %routes: buffer, %plan: buffer)
 
-kernel.decl @inkling_expert_panels(%rows: index) launch(%epoch: buffer, %plan: buffer)
+kernel.decl @inkling_expert_panels(%rows: index, %matrix: i1) launch(%epoch: buffer, %plan: buffer)
 
 // Recover the router's original token/choice order using only the panel API.
 kernel.def @recover_routes(%rows: index) {
@@ -49,27 +51,27 @@ kernel.def @recover_routes(%rows: index) {
 
 command.def @group() launch(%epoch: buffer, %routes: buffer, %plan: buffer, %result: buffer) {
   %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %use_matrix = scalar.constant false : i1
   kernel.launch @inkling_expert_rows[%rows](%epoch, %routes, %plan) : [index](buffer, buffer, buffer)
-  kernel.launch @inkling_expert_panels[%rows](%epoch, %plan) : [index](buffer, buffer)
+  kernel.launch @inkling_expert_panels[%rows, %use_matrix](%epoch, %plan) : [index, i1](buffer, buffer)
   kernel.launch @recover_routes[%rows](%epoch, %routes, %plan, %result) : [index](buffer, buffer, buffer, buffer)
   command.return
 }
 
-func.def @fill_routes(%routes: buffer) {
+func.def @fill_routes(%rows: index, %routes: buffer) {
   %c0 = index.constant 0 : offset
   %begin = index.constant 0 : index
   %step = index.constant 1 : index
   %c8 = index.constant 8 : index
-  %c9 = index.constant 9 : index
   %spacing = index.constant 16 : index
-  %ids = buffer.view %routes[%c0] : buffer -> view<9x8xi32>
-  scf.for %row = [%begin to %c9 step %step] {
+  %ids = buffer.view %routes[%c0] : buffer -> view<[%rows]x8xi32>
+  scf.for %row = [%begin to %rows step %step] {
     scf.for %slot = [%begin to %c8 step %step] {
       %offset = index.add %row, %slot : index
       %phase = index.rem %offset, %c8 : index
       %expert = index.madd %phase, %spacing, %step : index
       %id = index.cast %expert : index to i32
-      view.store %id, %ids[%row, %slot] : i32, view<9x8xi32>
+      view.store %id, %ids[%row, %slot] : i32, view<[%rows]x8xi32>
     }
   }
   func.return
@@ -142,7 +144,8 @@ check.scenario public @group_across_tokens {
     %routes = check.generate.fill value(-1) : tensor<9x8xi32>
     %plan = check.generate.fill value(-1) : tensor<1441xi32>
     %result = check.generate.fill value(-1) : tensor<73xi32>
-    check.generate<@fill_routes>(%routes) : (tensor<9x8xi32>) -> ()
+    %rows = check.literal value(9) : index
+    check.generate<@fill_routes>(%rows, %routes) : (index, tensor<9x8xi32>) -> ()
     %records = check.tensor.view %plan offset(5120) : tensor<1441xi32> -> tensor<161xi32>
     check.compare<@group, @panel_reference>(%epoch, %routes, %plan, %result) : (tensor<1xi32>, tensor<9x8xi32>, tensor<1441xi32>, tensor<73xi32>) -> () {
       check.expect.equal actual(%records) expected(%records) : tensor<161xi32>
@@ -181,5 +184,88 @@ check.scenario public @bypass_grouping_for_zero_or_one_token {
       check.expect.equal actual(%result) expected(%result) : tensor<73xi32>
     }
   }
+  check.return
+}
+
+func.def @set_scored_rows(%trial: index, %epoch: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<4xi32>
+  %base = scalar.constant 31 : i32
+  %sample = index.cast %trial : index to i32
+  %scored = scalar.addi %base, %sample : i32
+  view.store %scored, %header[3] : i32, view<4xi32>
+  func.return
+}
+
+command.def @schedule() launch(%epoch: buffer, %routes: buffer, %plan: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<4xi32>
+  %word = view.load %header[3] : view<4xi32> -> i32
+  %scored = index.cast %word : i32 to index
+  %matrix = func.call pure @inkling_use_expert_matrix(%rows, %scored) : (index, index) -> (i1)
+  kernel.launch @inkling_expert_rows[%rows](%epoch, %routes, %plan) : [index](buffer, buffer, buffer)
+  kernel.launch @inkling_expert_panels[%rows, %matrix](%epoch, %plan) : [index, i1](buffer, buffer)
+  command.return
+}
+
+// Each of the eight selected experts occurs once in all 32 rows. Sparse
+// projections consume four panels per expert. Matrix projections read the
+// same counts and assignments while leaving the directory at its sentinel.
+func.def @expect_schedule(%epoch: buffer, %routes: buffer, %plan: buffer) {
+  %origin = index.constant 0 : offset
+  %directory = index.constant 16896 : offset
+  %count = scalar.constant 32 : i32
+  %packet = buffer.view %epoch[%origin] : buffer -> view<4xi32>
+  %scored = view.load %packet[3] : view<4xi32> -> i32
+  %counts = buffer.view %plan[%origin] : buffer -> view<128xi32>
+  view.store %count, %counts[1] : i32, view<128xi32>
+  %assignments = index.constant 640 : offset
+  %slots = buffer.view %plan[%assignments] : buffer -> view<32xi32>
+  %last = scalar.constant 249 : i32
+  view.store %last, %slots[31] : i32, view<32xi32>
+  %partial = scalar.cmpi ult, %scored, %count : i32
+  scf.if %partial {
+    %header = buffer.view %plan[%directory] : buffer -> view<1xi32>
+    view.store %count, %header[0] : i32, view<1xi32>
+  }
+  func.return
+}
+
+check.scenario public @matrix_reuses_assignments_without_a_panel_directory {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %rows = check.literal value(32) : index
+    %epoch = check.generate.fill value(32) : tensor<4xi32>
+    %routes = check.generate.fill value(-1) : tensor<32x8xi32>
+    %plan = check.generate.fill value(-1) : tensor<4545xi32>
+    check.generate<@set_scored_rows>(%trial, %epoch) : (index, tensor<4xi32>) -> ()
+    check.generate<@fill_routes>(%rows, %routes) : (index, tensor<32x8xi32>) -> ()
+    %count = check.tensor.view %plan offset(4) : tensor<4545xi32> -> tensor<1xi32>
+    %last_slot = check.tensor.view %plan offset(764) : tensor<4545xi32> -> tensor<1xi32>
+    %directory = check.tensor.view %plan offset(16896) : tensor<4545xi32> -> tensor<1xi32>
+    check.compare<@schedule, @expect_schedule>(%epoch, %routes, %plan) : (tensor<4xi32>, tensor<32x8xi32>, tensor<4545xi32>) -> () {
+      check.expect.equal actual(%count) expected(%count) : tensor<1xi32>
+      check.expect.equal actual(%last_slot) expected(%last_slot) : tensor<1xi32>
+      check.expect.equal actual(%directory) expected(%directory) : tensor<1xi32>
+    }
+  }
+  check.return
+}
+
+check.case public @prompt_and_verification_crossovers {
+  %tail = check.literal value(1) : index
+  %below_verify = check.literal value(31) : index
+  %below_prompt = check.literal value(63) : index
+  %at_prompt = check.literal value(64) : index
+  %no = check.literal value(false) : i1
+  %yes = check.literal value(true) : i1
+  %short = func.call pure @inkling_use_expert_matrix(%below_verify, %below_verify) : (index, index) -> (i1)
+  %prompt = func.call pure @inkling_use_expert_matrix(%below_prompt, %tail) : (index, index) -> (i1)
+  %verify = func.call pure @inkling_use_expert_matrix(%below_prompt, %below_prompt) : (index, index) -> (i1)
+  %long = func.call pure @inkling_use_expert_matrix(%at_prompt, %tail) : (index, index) -> (i1)
+  check.expect.equal actual(%short) expected(%no) : i1
+  check.expect.equal actual(%prompt) expected(%no) : i1
+  check.expect.equal actual(%verify) expected(%yes) : i1
+  check.expect.equal actual(%long) expected(%yes) : i1
   check.return
 }

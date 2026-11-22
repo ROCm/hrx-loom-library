@@ -36,16 +36,20 @@ uses its own pair to update its BF16 output before the router mixes them.
 All factors are F32. The base and adapted embedding kernels specialize one
 template. A base registration supplies only the original embedding parameters.
 
-The router assigns eight distinct experts to each token. Expert panels collect
-up to eight tokens using the same expert across the whole live packet. Both
-expert projections read this work list and write to the original token and
-choice. Each quantized weight packet can serve all occupied rows of its panel.
+The router assigns eight distinct experts to each token. Gate and down
+projections share one sorted list of token/choice assignments per expert.
+Sparse projections group these assignments into panels of up to eight tokens
+and reuse a quantized weight packet across the occupied rows.
 `@inkling_expert_panel_count` reports how many panels to visit.
 `@inkling_load_expert_panel` gives the expert, the number of occupied entries
 (one through eight), and their packed row/choice indices. A contraction can
 use the occupied count to specialize its dot-product loop. For a single token
 the reader gets the eight experts directly from the router output.
 
+The advance command selects matrix projections at 32 live rows when every row
+requires a target score, as in speculative verification. For mixed packets
+and prompt chunks it selects them at 64 rows. Matrix projections read the
+sorted lists directly, so the panel directory dispatch has zero workgroups.
 In a matrix projection, two neighboring 16-row fragments reuse one staged
 packet of 64 weights for each output channel. An empty fragment keeps its
 previous sum. The NVFP4 packet includes the decoded weight scales. The
@@ -171,5 +175,6 @@ verification span the target compares its predictions with the consecutive
 offered words. It emits the matching prefix and the first correction, or one
 bonus token after a complete match, up to the request's credit or EOS. The
 three counts in each record distinguish consumed inputs, emitted words, and
-trained proposals. This lets an external continuation use the same verifier
-without contributing to the trained drafter's acceptance statistics.
+proposals presented for verification. The latter includes lookup candidates.
+The VM updates trained forecast confidence only when the drafter supplied the
+proposals.

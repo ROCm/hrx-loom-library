@@ -11,9 +11,9 @@ constexpr unsigned experts = 128;
 constexpr unsigned choices = 8;
 constexpr unsigned panel_width = 8;
 
-// Both contractions consume records {expert, length, row_slot[8]}. The packed
-// row_slot is the original token index times eight plus its router choice.
-// A singleton goes straight from the router to the two contractions.
+// Both projections share each expert's count and list of packed row slots.
+// Each slot is the original token index times eight plus its router choice.
+// A singleton goes straight from the router to the projections.
 static kernel::configuration row_groups(Index rows) {
   return {{rows > Index{1} ? experts : 0u, 1, 1}, {loom::target::subgroup::size(), 1, 1}};
 }
@@ -41,8 +41,10 @@ static kernel::configuration row_groups(Index rows) {
   if (!lane) plan[expert] = count;
 }
 
-static kernel::configuration panel_group(Index rows) {
-  return {{rows > Index{1} ? 1u : 0u, 1, 1}, {experts, 1, 1}};
+// Matrix projections consume the sorted rows directly. Sparse projections
+// also need a directory of eight-assignment panels in the same allocation.
+static kernel::configuration panel_group(Index rows, bool matrix) {
+  return {{rows > Index{1} && !matrix ? 1u : 0u, 1, 1}, {experts, 1, 1}};
 }
 
 [[loom::kernel(panel_group)]] void inkling_expert_panels(const unsigned* epoch, unsigned* plan) {
