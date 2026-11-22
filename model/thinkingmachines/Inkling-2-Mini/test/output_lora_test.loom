@@ -1,0 +1,89 @@
+func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
+
+kernel.decl @inkling_output_lora(%rows: index, %compute_units: i32) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %strength: f32, %projected: buffer)
+
+func.def pure @adapter_strength(%configuration: index) -> (f32) {
+  %strengths = vector.constantf [1.0, 0.0, -0.5, 1.0] : vector<4xf32>
+  %strength = vector.extract %strengths[%configuration] : vector<4xf32> -> f32
+  func.return %strength : f32
+}
+
+command.def @apply(%configuration: index) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %projected: buffer) {
+  %strength = func.call pure @adapter_strength(%configuration) : (index) -> (f32)
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %units = target.execution.unit.count : index
+  %count = index.cast %units : index to i32
+  kernel.launch @inkling_output_lora[%rows, %count](%epoch, %input, %a, %b, %strength, %projected) : [index, i32](buffer, buffer, buffer, buffer, f32, buffer)
+  command.return
+}
+
+// Compute A*x in channel order, then add strength*B*(A*x) to each BF16
+// projection. The dyadic inputs keep all intermediate sums exact in FP32
+// across both the serial reference and the parallel reduction.
+func.def @reference(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %strength: f32, %projected: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %x = buffer.view %input[%origin] : buffer -> view<[%rows]x3072xbf16>
+  %down = buffer.view %a[%origin] : buffer -> view<2x3072xf32>
+  %up = buffer.view %b[%origin] : buffer -> view<2304x2xf32>
+  %out = buffer.view %projected[%origin] : buffer -> view<[%rows]x2304xbf16>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %inputs = index.constant 3072 : index
+  %outputs = index.constant 2304 : index
+  %initial_sum = scalar.constant 0.0 : f32
+  scf.for %row = [%begin to %rows step %step] {
+    %x0, %x1 = scf.for %c = [%begin to %inputs step %step](%s0 = %initial_sum : f32, %s1 = %initial_sum : f32) -> (f32, f32) {
+      %value = view.load %x[%row, %c] : view<[%rows]x3072xbf16> -> bf16
+      %v = scalar.extf %value : bf16 to f32
+      %a0 = view.load %down[0, %c] : view<2x3072xf32> -> f32
+      %a1 = view.load %down[1, %c] : view<2x3072xf32> -> f32
+      %next0 = scalar.fmaf %a0, %v, %s0 : f32
+      %next1 = scalar.fmaf %a1, %v, %s1 : f32
+      scf.yield %next0, %next1 : f32, f32
+    }
+    scf.for %c = [%begin to %outputs step %step] {
+      %b0 = view.load %up[%c, 0] : view<2304x2xf32> -> f32
+      %b1 = view.load %up[%c, 1] : view<2304x2xf32> -> f32
+      %first = scalar.mulf %b0, %x0 : f32
+      %delta = scalar.fmaf %b1, %x1, %first : f32
+      %base = view.load %out[%row, %c] : view<[%rows]x2304xbf16> -> bf16
+      %initial = scalar.extf %base : bf16 to f32
+      %sum = scalar.fmaf %strength, %delta, %initial : f32
+      %value = scalar.fptrunc %sum : f32 to bf16
+      view.store %value, %out[%row, %c] : bf16, view<[%rows]x2304xbf16>
+    }
+  }
+  func.return
+}
+
+func.def @trial_parameters(%configuration: index, %epoch: buffer) -> (f32) {
+  %counts = vector.constanti [0, 2, 1, 3] : vector<4xi32>
+  %count = vector.extract %counts[%configuration] : vector<4xi32> -> i32
+  %strength = func.call pure @adapter_strength(%configuration) : (index) -> (f32)
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  view.store %count, %header[0] : i32, view<1xi32>
+  func.return %strength : f32
+}
+
+func.def @keep(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %projected: buffer) {
+  func.return
+}
+
+check.scenario public @attention_output_adapter configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    %strength = check.generate<@trial_parameters>(%configuration, %epoch) : (index, tensor<1xi32>) -> (f32)
+    %x = check.generate.iota offset(-2.0) step(0.5) period(11) : tensor<4x3072xbf16>
+    %a = check.generate.iota offset(-1.5) step(0.5) period(7) : tensor<2x3072xf32>
+    %b = check.generate.iota offset(-1.0) step(0.5) period(5) : tensor<2304x2xf32>
+    %out = check.generate.iota offset(2.0) step(-0.25) period(17) : tensor<4x2304xbf16>
+    %expected = check.generate.iota offset(2.0) step(-0.25) period(17) : tensor<4x2304xbf16>
+    check.generate<@reference>(%epoch, %x, %a, %b, %strength, %expected) : (tensor<1xi32>, tensor<4x3072xbf16>, tensor<2x3072xf32>, tensor<2304x2xf32>, f32, tensor<4x2304xbf16>) -> ()
+    check.compare<@apply, @keep>[%configuration](%epoch, %x, %a, %b, %out) : [index](tensor<1xi32>, tensor<4x3072xbf16>, tensor<2x3072xf32>, tensor<2304x2xf32>, tensor<4x2304xbf16>) -> () {
+      check.expect.bitwise actual(%out) expected(%expected) : tensor<4x2304xbf16>
+    }
+  }
+  check.return
+}

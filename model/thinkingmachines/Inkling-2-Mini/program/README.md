@@ -20,6 +20,13 @@ supply separate query, key, and value inputs. Gate and relative position use
 the query input. Each subgroup decodes one weight row across consecutive tokens.
 The `inkling.attention.panel` config sets the maximum rows sharing each read.
 
+A rank-two LoRA on the attention output takes the same 3,072 gated features
+as the base projection. Its FP32 factors have shapes `[2, 3072]` and
+`[2304, 2]`. One workgroup computes both rank coordinates once per token
+and adds the scaled correction to all 2,304 BF16 output channels. The
+caller supplies the effective strength, including the adapter's alpha/rank
+factor. A command for a base model can omit this launch entirely.
+
 The router assigns eight distinct experts to each token. Expert panels collect
 up to eight tokens using the same expert across the whole live packet. Both
 expert projections read this work list and write to the original token and
