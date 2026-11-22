@@ -25,6 +25,10 @@ positions without changing either session's cache. The same oracle covers a
 full prefix on one or two attention shards, a three-token window, and an
 empty packet.
 
+The VM epoch cases exercise the service's actual plan and feedback records.
+They cover a full decoding panel, a prompt sharing the panel, external
+proposals, limited output credit, and feedback updating only its resident.
+
 The feedback scenario packs known prompts, external continuations, and trained
 proposals together. The expected counts and token IDs cover early and late
 mismatches, all proposals accepted, EOS, and output credit. Inactive records
