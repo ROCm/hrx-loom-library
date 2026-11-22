@@ -77,3 +77,17 @@ tables contain one contiguous rank row and one bias per tokenizer entry. This
 lets each proposal apply its recurrent correction without rereading the
 2,304-channel target vocabulary matrix. Its base scores already come from
 the shared projection across live draft positions.
+
+The recurrent step conditions each proposal on the preceding token. The
+joint projection reads the committed target feature once per output
+coordinate and applies it to all live proposals. It adds each proposal's
+own hidden contribution in FP32. At step zero the recurrence reads the
+target anchor and starts with zero state. Subsequent steps read the prior
+selection and its BF16 state. Each step produces the state for the next
+proposal and a separate latent for vocabulary scoring.
+
+For `n` active sessions the depth buffer holds `n` proposal counts followed
+by `n` offsets into the packed proposal features. A session can use zero
+through seven positions. Its FP32 projection results, BF16 states, and
+latents occupy the same seven row slots throughout a round. The selection
+pitch is one token for anchors and the caller's row pitch for later steps.
