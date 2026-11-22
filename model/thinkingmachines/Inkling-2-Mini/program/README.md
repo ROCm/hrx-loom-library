@@ -46,6 +46,12 @@ choice. Each quantized weight packet can serve all occupied rows of its panel.
 use the occupied count to specialize its dot-product loop. For a single token
 the reader gets the eight experts directly from the router output.
 
+In a matrix projection, two neighboring 16-row fragments reuse one staged
+packet of 64 weights for each output channel. An empty fragment keeps its
+previous sum. The NVFP4 packet includes the decoded weight scales. The
+Q8_0 packet carries signed codes with two separate scales, one for each
+32-value dot product. Both paths accumulate into F32.
+
 The down projections return to token and choice order. All 2,304 channels of
 a token share its eight F32 router gains. Each lane weights eight BF16 expert
 values for one channel and rounds the sum once to BF16. A workgroup owns 64

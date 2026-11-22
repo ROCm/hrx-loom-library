@@ -1,0 +1,46 @@
+// An expert subgroup consumes a 16-row activation fragment and one staged
+// K64 weight row per output lane. Both 16-row halves of its tile reuse that
+// packet. The caller owns the cooperative loads and workgroup barriers.
+func.def readonly inline @inkling_expert_mma(%input: view<64x72xbf16>, %packet: vector<64xbf16>, %row: index, %k: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %size = index.constant 16 : index
+  %lhs = vector.fragment.load<lhs> %input[%row, %k] shape [%size, %size] : view<64x72xbf16> -> vector<16xbf16>
+  %values = vector.slice %packet[%k] : vector<64xbf16> -> vector<16xbf16>
+  %rhs = vector.fragment<rhs> %values shape [%size, %size] : vector<16xbf16>
+  %sum = vector.fragment<init> %prior shape [%size, %size] : vector<8xf32>
+  %result = vector.mma %lhs, %rhs, %sum : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+  func.return %result : vector<8xf32>
+}
+
+// The NVFP4 packet contains exact BF16 products of the stored codes and scales.
+func.def public readonly inline @inkling_accumulate_nvfp4_fragment(%input: view<64x72xbf16>, %packet: vector<64xbf16>, %row: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %begin = index.constant 0 : index
+  %width = index.constant 64 : index
+  %fragment = index.constant 16 : index
+  %result = scf.for %k = [%begin to %width step %fragment](%sum = %prior : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %next = func.call readonly @inkling_expert_mma(%input, %packet, %row, %k, %sum) : (view<64x72xbf16>, vector<64xbf16>, index, index, vector<8xf32>) -> (vector<8xf32>)
+    scf.yield %next : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+// Q8_0 stages exact signed codes. Apply each block's FP32 scale after
+// both K16 products, preserving the checkpoint's K32 rounding boundary.
+func.def public readonly inline @inkling_accumulate_q8_fragment(%input: view<64x72xbf16>, %packet: vector<64xbf16>, %scales: vector<2xf32>, %row: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %blocks = index.constant 2 : index
+  %block_width = index.constant 32 : index
+  %half = index.constant 16 : index
+  %initial_dot = vector.splatf 0.0 : vector<8xf32>
+  %result = scf.for %block = [%begin to %blocks step %step](%sum = %prior : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %k0 = index.mul %block, %block_width : index
+    %k1 = index.add %k0, %half : index
+    %first = func.call readonly @inkling_expert_mma(%input, %packet, %row, %k0, %initial_dot) : (view<64x72xbf16>, vector<64xbf16>, index, index, vector<8xf32>) -> (vector<8xf32>)
+    %second = func.call readonly @inkling_expert_mma(%input, %packet, %row, %k1, %first) : (view<64x72xbf16>, vector<64xbf16>, index, index, vector<8xf32>) -> (vector<8xf32>)
+    %scale = vector.extract %scales[%block] : vector<2xf32> -> f32
+    %broadcast = vector.splat %scale : vector<8xf32>
+    %next = vector.fmaf %second, %broadcast, %sum : vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
