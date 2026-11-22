@@ -1,0 +1,77 @@
+// Derive the trained rank-to-vocabulary matrix once from the two original
+// checkpoints. For each valid word w, store W[w] * P as 256 BF16 values.
+// The Q8_0 contraction sees [rank,word]. Publishing its transpose lets each
+// autoregressive step stream the 256 coefficients of a chosen word together.
+
+template.decl @ggml.q8_0_bf16.contract(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
+
+kernel.def @inkling_draft_fold_matrix(%workload: index) {
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 64 : index
+  %pad = index.constant 63 : index
+  %threads = index.constant 128 : index
+  %rounded_words = index.add %workload, %pad : index
+  %tiles = index.div %rounded_words, %tile : index
+  %jobs = index.mul %c4, %tiles : index
+  %units = target.execution.unit.count : index
+  %budget = index.mul %units, %c8 : index
+  %groups = index.min %jobs, %budget : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%words: index, %channels: buffer, %head: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %tile = index.constant 64 : index
+  %pad = index.constant 63 : index
+  %rank = index.constant 256 : index
+  %width = index.constant 2304 : index
+  %origin = index.constant 0 : offset
+  %stride = index.constant 2448 : offset
+  %raw = scalar.constant false : i1
+  %out = buffer.view %output[%origin] : buffer -> view<[%words]x256xbf16>
+  %rounded_words = index.add %words, %pad : index
+  %tiles = index.div %rounded_words, %tile : index
+  %jobs = index.mul %c4, %tiles : index
+  %group = kernel.workgroup.id<x> : index
+  %step = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave_row = index.div %wave, %c2 : index
+  %wave_column = index.rem %wave, %c2 : index
+  %column_in_fragment = index.rem %lane, %c16 : index
+  %row_parity = index.div %lane, %c16 : index
+  scf.for %job = [%group to %jobs step %step] {
+    %rank_tile = index.rem %job, %c4 : index
+    %word_tile = index.div %job, %c4 : index
+    %first_coordinate = index.mul %rank_tile, %tile : index
+    %first_word = index.mul %word_tile, %tile : index
+    %fragments = template.apply<@ggml.q8_0_bf16.contract>(%rank, %width, %words, %c1, %tile, %tile, %c2, %c2, %c1, %c4, %first_coordinate, %rank, %first_word, %raw, %stride, %origin, %channels, %head) : (index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%c4]x8xf32>)
+    %wave_row_base = index.madd %wave_row, %c32, %first_coordinate : index
+    %wave_column_base = index.madd %wave_column, %c32, %first_word : index
+    scf.for %fragment = [%c0 to %c4 step %c1] unroll {
+      %fragment_row = index.div %fragment, %c2 : index
+      %fragment_column = index.rem %fragment, %c2 : index
+      %fragment_row_base = index.madd %fragment_row, %c16, %wave_row_base : index
+      %fragment_column_base = index.madd %fragment_column, %c16, %wave_column_base : index
+      %word = index.add %fragment_column_base, %column_in_fragment : index
+      %valid = index.cmp ult, %word, %words : index
+      scf.if %valid {
+        %values = vector.extract %fragments[%fragment] : vector<[%c4]x8xf32> -> vector<8xf32>
+        %rounded = vector.fptrunc %values : vector<8xf32> to vector<8xbf16>
+        %start = index.add %fragment_row_base, %row_parity : index
+        scf.for %element = [%c0 to %c8 step %c1] unroll {
+          %coordinate = index.madd %element, %c2, %start : index
+          %value = vector.extract %rounded[%element] : vector<8xbf16> -> bf16
+          view.store %value, %out[%word, %coordinate] : bf16, view<[%words]x256xbf16>
+        }
+      }
+    }
+  }
+  kernel.return
+}

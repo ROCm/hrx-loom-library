@@ -1,0 +1,126 @@
+// Two nonzero Q8 coefficients per vocabulary row pick distinct hidden
+// channels with effective weights +1 and -6. This gives an exact reference
+// for every rank coordinate and bias, including a partially occupied tile.
+
+kernel.decl @inkling_draft_fold_transpose(%units: i32) launch(%projection: buffer, %channels: buffer)
+
+kernel.decl @inkling_draft_fold_matrix(%workload: index) launch(%word_count: index, %channels: buffer, %head: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_fold_bias(%workload: index, %units: i32) launch(%word_count: i32, %head: buffer, %bias: buffer, %output: buffer)
+
+func.def pure @word_count(%configuration: index) -> (index) {
+  %last = index.constant 2 : index
+  %tail = index.constant 65 : index
+  %is_tail = index.cmp eq, %configuration, %last : index
+  %words = scf.select %is_tail, %tail, %configuration : index
+  func.return %words : index
+}
+
+command.def @prepare(%configuration: index) launch(%projection: buffer, %head: buffer, %bias: buffer, %matrix: buffer, %offsets: buffer) {
+  %words = func.call pure @word_count(%configuration) : (index) -> (index)
+  %count = index.cast %words : index to i32
+  %units = target.execution.unit.count : index
+  %units32 = index.cast %units : index to i32
+  %bytes = index.constant 1179648 : offset
+  %channels = buffer.alloca<global> align(256) %bytes : buffer
+  kernel.launch @inkling_draft_fold_transpose[%units32](%projection, %channels) : [i32](buffer, buffer)
+  kernel.launch @inkling_draft_fold_matrix[%words](%words, %channels, %head, %matrix) : [index](index, buffer, buffer, buffer)
+  kernel.launch @inkling_draft_fold_bias[%words, %units32](%count, %head, %bias, %offsets) : [index, i32](i32, buffer, buffer, buffer)
+  command.return
+}
+
+func.def pure inline @channels(%word: index) -> (index, index) {
+  %stride = index.constant 37 : index
+  %last = index.constant 31 : index
+  %half = index.constant 1152 : index
+  %shifted = index.madd %word, %stride, %last : index
+  %first = index.rem %shifted, %half : index
+  %second = index.add %first, %half : index
+  func.return %first, %second : index, index
+}
+
+func.def @make_words(%head: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %capacity = index.constant 66 : index
+  %origin = index.constant 0 : offset
+  %scales = buffer.view %head[%origin] : buffer -> view<66x72x17xf16>
+  %codes = buffer.view %head[%origin] : buffer -> view<66x72x34xi8>
+  %width = index.constant 32 : index
+  %start = index.constant 2 : index
+  %half_scale = scalar.constant 0.5 : f16
+  %double_scale = scalar.constant 2.0 : f16
+  %positive = scalar.constant 2 : i8
+  %negative = scalar.constant -3 : i8
+  scf.for %word = [%c0 to %capacity step %c1] {
+    %a, %b = func.call pure @channels(%word) : (index) -> (index, index)
+    %block_a = index.div %a, %width : index
+    %block_b = index.div %b, %width : index
+    %lane_a = index.rem %a, %width : index
+    %lane_b = index.rem %b, %width : index
+    %offset_a = index.add %start, %lane_a : index
+    %offset_b = index.add %start, %lane_b : index
+    view.store %half_scale, %scales[%word, %block_a, 0] : f16, view<66x72x17xf16>
+    view.store %double_scale, %scales[%word, %block_b, 0] : f16, view<66x72x17xf16>
+    view.store %positive, %codes[%word, %block_a, %offset_a] : i8, view<66x72x34xi8>
+    view.store %negative, %codes[%word, %block_b, %offset_b] : i8, view<66x72x34xi8>
+  }
+  func.return
+}
+
+func.def @reference(%count: index, %projection: buffer, %bias: buffer, %matrix: buffer, %offsets: buffer) {
+  %words = index.assume %count [range(%count, 0, 65)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %rank = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %weight = scalar.constant -6.0 : f32
+  %p = buffer.view %projection[%origin] : buffer -> view<2304x256xbf16>
+  %b = buffer.view %bias[%origin] : buffer -> view<2304xf32>
+  %out = buffer.view %matrix[%origin] : buffer -> view<66x256xbf16>
+  %offset = buffer.view %offsets[%origin] : buffer -> view<66xbf16>
+  scf.for %word = [%c0 to %words step %c1] {
+    %first, %second = func.call pure @channels(%word) : (index) -> (index, index)
+    %ba = view.load %b[%first] : view<2304xf32> -> f32
+    %bb = view.load %b[%second] : view<2304xf32> -> f32
+    %sum = scalar.fmaf %weight, %bb, %ba : f32
+    %rounded = scalar.fptrunc %sum : f32 to bf16
+    view.store %rounded, %offset[%word] : bf16, view<66xbf16>
+    scf.for %coordinate = [%c0 to %rank step %c1] {
+      %x = view.load %p[%first, %coordinate] : view<2304x256xbf16> -> bf16
+      %y = view.load %p[%second, %coordinate] : view<2304x256xbf16> -> bf16
+      %a = scalar.extf %x : bf16 to f32
+      %b_value = scalar.extf %y : bf16 to f32
+      %v = scalar.fmaf %weight, %b_value, %a : f32
+      %value = scalar.fptrunc %v : f32 to bf16
+      view.store %value, %out[%word, %coordinate] : bf16, view<66x256xbf16>
+    }
+  }
+  func.return
+}
+
+func.def @keep(%projection: buffer, %head: buffer, %bias: buffer, %matrix: buffer, %offsets: buffer) {
+  func.return
+}
+
+check.scenario public @prepare_recurrent_head configure[3](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %words = check.generate<@word_count>(%configuration) : (index) -> (index)
+    %projection = check.generate.iota offset(-2.0) step(0.25) period(17) : tensor<2304x256xbf16>
+    %head = check.generate.fill value(0) : tensor<66x72x34xi8>
+    %bias = check.generate.iota offset(1.0) step(-0.0625) period(19) : tensor<2304xf32>
+    %matrix = check.generate.fill value(-99.0) : tensor<66x256xbf16>
+    %offsets = check.generate.fill value(-99.0) : tensor<66xbf16>
+    check.generate<@make_words>(%head) : (tensor<66x72x34xi8>) -> ()
+    %expected_matrix = check.generate.fill value(-99.0) : tensor<66x256xbf16>
+    %expected_offsets = check.generate.fill value(-99.0) : tensor<66xbf16>
+    check.generate<@reference>(%words, %projection, %bias, %expected_matrix, %expected_offsets) : (index, tensor<2304x256xbf16>, tensor<2304xf32>, tensor<66x256xbf16>, tensor<66xbf16>) -> ()
+    check.compare<@prepare, @keep>[%configuration](%projection, %head, %bias, %matrix, %offsets) : [index](tensor<2304x256xbf16>, tensor<66x72x34xi8>, tensor<2304xf32>, tensor<66x256xbf16>, tensor<66xbf16>) -> () {
+      check.expect.bitwise actual(%matrix) expected(%expected_matrix) : tensor<66x256xbf16>
+      check.expect.bitwise actual(%offsets) expected(%expected_offsets) : tensor<66xbf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@prepare_recurrent_head> @prepare_recurrent_head_benchmark
