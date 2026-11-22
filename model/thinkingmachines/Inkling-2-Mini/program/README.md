@@ -27,6 +27,15 @@ and adds the scaled correction to all 2,304 BF16 output channels. The
 caller supplies the effective strength, including the adapter's alpha/rank
 factor. A command for a base model can omit this launch entirely.
 
+The rank-one GGUF adapter also changes the token embedding and each expert
+down projection. For token `t`, the embedding adds
+`strength * A[t] * B[channel]` to the decoded Q8 row before computing its
+RMS. Target tokens and DSpark anchors use that same embedding. The attention
+output uses one factor pair per layer. Each of the eight selected experts
+uses its own pair to update its BF16 output before the router mixes them.
+All factors are F32. The base and adapted embedding kernels specialize one
+template. A base registration supplies only the original embedding parameters.
+
 The router assigns eight distinct experts to each token. Expert panels collect
 up to eight tokens using the same expert across the whole live packet. Both
 expert projections read this work list and write to the original token and

@@ -87,3 +87,91 @@ check.scenario public @attention_output_adapter configure[4](%configuration: ind
   }
   check.return
 }
+
+kernel.decl @inkling_lora_attention(%rows: index, %units: i32) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %strength: f32, %projected: buffer)
+
+kernel.decl @inkling_lora_experts(%rows: index, %units: i32) launch(%epoch: buffer, %experts: buffer, %input: buffer, %a: buffer, %b: buffer, %strength: f32, %projected: buffer)
+
+command.def @rank_one_outputs(%configuration: index) launch(%epoch: buffer, %ids: buffer, %x: buffer, %a: buffer, %b: buffer, %attention: buffer, %routed: buffer) {
+  %strength = func.call pure @adapter_strength(%configuration) : (index) -> (f32)
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %units = target.execution.unit.count : index
+  %workgroups = index.cast %units : index to i32
+  kernel.launch @inkling_lora_attention[%rows, %workgroups](%epoch, %x, %a, %b, %strength, %attention) : [index, i32](buffer, buffer, buffer, buffer, f32, buffer)
+  kernel.launch @inkling_lora_experts[%rows, %workgroups](%epoch, %ids, %x, %a, %b, %strength, %routed) : [index, i32](buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  command.return
+}
+
+func.def @rank_one_reference(%epoch: buffer, %ids: buffer, %x: buffer, %a: buffer, %b: buffer, %strength: f32, %columns: index, %choices: index, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %channels = index.constant 2304 : index
+  %tokens = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %rows = index.mul %tokens, %choices : index
+  %routed = index.cmp ne, %choices, %step : index
+  %experts = buffer.view %ids[%origin] : buffer -> view<[%rows]xi32>
+  %input = buffer.view %x[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+  %down = buffer.view %a[%origin] : buffer -> view<3x[%columns]xf32>
+  %up = buffer.view %b[%origin] : buffer -> view<3x2304xf32>
+  %projected = buffer.view %output[%origin] : buffer -> view<[%rows]x2304xbf16>
+  %initial = scalar.constant 0.0 : f32
+  scf.for %row = [%begin to %rows step %step] {
+    %id = view.load %experts[%row] : view<[%rows]xi32> -> i32
+    %index = index.cast %id : i32 to index
+    %bank = index.assume %index [range(%index, 0, 2)] : index
+    %expert = scf.select %routed, %bank, %begin : index
+    %coordinate = scf.for %i = [%begin to %columns step %step](%sum = %initial : f32) -> (f32) {
+      %value = view.load %input[%row, %i] : view<[%rows]x[%columns]xbf16> -> bf16
+      %fp = scalar.extf %value : bf16 to f32
+      %factor = view.load %down[%expert, %i] : view<3x[%columns]xf32> -> f32
+      %next = scalar.fmaf %factor, %fp, %sum : f32
+      scf.yield %next : f32
+    }
+    %gain = scalar.mulf %strength, %coordinate : f32
+    scf.for %channel = [%begin to %channels step %step] {
+      %weight = view.load %up[%expert, %channel] : view<3x2304xf32> -> f32
+      %base = view.load %projected[%row, %channel] : view<[%rows]x2304xbf16> -> bf16
+      %fp = scalar.extf %base : bf16 to f32
+      %sum = scalar.fmaf %weight, %gain, %fp : f32
+      %value = scalar.fptrunc %sum : f32 to bf16
+      view.store %value, %projected[%row, %channel] : bf16, view<[%rows]x2304xbf16>
+    }
+  }
+  func.return
+}
+
+func.def @rank_one_references(%epoch: buffer, %ids: buffer, %x: buffer, %a: buffer, %b: buffer, %strength: f32, %attention: buffer, %routed: buffer) {
+  %attention_width = index.constant 3072 : index
+  %expert_width = index.constant 1152 : index
+  %single = index.constant 1 : index
+  %choices = index.constant 8 : index
+  func.call @rank_one_reference(%epoch, %ids, %x, %a, %b, %strength, %attention_width, %single, %attention) : (buffer, buffer, buffer, buffer, buffer, f32, index, index, buffer)
+  func.call @rank_one_reference(%epoch, %ids, %x, %a, %b, %strength, %expert_width, %choices, %routed) : (buffer, buffer, buffer, buffer, buffer, f32, index, index, buffer)
+  func.return
+}
+
+func.def @keep_rank_one(%epoch: buffer, %ids: buffer, %x: buffer, %a: buffer, %b: buffer, %attention: buffer, %routed: buffer) {
+  func.return
+}
+
+check.scenario public @rank_one_attention_and_experts configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    %strength = check.generate<@trial_parameters>(%configuration, %epoch) : (index, tensor<1xi32>) -> (f32)
+    %ids = check.generate.iota offset(2) step(-1) period(3) : tensor<32xi32>
+    %x = check.generate.iota offset(-2.0) step(0.5) period(11) : tensor<32x1152xbf16>
+    %a = check.generate.iota offset(-1.5) step(0.5) period(7) : tensor<3x3072xf32>
+    %b = check.generate.iota offset(-1.0) step(0.5) period(5) : tensor<3x2304xf32>
+    %attention = check.generate.fill value(3.0) : tensor<4x2304xbf16>
+    %attention_ref = check.generate.fill value(3.0) : tensor<4x2304xbf16>
+    %routed = check.generate.fill value(-2.0) : tensor<32x2304xbf16>
+    %routed_ref = check.generate.fill value(-2.0) : tensor<32x2304xbf16>
+    check.generate<@rank_one_references>(%epoch, %ids, %x, %a, %b, %strength, %attention_ref, %routed_ref) : (tensor<1xi32>, tensor<32xi32>, tensor<32x1152xbf16>, tensor<3x3072xf32>, tensor<3x2304xf32>, f32, tensor<4x2304xbf16>, tensor<32x2304xbf16>) -> ()
+    check.compare<@rank_one_outputs, @keep_rank_one>[%configuration](%epoch, %ids, %x, %a, %b, %attention, %routed) : [index](tensor<1xi32>, tensor<32xi32>, tensor<32x1152xbf16>, tensor<3x3072xf32>, tensor<3x2304xf32>, tensor<4x2304xbf16>, tensor<32x2304xbf16>) -> () {
+      check.expect.bitwise actual(%attention) expected(%attention_ref) : tensor<4x2304xbf16>
+      check.expect.bitwise actual(%routed) expected(%routed_ref) : tensor<32x2304xbf16>
+    }
+  }
+  check.return
+}
