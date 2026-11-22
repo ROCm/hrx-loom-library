@@ -10,14 +10,33 @@ using namespace inkling::draft;
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
 
-static kernel::configuration attention_grid(Index live_rows, unsigned shards, unsigned compute_units) {
-  unsigned owners = unsigned(static_cast<long long>(live_rows)) / block_rows;
+using Epoch = loom::type::buffer<const unsigned>;
+constexpr unsigned position_end_word = 1;
+constexpr unsigned draft_owners_word = 4;
+
+// Owners split long histories while their combined partial records fit in
+// sixteen owner-shards. Larger batches already supply independent work.
+LOOM_INLINE static unsigned history_shards(unsigned owners, unsigned position_end, unsigned window) {
+  unsigned history = position_end < window ? position_end : window;
+  if (history <= 1024 || owners == 0 || owners >= 16) return 1;
+  unsigned tiles = 1 + (history - 1) / 1024;
+  unsigned per_owner = 16 / owners;
+  return tiles < per_owner ? tiles : per_owner;
+}
+
+static kernel::configuration attention_grid(Epoch epoch, unsigned window, unsigned compute_units) {
+  auto header = loom::buffer::view<5>(epoch, {});
+  unsigned owners = loom::view::load(header, draft_owners_word);
+  unsigned shards = history_shards(owners, loom::view::load(header, position_end_word), window);
   return {{resident_groups(owners * kv_heads * shards, compute_units), 1, 1},
           {block_rows * loom::target::subgroup::size(), 1, 1}};
 }
 
-static kernel::configuration merge_grid(Index live_rows, unsigned shards, unsigned compute_units) {
-  unsigned work = shards > 1 ? unsigned(static_cast<long long>(live_rows)) * query_heads : 0;
+static kernel::configuration merge_grid(Epoch epoch, unsigned window, unsigned compute_units) {
+  auto header = loom::buffer::view<5>(epoch, {});
+  unsigned owners = loom::view::load(header, draft_owners_word);
+  unsigned shards = history_shards(owners, loom::view::load(header, position_end_word), window);
+  unsigned work = shards > 1 ? owners * block_rows * query_heads : 0;
   return {{resident_groups(work, compute_units), 1, 1}, {half_head, 1, 1}};
 }
 
@@ -30,14 +49,15 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
 // heads that use this KV head. The eight subgroups share every fetched KV tile.
 // The first half of lengths contains prefix lengths in compact owner order.
 // Its second half maps each owner to its resident session's page table.
-[[loom::kernel(attention_grid)]] void inkling_draft_attend(const unsigned* epoch, unsigned shards, unsigned window, unsigned layer, unsigned token_stride, const unsigned* lengths, const Word64* origins, const BFloat* cache, const BFloat* query, const BFloat* key, const BFloat* block_kv, float* partial, BFloat* output) {
+[[loom::kernel(attention_grid)]] void inkling_draft_attend(const unsigned* epoch, unsigned window, unsigned layer, unsigned token_stride, const unsigned* lengths, const Word64* origins, const BFloat* cache, const BFloat* query, const BFloat* key, const BFloat* block_kv, float* partial, BFloat* output) {
   constexpr unsigned columns_per_lane = 4;
   BFloat* tile = loom::buffer::alloca<BFloat, loom::memory_space::workgroup, 16>(2 * block_rows * head_width);
   unsigned lane = kernel::subgroup::lane_id();
   unsigned subgroup = kernel::subgroup::id();
   unsigned width = kernel::subgroup::size();
   unsigned thread = kernel::workitem::id.x;
-  unsigned owners = epoch[0] / block_rows;
+  unsigned owners = epoch[draft_owners_word];
+  unsigned shards = history_shards(owners, epoch[position_end_word], window);
   for (unsigned work = kernel::workgroup::id.x; work < owners * kv_heads * shards; work += unsigned(kernel::workgroup::count.x)) {
     unsigned shard = work % shards;
     unsigned head = (work / shards) % kv_heads;
@@ -136,9 +156,11 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
   }
 }
 
-[[loom::kernel(merge_grid)]] void inkling_draft_merge(const unsigned* epoch, unsigned shards, unsigned window, const unsigned* lengths, const float* partial, BFloat* output) {
+[[loom::kernel(merge_grid)]] void inkling_draft_merge(const unsigned* epoch, unsigned window, const unsigned* lengths, const float* partial, BFloat* output) {
   unsigned component = kernel::workitem::id.x;
-  for (unsigned row = kernel::workgroup::id.x; row < epoch[0] * query_heads; row += unsigned(kernel::workgroup::count.x)) {
+  unsigned owners = epoch[draft_owners_word];
+  unsigned shards = history_shards(owners, epoch[position_end_word], window);
+  for (unsigned row = kernel::workgroup::id.x; row < owners * block_rows * query_heads; row += unsigned(kernel::workgroup::count.x)) {
     unsigned length = lengths[row / (block_rows * query_heads)];
     unsigned count = active_shards(length < window ? length : window, shards);
     const float* records = partial + Size(row) * shards * (head_width + 2);
