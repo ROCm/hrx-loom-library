@@ -27,6 +27,11 @@ supply separate query, key, and value inputs. Gate and relative position use
 the query input. Each subgroup decodes one weight row across consecutive tokens.
 The `inkling.attention.panel` config sets the maximum rows sharing each read.
 
+Each attention visit also projects its query into 24 learned attention sinks.
+Full-attention visits project the key and value into 32 convolution taps each.
+Below 64 live tokens, a workgroup shares each weight read across up to four
+tokens. Larger packets use 16×16 matrix tiles for the same projection.
+
 A rank-two LoRA on the attention output takes the same 3,072 gated features
 as the base projection. Its FP32 factors have shapes `[2, 3072]` and
 `[2304, 2]`. One workgroup computes both rank coordinates once per token
