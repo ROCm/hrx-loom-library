@@ -18,3 +18,9 @@ Four distinct features and sparse Q8 weights give independent expectations
 for every published key, value, and recurrent feature. The single-matrix
 projection is checked alongside the pair. The same command covers empty,
 singleton, and partial eight-row panels, including untouched cache layers.
+
+The draft block scenario compacts two nonadjacent resident sessions into
+neighboring rows. A signal in the eighth tentative value must reach all eight
+positions without changing either session's cache. The same oracle covers a
+full prefix on one or two attention shards, a three-token window, and an
+empty packet.

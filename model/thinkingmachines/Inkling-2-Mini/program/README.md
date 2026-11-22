@@ -77,6 +77,20 @@ the rotation, even when neighboring tokens occupy discontiguous pages. Each
 layer writes 2,048 BF16 elements within the token stride supplied by the
 caller. The same phases and page destinations serve all three layers.
 
+DSpark starts an eight-position block with the embedding of the last accepted
+token followed by seven copies of its learned mask. Each of its three layers
+combines the block with that layer's committed context. All eight tentative
+positions can attend to each other. They stay private to the round while the
+target decides how many proposals to accept.
+
+The packet packs participating requests together. Its length table contains
+one committed prefix length per participant followed by the corresponding
+resident session IDs. Attention uses those IDs to resolve physical pages.
+Eight subgroups share each key/value tile across all tentative positions and
+the three query heads per KV head. Long histories can split across workgroups.
+Each shard returns its maximum score, denominator, and weighted values so
+the merge produces the same softmax over the complete window.
+
 The trained recurrent head adds a 256-coordinate correction to the draft
 vocabulary scores. At model preparation the target's original Q8 vocabulary
 matrix projects the learned hidden-output weights and bias once. The two BF16

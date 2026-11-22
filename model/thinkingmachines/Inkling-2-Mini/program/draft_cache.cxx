@@ -1,28 +1,18 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
-#include <loomcxx/math.h>
-#include <stdfloat>
+#include "draft_block.h"
 
+#include <loomcxx/math.h>
+
+using namespace inkling::draft;
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
-using BFloat = std::bfloat16_t;
-using Index = loom::type::index;
-using Size = __SIZE_TYPE__;
-using Word64 = unsigned long long;
-using Phase = float __attribute__((ext_vector_type(2)));
-
-constexpr unsigned head_width = 128;
-constexpr unsigned pairs = head_width / 2;
-constexpr unsigned heads = 8;
-constexpr unsigned channels = heads * head_width;
-constexpr unsigned page_tokens = 16;
 
 // round(2^64 * theta^(-i/64) / (2*pi)), with the trained theta = 1,000,000.
 // Unsigned multiplication reduces the phase modulo one turn before converting
 // to F32. The final supported token (1,048,575) still has sub-microradian error.
-constexpr Word64 turns[pairs] = {
+constexpr Word64 turns[half_head] = {
   0x28be60db9391054aull, 0x20d53d2925f67455ull, 0x1a754bcdf1528959ull, 0x1552352f8941b08dull,
   0x112e743e936615eeull, 0x0dd875b948b28eadull, 0x0b28467931a8dd3dull, 0x08fdb50634ad64e9ull,
   0x073ed00d7f5d2561ull, 0x05d6afb33f733a7bull, 0x04b47b368f3b0d41ull, 0x03ca9f315c34f772ull,
@@ -41,25 +31,22 @@ constexpr Word64 turns[pairs] = {
   0x00000654fd1ccb29ull, 0x0000051a42d73feaull, 0x0000041ca3eab5faull, 0x00000350430ff7cbull,
 };
 
-template <unsigned groups_per_row>
-static kernel::configuration cache_grid(Index live_rows, unsigned compute_units) {
-  unsigned groups = unsigned(static_cast<long long>(live_rows)) * groups_per_row;
-  unsigned budget = 8 * compute_units;
-  return {{groups < budget ? groups : budget, 1, 1}, {pairs, 1, 1}};
+LOOM_INLINE static Phase rotary_phase(unsigned position, unsigned component) {
+  Word64 fraction = turns[component] * Word64(position);
+  unsigned high = static_cast<unsigned>(fraction >> 32);
+  // Signed half turns in [-2^31, 2^31) times 2*pi/2^32.
+  float angle = float(__builtin_bit_cast(int, high)) * 1.4629180792671596e-9f;
+  return Phase{approximate::cosf(angle), approximate::sinf(angle)};
 }
 
 // The target epoch supplies (slot, logical position, span start, span end).
 // The fifth 64-bit origin for a slot is the byte offset of its u32 page map.
-[[loom::kernel(cache_grid<1>)]] void inkling_draft_positions(const unsigned* epoch, const unsigned* coordinates, const Word64* origins, Phase* phases, unsigned* destinations) {
+[[loom::kernel(row_grid<1, half_head>)]] void inkling_draft_positions(const unsigned* epoch, const unsigned* coordinates, const Word64* origins, Phase* phases, unsigned* destinations) {
   unsigned component = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
     unsigned slot = coordinates[4 * row];
     unsigned position = coordinates[4 * row + 1];
-    Word64 fraction = turns[component] * Word64(position);
-    unsigned high = static_cast<unsigned>(fraction >> 32);
-    // Signed half turns in [-2^31, 2^31) times 2*pi/2^32.
-    float angle = float(__builtin_bit_cast(int, high)) * 1.4629180792671596e-9f;
-    phases[Size(row) * pairs + component] = Phase{approximate::cosf(angle), approximate::sinf(angle)};
+    phases[Size(row) * half_head + component] = rotary_phase(position, component);
     if (component == 0) {
       const unsigned* pages = reinterpret_cast<const unsigned*>(origins);
       Size table_start = Size(origins[Size(slot) * 5 + 4]) / sizeof(unsigned);
@@ -69,27 +56,53 @@ static kernel::configuration cache_grid(Index live_rows, unsigned compute_units)
   }
 }
 
-// Each workgroup normalizes one key head. The trained graph rounds that
-// normalization to BF16 before rotary, then publishes a second BF16 result.
-// Values retain the projection bits. The caller supplies the draft plane's
-// base and the physical token stride in BF16 elements.
-[[loom::kernel(cache_grid<heads>)]] void inkling_draft_store_context(const unsigned* epoch, unsigned layer, unsigned token_stride, const unsigned* destinations, const Phase* phases, const BFloat* projected, const float* gamma, BFloat* cache) {
+// Hypothetical rows share the accepted prefix's rotary coordinate system.
+[[loom::kernel(row_grid<1, half_head>)]] void inkling_draft_block_phases(const unsigned* epoch, const unsigned* lengths, Phase* phases) {
   unsigned component = kernel::workitem::id.x;
-  for (unsigned work = kernel::workgroup::id.x; work < epoch[0] * heads; work += unsigned(kernel::workgroup::count.x)) {
-    unsigned row = work / heads;
-    unsigned head = work % heads;
-    const BFloat* key = projected + Size(row) * (2 * channels) + head * head_width;
-    float left = float(key[component]);
-    float right = float(key[component + pairs]);
-    float squares = kernel::workgroup::reduce::addf(left * left + right * right);
-    float inv_rms = approximate::rsqrtf(squares / float(head_width) + 1.e-6f);
-    left = float(BFloat(left * inv_rms * gamma[component]));
-    right = float(BFloat(right * inv_rms * gamma[component + pairs]));
-    Phase phase = phases[Size(row) * pairs + component];
-    BFloat* output = cache + Size(destinations[row]) * token_stride + layer * (2 * channels) + head * head_width;
-    output[component] = BFloat(left * phase[0] - right * phase[1]);
-    output[component + pairs] = BFloat(right * phase[0] + left * phase[1]);
-    output[channels + component] = key[channels + component];
-    output[channels + component + pairs] = key[channels + component + pairs];
+  for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
+    unsigned position = lengths[row / block_rows] + row % block_rows;
+    phases[Size(row) * half_head + component] = rotary_phase(position, component);
+  }
+}
+
+// The trained graph rounds the normalized head to BF16 before applying rotary.
+LOOM_INLINE static void rotate_head(const BFloat* input, const float* gamma, Phase phase, unsigned component, BFloat* output) {
+  float left = float(input[component]);
+  float right = float(input[component + half_head]);
+  float squares = kernel::workgroup::reduce::addf(left * left + right * right);
+  float gain = approximate::rsqrtf(squares / float(head_width) + 1.e-6f);
+  left = float(BFloat(left * gain * gamma[component]));
+  right = float(BFloat(right * gain * gamma[component + half_head]));
+  output[component] = BFloat(left * phase[0] - right * phase[1]);
+  output[component + half_head] = BFloat(right * phase[0] + left * phase[1]);
+}
+
+// Publish only committed target tokens. The token stride is in BF16 elements.
+[[loom::kernel(row_grid<kv_heads, half_head>)]] void inkling_draft_store_context(const unsigned* epoch, unsigned layer, unsigned token_stride, const unsigned* destinations, const Phase* phases, const BFloat* projected, const float* gamma, BFloat* cache) {
+  unsigned component = kernel::workitem::id.x;
+  for (unsigned work = kernel::workgroup::id.x; work < epoch[0] * kv_heads; work += unsigned(kernel::workgroup::count.x)) {
+    unsigned row = work / kv_heads;
+    unsigned head = work % kv_heads;
+    const BFloat* key = projected + Size(row) * (2 * kv_width) + head * head_width;
+    BFloat* output = cache + Size(destinations[row]) * token_stride + layer * (2 * kv_width) + head * head_width;
+    rotate_head(key, gamma, phases[Size(row) * half_head + component], component, output);
+    output[kv_width + component] = key[kv_width + component];
+    output[kv_width + component + half_head] = key[kv_width + component + half_head];
+  }
+}
+
+[[loom::kernel(row_grid<query_heads + kv_heads, half_head>)]] void inkling_draft_qk_rotary(const unsigned* epoch, const Phase* phases, const BFloat* query, const BFloat* kv, const float* query_gamma, const float* key_gamma, BFloat* rotated_query, BFloat* rotated_key) {
+  constexpr unsigned heads_per_row = query_heads + kv_heads;
+  unsigned component = kernel::workitem::id.x;
+  for (unsigned work = kernel::workgroup::id.x; work < epoch[0] * heads_per_row; work += unsigned(kernel::workgroup::count.x)) {
+    unsigned row = work / heads_per_row;
+    unsigned role = work % heads_per_row;
+    bool is_query = role < query_heads;
+    unsigned head = is_query ? role : role - query_heads;
+    Size input_at = (Size(row) * (is_query ? query_heads : 2 * kv_heads) + head) * head_width;
+    Size output_at = (Size(row) * (is_query ? query_heads : kv_heads) + head) * head_width;
+    rotate_head((is_query ? query : kv) + input_at, is_query ? query_gamma : key_gamma,
+                phases[Size(row) * half_head + component], component,
+                (is_query ? rotated_query : rotated_key) + output_at);
   }
 }
