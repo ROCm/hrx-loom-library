@@ -9,7 +9,6 @@ using namespace inkling::draft;
 namespace kernel = loom::kernel;
 
 constexpr unsigned select_output = 1;
-constexpr unsigned generated_draft = 2;
 
 // One lane finalizes one span. The count is available to the command before
 // dispatch, including when a long prompt contributes only one span.
@@ -41,8 +40,10 @@ static kernel::configuration feedback_grid(unsigned spans, unsigned compute_unit
     unsigned emitted = 0;
     unsigned proposed = 0;
     if (credit) {
-      if (flags & generated_draft) proposed = length - 1;
       unsigned limit = credit < length ? credit : length;
+      // The first input is the anchor. Every remaining candidate was offered
+      // to the target, including the suffix after its first disagreement.
+      proposed = limit - 1;
       for (unsigned j = 0; j < limit; ++j) {
         unsigned next = predictions[first_prediction + j];
         result[3 + j] = next;
