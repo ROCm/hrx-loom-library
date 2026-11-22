@@ -156,6 +156,15 @@ through seven positions. Its FP32 projection results, BF16 states, and
 latents occupy the same seven row slots throughout a round. The selection
 pitch is one token for anchors and the caller's row pitch for later steps.
 
+The VM packs each epoch from the live text plans. A prompt reserves its
+known input rows before the VM shares spare verification positions among
+generating sessions. Each resident session tracks how often its trained
+prefix reaches a third accepted token. Rejections shorten future offers,
+and a periodic probe gives short prefixes a chance to grow again. When a
+full 16-row fragment consists entirely of eligible decode anchors, the VM
+requests one trained guess per anchor. The target can then verify two
+scored rows per session together. Output credit bounds every reservation.
+
 The target returns one feedback record for each span in the epoch. A prompt
 span consumes all of its input and can request a single next token. On a
 verification span the target compares its predictions with the consecutive
