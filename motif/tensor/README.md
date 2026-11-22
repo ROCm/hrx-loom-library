@@ -18,6 +18,8 @@ the composition leaf supplies the concrete binding. Storage and synchronization
 remain explicit, so linking a motif introduces no hidden allocation, dispatch,
 or model-wide configuration.
 
+For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
+
 The gated-delta update retains a 128-key state column in four adjacent lanes.
 It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
