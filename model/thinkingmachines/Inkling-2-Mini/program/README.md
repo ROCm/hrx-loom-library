@@ -94,6 +94,19 @@ the base scores and bias. Rescoring these nominees gives a lower bound on the
 runner-up. The row length bounds the correction for every remaining token,
 including tokens that could tie that runner-up.
 
+With one greedy owner, the vocabulary scorer reads a full coefficient row
+only when its bound reaches that runner-up. With several owners, a subgroup
+shares the same word coefficients across up to four recurrent states.
+Each vocabulary shard returns its winning score, the lowest word ID with
+that score, and its runner-up. A tie contributes two scores to the ranking.
+
+The proposal packet begins with the owner count, maximum depth, and
+number of sampled spans. When any span requests sampling, the scorer
+writes every corrected BF16 logit into the corresponding packed base row.
+The sampler can read the complete distribution there. Greedy packets leave
+the base rows untouched. Completed positions and inactive sessions keep
+their previous contents in both modes.
+
 For `n` active sessions the depth buffer holds `n` proposal counts followed
 by `n` offsets into the packed proposal features. A session can use zero
 through seven positions. Its FP32 projection results, BF16 states, and
