@@ -77,17 +77,44 @@ LOOM_INLINE static void rotate_head(const BFloat* input, const float* gamma, Pha
   output[component + half_head] = BFloat(right * phase[0] + left * phase[1]);
 }
 
-// Publish only committed target tokens. The token stride is in BF16 elements.
-[[loom::kernel(row_grid<kv_heads, half_head>)]] void inkling_draft_store_context(const unsigned* epoch, unsigned layer, unsigned token_stride, const unsigned* destinations, const Phase* phases, const BFloat* projected, const float* gamma, BFloat* cache) {
+// Publish committed target rows into the trained drafter's history. At the
+// first append to a fork, its reader still points to the parent snapshot.
+[[loom::kernel(row_grid<kv_heads, half_head>)]] void inkling_draft_store_context(const unsigned* epoch, bool paged, unsigned field, unsigned stride, const unsigned* destinations, const unsigned* coordinates, const Word64* origins, const Phase* phases, const BFloat* projected, const float* gamma, BFloat* cache) {
   unsigned component = kernel::workitem::id.x;
   for (unsigned work = kernel::workgroup::id.x; work < epoch[0] * kv_heads; work += unsigned(kernel::workgroup::count.x)) {
     unsigned row = work / kv_heads;
     unsigned head = work % kv_heads;
+    Size destination;
+    if (paged) {
+      destination = paged_key_word(destinations[row], field, stride, head);
+    } else {
+      const unsigned* coordinate = coordinates + Size(row) * 4;
+      const Word64* origin = origins + Size(coordinate[0]) * 5;
+      unsigned position = coordinate[1];
+      unsigned end = coordinate[3];
+      unsigned first_retained = end > history_slots ? end - history_slots : 0;
+      Size writer = Size(origin[1]) / sizeof(BFloat);
+      if (row == coordinate[2] && Word64(position) == origin[3] && origin[0] != origin[1]) {
+        Size reader = Size(origin[0]) / sizeof(BFloat);
+        unsigned first_visible = position > sliding_window ? position - sliding_window : 0;
+        unsigned begin = first_visible > first_retained ? first_visible : first_retained;
+        for (unsigned prior = begin; prior < position; ++prior) {
+          Size at = sliding_key_word(prior, field, stride, head) + component;
+          [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
+            cache[writer + at + part * half_head] = cache[reader + at + part * half_head];
+          }
+        }
+      }
+      // A prompt packet can wrap the ring twice. Only its final owner writes each slot.
+      if (position < first_retained) continue;
+      destination = writer + sliding_key_word(position, field, stride, head);
+    }
     const BFloat* key = projected + Size(row) * (2 * kv_width) + head * head_width;
-    BFloat* output = cache + Size(destinations[row]) * token_stride + layer * (2 * kv_width) + head * head_width;
+    BFloat* output = cache + destination;
     rotate_head(key, gamma, phases[Size(row) * half_head + component], component, output);
-    output[kv_width + component] = key[kv_width + component];
-    output[kv_width + component + half_head] = key[kv_width + component + half_head];
+    unsigned value = paged ? kv_width : head_width;
+    output[value + component] = key[kv_width + component];
+    output[value + component + half_head] = key[kv_width + component + half_head];
   }
 }
 

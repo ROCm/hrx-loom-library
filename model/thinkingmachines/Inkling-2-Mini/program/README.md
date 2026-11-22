@@ -102,11 +102,13 @@ values using original Q8_0 weights. Eight live rows share each weight packet.
 The projector can read one matrix or concatenate two matrices with separate
 origins. A split at the full output width selects a single matrix.
 
-The cache stores the trained values and the normalized, rotary-encoded keys
-in the committed token's physical page. The logical sequence position sets
-the rotation, even when neighboring tokens occupy discontiguous pages. Each
-layer writes 2,048 BF16 elements within the token stride supplied by the
-caller. The same phases and page destinations serve all three layers.
+Each draft layer stores 2,048 BF16 key and value elements per token. The
+middle layer keeps them in the token's shared physical page. The other two
+layers keep their sliding histories in the resident endpoint. All three
+rotate keys using logical positions. On a fork, the child reads its parent's
+committed window until its first append copies the still-visible positions
+into the child's writable ring. Seven extra positions preserve the committed
+window when the verifier rejects the tail of an eight-position block.
 
 DSpark starts an eight-position block with the embedding of the last accepted
 token followed by seven copies of its learned mask. Each of its three layers
@@ -116,7 +118,8 @@ target decides how many proposals to accept.
 
 The packet packs participating requests together. Its length table contains
 one committed prefix length per participant followed by the corresponding
-resident session IDs. Attention uses those IDs to resolve physical pages.
+resident session IDs. Attention uses those IDs to locate each reader's page
+map and recurrent endpoint.
 Eight subgroups share each key/value tile across all tentative positions and
 the three query heads per KV head. Long histories can split across workgroups.
 Each shard returns its maximum score, denominator, and weighted values so
