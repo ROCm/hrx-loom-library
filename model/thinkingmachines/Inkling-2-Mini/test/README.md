@@ -24,3 +24,8 @@ neighboring rows. A signal in the eighth tentative value must reach all eight
 positions without changing either session's cache. The same oracle covers a
 full prefix on one or two attention shards, a three-token window, and an
 empty packet.
+
+The feedback scenario packs known prompts, external continuations, and trained
+proposals together. The expected counts and token IDs cover early and late
+mismatches, all proposals accepted, EOS, and output credit. Inactive records
+and unfilled token slots retain their sentinels.

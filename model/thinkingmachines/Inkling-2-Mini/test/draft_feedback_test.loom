@@ -1,0 +1,140 @@
+kernel.decl @inkling_draft_feedback(%spans: i32, %units: i32) launch(%epoch: buffer, %tokens: buffer, %predictions: buffer, %feedback: buffer)
+
+command.def @finish() launch(%epoch: buffer, %tokens: buffer, %predictions: buffer, %feedback: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %spans = view.load %header[2] : view<10xi32> -> i32
+  %unit = scalar.constant 1 : i32
+  kernel.launch @inkling_draft_feedback[%spans, %unit](%epoch, %tokens, %predictions, %feedback) : [i32, i32](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Each span owns a distinct sequence of target predictions. The sixth kind
+// contains a matching EOS followed by additional matching predictions.
+func.def pure @word(%span: index, %kind: index, %position: index) -> (i32) {
+  %pitch = index.constant 16 : index
+  %eos_kind = index.constant 5 : index
+  %second = index.constant 1 : index
+  %base = index.madd %span, %pitch, %position : index
+  %id = index.cast %base : index to i32
+  %can_stop = index.cmp eq, %kind, %eos_kind : index
+  %at_stop = index.cmp eq, %position, %second : index
+  %stop = scalar.andi %can_stop, %at_stop : i1
+  %eos = scalar.constant 200006 : i32
+  %value = scf.select %stop, %eos, %id : i32
+  func.return %value : i32
+}
+
+func.def @packet(%trial: index, %epoch: buffer, %tokens: buffer, %predictions: buffer) {
+  %origin = index.constant 0 : offset
+  %header_bytes = index.constant 40 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %spans = buffer.view %epoch[%header_bytes] : buffer -> view<521x18xi32>
+  %input = buffer.view %tokens[%origin] : buffer -> view<4168xi32>
+  %scores = buffer.view %predictions[%origin] : buffer -> view<4168xi32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %period = index.constant 8 : index
+  %counts = vector.constanti [0, 1, 19, 521] : vector<4xi32>
+  %count = vector.extract %counts[%trial] : vector<4xi32> -> i32
+  %end = index.cast %count : i32 to index
+  %lengths = vector.constanti [8, 8, 8, 8, 8, 8, 8, 1] : vector<8xi32>
+  %heads = vector.constanti [0, 1, 8, 8, 8, 8, 8, 1] : vector<8xi32>
+  %flags = vector.constanti [0, 1, 3, 3, 3, 3, 1, 3] : vector<8xi32>
+  %credits = vector.constanti [0, 0, 8, 8, 8, 8, 3, 1] : vector<8xi32>
+  %bad_positions = vector.constanti [-1, -1, -1, 0, 2, -1, -1, -1] : vector<8xi32>
+  %different = scalar.constant 40000 : i32
+  %eos = scalar.constant 200006 : i32
+  view.store %count, %header[2] : i32, view<10xi32>
+  view.store %eos, %header[7] : i32, view<10xi32>
+  %rows, %outputs = scf.for %i = [%begin to %end step %step](%row = %begin : index, %head = %begin : index) -> (index, index) {
+    %kind = index.rem %i, %period : index
+    %length = vector.extract %lengths[%kind] : vector<8xi32> -> i32
+    %head_count = vector.extract %heads[%kind] : vector<8xi32> -> i32
+    %flag = vector.extract %flags[%kind] : vector<8xi32> -> i32
+    %credit = vector.extract %credits[%kind] : vector<8xi32> -> i32
+    %bad = vector.extract %bad_positions[%kind] : vector<8xi32> -> i32
+    %first_input = index.cast %row : index to i32
+    %first_prediction = index.cast %head : index to i32
+    view.store %length, %spans[%i, 0] : i32, view<521x18xi32>
+    view.store %first_prediction, %spans[%i, 2] : i32, view<521x18xi32>
+    view.store %first_input, %spans[%i, 4] : i32, view<521x18xi32>
+    view.store %flag, %spans[%i, 6] : i32, view<521x18xi32>
+    view.store %credit, %spans[%i, 7] : i32, view<521x18xi32>
+    %inputs = index.cast %length : i32 to index
+    %selected = index.cast %head_count : i32 to index
+    scf.for %j = [%begin to %selected step %step] {
+      %prediction = func.call pure @word(%i, %kind, %j) : (index, index, index) -> (i32)
+      // Each of the 521 spans reserves at most eight inputs and predictions.
+      %score_index = index.add %head, %j : index
+      %slot = index.assume %score_index [range(%score_index, 0, 4167)] : index
+      view.store %prediction, %scores[%slot] : i32, view<4168xi32>
+      %next = index.add %j, %step : index
+      %has_input = index.cmp ult, %next, %inputs : index
+      scf.if %has_input {
+        %position = index.cast %j : index to i32
+        %miss = scalar.cmpi eq, %position, %bad : i32
+        %candidate = scf.select %miss, %different, %prediction : i32
+        %source_index = index.add %row, %next : index
+        %source_slot = index.assume %source_index [range(%source_index, 0, 4167)] : index
+        view.store %candidate, %input[%source_slot] : i32, view<4168xi32>
+      }
+    }
+    %next_row = index.add %row, %inputs : index
+    %next_head = index.add %head, %selected : index
+    scf.yield %next_row, %next_head : index, index
+  }
+  %row_count = index.cast %rows : index to i32
+  %head_count = index.cast %outputs : index to i32
+  view.store %row_count, %header[0] : i32, view<10xi32>
+  view.store %head_count, %header[3] : i32, view<10xi32>
+  func.return
+}
+
+// Two known prompt spans, a full draft, first and later mismatches, EOS,
+// an externally supplied verification span limited by credit, and one anchor.
+func.def @reference(%epoch: buffer, %tokens: buffer, %predictions: buffer, %feedback: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %records = buffer.view %feedback[%origin] : buffer -> view<521x11xi32>
+  %count = view.load %header[2] : view<10xi32> -> i32
+  %live = index.cast %count : i32 to index
+  %end = index.assume %live [range(%live, 0, 521)] : index
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %period = index.constant 8 : index
+  %ids_start = index.constant 3 : index
+  %consumed = vector.constanti [8, 8, 8, 1, 3, 2, 3, 1] : vector<8xi32>
+  %emitted = vector.constanti [0, 1, 8, 1, 3, 2, 3, 1] : vector<8xi32>
+  %proposed = vector.constanti [0, 0, 7, 7, 7, 7, 0, 0] : vector<8xi32>
+  scf.for %i = [%begin to %end step %step] {
+    %kind = index.rem %i, %period : index
+    %read = vector.extract %consumed[%kind] : vector<8xi32> -> i32
+    %written = vector.extract %emitted[%kind] : vector<8xi32> -> i32
+    %trained = vector.extract %proposed[%kind] : vector<8xi32> -> i32
+    view.store %read, %records[%i, 0] : i32, view<521x11xi32>
+    view.store %written, %records[%i, 1] : i32, view<521x11xi32>
+    view.store %trained, %records[%i, 2] : i32, view<521x11xi32>
+    %words = index.cast %written : i32 to index
+    scf.for %j = [%begin to %words step %step] {
+      %value = func.call pure @word(%i, %kind, %j) : (index, index, index) -> (i32)
+      %slot = index.add %ids_start, %j : index
+      view.store %value, %records[%i, %slot] : i32, view<521x11xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @target_feedback {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<9388xi32>
+    %tokens = check.generate.fill value(40001) : tensor<4168xi32>
+    %predictions = check.generate.fill value(-3) : tensor<4168xi32>
+    %feedback = check.generate.fill value(-4) : tensor<521x11xi32>
+    check.generate<@packet>(%trial, %epoch, %tokens, %predictions) : (index, tensor<9388xi32>, tensor<4168xi32>, tensor<4168xi32>) -> ()
+    check.compare<@finish, @reference>(%epoch, %tokens, %predictions, %feedback) : (tensor<9388xi32>, tensor<4168xi32>, tensor<4168xi32>, tensor<521x11xi32>) -> () {
+      check.expect.equal actual(%feedback) expected(%feedback) : tensor<521x11xi32>
+    }
+  }
+  check.return
+}

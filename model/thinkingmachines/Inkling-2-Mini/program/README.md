@@ -155,3 +155,12 @@ by `n` offsets into the packed proposal features. A session can use zero
 through seven positions. Its FP32 projection results, BF16 states, and
 latents occupy the same seven row slots throughout a round. The selection
 pitch is one token for anchors and the caller's row pitch for later steps.
+
+The target returns one feedback record for each span in the epoch. A prompt
+span consumes all of its input and can request a single next token. On a
+verification span the target compares its predictions with the consecutive
+offered words. It emits the matching prefix and the first correction, or one
+bonus token after a complete match, up to the request's credit or EOS. The
+three counts in each record distinguish consumed inputs, emitted words, and
+trained proposals. This lets an external continuation use the same verifier
+without contributing to the trained drafter's acceptance statistics.
