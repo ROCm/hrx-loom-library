@@ -28,6 +28,14 @@ a saved conversation. After a completed turn, the saved state already supplies
 the sampled stop token. The chat program consumes its textual marker before
 tokenizing the continuation.
 
+The text service renders OpenAI function declarations into Inkling’s tool
+declaration message. One assistant turn can contain reasoning, visible text,
+and several named function calls. A tool result can identify its call by ID
+alone. The formatter resolves the function name within that request, including
+when results arrive in a different order. Streaming keeps invocation arguments
+out of the visible answer and emits complete calls through the native
+`tool_calls` field.
+
 Full-attention history uses BF16 by default. To retain more long conversations
 on the same device, set `"inkling.attention.history.compact": true` in the
 model variant’s service `config` before loading it. Compact history can change

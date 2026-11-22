@@ -1,0 +1,137 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+"""Inkling function use through the native text service's streaming and history ABI."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CHECKER = Path(sys.argv.pop(1)).resolve()
+CARD = Path(sys.argv.pop(1)).absolute()
+MODEL = "<|message_model|>"
+END = "<|end_message|>"
+STOP = "<|content_model_end_sampling|>"
+THOUGHT = "<|content_thinking|>"
+TEXT = "<|content_text|>"
+INVOKE = "<|content_invoke_tool_json|>"
+EFFORT = "<|message_system|>" + TEXT + "Thinking effort level: 0" + END
+USER = {"role": "user", "content": "Inspect the records."}
+READ = {
+    "type": "function",
+    "function": {
+        "parameters": {
+            "type": "object",
+            "properties": {"z": {"type": "integer"}, "a": {"type": "string"}},
+            "required": ["a", "z"],
+        },
+        "description": 'Read "a" or λ.\nUse its path.',
+        "name": "read",
+    },
+}
+EDIT = {"type": "function", "function": {"name": "edit"}}
+
+
+def declaration(*tools):
+    functions = [
+        {"description": "", "parameters": {}, **tool["function"], "type": "function"}
+        for tool in tools
+    ]
+    body = json.dumps(functions, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "<|message_system|>tool_declare<|content_xml|>" + body + END
+
+
+def call(name, arguments):
+    return MODEL + name + INVOKE + '{"name":"' + name + '","args":' + arguments + "}" + END
+
+
+def history_call(identifier, name, arguments):
+    return {"id": identifier, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+class ChatRequestTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.tokenizer = self.directory / "tokenizer.json"
+        vocab = {chr(index): index for index in range(128)}
+        vocab["λ"] = 128
+        self.tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
+
+    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None):
+        request = self.directory / "request.json"
+        request.write_text(json.dumps({"model": "Inkling", "tools": tools, "messages": messages}))
+        command = [
+            str(CHECKER),
+            f"--model={CARD}",
+            f"--tokenizer={self.tokenizer}",
+            f"--request={request}",
+            f"--response_chunk_size={chunk}",
+            f"--response_truncated={str(truncated).lower()}",
+        ]
+        if response is not None:
+            sample = self.directory / "response.txt"
+            sample.write_text(response)
+            command.append(f"--response={sample}")
+        result = subprocess.run(command, capture_output=True, text=True)
+        if error:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return None
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_declaration_history_and_id_only_results(self):
+        args = '{"z":12, "a":{"z":3,"b":7}}'
+        messages = [
+            {"role": "system", "content": "System."}, USER,
+            {"role": "assistant", "content": None, "reasoning_content": "Looking.",
+             "tool_calls": [history_call("first", "read", args), history_call("second", "edit", "{}")]},
+            {"role": "tool", "tool_call_id": "second", "content": [{"type": "text", "text": "Edited."}]},
+            {"role": "tool", "tool_call_id": "first", "content": "Read."},
+        ]
+        calls = call("read", '{"a":{"z":3,"b":7},"z":12}') + call("edit", "{}")
+        expected = ("<|message_system|>" + TEXT + "System." + END + EFFORT
+                    + "<|message_user|>" + TEXT + USER["content"] + END
+                    + MODEL + THOUGHT + "Looking." + END + calls + STOP
+                    + "<|message_tool|>edit" + TEXT + "Edited." + END
+                    + "<|message_tool|>read" + TEXT + "Read." + END)
+        state = self.run_request(messages, [READ, EDIT])
+        self.assertEqual(state["prompt"], declaration(READ, EDIT) + expected)
+        self.assertEqual(self.run_request(messages)["prompt"], expected)
+
+    def test_streamed_calls_and_reasoning(self):
+        args = json.dumps({"a": 'a } "<|end_message|>"'}, separators=(",", ":"))
+        response = MODEL + THOUGHT + "Thinking." + END + call("read", args) + call("edit", "{}")
+        for chunk in (1, 7, 0):
+            state = self.run_request([USER], [READ, EDIT], response, chunk)
+            self.assertEqual(state["reasoning_content"], "Thinking.")
+            self.assertEqual(state["content"], "")
+            calls = state["tool_calls"]
+            self.assertEqual([item["function"]["name"] for item in calls], ["read", "edit"])
+            self.assertNotEqual(calls[0]["id"], calls[1]["id"])
+            self.assertEqual(json.loads(calls[0]["function"]["arguments"]), json.loads(args))
+
+    def test_visible_invocation_spelling(self):
+        literal = MODEL + "read" + INVOKE + '{"name":"read","args":{}}'
+        state = self.run_request([USER], [READ], MODEL + TEXT + literal + END)
+        self.assertEqual(state["content"], literal)
+        self.assertEqual(state["tool_calls"], [])
+
+    def test_partial_frame_and_invalid_calls(self):
+        raw = call("read", '{"a":"}{","z":7}')
+        for suffix in (raw[:12], raw[:-1], raw[:-len(END)-3]):
+            state = self.run_request([USER], [READ], suffix, truncated=True)
+            self.assertEqual(state["tool_calls"], [])
+        self.run_request([USER], [READ], call("edit", "{}"), error="outside the declared tool set")
+        self.run_request([USER], [READ], raw.replace('{"name":"read"', '{"name":"edit"'),
+                         error="header and invocation names differ")
+        self.run_request([USER, {"role": "tool", "tool_call_id": "unknown", "content": "x"}],
+                         [READ], error="Unknown Inkling tool_call_id")
+
+
+if __name__ == "__main__":
+    unittest.main()
