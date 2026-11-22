@@ -13,6 +13,13 @@ changes the work without compiling another kernel. Zero live rows skip the
 embedding. A single row skips expert panel construction. Each embedding
 workgroup retains a whole row through normalization and stores its result.
 
+The storage program puts the eight full-attention target visits and the
+full-attention draft layer in the same 16-token pages. Together they use
+36 KiB per token. Each writable endpoint carries the 1,024-position sliding
+windows, space for seven tentative successors, and the convolution and draft
+states. Saving a conversation shares its pages. Forking gives the child a
+writable endpoint so rejected guesses leave the parent intact.
+
 The attention input projection reads the five original Q8_0 matrices in one
 launch. It writes 8,576 BF16 values per live token in query, key, value,
 gate, and relative-position order. Full attention and recurrent messages can
