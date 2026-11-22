@@ -7,15 +7,11 @@ func.decl @ggml_q8_0_word(%input: buffer, %row_byte_base: offset, %block: index,
 
 func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
 
-kernel.def @inkling_token_embedding(%rows: index) {
-  %c1 = index.constant 1 : index
-  %threads = index.constant 64 : index
-  %c4 = index.constant 4 : index
-  %units = target.execution.unit.count : index
-  %resident = index.mul %units, %c4 : index
-  %workers = index.min %rows, %resident : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+template.decl @inkling.embedding.rows(%adapted: i1, %live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer)
+
+// Both entry points specialize the same token gather and normalization. The
+// adapted row adds its token-specific direction before contributing to RMS.
+template.def<@inkling.embedding.rows> device @inkling_embedding_rows(%adapted: i1, %live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer) {
   %origin = index.constant 0 : offset
   %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
   %ids = buffer.view %tokens[%origin] : buffer -> view<[%rows]xi32>
@@ -41,6 +37,16 @@ kernel.def @inkling_token_embedding(%rows: index) {
     %index = index.cast %token : i32 to index
     %id = index.assume %index [range(%index, 0, 200057)] : index
     %source = index.scale %id, %table_stride : index, offset -> offset
+    %gain = scf.if %adapted -> (f32) {
+      %scalar_bytes = index.constant 4 : offset
+      %coefficient_origin = index.scale %id, %scalar_bytes : index, offset -> offset
+      %coefficient_view = buffer.view %a[%coefficient_origin] : buffer -> view<1xf32>
+      %coefficient = view.load %coefficient_view[0] : view<1xf32> -> f32
+      %scaled = scalar.mulf %coefficient, %strength : f32
+      scf.yield %scaled : f32
+    } else {
+      scf.yield %c0_f32 : f32
+    }
     %dest = index.scale %row, %hidden_stride : index, offset -> offset
     %output = buffer.view %hidden[%dest] : buffer -> view<2304xbf16>
     %values, %squares = scf.for %packet = [%begin to %packets step %step](%bank = %empty : vector<9x4xf32>, %sum = %sum_init : vector<4xf32>) -> (vector<9x4xf32>, vector<4xf32>) unroll {
@@ -50,7 +56,17 @@ kernel.def @inkling_token_embedding(%rows: index) {
       %codes, %scale = func.call @ggml_q8_0_word(%table, %source, %block, %within) : (buffer, offset, index, index) -> (vector<4xi8>, f32)
       %expanded = vector.sitofp %codes : vector<4xi8> to vector<4xf32>
       %factor = vector.splat %scale : vector<4xf32>
-      %value = vector.mulf %expanded, %factor : vector<4xf32>
+      %base = vector.mulf %expanded, %factor : vector<4xf32>
+      %value = scf.if %adapted -> (vector<4xf32>) {
+        %direction = buffer.view %b[%origin] : buffer -> view<2304xf32>
+        %channel = index.mul %ordinal, %c4 : index
+        %delta = vector.load %direction[%channel] : view<2304xf32> -> vector<4xf32>
+        %gains = vector.splat %gain : vector<4xf32>
+        %result = vector.fmaf %gains, %delta, %base : vector<4xf32>
+        scf.yield %result : vector<4xf32>
+      } else {
+        scf.yield %base : vector<4xf32>
+      }
       %next = vector.insert %value into %bank[%packet] : vector<4xf32>, vector<9x4xf32>
       %square = vector.mulf %value, %value : vector<4xf32>
       %accumulated = vector.addf %sum, %square : vector<4xf32>
@@ -73,5 +89,35 @@ kernel.def @inkling_token_embedding(%rows: index) {
       vector.store %result, %output[%start] : vector<4xbf16>, view<2304xbf16>
     }
   }
+  template.return
+}
+
+kernel.def @inkling_token_embedding(%rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %resident = index.mul %units, %c4 : index
+  %workers = index.min %rows, %resident : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %plain = scalar.constant false : i1
+  %unused = buffer.null : buffer
+  %c0_f32 = scalar.constant 0.0 : f32
+  template.apply<@inkling.embedding.rows>(%plain, %live, %tokens, %table, %gamma, %unused, %unused, %c0_f32, %hidden) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  kernel.return
+}
+
+kernel.def @inkling_lora_embedding(%rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %resident = index.mul %units, %c4 : index
+  %workers = index.min %rows, %resident : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer) {
+  %adapted = scalar.constant true : i1
+  template.apply<@inkling.embedding.rows>(%adapted, %live, %tokens, %table, %gamma, %a, %b, %strength, %hidden) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
   kernel.return
 }
