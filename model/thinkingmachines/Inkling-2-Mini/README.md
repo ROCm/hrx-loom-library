@@ -6,5 +6,10 @@ runs once. Each of the 48 visits owns its own attention and convolution
 history. DSpark consumes four target features and shares the target's input
 embedding and vocabulary projection. [Publisher configuration](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/config.json)
 
-The [device programs](program/) and [numerical checks](test/) can be built
-independently while the text service is under development.
+The [decoder and chat programs](program/) and their [checks](test/) build
+independently. Inkling represents one assistant reply as an optional reasoning
+message followed by its visible text and a turn delimiter. Returning both
+`reasoning_content` and `content` in the next request lets the service reuse
+a saved conversation. After a completed turn, the saved state already supplies
+the sampled stop token. The chat program consumes its textual marker before
+tokenizing the continuation.
