@@ -22,26 +22,47 @@ constexpr unsigned feed_threads = 128;
   }
 }
 
-// The first layer already has its residual. Subsequent layers round the
-// residual addition to BF16 before using those same values in the RMS.
-[[loom::kernel(row_grid<1, hidden_threads>)]] void inkling_draft_add_norm(const unsigned* epoch, bool add, const BFloat* base, const BFloat* update, const float* gamma, BFloat* hidden, BFloat* normalized) {
+// Round the residual addition before computing the shared FP32 RMS. Interior
+// blocks retain the unnormalized residual. The last block only publishes the
+// normalized features used by the vocabulary and recurrent projections.
+template <bool keep_residual>
+LOOM_INLINE static void normalize_row(bool add, const BFloat* base, const BFloat* update, const float* gamma, BFloat* residual, BFloat* output) {
   unsigned lane = kernel::workitem::id.x;
+  float values[hidden_width / hidden_threads];
+  float squares = 0.f;
+  [[loom::unroll]] for (unsigned i = 0; i < hidden_width / hidden_threads; ++i) {
+    unsigned column = i * hidden_threads + lane;
+    float value = float(base[column]);
+    if (add) value = float(BFloat(value + float(update[column])));
+    values[i] = value;
+    squares += value * value;
+    if constexpr (keep_residual) residual[column] = BFloat(value);
+  }
+  float gain = approximate::rsqrtf(kernel::workgroup::reduce::addf(squares) / float(hidden_width) + 1.e-6f);
+  [[loom::unroll]] for (unsigned i = 0; i < hidden_width / hidden_threads; ++i) {
+    unsigned column = i * hidden_threads + lane;
+    output[column] = BFloat(values[i] * gain * gamma[column]);
+  }
+}
+
+[[loom::kernel(row_grid<1, hidden_threads>)]] void inkling_draft_add_norm(const unsigned* epoch, bool add, const BFloat* base, const BFloat* update, const float* gamma, BFloat* hidden, BFloat* normalized) {
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
-    float values[hidden_width / hidden_threads];
-    float squares = 0.0f;
-    [[loom::unroll]] for (unsigned i = 0; i < hidden_width / hidden_threads; ++i) {
-      Size at = Size(row) * hidden_width + i * hidden_threads + lane;
-      float value = float(base[at]);
-      if (add) value = float(BFloat(value + float(update[at])));
-      values[i] = value;
-      squares += value * value;
-      hidden[at] = BFloat(value);
-    }
-    float gain = approximate::rsqrtf(kernel::workgroup::reduce::addf(squares) / float(hidden_width) + 1.e-6f);
-    [[loom::unroll]] for (unsigned i = 0; i < hidden_width / hidden_threads; ++i) {
-      unsigned column = i * hidden_threads + lane;
-      normalized[Size(row) * hidden_width + column] = BFloat(values[i] * gain * gamma[column]);
-    }
+    Size offset = Size(row) * hidden_width;
+    normalize_row<true>(add, base + offset, update + offset, gamma, hidden + offset, normalized + offset);
+  }
+}
+
+// The first row of each eight-position block is the anchor. Only live mask
+// positions have output features, packed at the prefix supplied by the epoch.
+[[loom::kernel(row_grid<1, hidden_threads>)]] void inkling_draft_pack_features(const unsigned* requests, const unsigned* depths, const BFloat* base, const BFloat* update, const float* gamma, BFloat* packed) {
+  constexpr unsigned guesses = block_rows - 1;
+  unsigned owners = requests[0];
+  for (unsigned row = kernel::workgroup::id.x; row < owners * guesses; row += unsigned(kernel::workgroup::count.x)) {
+    unsigned owner = row / guesses, step = row % guesses;
+    if (step >= depths[owner]) continue;
+    Size input = (Size(owner) * block_rows + step + 1) * hidden_width;
+    Size output = (Size(depths[owners + owner]) + step) * hidden_width;
+    normalize_row<false>(true, base + input, update + input, gamma, nullptr, packed + output);
   }
 }
 

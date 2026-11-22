@@ -160,6 +160,13 @@ through seven positions. Its FP32 projection results, BF16 states, and
 latents occupy the same seven row slots throughout a round. The selection
 pitch is one token for anchors and the caller's row pitch for later steps.
 
+The three trained transformer blocks share one command. A drafting session
+uses one anchor and up to seven guess positions. The command sizes temporary
+storage from the epoch's token and span capacities, so the resident session
+directory can grow without recompilation. Its caller reads the live session
+count once per epoch and passes it to the transformer. Final normalization
+writes the live guesses in session order for the vocabulary projection.
+
 The VM packs each epoch from the live text plans. A prompt reserves its
 known input rows before the VM shares spare verification positions among
 generating sessions. Each resident session tracks how often its trained

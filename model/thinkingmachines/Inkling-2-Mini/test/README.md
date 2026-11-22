@@ -28,6 +28,10 @@ empty packet.
 The VM epoch cases exercise the service's actual plan and feedback records.
 They cover a full decoding panel, a prompt sharing the panel, external
 proposals, limited output credit, and feedback updating only its resident.
+An epoch of 23 residents exercises all 161 available guess positions. A
+separate token-limited case checks the storage bounds between full panels.
+The draft block tests also check that unequal guess depths pack consecutive
+features while preserving the following output row.
 
 The feedback scenario packs known prompts, external continuations, and trained
 proposals together. The expected counts and token IDs cover early and late

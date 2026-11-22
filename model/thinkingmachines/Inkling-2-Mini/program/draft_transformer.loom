@@ -1,0 +1,134 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @inkling_draft_seed(%live_rows: index, %compute_units: i32) launch(%epoch: buffer, %anchors: buffer, %mask: buffer, %hidden: buffer)
+
+kernel.decl @inkling_draft_block_phases(%live_rows: index, %compute_units: i32) launch(%epoch: buffer, %lengths: buffer, %phases: buffer)
+
+kernel.decl @inkling_draft_add_norm(%live_rows: index, %compute_units: i32) launch(%epoch: buffer, %add: i1, %base: buffer, %update: buffer, %gamma: buffer, %hidden: buffer, %normalized: buffer)
+
+kernel.decl @inkling_draft_project(%rows: index, %grid_columns: index) launch(%epoch: buffer, %width: index, %split: index, %columns: index, %input: buffer, %left: buffer, %right: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_qk_rotary(%live_rows: index, %compute_units: i32) launch(%epoch: buffer, %phases: buffer, %query: buffer, %kv: buffer, %query_gamma: buffer, %key_gamma: buffer, %rotated_query: buffer, %rotated_key: buffer)
+
+kernel.decl @inkling_draft_attend(%live_rows: index, %grid_shards: i32, %compute_units: i32) launch(%epoch: buffer, %shards: i32, %window: i32, %layer: i32, %token_stride: i32, %lengths: buffer, %origins: buffer, %cache: buffer, %query: buffer, %key: buffer, %block_kv: buffer, %partial: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_swiglu(%live_rows: index, %compute_units: i32) launch(%epoch: buffer, %gate_up: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_pack_features(%rows: index, %units: i32) launch(%requests: buffer, %depths: buffer, %hidden_in: buffer, %update: buffer, %gain: buffer, %packed: buffer)
+
+func.decl pure @inkling_draft_workspace_rows(%tokens: index, %spans: index) -> (index, index)
+
+// Three trained blocks consume eight tentative positions per draft owner.
+// The caller samples the owner count once for the whole proposal. The token
+// and span capacities size scratch independently of the resident directory.
+command.def public @inkling_draft_transformer(%owners: index, %token_capacity: index, %span_capacity: index) launch(%draft: buffer, %requests: buffer, %block_epoch: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %origins: buffer, %cache: buffer, %packed: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %layers = index.constant 3 : index
+  %positions = index.constant 8 : index
+  %guesses = index.constant 7 : index
+  %rows = index.mul %owners, %positions : index
+  %steps = index.mul %owners, %guesses : index
+  %owner_capacity, %score_capacity = func.call pure @inkling_draft_workspace_rows(%token_capacity, %span_capacity) : (index, index) -> (index, index)
+  %capacity = index.mul %owner_capacity, %positions : index
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+
+  %hidden = index.constant 2304 : index
+  %query = index.constant 3072 : index
+  %key = index.constant 1024 : index
+  %key_value = index.constant 2048 : index
+  %feed = index.constant 9216 : index
+  %gate_up = index.constant 18432 : index
+  %one_shard = scalar.constant 1 : i32
+  %local_window = scalar.constant 1024 : i32
+  %global_window = scalar.constant 1048576 : i32
+  %first_draft_layer = index.constant 48 : index
+  %cache_stride = scalar.constant 106752 : i32
+  %yes = scalar.constant true : i1
+
+  %phase_stride = index.constant 512 : offset
+  %phase_bytes = index.scale %capacity, %phase_stride : index, offset -> offset
+  %hidden_stride = index.constant 4608 : offset
+  %hidden_bytes = index.scale %capacity, %hidden_stride : index, offset -> offset
+  %query_stride = index.constant 6144 : offset
+  %query_bytes = index.scale %capacity, %query_stride : index, offset -> offset
+  %key_stride = index.constant 2048 : offset
+  %key_bytes = index.scale %capacity, %key_stride : index, offset -> offset
+  %key_value_stride = index.constant 4096 : offset
+  %key_value_bytes = index.scale %capacity, %key_value_stride : index, offset -> offset
+  %gate_up_stride = index.constant 36864 : offset
+  %gate_up_bytes = index.scale %capacity, %gate_up_stride : index, offset -> offset
+  %feed_stride = index.constant 18432 : offset
+  %feed_bytes = index.scale %capacity, %feed_stride : index, offset -> offset
+
+  %phase = buffer.alloca<global> align(256) %phase_bytes : buffer
+  %seed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %residual = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %normalized = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %query_raw = buffer.alloca<global> align(256) %query_bytes : buffer
+  %kv = buffer.alloca<global> align(256) %key_value_bytes : buffer
+  %rotated_query = buffer.alloca<global> align(256) %query_bytes : buffer
+  %rotated_key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %attention = buffer.alloca<global> align(256) %query_bytes : buffer
+  %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %mid = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %ff = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %gates = buffer.alloca<global> align(256) %gate_up_bytes : buffer
+  %expanded = buffer.alloca<global> align(256) %feed_bytes : buffer
+  %down = buffer.alloca<global> align(256) %hidden_bytes : buffer
+
+  %mask_view = command.parameter %draft, "mask_embd.weight" : view<2304xf32>
+  %mask = command.parameter.base %mask_view : view<2304xf32> -> buffer
+  %norm_view = command.parameter %draft, "output_norm.weight" : view<2304xf32>
+  %output_norm = command.parameter.base %norm_view : view<2304xf32> -> buffer
+  kernel.launch @inkling_draft_seed[%rows, %units](%block_epoch, %anchors, %mask, %seed) : [index, i32](buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_draft_block_phases[%rows, %units](%block_epoch, %lengths, %phase) : [index, i32](buffer, buffer, buffer)
+
+  scf.for %layer = [%c0 to %layers step %c1] unroll {
+    %wq_view = command.parameter %draft, "blk.{}.attn_q.weight"[%layer] : view<3072x2448xi8>
+    %wq = command.parameter.base %wq_view : view<3072x2448xi8> -> buffer
+    %wk_view = command.parameter %draft, "blk.{}.attn_k.weight"[%layer] : view<1024x2448xi8>
+    %wk = command.parameter.base %wk_view : view<1024x2448xi8> -> buffer
+    %wv_view = command.parameter %draft, "blk.{}.attn_v.weight"[%layer] : view<1024x2448xi8>
+    %wv = command.parameter.base %wv_view : view<1024x2448xi8> -> buffer
+    %wo_view = command.parameter %draft, "blk.{}.attn_output.weight"[%layer] : view<2304x3264xi8>
+    %wo = command.parameter.base %wo_view : view<2304x3264xi8> -> buffer
+    %w_gate_view = command.parameter %draft, "blk.{}.ffn_gate.weight"[%layer] : view<9216x2448xi8>
+    %w_gate = command.parameter.base %w_gate_view : view<9216x2448xi8> -> buffer
+    %w_up_view = command.parameter %draft, "blk.{}.ffn_up.weight"[%layer] : view<9216x2448xi8>
+    %w_up = command.parameter.base %w_up_view : view<9216x2448xi8> -> buffer
+    %w_down_view = command.parameter %draft, "blk.{}.ffn_down.weight"[%layer] : view<2304x9792xi8>
+    %w_down = command.parameter.base %w_down_view : view<2304x9792xi8> -> buffer
+    %pre_attention_view = command.parameter %draft, "blk.{}.attn_norm.weight"[%layer] : view<2304xf32>
+    %pre_attention = command.parameter.base %pre_attention_view : view<2304xf32> -> buffer
+    %query_norm_view = command.parameter %draft, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %query_norm = command.parameter.base %query_norm_view : view<128xf32> -> buffer
+    %key_norm_view = command.parameter %draft, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %key_norm = command.parameter.base %key_norm_view : view<128xf32> -> buffer
+    %pre_feed_view = command.parameter %draft, "blk.{}.ffn_norm.weight"[%layer] : view<2304xf32>
+    %pre_feed = command.parameter.base %pre_feed_view : view<2304xf32> -> buffer
+
+    %after_first = index.cmp ne, %layer, %c0 : index
+    %residual_input = scf.select %after_first, %mid, %seed : buffer
+    %update_input = scf.select %after_first, %down, %seed : buffer
+    %global_layer = index.cmp eq, %layer, %c1 : index
+    %window = scf.select %global_layer, %global_window, %local_window : i32
+    %visit = index.add %layer, %first_draft_layer : index
+    %cache_layer = index.cast %visit : index to i32
+    kernel.launch @inkling_draft_add_norm[%rows, %units](%block_epoch, %after_first, %residual_input, %update_input, %pre_attention, %residual, %normalized) : [index, i32](buffer, i1, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_project[%rows, %query](%block_epoch, %hidden, %query, %query, %normalized, %wq, %wq, %query_raw) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_project[%rows, %key_value](%block_epoch, %hidden, %key, %key_value, %normalized, %wk, %wv, %kv) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_qk_rotary[%rows, %units](%block_epoch, %phase, %query_raw, %kv, %query_norm, %key_norm, %rotated_query, %rotated_key) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    // One shard writes the final attention output and never uses partial storage.
+    kernel.launch @inkling_draft_attend[%rows, %one_shard, %units](%block_epoch, %one_shard, %window, %cache_layer, %cache_stride, %lengths, %origins, %cache, %rotated_query, %rotated_key, %kv, %attention, %attention) : [index, i32, i32](buffer, i32, i32, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_project[%rows, %hidden](%block_epoch, %query, %hidden, %hidden, %attention, %wo, %wo, %projected) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_add_norm[%rows, %units](%block_epoch, %yes, %residual, %projected, %pre_feed, %mid, %ff) : [index, i32](buffer, i1, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_project[%rows, %gate_up](%block_epoch, %hidden, %feed, %gate_up, %ff, %w_gate, %w_up, %gates) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_swiglu[%rows, %units](%block_epoch, %gates, %expanded) : [index, i32](buffer, buffer, buffer)
+    kernel.launch @inkling_draft_project[%rows, %hidden](%block_epoch, %feed, %hidden, %hidden, %expanded, %w_down, %w_down, %down) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @inkling_draft_pack_features[%steps, %units](%requests, %depths, %mid, %down, %output_norm, %packed) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
