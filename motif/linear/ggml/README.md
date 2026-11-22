@@ -168,16 +168,20 @@ this schedule and its other projection implementations.
 ## Q8_0 panels with BF16 storage
 
 `q8_0_bf16_matrix.loom` retains a tile of F32 accumulator fragments for a
-caller-owned epilogue. The three numerical contracts make operand rounding
-explicit:
+caller-owned epilogue. The caller chooses operand precision and staging depth
+independently.
 
 | Contract | Matrix operands | Scale application | Staging |
 | --- | --- | --- | --- |
 | `ggml.q8_0_bf16.contract` | Original BF16 inputs and exactly represented I8 codes | F32 FMA after each K32 dot | K32, 40-half pitch |
+| `ggml.q8_0_bf16.contract_k64` | Original BF16 inputs and exactly represented I8 codes | F32 FMA after each K32 dot | K64, 72-half pitch |
 | `ggml.q8_0_f16.contract` | Inputs and reconstructed coefficients rounded to F16 | Included in F16 coefficients | K32, 40-half pitch |
 | `ggml.q8_0_f16.contract_k64` | Inputs and reconstructed coefficients rounded to F16 | Included in F16 coefficients | K64, 72-half pitch |
 
-All three use F32 accumulation. Tile dimensions, the wave32 grid, read-ahead
+All four use F32 accumulation. Each K64 producer owns a complete 32-code record.
+Two records share a pair of workgroup barriers. The BF16 variant retains two
+F32 scales per column and visits only the actual records in an odd final pair.
+Tile dimensions, the wave32 grid, read-ahead
 depth, live input rows, and physical weight layout are caller facts. The motif
 contains no workload threshold, model configuration, epoch-header decoder, or
 global converted-weight allocation. Full panels reuse staged weights across
