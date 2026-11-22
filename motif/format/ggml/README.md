@@ -12,6 +12,11 @@ where to apply coefficients and rounding. Buffer readers and retained-carrier
 readers share the format interpretation without imposing a contraction schedule
 or an expanded-weight allocation.
 
+The NVFP4 reader fetches a sixteen-weight chunk from the original 36-byte
+GGML record. A matrix kernel can retain the packed bits while staging its
+activations. A dot-product kernel can decode the signed integer codes and
+apply the returned coefficient once to the packet sum.
+
 Each source owns its byte layout, alignment, element interpretation, and
 upstream provenance. Consumers declare each format provider whose public
 symbols they use; an aggregate dependency does not re-export its symbols.
