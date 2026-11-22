@@ -2,14 +2,56 @@
 // Every expert spans a full panel plus a singleton, regardless of token order.
 func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
 
+func.decl readonly @inkling_expert_panel_count(%rows: index, %plan: buffer) -> (index)
+
+func.decl readonly @inkling_load_expert_panel(%rows: index, %ordinal: index, %routes: buffer, %plan: buffer) -> (index, index, vector<8xi32>)
+
 kernel.decl @inkling_expert_rows(%rows: index) launch(%epoch: buffer, %routes: buffer, %plan: buffer)
 
 kernel.decl @inkling_expert_panels(%rows: index) launch(%epoch: buffer, %plan: buffer)
 
-command.def @group() launch(%epoch: buffer, %routes: buffer, %plan: buffer) {
+// Recover the router's original token/choice order using only the panel API.
+kernel.def @recover_routes(%rows: index) {
+  %c1 = index.constant 1 : index
+  %groups = index.max %rows, %c1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%epoch: buffer, %routes: buffer, %plan: buffer, %result: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %capacity = index.constant 72 : index
+  %origin = index.constant 0 : offset
+  %out = buffer.view %result[%origin] : buffer -> view<73xi32>
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %count = func.call readonly @inkling_expert_panel_count(%rows, %plan) : (index, buffer) -> (index)
+  %group = kernel.workgroup.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %first = index.cmp eq, %group, %c0 : index
+  scf.if %first {
+    %word = index.cast %count : index to i32
+    view.store %word, %out[0] : i32, view<73xi32>
+  }
+  scf.for %ordinal = [%group to %count step %groups] {
+    %expert, %length, %slots = func.call readonly @inkling_load_expert_panel(%rows, %ordinal, %routes, %plan) : (index, index, buffer, buffer) -> (index, index, vector<8xi32>)
+    %id = index.cast %expert : index to i32
+    scf.for %i = [%c0 to %length step %c1] {
+      %packed = vector.extract %slots[%i] : vector<8xi32> -> i32
+      %slot = index.cast %packed : i32 to index
+      // An invalid assignment leaves its expected entry at the sentinel.
+      %valid = index.cmp ult, %slot, %capacity : index
+      scf.if %valid {
+        %word = index.add %slot, %c1 : index
+        view.store %id, %out[%word] : i32, view<73xi32>
+      }
+    }
+  }
+  kernel.return
+}
+
+command.def @group() launch(%epoch: buffer, %routes: buffer, %plan: buffer, %result: buffer) {
   %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
   kernel.launch @inkling_expert_rows[%rows](%epoch, %routes, %plan) : [index](buffer, buffer, buffer)
   kernel.launch @inkling_expert_panels[%rows](%epoch, %plan) : [index](buffer, buffer)
+  kernel.launch @recover_routes[%rows](%epoch, %routes, %plan, %result) : [index](buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -33,7 +75,26 @@ func.def @fill_routes(%routes: buffer) {
   func.return
 }
 
-func.def @panel_reference(%epoch: buffer, %routes: buffer, %plan: buffer) {
+func.def @expect_routes(%count: i32, %epoch: buffer, %routes: buffer, %result: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %choices = index.constant 8 : index
+  %origin = index.constant 0 : offset
+  %payload = index.constant 4 : offset
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %slots = index.mul %rows, %choices : index
+  %expected = buffer.view %routes[%origin] : buffer -> view<[%slots]xi32>
+  %header = buffer.view %result[%origin] : buffer -> view<1xi32>
+  %out = buffer.view %result[%payload] : buffer -> view<[%slots]xi32>
+  view.store %count, %header[0] : i32, view<1xi32>
+  scf.for %slot = [%c0 to %slots step %c1] {
+    %id = view.load %expected[%slot] : view<[%slots]xi32> -> i32
+    view.store %id, %out[%slot] : i32, view<[%slots]xi32>
+  }
+  func.return
+}
+
+func.def @panel_reference(%epoch: buffer, %routes: buffer, %plan: buffer, %result: buffer) {
   %start = index.constant 5120 : offset
   %out = buffer.view %plan[%start] : buffer -> view<161xi32>
   %begin = index.constant 0 : index
@@ -43,6 +104,7 @@ func.def @panel_reference(%epoch: buffer, %routes: buffer, %plan: buffer) {
   %record_words = index.constant 10 : index
   %c16 = index.constant 16 : index
   %panel_count = scalar.constant 16 : i32
+  func.call @expect_routes(%panel_count, %epoch, %routes, %result) : (i32, buffer, buffer, buffer)
   %padding = scalar.constant 0 : i32
   view.store %panel_count, %out[0] : i32, view<161xi32>
   scf.for %panel = [%begin to %c16 step %step] {
@@ -79,10 +141,12 @@ check.scenario public @group_across_tokens {
     %epoch = check.generate.fill value(9) : tensor<1xi32>
     %routes = check.generate.fill value(-1) : tensor<9x8xi32>
     %plan = check.generate.fill value(-1) : tensor<1441xi32>
+    %result = check.generate.fill value(-1) : tensor<73xi32>
     check.generate<@fill_routes>(%routes) : (tensor<9x8xi32>) -> ()
     %records = check.tensor.view %plan offset(5120) : tensor<1441xi32> -> tensor<161xi32>
-    check.compare<@group, @panel_reference>(%epoch, %routes, %plan) : (tensor<1xi32>, tensor<9x8xi32>, tensor<1441xi32>) -> () {
+    check.compare<@group, @panel_reference>(%epoch, %routes, %plan, %result) : (tensor<1xi32>, tensor<9x8xi32>, tensor<1441xi32>, tensor<73xi32>) -> () {
       check.expect.equal actual(%records) expected(%records) : tensor<161xi32>
+      check.expect.equal actual(%result) expected(%result) : tensor<73xi32>
     }
   }
   check.return
@@ -96,18 +160,25 @@ func.def @set_count(%count: index, %epoch: buffer) {
   func.return
 }
 
-func.def @direct_route(%epoch: buffer, %routes: buffer, %plan: buffer) {
+func.def @direct_route(%epoch: buffer, %routes: buffer, %plan: buffer, %result: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %choices = index.constant 8 : index
+  %slots = index.mul %rows, %choices : index
+  %count = index.cast %slots : index to i32
+  func.call @expect_routes(%count, %epoch, %routes, %result) : (i32, buffer, buffer, buffer)
   func.return
 }
 
 check.scenario public @bypass_grouping_for_zero_or_one_token {
   check.trial[2](%trial: index, %entropy: check.entropy) {
     %epoch = check.generate.fill value(-1) : tensor<1xi32>
-    %routes = check.generate.iota offset(0) step(1) : tensor<8xi32>
+    %routes = check.generate.iota offset(13) step(7) : tensor<8xi32>
     %plan = check.generate.fill value(-1) : tensor<1441xi32>
+    %result = check.generate.fill value(-1) : tensor<73xi32>
     check.generate<@set_count>(%trial, %epoch) : (index, tensor<1xi32>) -> ()
-    check.compare<@group, @direct_route>(%epoch, %routes, %plan) : (tensor<1xi32>, tensor<8xi32>, tensor<1441xi32>) -> () {
+    check.compare<@group, @direct_route>(%epoch, %routes, %plan, %result) : (tensor<1xi32>, tensor<8xi32>, tensor<1441xi32>, tensor<73xi32>) -> () {
       check.expect.equal actual(%plan) expected(%plan) : tensor<1441xi32>
+      check.expect.equal actual(%result) expected(%result) : tensor<73xi32>
     }
   }
   check.return
