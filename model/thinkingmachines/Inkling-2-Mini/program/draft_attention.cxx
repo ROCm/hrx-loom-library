@@ -49,7 +49,7 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
 // heads that use this KV head. The eight subgroups share every fetched KV tile.
 // The first half of lengths contains prefix lengths in compact owner order.
 // Its second half maps each owner to its resident session's page table.
-[[loom::kernel(attention_grid)]] void inkling_draft_attend(const unsigned* epoch, unsigned window, unsigned layer, unsigned token_stride, const unsigned* lengths, const Word64* origins, const BFloat* cache, const BFloat* query, const BFloat* key, const BFloat* block_kv, float* partial, BFloat* output) {
+[[loom::kernel(attention_grid)]] void inkling_draft_attend(const unsigned* epoch, unsigned window, bool paged, unsigned field, unsigned stride, const unsigned* lengths, const Word64* origins, const BFloat* cache, const BFloat* query, const BFloat* key, const BFloat* block_kv, float* partial, BFloat* output) {
   constexpr unsigned columns_per_lane = 4;
   BFloat* tile = loom::buffer::alloca<BFloat, loom::memory_space::workgroup, 16>(2 * block_rows * head_width);
   unsigned lane = kernel::subgroup::lane_id();
@@ -73,7 +73,10 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
     unsigned begin = shard * per_shard + (shard < remainder ? shard : remainder);
     unsigned end = begin + per_shard + unsigned(shard < remainder);
     unsigned resident = lengths[owners + owner];
-    const unsigned* pages = reinterpret_cast<const unsigned*>(origins) + Size(origins[Size(resident) * 5 + 4]) / sizeof(unsigned);
+    const Word64* origin = origins + Size(resident) * 5;
+    Size source = paged ? Size(origin[4]) / sizeof(unsigned)
+                        : Size(origin[unsigned(Word64(length) != origin[3])]) / sizeof(BFloat);
+    unsigned value = paged ? kv_width : head_width;
     Size first_query = Size(owner * block_rows + subgroup) * query_heads + head * queries_per_key;
 
     float queries[queries_per_key][columns_per_lane];
@@ -98,10 +101,17 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
           unsigned column = head * head_width + i % head_width;
           if (position < history) {
             unsigned logical = length - history + position;
-            unsigned physical = pages[logical / page_tokens] * page_tokens + logical % page_tokens;
-            Size at = Size(physical) * token_stride + layer * (2 * kv_width) + column;
+            Size at;
+            if (paged) {
+              const unsigned* pages = reinterpret_cast<const unsigned*>(origins) + source;
+              unsigned physical = pages[logical / page_tokens] * page_tokens + logical % page_tokens;
+              at = paged_key_word(physical, field, stride, head);
+            } else {
+              at = source + sliding_key_word(logical, field, stride, head);
+            }
+            at += i % head_width;
             tile[i] = cache[at];
-            tile[block_rows * head_width + i] = cache[at + kv_width];
+            tile[block_rows * head_width + i] = cache[at + value];
           } else {
             unsigned row = owner * block_rows + position - history;
             tile[i] = key[Size(row) * kv_width + column];
