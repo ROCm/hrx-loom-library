@@ -40,6 +40,11 @@ The router assigns eight distinct experts to each token. Expert panels collect
 up to eight tokens using the same expert across the whole live packet. Both
 expert projections read this work list and write to the original token and
 choice. Each quantized weight packet can serve all occupied rows of its panel.
+`@inkling_expert_panel_count` reports how many panels to visit.
+`@inkling_load_expert_panel` gives the expert, the number of occupied entries
+(one through eight), and their packed row/choice indices. A contraction can
+use the occupied count to specialize its dot-product loop. For a single token
+the reader gets the eight experts directly from the router output.
 
 The down projections return to token and choice order. All 2,304 channels of
 a token share its eight F32 router gains. Each lane weights eight BF16 expert
