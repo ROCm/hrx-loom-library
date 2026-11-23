@@ -111,7 +111,9 @@ check.scenario public @causal_prompt configure[2](%visit: index, %configuration_
   check.return
 }
 
-kernel.decl @inkling_attention_prefix(%rows: i32, %spans: i32, %last: i32, %units: i32) launch(%visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %qr: buffer, %aux: buffer, %cache: buffer, %partial: buffer)
+kernel.decl @inkling_history_sharing(%spans: i32, %longest: i32) launch(%epoch: buffer, %origins: buffer, %plan: buffer)
+
+kernel.decl @inkling_attention_prefix(%rows: i32, %spans: i32, %last: i32, %units: i32) launch(%visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %qr: buffer, %aux: buffer, %cache: buffer, %partial: buffer, %plan: buffer)
 
 command.def @read_prefix() launch(%origins: buffer, %epoch: buffer, %coords: buffer, %qr: buffer, %aux: buffer, %cache: buffer, %partial: buffer) {
   %rows = scalar.constant 65 : i32
@@ -119,7 +121,10 @@ command.def @read_prefix() launch(%origins: buffer, %epoch: buffer, %coords: buf
   %last = scalar.constant 2112 : i32
   %units = scalar.constant 4 : i32
   %visit = scalar.constant 5 : i32
-  kernel.launch @inkling_attention_prefix[%rows, %spans, %last, %units](%visit, %origins, %epoch, %coords, %qr, %aux, %cache, %partial) : [i32, i32, i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %plan_bytes = index.constant 12 : offset
+  %plan = buffer.alloca<global> align(4) %plan_bytes : buffer
+  kernel.launch @inkling_history_sharing[%spans, %last](%epoch, %origins, %plan) : [i32, i32](buffer, buffer, buffer)
+  kernel.launch @inkling_attention_prefix[%rows, %spans, %last, %units](%visit, %origins, %epoch, %coords, %qr, %aux, %cache, %partial, %plan) : [i32, i32, i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -225,6 +230,81 @@ check.scenario public @distant_prompt {
     check.generate<@prefix_coordinates>(%origins, %epoch, %coords) : (tensor<48xi64>, tensor<3xi32>, tensor<65x4xi32>) -> ()
     check.compare<@read_prefix, @page_sums>(%origins, %epoch, %coords, %qr, %aux, %cache, %partial) : (tensor<48xi64>, tensor<3xi32>, tensor<65x4xi32>, tensor<65x24x144xbf16>, tensor<65x88xbf16>, tensor<34816xbf16>, tensor<65x24x145xf32>) -> () {
       check.expect.bitwise actual(%partial) expected(%partial) : tensor<65x24x145xf32>
+    }
+  }
+  check.return
+}
+
+command.def @plan_history() launch(%epoch: buffer, %origins: buffer, %plan: buffer) {
+  %spans = scalar.constant 2 : i32
+  %longest = scalar.constant 32785 : i32
+  kernel.launch @inkling_history_sharing[%spans, %longest](%epoch, %origins, %plan) : [i32, i32](buffer, buffer, buffer)
+  command.return
+}
+
+// Two slots have distinct page tables. In the odd configurations, just one
+// physical page in the middle differs. Later equal IDs cannot rejoin the prefix.
+func.def @history_inputs(%mode: index, %epoch: buffer, %origins: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<46xi32>
+  %slots = buffer.view %origins[%origin] : buffer -> view<2058xi64>
+  %maps = buffer.view %origins[%origin] : buffer -> view<4116xi32>
+  %first_map = scalar.constant 80 : i64
+  %second_map = scalar.constant 8272 : i64
+  view.store %first_map, %slots[4] : i64, view<2058xi64>
+  view.store %second_map, %slots[9] : i64, view<2058xi64>
+  %verification_mode = index.constant 2 : index
+  %single = index.cmp uge, %mode, %verification_mode : index
+  %split = index.rem %mode, %verification_mode : index
+  %different_page = index.cast %split : index to i32
+  // 20 header words precede the first table. Page 1513 differs in that table.
+  view.store %different_page, %maps[1533] : i32, view<4116xi32>
+  %prompt = vector.constanti [34, 32785, 2] : vector<3xi32>
+  %verify = vector.constanti [2, 32785, 2] : vector<3xi32>
+  %counts = scf.select %single, %verify, %prompt : vector<3xi32>
+  vector.store %counts, %header[0] : vector<3xi32>, view<46xi32>
+  %prompt_span = vector.constanti [17, 32768] : vector<2xi32>
+  %verify_span = vector.constanti [1, 32784] : vector<2xi32>
+  %span = scf.select %single, %verify_span, %prompt_span : vector<2xi32>
+  vector.store %span, %header[10] : vector<2xi32>, view<46xi32>
+  vector.store %span, %header[28] : vector<2xi32>, view<46xi32>
+  %slot = scalar.constant 1 : i32
+  view.store %slot, %header[13] : i32, view<46xi32>
+  func.return
+}
+
+func.def @expected_history(%epoch: buffer, %origins: buffer, %plan: buffer) {
+  %origin = index.constant 0 : offset
+  %result = buffer.view %plan[%origin] : buffer -> view<3xi32>
+  // Prompt tiles need every old page. Verification can reserve fewer shared shards.
+  %prompt = vector.constanti [1984, 0, 4] : vector<3xi32>
+  %private = vector.constanti [0, 0, 0] : vector<3xi32>
+  %verify = vector.constanti [1985, 61, 0] : vector<3xi32>
+  %shorter = vector.constanti [1513, 47, 0] : vector<3xi32>
+  %header = buffer.view %epoch[%origin] : buffer -> view<46xi32>
+  %maps = buffer.view %origins[%origin] : buffer -> view<4116xi32>
+  %rows = view.load %header[0] : view<46xi32> -> i32
+  %mismatch = view.load %maps[1533] : view<4116xi32> -> i32
+  %span_count = scalar.constant 2 : i32
+  %shared_page_id = scalar.constant 0 : i32
+  %split = scalar.cmpi ne, %mismatch, %shared_page_id : i32
+  %single = scalar.cmpi eq, %rows, %span_count : i32
+  %prompt_result = scf.select %split, %private, %prompt : vector<3xi32>
+  %verify_result = scf.select %split, %shorter, %verify : vector<3xi32>
+  %words = scf.select %single, %verify_result, %prompt_result : vector<3xi32>
+  vector.store %words, %result[0] : vector<3xi32>, view<3xi32>
+  func.return
+}
+
+check.scenario public @shared_physical_history configure[4](%mode: index, %configuration_entropy: check.entropy) {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<46xi32>
+    %origins = check.generate.fill value(0) : tensor<2058xi64>
+    %plan = check.generate.fill value(-1) : tensor<3xi32>
+    check.generate<@history_inputs>(%mode, %epoch, %origins) : (index, tensor<46xi32>, tensor<2058xi64>) -> ()
+    check.compare<@plan_history, @expected_history>(%epoch, %origins, %plan) : (tensor<46xi32>, tensor<2058xi64>, tensor<3xi32>) -> () {
+      check.expect.bitwise actual(%plan) expected(%plan) : tensor<3xi32>
     }
   }
   check.return

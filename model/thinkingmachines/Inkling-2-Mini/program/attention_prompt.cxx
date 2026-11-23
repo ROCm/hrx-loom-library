@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "attention_history.h"
+#include "attention_sharing.h"
 #include "matrix_fragment.h"
 
 #include <loomcxx/math.h>
@@ -18,9 +19,11 @@ using Float16 = float __attribute__((ext_vector_type(16)));
 using Size = __SIZE_TYPE__;
 using Word64 = unsigned long long;
 
-constexpr unsigned page_positions = 16;
-constexpr unsigned window = 1024;
-constexpr unsigned prefix_threshold = 2048;
+constexpr unsigned page_positions = inkling::attention::page_tokens;
+constexpr unsigned window = inkling::attention::bias_window;
+using inkling::attention::prefix_threshold;
+using inkling::attention::complete_prefix;
+using inkling::attention::use_prompt_tiles;
 constexpr unsigned kv_heads = 8;
 constexpr unsigned query_heads = 24;
 constexpr unsigned channels = 128;
@@ -28,12 +31,6 @@ constexpr unsigned kv_width = 2 * kv_heads * channels;
 constexpr unsigned threads = 192;
 
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
-
-LOOM_INLINE static bool use_prompt_tiles(unsigned rows, unsigned spans) { return rows >= 16 && rows >= spans * 8; }
-
-LOOM_INLINE static unsigned complete_prefix(unsigned packet_start, unsigned position) {
-  return position < prefix_threshold ? 0 : minimum(packet_start, position + 1 - window) & ~31u;
-}
 
 // Each packed interval owns the request-relative tiles whose first row is
 // inside it. A tile may end in the next packed interval. This keeps all
@@ -272,26 +269,63 @@ LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* hig
   return matrix::multiply(value, residual, matrix::multiply(value, probability, prior));
 }
 
+struct PromptBand {
+  // First packed input row. The epoch has a separate offset for scored outputs.
+  unsigned first;
+  // Live queries from one request in this matrix band.
+  unsigned rows;
+  // End of the complete, bias-free history for these queries.
+  unsigned cutoff;
+};
+
+LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordinal) {
+  for (unsigned owner = 0; owner < epoch[2]; ++owner) {
+    const unsigned* span = epoch + 10 + owner * 18;
+    unsigned bands = (span[0] + 15) / 16;
+    if (ordinal < bands) {
+      unsigned local = ordinal * 16;
+      return {span[4] + local, minimum(span[0] - local, 16), complete_prefix(span[1], span[1] + (local & ~31u))};
+    }
+    ordinal -= bands;
+  }
+  return {};
+}
+
 // Twelve waves reuse a page pair across four query bands and three heads.
 // Queries occupy matrix columns. The result of K * Q becomes the right
 // operand of V * P, so no transposed probability tile visits shared memory.
-[[loom::kernel(prefix_grid)]] void inkling_attention_prefix(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* query_relative, const BFloat* aux, const BFloat* cache, float* partial) {
+[[loom::kernel(prefix_grid)]] void inkling_attention_prefix(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* query_relative, const BFloat* aux, const BFloat* cache, float* partial, const inkling::attention::SharedHistory* plan) {
   const auto geometry = inkling_target_kv_geometry();
   LOOM_WORKGROUP Half key_low[256], key_high[256];
   LOOM_WORKGROUP Half value_low[256], value_high[256];
   LOOM_WORKGROUP Operand first_query[12 * 16];
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
   unsigned column = lane % 16, half = lane / 16, band = wave / 3, rows = epoch[0];
-  for (unsigned task = kernel::workgroup::id.x; task < ((rows + 63) / 64) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
-    unsigned h = task % kv_heads, qh = h * 3 + wave % 3, begin = task / kv_heads * 64, end = minimum(begin + 64, rows);
-    for (unsigned first = first_span_tile(coords, begin, 64); first < end;) {
-      unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
-      unsigned start = position - (first - packet_first), count = minimum(64u, coords[4 * first + 3] - position);
-      unsigned before = complete_prefix(start, position);
-      unsigned after = count > 32 ? complete_prefix(start, position + 32) : before;
-      unsigned cutoff = band < 2 ? before : after;
+  unsigned shared_pages = inkling::attention::can_share(epoch[2], epoch[1]) ? plan->pages : 0;
+  unsigned scheduled_rows = shared_pages ? plan->prompt_bands * 16 : rows;
+  for (unsigned task = kernel::workgroup::id.x; task < ((scheduled_rows + 63) / 64) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
+    unsigned h = task % kv_heads, qh = h * 3 + wave % 3, begin = task / kv_heads * 64, end = minimum(begin + 64, scheduled_rows);
+    for (unsigned tile = shared_pages ? begin : first_span_tile(coords, begin, 64); tile < end;) {
+      unsigned slot, after, advance;
+      PromptBand queries{};
+      if (shared_pages) {
+        slot = coords[0];
+        after = shared_pages * page_positions;
+        advance = 64;
+        queries = shared_band(epoch, tile / 16 + band);
+      } else {
+        const unsigned* coordinate = coords + 4 * tile;
+        slot = coordinate[0];
+        unsigned position = coordinate[1], start = position - (tile - coordinate[2]);
+        advance = minimum(64u, coordinate[3] - position);
+        unsigned before = complete_prefix(start, position);
+        after = advance > 32 ? complete_prefix(start, position + 32) : before;
+        unsigned local = minimum(16 * band, advance - 1);
+        queries = {tile + local, advance > 16 * band ? minimum(16u, advance - 16 * band) : 0, band < 2 ? before : after};
+      }
+      unsigned cutoff = queries.cutoff;
       if (after) {
-        unsigned row = first + minimum(16 * band + column, count - 1);
+        unsigned row = queries.first + (queries.rows ? minimum(column, queries.rows - 1) : 0u);
         const auto* query = reinterpret_cast<const Operand*>(query_relative + (row * query_heads + qh) * 144);
         if (lane < 16) first_query[wave * 16 + column] = query[0];
         Operand q1 = matrix::load_operand(query + 1), q2 = matrix::load_operand(query + 2), q3 = matrix::load_operand(query + 3), q4 = matrix::load_operand(query + 4);
@@ -351,7 +385,7 @@ LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* hig
           }
           synchronize();
         }
-        if (cutoff && 16 * band + column < count) {
+        if (cutoff && column < queries.rows) {
           Size record = (Size(row) * query_heads + qh) * 145;
           if (half == 0) partial[record + 16] = peak;
           [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
@@ -365,7 +399,7 @@ LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* hig
         }
         synchronize();
       }
-      first += count;
+      tile += advance;
     }
   }
 }
