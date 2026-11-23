@@ -6,26 +6,21 @@
 namespace attention = inkling::attention;
 namespace kernel = loom::kernel;
 using Word64 = unsigned long long;
-using Size = __SIZE_TYPE__;
 constexpr unsigned threads = 128;
 
 static kernel::configuration sharing_grid(unsigned spans, unsigned longest) {
   return {{unsigned(attention::can_share(spans, longest)), 1, 1}, {threads, 1, 1}};
 }
 
-LOOM_INLINE static const unsigned* page_table(const Word64* origins, unsigned slot) {
-  return reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
-}
-
 // Each lane checks a disjoint run of page indices. Once a page differs,
 // equal physical IDs farther along the tables cannot extend the shared prefix.
 LOOM_INLINE static unsigned common_pages(const unsigned* spans, unsigned count, const Word64* origins, unsigned limit) {
-  const unsigned* first = page_table(origins, spans[3]);
+  const unsigned* first = inkling::history::page_map(origins, spans[3]);
   unsigned mismatch = limit;
   for (unsigned page = kernel::workitem::id.x; page < mismatch; page += threads) {
     unsigned id = first[page];
     for (unsigned owner = 1; owner < count; ++owner) {
-      if (page_table(origins, spans[owner * 18 + 3])[page] != id) {
+      if (inkling::history::page_map(origins, spans[owner * 18 + 3])[page] != id) {
         mismatch = page;
         break;
       }

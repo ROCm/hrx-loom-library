@@ -24,9 +24,9 @@ constexpr unsigned window = inkling::attention::bias_window;
 using inkling::attention::prefix_threshold;
 using inkling::attention::complete_prefix;
 using inkling::attention::use_prompt_tiles;
-constexpr unsigned kv_heads = 8;
+constexpr unsigned kv_heads = inkling::history::kv_heads;
 constexpr unsigned query_heads = 24;
-constexpr unsigned channels = 128;
+constexpr unsigned channels = inkling::history::head_channels;
 constexpr unsigned kv_width = 2 * kv_heads * channels;
 constexpr unsigned threads = 192;
 
@@ -55,15 +55,6 @@ static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned
   unsigned budget = minimum(groups, compute_units * 8);
   unsigned ranges = full ? prefix_ranges(rows, longest, compute_units, capacity) : 1;
   return {{use_prompt_tiles(rows, spans) ? (budget + ranges - 1) / ranges : 0, ranges, 1}, {threads, 1, 1}};
-}
-
-// Full K/V pages keep each 16x16 key block or transposed value block contiguous.
-// Sliding windows belong to a writable endpoint and have an adjacent K/V pair
-// per position. Seven extra positions preserve history during draft verification.
-LOOM_INLINE static Size window_head(HistoryGeometry geometry, const Word64* origins, unsigned slot, unsigned start, unsigned visit, unsigned head) {
-  Size base = inkling::history::readable_endpoint(origins, slot, start);
-  unsigned local = visit - visit / 6;
-  return base + geometry.window_origin + Size(local * kv_heads + head) * geometry.window_slots * (2 * channels);
 }
 
 LOOM_INLINE static Operand key_operand(const Half* low, const Half* high, unsigned packet, unsigned column) {
@@ -164,13 +155,13 @@ LOOM_INLINE static void synchronize() {
         }
       }
       unsigned relative_begin = position >= window ? position + 1 - window : 0;
-      unsigned plane = (visit / 6) * kv_heads + h;
-      const unsigned* pages = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
-      Size plane_origin = full ? Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * 256 : window_head(geometry, origins, slot, start, visit, h);
+      const unsigned* pages = inkling::history::page_map(origins, slot);
+      Size plane_origin = full ? inkling::history::page_head(geometry, visit, h) :
+          inkling::history::readable_endpoint(origins, slot, start) + inkling::history::window_head(geometry, visit, h);
       const BFloat* history = cache + plane_origin;
       for (unsigned key = first_key; key < end; key += 16) {
         bool has_relative = key + 15 >= relative_begin;
-        Size page = full && key < start ? Size(pages[key / page_positions]) * page_positions * geometry.page_stride : 0;
+        Size page = full && key < start ? inkling::history::page_word(geometry, pages[key / page_positions]) : 0;
         const BFloat* retained = history + page;
         unsigned residue = full ? 0 : key % geometry.window_slots;
         if (full && key + 16 <= start) {
@@ -372,16 +363,15 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
         Accumulator mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
         // The learned sink contributes once across all ranges.
         mass[0] = range == 0 && half == 0 ? 1.f : 0.f;
-        unsigned plane = visit / 6 * kv_heads + h;
-        const auto* pages = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
-        const BFloat* head = cache + Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * 256;
+        const auto* pages = inkling::history::page_map(origins, slot);
+        const BFloat* head = cache + inkling::history::page_head(geometry, visit, h);
         unsigned pairs = after / 32;
         unsigned first_key = (pairs * range / ranges) * 32;
         unsigned end_key = (pairs * (range + 1) / ranges) * 32;
         for (unsigned key = first_key; key < end_key; key += 32) {
           if (thread < 256) {
             unsigned which = thread / 128, piece = thread % 128, packet = piece / 16, time = piece % 16;
-            Size offset = Size(pages[key / page_positions + which]) * page_positions * geometry.page_stride;
+            Size offset = inkling::history::page_word(geometry, pages[key / page_positions + which]);
             const auto* blocks = reinterpret_cast<const Operand*>(head + offset);
             Operand keys = blocks[piece], values = blocks[128 + piece];
             unsigned skew = which * 128 + packet * 16 + (time + packet) % 16;
