@@ -1,14 +1,15 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/vector.h>
-#include <stdfloat>
+#include "nvfp4_bf16.h"
 
-using Bytes8 = unsigned char __attribute__((ext_vector_type(8)));
+#include <loomcxx/vector.h>
+
+using ggml::nvfp4::Bytes8;
 using Bytes16 = unsigned char __attribute__((ext_vector_type(16)));
 using Bytes32 = unsigned char __attribute__((ext_vector_type(32)));
-using Codebook = loom::type::buffer<const unsigned char>;
-using Weights = std::bfloat16_t __attribute__((ext_vector_type(16)));
+using ggml::nvfp4::Buffer;
+using ggml::nvfp4::Values;
 
 Bytes16 ggml_nvfp4_unpack_indices(Bytes8 packed);
 
@@ -40,11 +41,11 @@ alignas(64) constexpr ScaleTable scale_table = make_scale_table();
 [[loom::op("vector.table.lookup")]] Bytes16 lookup(Bytes8 values, Bytes16 indices);
 }  // namespace
 
-[[loom::inline]] Codebook ggml_nvfp4_bf16_codebook() {
+[[loom::inline]] Buffer ggml_nvfp4_bf16_codebook() {
   return loom::buffer::root(reinterpret_cast<const unsigned char*>(&scale_table));
 }
 
-[[loom::inline]] Weights ggml_nvfp4_scaled_bf16(Codebook codebook, unsigned char scale, Bytes8 packed) {
+[[loom::inline]] Values ggml_nvfp4_scaled_bf16(Buffer codebook, unsigned char scale, Bytes8 packed) {
   // GGML reserves raw 0x7f for zero. Raw 0xff selects the largest magnitude.
   auto rows = loom::buffer::view<128, 16>(codebook, {});
   Bytes16 row = loom::vector::load<Bytes16>(rows, {scale == 127 ? 0u : scale & 127u, 0u});
@@ -53,5 +54,5 @@ alignas(64) constexpr ScaleTable scale_table = make_scale_table();
   Bytes16 low = lookup(loom::vector::slice<Bytes8>(row, 0u), magnitude);
   Bytes16 high = lookup(loom::vector::slice<Bytes8>(row, 8u), magnitude);
   Bytes16 sign = (codes & 8) << 4;
-  return loom::vector::bitcast<Weights>(loom::vector::interleave<0, Bytes32>(low, high | sign));
+  return loom::vector::bitcast<Values>(loom::vector::interleave<0, Bytes32>(low, high | sign));
 }
