@@ -20,6 +20,14 @@ windows, space for seven tentative successors, and the convolution and draft
 states. Saving a conversation shares its pages. Forking gives the child a
 writable endpoint so rejected guesses leave the parent intact.
 
+`@inkling_state_commit` publishes one target visit after its attention and
+expert outputs are available. At a full-attention visit it follows the
+session's page map and places keys and transposed values in the layout read
+by the attention matrix. At a sliding visit it keeps the final occupant of
+each ring slot, even when a prompt spans several turns of the ring. The
+first accepted row of a fork brings the still-visible window and the two
+preceding convolution taps into the child's endpoint.
+
 The attention input projection reads the five original Q8_0 matrices in one
 launch. It writes 8,576 BF16 values per live token in query, key, value,
 gate, and relative-position order. Full attention and recurrent messages can

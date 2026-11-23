@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <loomcxx/kernel.h>
+#include "attention_history.h"
 
 namespace inkling::attention {
 
@@ -17,7 +17,7 @@ struct SharedHistory {
   unsigned prompt_bands;
 };
 
-constexpr unsigned page_tokens = 16;
+constexpr unsigned page_tokens = history::page_positions;
 constexpr unsigned prefix_threshold = 2048;
 constexpr unsigned bias_window = 1024;
 
