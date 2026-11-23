@@ -205,8 +205,15 @@ def loom_cxx_library(
         tags = [],
         visibility = None,
         target_compatible_with = []):
-    """Declares C++ program providers and their exported header interfaces."""
-    layer = _program_layer(deps)
+    """Declares C++ motif and program providers and their exported headers."""
+    package = native.package_name()
+    if _is_package_or_subpackage(package, "motif") and "test" not in package.split("/"):
+        layer = "motif"
+        _validate_motif_dependencies(package, deps)
+        if srcs:
+            _declare_benchmark_admission(name, tags)
+    else:
+        layer = _program_layer(deps)
     _loom_cxx_library(
         name = name,
         srcs = srcs,
