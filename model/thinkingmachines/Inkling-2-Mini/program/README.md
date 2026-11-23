@@ -168,10 +168,14 @@ The packet packs participating requests together. Its length table contains
 one committed prefix length per participant followed by the corresponding
 resident session IDs. Attention uses those IDs to locate each reader's page
 map and recurrent endpoint.
-Eight subgroups share each key/value tile across all tentative positions and
-the three query heads per KV head. Long histories can split across workgroups.
-Each shard returns its maximum score, denominator, and weighted values so
-the merge produces the same softmax over the complete window.
+Each KV head serves three query heads at all eight tentative positions.
+On wave32 targets with native matrix fragments, two subgroups share a page
+of sixteen keys and values across those 24 queries. Each probability uses
+a BF16 term and its rounding remainder, with FP32 accumulation. The
+portable schedule assigns one tentative position to each subgroup.
+Long histories split a bounded set of partials among their active owners.
+Each partial supplies its maximum score, denominator, and weighted values
+so the merge produces one softmax over the complete window.
 
 The trained recurrent head adds a 256-coordinate correction to the draft
 vocabulary scores. At model preparation the target's original Q8 vocabulary
