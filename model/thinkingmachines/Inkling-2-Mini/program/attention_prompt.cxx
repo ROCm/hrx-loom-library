@@ -41,9 +41,20 @@ LOOM_INLINE static unsigned first_span_tile(const unsigned* coords, unsigned row
   return phase ? row + minimum(width - phase, coordinate[3] - coordinate[1]) : row;
 }
 
-static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned compute_units) {
+// Short follow-ups at long context have too few query tiles to occupy the GPU.
+// Each extra plane holds one partial per live row in the preallocated workspace.
+LOOM_INLINE static unsigned prefix_ranges(unsigned rows, unsigned longest, unsigned units, unsigned capacity) {
+  unsigned groups = ((rows + 63) / 64) * kv_heads;
+  if (!groups || longest < 32768) return 1;
+  unsigned planes = minimum(capacity / rows, minimum(8u, 4 * units / groups));
+  return planes ? planes : 1;
+}
+
+static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned compute_units, unsigned longest, unsigned capacity, bool full) {
   unsigned groups = ((rows + 31) / 32) * kv_heads;
-  return {{use_prompt_tiles(rows, spans) ? minimum(groups, compute_units * 8) : 0, 1, 1}, {threads, 1, 1}};
+  unsigned budget = minimum(groups, compute_units * 8);
+  unsigned ranges = full ? prefix_ranges(rows, longest, compute_units, capacity) : 1;
+  return {{use_prompt_tiles(rows, spans) ? (budget + ranges - 1) / ranges : 0, ranges, 1}, {threads, 1, 1}};
 }
 
 // Full K/V pages keep each 16x16 key block or transposed value block contiguous.
@@ -87,7 +98,10 @@ LOOM_INLINE static void synchronize() {
   LOOM_WORKGROUP BFloat attended[16 * 3 * channels];
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
   unsigned column = lane % 16, half = lane / 16, rows = epoch[0];
-  for (unsigned task = kernel::workgroup::id.x; task < ((rows + 31) / 32) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
+  unsigned ranges = kernel::workgroup::count.y;
+  unsigned worker = unsigned(kernel::workgroup::id.x) * ranges + kernel::workgroup::id.y;
+  unsigned workers = unsigned(kernel::workgroup::count.x) * ranges;
+  for (unsigned task = worker; task < ((rows + 31) / 32) * kv_heads; task += workers) {
     unsigned h = task % kv_heads, band = wave / 3, head = wave % 3, qh = h * 3 + head;
     unsigned tile_start = task / kv_heads * 32, tile_end = minimum(tile_start + 32, rows);
     for (unsigned first = first_span_tile(coords, tile_start, 32); first < tile_end;) {
@@ -124,6 +138,29 @@ LOOM_INLINE static void synchronize() {
           sum2[i] = partial[record + 49 + column]; sum3[i] = partial[record + 65 + column];
           sum4[i] = partial[record + 81 + column]; sum5[i] = partial[record + 97 + column];
           sum6[i] = partial[record + 113 + column]; sum7[i] = partial[record + 129 + column];
+          if (ranges > 1) {
+            Size plane_stride = Size(rows) * query_heads * 145;
+            float maximum = peak[i];
+            for (unsigned range = 1; range < ranges; ++range) {
+              maximum = loom::scalar::maxnumf(maximum, partial[record + Size(range) * plane_stride + 16]);
+            }
+            // Each range used its own maximum for the softmax. Rescale both
+            // the denominator and the value sums before adding recent keys.
+            float scale = approx::expf(peak[i] - maximum);
+            mass[i] *= scale;
+            sum0[i] *= scale; sum1[i] *= scale; sum2[i] *= scale; sum3[i] *= scale;
+            sum4[i] *= scale; sum5[i] *= scale; sum6[i] *= scale; sum7[i] *= scale;
+            for (unsigned range = 1; range < ranges; ++range) {
+              const float* next = partial + record + Size(range) * plane_stride;
+              float weight = approx::expf(next[16] - maximum);
+              mass[i] += weight * next[column];
+              sum0[i] += weight * next[17 + column]; sum1[i] += weight * next[33 + column];
+              sum2[i] += weight * next[49 + column]; sum3[i] += weight * next[65 + column];
+              sum4[i] += weight * next[81 + column]; sum5[i] += weight * next[97 + column];
+              sum6[i] += weight * next[113 + column]; sum7[i] += weight * next[129 + column];
+            }
+            peak[i] = maximum;
+          }
         }
       }
       unsigned relative_begin = position >= window ? position + 1 - window : 0;
@@ -247,9 +284,9 @@ LOOM_INLINE static void synchronize() {
 // The prefix kernel owns complete pairs of 16-token pages before the learned
 // position-bias window. The prompt kernel merges its maximum, mass, and value
 // sums before attending to the final keys.
-static kernel::configuration prefix_grid(unsigned rows, unsigned spans, unsigned longest, unsigned units) {
+static kernel::configuration prefix_grid(unsigned rows, unsigned spans, unsigned longest, unsigned units, unsigned capacity) {
   unsigned groups = ((rows + 63) / 64) * kv_heads;
-  return {{use_prompt_tiles(rows, spans) && longest >= prefix_threshold ? minimum(groups, units * 8) : 0, 1, 1}, {384, 1, 1}};
+  return {{use_prompt_tiles(rows, spans) && longest >= prefix_threshold ? minimum(groups, units * 8) : 0, prefix_ranges(rows, longest, units, capacity), 1}, {384, 1, 1}};
 }
 
 struct PageScores {
@@ -301,6 +338,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
   LOOM_WORKGROUP Operand first_query[12 * 16];
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
   unsigned column = lane % 16, half = lane / 16, band = wave / 3, rows = epoch[0];
+  unsigned range = kernel::workgroup::id.y, ranges = kernel::workgroup::count.y;
   unsigned shared_pages = inkling::attention::can_share(epoch[2], epoch[1]) ? plan->pages : 0;
   unsigned scheduled_rows = shared_pages ? plan->prompt_bands * 16 : rows;
   for (unsigned task = kernel::workgroup::id.x; task < ((scheduled_rows + 63) / 64) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
@@ -332,11 +370,15 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
         Operand q5 = matrix::load_operand(query + 5), q6 = matrix::load_operand(query + 6), q7 = matrix::load_operand(query + 7);
         float peak = float(aux[row * 88 + qh]);
         Accumulator mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
-        mass[0] = half == 0 ? 1.f : 0.f;
+        // The learned sink contributes once across all ranges.
+        mass[0] = range == 0 && half == 0 ? 1.f : 0.f;
         unsigned plane = visit / 6 * kv_heads + h;
         const auto* pages = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
         const BFloat* head = cache + Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * 256;
-        for (unsigned key = 0; key < after; key += 32) {
+        unsigned pairs = after / 32;
+        unsigned first_key = (pairs * range / ranges) * 32;
+        unsigned end_key = (pairs * (range + 1) / ranges) * 32;
+        for (unsigned key = first_key; key < end_key; key += 32) {
           if (thread < 256) {
             unsigned which = thread / 128, piece = thread % 128, packet = piece / 16, time = piece % 16;
             Size offset = Size(pages[key / page_positions + which]) * page_positions * geometry.page_stride;
@@ -386,7 +428,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
           synchronize();
         }
         if (cutoff && column < queries.rows) {
-          Size record = (Size(row) * query_heads + qh) * 145;
+          Size record = ((Size(range) * rows + row) * query_heads + qh) * 145;
           if (half == 0) partial[record + 16] = peak;
           [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
             unsigned component = matrix::row(0, half, i);
