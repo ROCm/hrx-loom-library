@@ -28,12 +28,14 @@ constexpr unsigned sliding_window = 1024;
 // A rejected seven-token proposal must leave the entire committed window readable.
 constexpr unsigned history_slots = sliding_window + block_rows - 1;
 
-// Full-history tokens are page-mapped and contain all attention heads. A
-// sliding field is head-major inside a resident endpoint, with adjacent K/V.
+// Each physical page ends with sixteen dense draft rows. Positions within
+// that field are one draft K/V row apart for every target history format.
 LOOM_INLINE static Size paged_key_word(unsigned token, unsigned field, unsigned stride, unsigned head) {
-  return Size(token) * stride + field + head * head_width;
+  Size page = Size(token / page_tokens) * page_tokens * stride;
+  return page + field + (token % page_tokens) * (2 * kv_width) + head * head_width;
 }
 
+// Sliding fields are head-major inside an endpoint, with adjacent K/V.
 LOOM_INLINE static Size sliding_key_word(unsigned position, unsigned field, unsigned stride, unsigned head) {
   return field + (Size(head) * history_slots + position % history_slots) * stride;
 }
