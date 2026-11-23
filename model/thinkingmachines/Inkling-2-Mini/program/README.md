@@ -39,6 +39,12 @@ learned position bias within its 1,024-position window. After normalization,
 the kernel gates and writes all 128 channels per head. The matrix layout
 selects which K values each lane loads and which output rows it owns.
 
+For long full-attention visits, an earlier dispatch handles complete pages
+outside the position-bias window. Twelve waves share two pages across 64
+queries and three heads. Keys and values each have two contiguous halves
+in workgroup memory. The dispatch publishes a maximum, 16 denominator
+stripes, and 128 weighted channels per head for the prompt kernel to merge.
+
 A rank-two LoRA on the attention output takes the same 3,072 gated features
 as the base projection. Its FP32 factors have shapes `[2, 3072]` and
 `[2304, 2]`. One workgroup computes both rank coordinates once per token

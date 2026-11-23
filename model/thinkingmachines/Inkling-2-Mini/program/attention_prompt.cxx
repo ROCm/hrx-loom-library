@@ -19,6 +19,7 @@ using Word64 = unsigned long long;
 
 constexpr unsigned page_positions = 16;
 constexpr unsigned window = 1024;
+constexpr unsigned prefix_threshold = 2048;
 constexpr unsigned kv_heads = 8;
 constexpr unsigned query_heads = 24;
 constexpr unsigned channels = 128;
@@ -38,9 +39,15 @@ HistoryGeometry inkling_target_kv_geometry();
 
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
 
+LOOM_INLINE static bool use_prompt_tiles(unsigned rows, unsigned spans) { return rows >= 16 && rows >= spans * 8; }
+
+LOOM_INLINE static unsigned complete_prefix(unsigned packet_start, unsigned position) {
+  return position < prefix_threshold ? 0 : minimum(packet_start, position + 1 - window) & ~31u;
+}
+
 static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned compute_units) {
   unsigned groups = ((rows + 31) / 32) * kv_heads;
-  return {{rows >= 16 && rows >= spans * 8 ? minimum(groups, compute_units * 8) : 0, 1, 1}, {threads, 1, 1}};
+  return {{use_prompt_tiles(rows, spans) ? minimum(groups, compute_units * 8) : 0, 1, 1}, {threads, 1, 1}};
 }
 
 // Full K/V pages keep each 16x16 key block or transposed value block contiguous.
@@ -93,7 +100,7 @@ LOOM_INLINE static void synchronize() {
       unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
       unsigned count = minimum(tile_end - first, coords[4 * first + 3] - position);
       unsigned start = position - (first - packet_first), end = position + count;
-      unsigned prefix = position < 2048 ? 0 : minimum(start, position + 1 - window) & ~31u;
+      unsigned prefix = complete_prefix(start, position);
       unsigned first_key = full ? prefix : (position < window ? 0 : position + 1 - window);
       unsigned query_row = first + minimum(16 * band + column, count - 1);
       const auto* packets = reinterpret_cast<const Operand*>(query_relative + (query_row * query_heads + qh) * 144);
@@ -235,6 +242,130 @@ LOOM_INLINE static void synchronize() {
           Accumulator gated{};
           [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) gated[i] = result[i] * (1.f / (1.f + approx::expf(-gates[i])));
           *reinterpret_cast<Half*>(output + row * 3072 + channel) = loom::convert<Half>(gated);
+        }
+        synchronize();
+      }
+      first += count;
+    }
+  }
+}
+
+// The prefix kernel owns complete pairs of 16-token pages before the learned
+// position-bias window. The prompt kernel merges its maximum, mass, and value
+// sums before attending to the final keys.
+static kernel::configuration prefix_grid(unsigned rows, unsigned spans, unsigned longest, unsigned units) {
+  unsigned groups = ((rows + 63) / 64) * kv_heads;
+  return {{use_prompt_tiles(rows, spans) && longest >= prefix_threshold ? minimum(groups, units * 8) : 0, 1, 1}, {384, 1, 1}};
+}
+
+struct PageScores {
+  // Scores for the earlier sixteen keys.
+  Accumulator first;
+  // Scores for the following sixteen keys.
+  Accumulator second;
+};
+
+LOOM_INLINE static PageScores add_key_packet(PageScores dots, const Half* key_low, const Half* key_high, unsigned packet, unsigned column, Operand query) {
+  return {matrix::multiply(key_operand(key_low, key_high, packet, column), query, dots.first),
+          matrix::multiply(key_operand(key_low + 128, key_high + 128, packet, column), query, dots.second)};
+}
+
+LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* high, unsigned index, Operand probability, Operand residual, Accumulator prior) {
+  Operand value = loom::vector::concat<0, Operand>(low[index], high[index]);
+  return matrix::multiply(value, residual, matrix::multiply(value, probability, prior));
+}
+
+// Twelve waves reuse a page pair across four query bands and three heads.
+// Queries occupy matrix columns. The result of K * Q becomes the right
+// operand of V * P, so no transposed probability tile visits shared memory.
+[[loom::kernel(prefix_grid)]] void inkling_attention_prefix(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* query_relative, const BFloat* aux, const BFloat* cache, float* partial) {
+  const auto geometry = inkling_target_kv_geometry();
+  LOOM_WORKGROUP Half key_low[256], key_high[256];
+  LOOM_WORKGROUP Half value_low[256], value_high[256];
+  LOOM_WORKGROUP Operand first_query[12 * 16];
+  unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
+  unsigned column = lane % 16, half = lane / 16, band = wave / 3, rows = epoch[0];
+  for (unsigned task = kernel::workgroup::id.x; task < ((rows + 63) / 64) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
+    unsigned h = task % kv_heads, qh = h * 3 + wave % 3, begin = task / kv_heads * 64, end = minimum(begin + 64, rows);
+    for (unsigned first = begin; first < end;) {
+      unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
+      unsigned start = position - (first - packet_first), available = minimum(end - first, coords[4 * first + 3] - position);
+      unsigned count = available == 64 ? 64 : minimum(available, 32 - first % 32);
+      unsigned before = complete_prefix(start, position);
+      unsigned after = available == 64 ? complete_prefix(start, position + 32) : before;
+      unsigned cutoff = band < 2 ? before : after;
+      if (after) {
+        unsigned row = first + minimum(16 * band + column, count - 1);
+        const auto* query = reinterpret_cast<const Operand*>(query_relative + (row * query_heads + qh) * 144);
+        if (lane < 16) first_query[wave * 16 + column] = query[0];
+        Operand q1 = matrix::load_operand(query + 1), q2 = matrix::load_operand(query + 2), q3 = matrix::load_operand(query + 3), q4 = matrix::load_operand(query + 4);
+        Operand q5 = matrix::load_operand(query + 5), q6 = matrix::load_operand(query + 6), q7 = matrix::load_operand(query + 7);
+        float peak = float(aux[row * 88 + qh]);
+        Accumulator mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
+        mass[0] = half == 0 ? 1.f : 0.f;
+        unsigned plane = visit / 6 * kv_heads + h;
+        const auto* pages = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
+        const BFloat* head = cache + Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * 256;
+        for (unsigned key = 0; key < after; key += 32) {
+          if (thread < 256) {
+            unsigned which = thread / 128, piece = thread % 128, packet = piece / 16, time = piece % 16;
+            Size offset = Size(pages[key / page_positions + which]) * page_positions * geometry.page_stride;
+            const auto* blocks = reinterpret_cast<const Operand*>(head + offset);
+            Operand keys = blocks[piece], values = blocks[128 + piece];
+            unsigned skew = which * 128 + packet * 16 + (time + packet) % 16;
+            key_low[skew] = loom::vector::slice<Half>(keys, 0u);
+            key_high[skew] = loom::vector::slice<Half>(keys, 8u);
+            // Consecutive lanes read consecutive 128-bit halves from each array.
+            value_low[thread] = loom::vector::slice<Half>(values, 0u);
+            value_high[thread] = loom::vector::slice<Half>(values, 8u);
+          }
+          synchronize();
+          if (key < cutoff) {
+            auto dots = add_key_packet({}, key_low, key_high, 0, column, first_query[wave * 16 + column]);
+            dots = add_key_packet(dots, key_low, key_high, 1, column, q1);
+            dots = add_key_packet(dots, key_low, key_high, 2, column, q2);
+            dots = add_key_packet(dots, key_low, key_high, 3, column, q3);
+            dots = add_key_packet(dots, key_low, key_high, 4, column, q4);
+            dots = add_key_packet(dots, key_low, key_high, 5, column, q5);
+            dots = add_key_packet(dots, key_low, key_high, 6, column, q6);
+            dots = add_key_packet(dots, key_low, key_high, 7, column, q7);
+            Accumulator scores0 = dots.first * 0.08838834765f, scores1 = dots.second * 0.08838834765f;
+            float next = loom::vector::reduce::maxnumf(loom::vector::maxnumf(scores0, scores1), peak);
+            next = loom::scalar::maxnumf(next, kernel::subgroup::shuffle_xor(next, 16u, 32u).value);
+            float scale = approx::expf(peak - next);
+            peak = next;
+            [[loom::unroll]] for (unsigned page = 0; page < 2; ++page) {
+              Accumulator scores = page == 0 ? scores0 : scores1, p{};
+              [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) p[i] = approx::expf(scores[i] - next);
+              float factor = page == 0 ? scale : 1.f;
+              mass = mass * factor + p;
+              Half rounded = loom::convert<Half>(p);
+              Operand probability = matrix::repack_rhs(rounded);
+              Operand residual = matrix::repack_rhs(loom::convert<Half>(p - loom::convert<Accumulator>(rounded)));
+              unsigned at = page * 128 + column;
+              sum0 = add_value_packet(value_low, value_high, at, probability, residual, sum0 * factor);
+              sum1 = add_value_packet(value_low, value_high, at + 16, probability, residual, sum1 * factor);
+              sum2 = add_value_packet(value_low, value_high, at + 32, probability, residual, sum2 * factor);
+              sum3 = add_value_packet(value_low, value_high, at + 48, probability, residual, sum3 * factor);
+              sum4 = add_value_packet(value_low, value_high, at + 64, probability, residual, sum4 * factor);
+              sum5 = add_value_packet(value_low, value_high, at + 80, probability, residual, sum5 * factor);
+              sum6 = add_value_packet(value_low, value_high, at + 96, probability, residual, sum6 * factor);
+              sum7 = add_value_packet(value_low, value_high, at + 112, probability, residual, sum7 * factor);
+            }
+          }
+          synchronize();
+        }
+        if (cutoff && 16 * band + column < count) {
+          Size record = (Size(row) * query_heads + qh) * 145;
+          if (half == 0) partial[record + 16] = peak;
+          [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+            unsigned component = matrix::row(0, half, i);
+            partial[record + component] = mass[i];
+            partial[record + 17 + component] = sum0[i]; partial[record + 33 + component] = sum1[i];
+            partial[record + 49 + component] = sum2[i]; partial[record + 65 + component] = sum3[i];
+            partial[record + 81 + component] = sum4[i]; partial[record + 97 + component] = sum5[i];
+            partial[record + 113 + component] = sum6[i]; partial[record + 129 + component] = sum7[i];
+          }
         }
         synchronize();
       }

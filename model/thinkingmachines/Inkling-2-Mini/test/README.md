@@ -14,6 +14,11 @@ live row in the following tile. It checks every attention head against
 the closed-form mean including the learned sink, for both the sliding
 window and full history. The first inactive row must retain its sentinel.
 
+The distant-history scenario uses repeated physical pages with distinct
+values per head, channel, and position. Two query bands see different
+numbers of pages. It checks every partial sum and denominator, including
+the sink, and the untouched state of a request with no earlier history.
+
 ```sh
 python dev.py test --target=//model/thinkingmachines/Inkling-2-Mini/test/... -- --config=amdgpu
 ```
