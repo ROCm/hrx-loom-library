@@ -55,6 +55,14 @@ attention's query and relative-position channels beyond 8,192 tokens. One
 workgroup handles the 128 channels of a head. Larger packets reuse that grid
 without adding work for inactive requests.
 
+On full visits, queries and keys round to signed bytes with a power-of-two
+scale per token and head. Normalized values round to E4M3FN after scaling
+by 32. Prompt attention reads the decoded BF16 values. The verifier can
+read the same query as signed bytes. For `n` live rows, the K/V buffer holds
+`n × 2,048` BF16 elements followed by `n × 8` BF16 key scales. The query
+buffer holds `n × 24 × 144` BF16 elements, then `n × 24 × 128` signed bytes
+and `n × 24` BF16 scales. Sliding visits use the dense BF16 fields.
+
 During prefill, six waves share one K/V tile across 32 positions and the
 three query heads that read that K/V head. Each request span keeps its own
 causal bounds. Full-attention visits merge an earlier prefix and apply the
