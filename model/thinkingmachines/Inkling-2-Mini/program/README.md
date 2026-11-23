@@ -164,6 +164,13 @@ combines the block with that layer's committed context. All eight tentative
 positions can attend to each other. They stay private to the round while the
 target decides how many proposals to accept.
 
+The model config `inkling.draft.history.window` bounds how many committed
+positions the middle DSpark layer reads per request. It defaults to
+1,048,576 positions, which covers the full context. For example, setting it to
+`8192` trades some proposal acceptance for a smaller history read on long
+conversations. The target still verifies each guess against its full
+context. The paged cache retains the history required by the target.
+
 The packet packs participating requests together. Its length table contains
 one committed prefix length per participant followed by the corresponding
 resident session IDs. Attention uses those IDs to locate each reader's page
