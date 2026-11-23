@@ -1,0 +1,118 @@
+kernel.decl @inkling_routed_gate_matrix(%enabled: i1) launch(%epoch: buffer, %plan: buffer, %x: buffer, %weights: buffer, %scales: buffer, %mid: buffer)
+
+kernel.decl @inkling_routed_down_matrix(%enabled: i1) launch(%epoch: buffer, %plan: buffer, %mid: buffer, %weights: buffer, %scales: buffer, %out: buffer)
+
+command.def @project() launch(%epoch: buffer, %plan: buffer, %x: buffer, %gate_weights: buffer, %down_weights: buffer, %scales: buffer, %mid: buffer, %out: buffer) {
+  %enabled = scalar.constant true : i1
+  kernel.launch @inkling_routed_gate_matrix[%enabled](%epoch, %plan, %x, %gate_weights, %scales, %mid) : [i1](buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_routed_down_matrix[%enabled](%epoch, %plan, %mid, %down_weights, %scales, %out) : [i1](buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Expert zero receives seventeen assignments in reverse token order. Each
+// input has one active channel. Its up weight is twice its gate weight.
+func.def @inputs(%plan: buffer, %x: buffer, %weights: buffer) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %rows = index.constant 17 : index
+  %last = index.constant 16 : index
+  %choices = index.constant 8 : index
+  %expert_count = index.constant 128 : index
+  %channels = index.constant 1152 : index
+  %count = scalar.constant 17 : i32
+  %up_code = scalar.constant 36 : i8
+  %directory = buffer.view %plan[%origin] : buffer -> view<2304xi32>
+  %acts = buffer.view %x[%origin] : buffer -> view<17x2304xbf16>
+  %packed = buffer.view %weights[%origin] : buffer -> view<2304x1296xi8>
+  view.store %count, %directory[0] : i32, view<2304xi32>
+  scf.for %row = [%begin to %rows step %step] {
+    %ordinal = index.sub %last, %row : index
+    %entry = index.add %ordinal, %expert_count : index
+    %choice = index.rem %row, %choices : index
+    %first = index.mul %row, %choices : index
+    %slot = index.add %first, %choice : index
+    %id = index.cast %slot : index to i32
+    view.store %id, %directory[%entry] : i32, view<2304xi32>
+    %amplitude = index.add %row, %step : index
+    %word = index.cast %amplitude : index to i32
+    %value = scalar.sitofp %word : i32 to bf16
+    view.store %value, %acts[%row, 0] : bf16, view<17x2304xbf16>
+  }
+  scf.for %column = [%begin to %channels step %step] {
+    %upper = index.add %column, %channels : index
+    view.store %up_code, %packed[%upper, 4] : i8, view<2304x1296xi8>
+  }
+  func.return
+}
+
+// GGML byte 0x22 encodes a UE4M3 scale of 5/32 and E2M1 weights of one.
+// Changing the low nibble of the up projection to four doubles that weight.
+// Every down coefficient is 5/32, so each down row sums 1,152 equal terms.
+func.def @reference(%epoch: buffer, %plan: buffer, %x: buffer, %gate_weights: buffer, %down_weights: buffer, %scales: buffer, %mid: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %rows = index.constant 17 : index
+  %choices = index.constant 8 : index
+  %intermediate = index.constant 1152 : index
+  %hidden = index.constant 2304 : index
+  %c1_f32 = scalar.constant 1.0 : f32
+  %coefficient = scalar.constant 0.15625 : f32
+  %up_coefficient = scalar.constant 0.3125 : f32
+  %gate_limit = scalar.constant 4.0 : f32
+  %up_limit = scalar.constant 25.0 : f32
+  %down_sum = scalar.constant 180.0 : f32
+  %gated = buffer.view %mid[%origin] : buffer -> view<17x8x1152xbf16>
+  %projected = buffer.view %out[%origin] : buffer -> view<17x8x2304xbf16>
+  scf.for %row = [%begin to %rows step %step] {
+    %choice = index.rem %row, %choices : index
+    %amplitude = index.add %row, %step : index
+    %word = index.cast %amplitude : index to i32
+    %x_value = scalar.sitofp %word : i32 to f32
+    %gate = scalar.mulf %x_value, %coefficient : f32
+    %up = scalar.mulf %x_value, %up_coefficient : f32
+    %negative = scalar.negf %gate : f32
+    %exp = scalar.expf %negative : f32
+    %denominator = scalar.addf %c1_f32, %exp : f32
+    %gate_input = scalar.divf %gate, %gate_limit : f32
+    %up_input = scalar.divf %up, %up_limit : f32
+    %gate_tanh = scalar.tanhf %gate_input : f32
+    %up_tanh = scalar.tanhf %up_input : f32
+    %capped_gate = scalar.mulf %gate_limit, %gate_tanh : f32
+    %capped_up = scalar.mulf %up_limit, %up_tanh : f32
+    %activated = scalar.divf %capped_gate, %denominator : f32
+    %product = scalar.mulf %activated, %capped_up : f32
+    %activation = scalar.fptrunc %product : f32 to bf16
+    %rounded = scalar.extf %activation : bf16 to f32
+    %total = scalar.mulf %rounded, %down_sum : f32
+    %result = scalar.fptrunc %total : f32 to bf16
+    scf.for %column = [%begin to %intermediate step %step] {
+      view.store %activation, %gated[%row, %choice, %column] : bf16, view<17x8x1152xbf16>
+    }
+    scf.for %column = [%begin to %hidden step %step] {
+      view.store %result, %projected[%row, %choice, %column] : bf16, view<17x8x2304xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @expert_row_ownership {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(17) : tensor<1xi32>
+    %plan = check.generate.fill value(0) : tensor<2304xi32>
+    %x = check.generate.fill value(0.0) : tensor<17x2304xbf16>
+    %gate_weights = check.generate.fill value(34) : tensor<2304x1296xi8>
+    %down_weights = check.generate.fill value(34) : tensor<2304x648xi8>
+    %scales = check.generate.fill value(1.0) : tensor<128xf32>
+    %mid = check.generate.fill value(-99.0) : tensor<17x8x1152xbf16>
+    %out = check.generate.fill value(-99.0) : tensor<17x8x2304xbf16>
+    check.generate<@inputs>(%plan, %x, %gate_weights) : (tensor<2304xi32>, tensor<17x2304xbf16>, tensor<2304x1296xi8>) -> ()
+    check.compare<@project, @reference>(%epoch, %plan, %x, %gate_weights, %down_weights, %scales, %mid, %out) : (tensor<1xi32>, tensor<2304xi32>, tensor<17x2304xbf16>, tensor<2304x1296xi8>, tensor<2304x648xi8>, tensor<128xf32>, tensor<17x8x1152xbf16>, tensor<17x8x2304xbf16>) -> () {
+      check.expect.bitwise actual(%mid) expected(%mid) : tensor<17x8x1152xbf16>
+      check.expect.bitwise actual(%out) expected(%out) : tensor<17x8x2304xbf16>
+    }
+  }
+  check.return
+}
