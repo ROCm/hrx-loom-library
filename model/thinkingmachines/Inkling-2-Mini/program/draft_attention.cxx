@@ -11,8 +11,14 @@ namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
 
 using Epoch = loom::type::buffer<const unsigned>;
+using HistoryPacket = BFloat __attribute__((ext_vector_type(4), aligned(2)));
+constexpr unsigned packet_elements = sizeof(HistoryPacket) / sizeof(BFloat);
 constexpr unsigned position_end_word = 1;
 constexpr unsigned draft_owners_word = 4;
+
+LOOM_INLINE static void copy_history_packet(BFloat* destination, const BFloat* source) {
+  *reinterpret_cast<HistoryPacket*>(destination) = *reinterpret_cast<const HistoryPacket*>(source);
+}
 
 // Owners split long histories while their combined partial records fit in
 // sixteen owner-shards. Larger batches already supply independent work.
@@ -96,7 +102,10 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
       float denominators[queries_per_key]{};
       for (unsigned first = begin; first < end; first += block_rows) {
         unsigned used = end - first < block_rows ? end - first : block_rows;
-        for (unsigned i = thread; i < used * head_width; i += width * block_rows) {
+        // A packet stays within one head, including the last partially filled tile.
+        constexpr unsigned packets_per_head = head_width / packet_elements;
+        for (unsigned packet = thread; packet < used * packets_per_head; packet += width * block_rows) {
+          unsigned i = packet * packet_elements;
           unsigned position = first + i / head_width;
           unsigned column = head * head_width + i % head_width;
           if (position < history) {
@@ -110,12 +119,12 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
               at = source + sliding_key_word(logical, field, stride, head);
             }
             at += i % head_width;
-            tile[i] = cache[at];
-            tile[block_rows * head_width + i] = cache[at + value];
+            copy_history_packet(tile + i, cache + at);
+            copy_history_packet(tile + block_rows * head_width + i, cache + at + value);
           } else {
             unsigned row = owner * block_rows + position - history;
-            tile[i] = key[Size(row) * kv_width + column];
-            tile[block_rows * head_width + i] = block_kv[Size(row) * (2 * kv_width) + kv_width + column];
+            copy_history_packet(tile + i, key + Size(row) * kv_width + column);
+            copy_history_packet(tile + block_rows * head_width + i, block_kv + Size(row) * (2 * kv_width) + kv_width + column);
           }
         }
         kernel::workgroup::barrier();
