@@ -1,0 +1,244 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include "matrix_fragment.h"
+
+#include <loomcxx/math.h>
+#include <loomcxx/numeric.h>
+
+namespace kernel = loom::kernel;
+namespace matrix = inkling::matrix;
+namespace approx = loom::scalar::approximate;
+using BFloat = matrix::BFloat;
+using Operand = matrix::Operand;
+using Half = matrix::HalfOperand;
+using Accumulator = matrix::Accumulator;
+using Float16 = float __attribute__((ext_vector_type(16)));
+using Size = __SIZE_TYPE__;
+using Word64 = unsigned long long;
+
+constexpr unsigned page_positions = 16;
+constexpr unsigned window = 1024;
+constexpr unsigned kv_heads = 8;
+constexpr unsigned query_heads = 24;
+constexpr unsigned channels = 128;
+constexpr unsigned kv_width = 2 * kv_heads * channels;
+constexpr unsigned threads = 192;
+
+struct HistoryGeometry {
+  // BF16 words per token across the eight full target visits and the draft.
+  unsigned page_stride;
+  // BF16 offset of the first target sliding window in a writable endpoint.
+  unsigned window_origin;
+  // Positions retained per head, including tentative draft tokens.
+  unsigned window_slots;
+};
+
+HistoryGeometry inkling_target_kv_geometry();
+
+LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
+
+static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned compute_units) {
+  unsigned groups = ((rows + 31) / 32) * kv_heads;
+  return {{rows >= 16 && rows >= spans * 8 ? minimum(groups, compute_units * 8) : 0, 1, 1}, {threads, 1, 1}};
+}
+
+// Full K/V pages keep each 16x16 key block or transposed value block contiguous.
+// Sliding windows belong to a writable endpoint and have an adjacent K/V pair
+// per position. Seven extra positions preserve history during draft verification.
+LOOM_INLINE static Size window_head(HistoryGeometry geometry, const Word64* origins, unsigned slot, unsigned start, unsigned visit, unsigned head) {
+  unsigned endpoint = Word64(start) != origins[5 * slot + 3];
+  Size base = Size(origins[5 * slot + endpoint]) / sizeof(BFloat);
+  unsigned local = visit - visit / 6;
+  return base + geometry.window_origin + Size(local * kv_heads + head) * geometry.window_slots * (2 * channels);
+}
+
+LOOM_INLINE static Operand key_operand(const Half* low, const Half* high, unsigned packet, unsigned column) {
+  unsigned index = packet * 16 + (column + packet) % 16;
+  return loom::vector::concat<0, Operand>(low[index], high[index]);
+}
+
+LOOM_INLINE static Accumulator accumulate_values(Operand high, Operand low, Operand values, Accumulator scaled) {
+  return matrix::multiply(low, values, matrix::multiply(high, values, scaled));
+}
+
+LOOM_INLINE static void publish(Accumulator sum, Accumulator mass, BFloat* tile, unsigned channel, unsigned half) {
+  Half normalized = loom::convert<Half>(sum / mass);
+  [[loom::unroll]] for (unsigned element = 0; element < 8; ++element) {
+    tile[matrix::row(0, half, element) * 384 + channel] = normalized[element];
+  }
+}
+
+LOOM_INLINE static void synchronize() {
+  kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>();
+}
+
+// Six waves share one K/V tile across two groups of 16 queries and all three
+// query heads belonging to this K/V head. Each 32-row group may straddle an
+// independent request. Its causal history starts afresh at every span.
+[[loom::kernel(prompt_grid)]] void inkling_attention_prompt(bool full, unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* projection, const BFloat* query_relative, const BFloat* aux, const BFloat* staged, const BFloat* cache, const float* relative, const float* partial, BFloat* output) {
+  const auto geometry = inkling_target_kv_geometry();
+  LOOM_WORKGROUP Half key_low[8 * 16];
+  LOOM_WORKGROUP Half key_high[8 * 16];
+  LOOM_WORKGROUP BFloat values[channels * 16];
+  LOOM_WORKGROUP Operand bias_high[48];
+  LOOM_WORKGROUP Operand bias_low[48];
+  LOOM_WORKGROUP BFloat attended[16 * 3 * channels];
+  unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
+  unsigned column = lane % 16, half = lane / 16, rows = epoch[0];
+  for (unsigned task = kernel::workgroup::id.x; task < ((rows + 31) / 32) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
+    unsigned h = task % kv_heads, band = wave / 3, head = wave % 3, qh = h * 3 + head;
+    unsigned tile_start = task / kv_heads * 32, tile_end = minimum(tile_start + 32, rows);
+    for (unsigned first = tile_start; first < tile_end;) {
+      unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
+      unsigned count = minimum(tile_end - first, coords[4 * first + 3] - position);
+      unsigned start = position - (first - packet_first), end = position + count;
+      unsigned prefix = position < 2048 ? 0 : minimum(start, position + 1 - window) & ~31u;
+      unsigned first_key = full ? prefix : (position < window ? 0 : position + 1 - window);
+      unsigned query_row = first + minimum(16 * band + column, count - 1);
+      const auto* packets = reinterpret_cast<const Operand*>(query_relative + (query_row * query_heads + qh) * 144);
+      // The publication tile is free until the last key. Holding the first
+      // two K16 packets here leaves registers for the eight running value sums.
+      if (lane < 16) {
+        reinterpret_cast<Operand*>(attended)[wave * 16 + column] = packets[0];
+        reinterpret_cast<Operand*>(attended)[96 + wave * 16 + column] = packets[1];
+      }
+      Operand query2 = matrix::load_operand(packets + 2), query3 = matrix::load_operand(packets + 3), query4 = matrix::load_operand(packets + 4);
+      Operand query5 = matrix::load_operand(packets + 5), query6 = matrix::load_operand(packets + 6), query7 = matrix::load_operand(packets + 7), rel = matrix::load_operand(packets + 8);
+      Accumulator peak{}, mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
+      [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+        unsigned row = first + minimum(matrix::row(16 * band, half, i), count - 1);
+        peak[i] = float(aux[row * 88 + qh]);
+        mass[i] = column == 0 ? 1.f : 0.f;
+      }
+      if (full && prefix) {
+        // The distant-prefix pass publishes 16 mass terms, one row maximum,
+        // and 128 unnormalized value sums for each query head.
+        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+          unsigned row = first + minimum(matrix::row(16 * band, half, i), count - 1);
+          Size record = (Size(row) * query_heads + qh) * 145;
+          mass[i] = partial[record + column];
+          peak[i] = partial[record + 16];
+          sum0[i] = partial[record + 17 + column]; sum1[i] = partial[record + 33 + column];
+          sum2[i] = partial[record + 49 + column]; sum3[i] = partial[record + 65 + column];
+          sum4[i] = partial[record + 81 + column]; sum5[i] = partial[record + 97 + column];
+          sum6[i] = partial[record + 113 + column]; sum7[i] = partial[record + 129 + column];
+        }
+      }
+      unsigned relative_begin = position >= window ? position + 1 - window : 0;
+      unsigned plane = (visit / 6) * kv_heads + h;
+      const unsigned* pages = reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[5 * slot + 4]));
+      Size plane_origin = full ? Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * 256 : window_head(geometry, origins, slot, start, visit, h);
+      const BFloat* history = cache + plane_origin;
+      for (unsigned key = first_key; key < end; key += 16) {
+        bool has_relative = key + 15 >= relative_begin;
+        Size page = full && key < start ? Size(pages[key / page_positions]) * page_positions * geometry.page_stride : 0;
+        const BFloat* retained = history + page;
+        unsigned residue = full ? 0 : key % geometry.window_slots;
+        if (full && key + 16 <= start) {
+          if (thread < 128) {
+            unsigned packet = thread / 16, time = thread % 16, entry = packet * 16 + (time + packet) % 16;
+            const auto* blocks = reinterpret_cast<const Operand*>(retained);
+            Operand k = blocks[thread];
+            key_low[entry] = loom::vector::slice<Half>(k, 0u);
+            key_high[entry] = loom::vector::slice<Half>(k, 8u);
+            reinterpret_cast<Operand*>(values)[thread] = blocks[128 + thread];
+          }
+        } else if (thread < 128) {
+          unsigned time = thread % 16, packet = thread / 16, k = minimum(key + time, end - 1);
+          unsigned index = residue + (k - key);
+          index = index >= geometry.window_slots ? index - geometry.window_slots : index;
+          const BFloat* memory = k >= start ? staged + Size(packet_first + k - start) * kv_width + h * channels : retained + index * 256;
+          Operand k_values{}, v{};
+          if (full && k < start) {
+            k_values = reinterpret_cast<const Operand*>(retained)[packet * 16 + k % 16];
+            [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) v[j] = retained[2048 + (packet * 16 + j) * 16 + k % 16];
+          } else {
+            k_values = reinterpret_cast<const Operand*>(memory)[packet];
+            v = reinterpret_cast<const Operand*>(memory + (k >= start ? 1024 : channels))[packet];
+          }
+          unsigned entry = packet * 16 + (time + packet) % 16;
+          key_low[entry] = loom::vector::slice<Half>(k_values, 0u);
+          key_high[entry] = loom::vector::slice<Half>(k_values, 8u);
+          [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) values[(packet * 16 + j) * 16 + time] = v[j];
+        }
+        if (has_relative && thread < 48) {
+          int distance = int(position) - int(key) - 15 + int(thread);
+          Float16 weights{};
+          if (unsigned(distance) < window) weights = *reinterpret_cast<const Float16*>(relative + unsigned(distance) * 16);
+          Operand high = loom::convert<Operand>(weights);
+          bias_high[thread] = high;
+          bias_low[thread] = loom::convert<Operand>(weights - loom::convert<Float16>(high));
+        }
+        synchronize();
+        auto first_packet = reinterpret_cast<const Operand*>(attended)[wave * 16 + column];
+        Accumulator dots = matrix::multiply(first_packet, key_operand(key_low, key_high, 0, column), {});
+        dots = matrix::multiply(matrix::load_operand(reinterpret_cast<const Operand*>(attended) + 96 + wave * 16 + column), key_operand(key_low, key_high, 1, column), dots);
+        dots = matrix::multiply(query2, key_operand(key_low, key_high, 2, column), dots);
+        dots = matrix::multiply(query3, key_operand(key_low, key_high, 3, column), dots);
+        dots = matrix::multiply(query4, key_operand(key_low, key_high, 4, column), dots);
+        dots = matrix::multiply(query5, key_operand(key_low, key_high, 5, column), dots);
+        dots = matrix::multiply(query6, key_operand(key_low, key_high, 6, column), dots);
+        dots = matrix::multiply(query7, key_operand(key_low, key_high, 7, column), dots);
+        Accumulator bias{};
+        if (has_relative) {
+          unsigned left = 16 * band + column, right = left + 16;
+          auto lower = matrix::multiply(rel, bias_low[left], {}), upper = matrix::multiply(rel, bias_low[right], {});
+          lower = matrix::multiply(rel, bias_high[left], lower);
+          upper = matrix::multiply(rel, bias_high[right], upper);
+          [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+            unsigned diagonal = matrix::row(15, half, i) - column;
+            float lo = kernel::subgroup::shuffle_index(lower[i], diagonal % 16, 16).value;
+            float hi = kernel::subgroup::shuffle_index(upper[i], diagonal % 16, 16).value;
+            bias[i] = diagonal < 16 ? lo : hi;
+          }
+        }
+        Accumulator score{};
+        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+          unsigned row = matrix::row(0, half, i), q = position + 16 * band + row, k = key + column;
+          bool visible = 16 * band + row < count && k <= q && (full || q - k < window);
+          score[i] = visible ? dots[i] * 0.08838834765f + bias[i] : -loom::infinity();
+        }
+        Accumulator next = loom::vector::maxnumf(peak, score);
+        [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) next = loom::vector::maxnumf(next, kernel::subgroup::shuffle_xor(next, 1u << i, 16).value);
+        Accumulator scale{}, probabilities{};
+        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+          scale[i] = approx::expf(peak[i] - next[i]);
+          probabilities[i] = approx::expf(score[i] - next[i]);
+        }
+        peak = next;
+        mass = mass * scale + probabilities;
+        Operand hi = matrix::repack_lhs(probabilities);
+        Operand lo = matrix::repack_lhs(probabilities - loom::convert<Accumulator>(loom::convert<Half>(probabilities)));
+        const auto* v = reinterpret_cast<const Operand*>(values) + column;
+        sum0 = accumulate_values(hi, lo, v[0], sum0 * scale); sum1 = accumulate_values(hi, lo, v[16], sum1 * scale);
+        sum2 = accumulate_values(hi, lo, v[32], sum2 * scale); sum3 = accumulate_values(hi, lo, v[48], sum3 * scale);
+        sum4 = accumulate_values(hi, lo, v[64], sum4 * scale); sum5 = accumulate_values(hi, lo, v[80], sum5 * scale);
+        sum6 = accumulate_values(hi, lo, v[96], sum6 * scale); sum7 = accumulate_values(hi, lo, v[112], sum7 * scale);
+        synchronize();
+      }
+      [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) mass += kernel::subgroup::shuffle_xor(mass, 1u << i, 16).value;
+      for (unsigned part = 0; part < 2; ++part) {
+        if (part == band) {
+          unsigned channel = head * channels + column;
+          publish(sum0, mass, attended, channel, half); publish(sum1, mass, attended, channel + 16, half);
+          publish(sum2, mass, attended, channel + 32, half); publish(sum3, mass, attended, channel + 48, half);
+          publish(sum4, mass, attended, channel + 64, half); publish(sum5, mass, attended, channel + 80, half);
+          publish(sum6, mass, attended, channel + 96, half); publish(sum7, mass, attended, channel + 112, half);
+        }
+        synchronize();
+        unsigned live = count > 16 * part ? minimum(count - 16 * part, 16) : 0;
+        for (unsigned j = thread; j < live * 48; j += threads) {
+          unsigned row = first + 16 * part + j / 48, channel = h * 384 + (j % 48) * 8;
+          auto gates = loom::convert<Accumulator>(*reinterpret_cast<const Half*>(projection + row * 8576 + 5120 + channel));
+          auto result = loom::convert<Accumulator>(reinterpret_cast<const Half*>(attended)[j]);
+          Accumulator gated{};
+          [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) gated[i] = result[i] * (1.f / (1.f + approx::expf(-gates[i])));
+          *reinterpret_cast<Half*>(output + row * 3072 + channel) = loom::convert<Half>(gated);
+        }
+        synchronize();
+      }
+      first += count;
+    }
+  }
+}
