@@ -57,9 +57,11 @@ without adding work for inactive requests.
 During prefill, six waves share one K/V tile across 32 positions and the
 three query heads that read that K/V head. Each request span keeps its own
 causal bounds. Full-attention visits merge an earlier prefix and apply the
-learned position bias within its 1,024-position window. After normalization,
-the kernel gates and writes all 128 channels per head. The matrix layout
-selects which K values each lane loads and which output rows it owns.
+learned position bias within its 1,024-position window. Queries occupy matrix
+columns in both passes. Each pair of lanes shares one query maximum, and
+the probability column feeds the value product directly. The recent-window
+pass rotates the learned distance scores into key order in the space it
+later uses for output. After normalization it gates all 128 channels per head.
 
 For long full-attention visits, an earlier dispatch handles complete pages
 outside the position-bias window. Twelve waves share two pages across 64

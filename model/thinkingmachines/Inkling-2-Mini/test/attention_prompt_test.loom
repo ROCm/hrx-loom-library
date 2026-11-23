@@ -16,14 +16,27 @@ command.def @attend(%visit: index) launch(%origins: buffer, %epoch: buffer, %coo
 
 // The second request crosses the packed 32-row boundary. Row 33 stays
 // outside both requests and retains its output sentinel.
-func.def @coordinates(%epoch: buffer, %coords: buffer) {
+func.def @causal_inputs(%epoch: buffer, %coords: buffer, %qr: buffer, %relative: buffer, %staged: buffer) {
   %origin = index.constant 0 : offset
   %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
   %v = buffer.view %coords[%origin] : buffer -> view<34x4xi32>
+  %queries = buffer.view %qr[%origin] : buffer -> view<34x24x144xbf16>
+  %distances = buffer.view %relative[%origin] : buffer -> view<1024x16xf32>
+  %values = buffer.view %staged[%origin] : buffer -> view<34x2048xbf16>
+  %self = scalar.constant 256.0 : f32
+  %seven_ago = scalar.constant 512.0 : f32
+  view.store %self, %distances[0, 0] : f32, view<1024x16xf32>
+  view.store %seven_ago, %distances[7, 0] : f32, view<1024x16xf32>
   %counts = vector.constanti [33, 17, 2] : vector<3xi32>
   vector.store %counts, %header[0] : vector<3xi32>, view<3xi32>
   %begin = index.constant 0 : index
   %step = index.constant 1 : index
+  %head_stride = index.constant 2 : index
+  %kv_heads = index.constant 8 : index
+  %query_group = index.constant 3 : index
+  %channels = index.constant 128 : index
+  %value_offset = index.constant 1024 : index
+  %unit = scalar.constant 1.0 : bf16
   %split = index.constant 17 : index
   %rows = index.constant 33 : index
   %first_slot = scalar.constant 0 : i32
@@ -40,18 +53,33 @@ func.def @coordinates(%epoch: buffer, %coords: buffer) {
     %end = scf.select %second, %second_end, %first_end : i32
     %record = vector.from_elements %slot, %position_word, %first_word, %end : vector<4xi32>
     vector.store %record, %v[%r, 0] : vector<4xi32>, view<34x4xi32>
+    %time = scalar.uitofp %position_word : i32 to f32
+    %stamp = scalar.fptrunc %time : f32 to bf16
+    %time_packet = vector.splat %stamp : vector<8xbf16>
+    scf.for %kv = [%begin to %kv_heads step %head_stride] {
+      %channel = index.madd %kv, %channels, %value_offset : index
+      vector.store %time_packet, %values[%r, %channel] : vector<8xbf16>, view<34x2048xbf16>
+      %first_head = index.mul %kv, %query_group : index
+      %past_head = index.add %first_head, %query_group : index
+      scf.for %head = [%first_head to %past_head step %step] {
+        view.store %unit, %queries[%r, %head, 128] : bf16, view<34x24x144xbf16>
+      }
+    }
   }
   func.return
 }
 
-// With zero scores, every visible value and the learned sink have unit mass.
-// Values repeat over time and differ by channel. The learned gate is 1/2.
+// Even KV groups select the key seven tokens back, or the current key
+// before that distance becomes visible. Its first value packet holds the
+// key's time. Odd groups average identical values and a zero-valued sink.
 func.def @reference(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer) {
   %origin = index.constant 0 : offset
   %source = buffer.view %staged[%origin] : buffer -> view<34x2048xbf16>
   %result = buffer.view %out[%origin] : buffer -> view<34x3072xbf16>
   %begin = index.constant 0 : index
   %step = index.constant 1 : index
+  %head_stride = index.constant 2 : index
+  %lag = index.constant 7 : index
   %packet = index.constant 8 : index
   %split = index.constant 17 : index
   %rows = index.constant 33 : index
@@ -65,6 +93,10 @@ func.def @reference(%origins: buffer, %epoch: buffer, %coords: buffer, %projecti
     %second = index.cmp uge, %r, %split : index
     %first = scf.select %second, %split, %begin : index
     %position = index.sub %r, %first : index
+    %visible = index.cmp uge, %position, %lag : index
+    %delayed = index.sub %r, %lag : index
+    %in_request = index.max %delayed, %first : index
+    %chosen = scf.select %visible, %in_request, %r : index
     %length = index.add %position, %step : index
     %word = index.cast %length : index to i32
     %count = scalar.uitofp %word : i32 to f32
@@ -73,6 +105,8 @@ func.def @reference(%origins: buffer, %epoch: buffer, %coords: buffer, %projecti
     %masses = vector.splat %mass : vector<8xf32>
     scf.for %col = [%begin to %width step %packet] {
       %head = index.div %col, %group : index
+      %parity = index.rem %head, %head_stride : index
+      %learned = index.cmp eq, %parity, %begin : index
       %channel = index.rem %col, %channels : index
       %kv = index.madd %head, %channels, %channel : index
       %offset = index.add %value_offset, %kv : index
@@ -81,7 +115,9 @@ func.def @reference(%origins: buffer, %epoch: buffer, %coords: buffer, %projecti
       %sum = vector.mulf %value, %counts : vector<8xf32>
       %mean = vector.divf %sum, %masses : vector<8xf32>
       %rounded = vector.fptrunc %mean : vector<8xf32> to vector<8xbf16>
-      %wide = vector.extf %rounded : vector<8xbf16> to vector<8xf32>
+      %peak = vector.load %source[%chosen, %offset] : view<34x2048xbf16> -> vector<8xbf16>
+      %attention = scf.select %learned, %peak, %rounded : vector<8xbf16>
+      %wide = vector.extf %attention : vector<8xbf16> to vector<8xf32>
       %gated = vector.mulf %wide, %gate : vector<8xf32>
       %stored = vector.fptrunc %gated : vector<8xf32> to vector<8xbf16>
       vector.store %stored, %result[%r, %col] : vector<8xbf16>, view<34x3072xbf16>
@@ -104,7 +140,7 @@ check.scenario public @causal_prompt configure[2](%visit: index, %configuration_
     %relative = check.generate.fill value(0.0) : tensor<1024x16xf32>
     %partial = check.generate.fill value(0.0) : tensor<34x24x145xf32>
     %out = check.generate.fill value(-512.0) : tensor<34x3072xbf16>
-    check.generate<@coordinates>(%epoch, %coords) : (tensor<3xi32>, tensor<34x4xi32>) -> ()
+    check.generate<@causal_inputs>(%epoch, %coords, %qr, %relative, %staged) : (tensor<3xi32>, tensor<34x4xi32>, tensor<34x24x144xbf16>, tensor<1024x16xf32>, tensor<34x2048xbf16>) -> ()
     check.compare<@attend, @reference>[%visit](%origins, %epoch, %coords, %projection, %qr, %aux, %staged, %cache, %relative, %partial, %out) : [index](tensor<10xi64>, tensor<3xi32>, tensor<34x4xi32>, tensor<34x8576xbf16>, tensor<34x24x144xbf16>, tensor<34x88xbf16>, tensor<34x2048xbf16>, tensor<5306368xbf16>, tensor<1024x16xf32>, tensor<34x24x145xf32>, tensor<34x3072xbf16>) -> () {
       check.expect.bitwise actual(%out) expected(%out) : tensor<34x3072xbf16>
     }
