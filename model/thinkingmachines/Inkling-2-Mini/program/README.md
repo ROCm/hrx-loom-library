@@ -27,6 +27,12 @@ supply separate query, key, and value inputs. Gate and relative position use
 the query input. Each subgroup decodes one weight row across consecutive tokens.
 The `inkling.attention.panel` config sets the maximum rows sharing each read.
 
+For long prompts the input projection and the 3,072-to-2,304 attention
+output projection share a 128-token by 128-channel matrix tile. Eight waves
+reuse the staged activations and Q8 codes. Each 32-code dot product takes
+its original checkpoint scale before it joins the FP32 sum. The same tile
+handles a partial final group of tokens.
+
 Each attention visit also projects its query into 24 learned attention sinks.
 Full-attention visits project the key and value into 32 convolution taps each.
 Below 64 live tokens, a workgroup shares each weight read across up to four
