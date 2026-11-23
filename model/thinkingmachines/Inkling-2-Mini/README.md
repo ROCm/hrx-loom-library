@@ -13,3 +13,10 @@ message followed by its visible text and a turn delimiter. Returning both
 a saved conversation. After a completed turn, the saved state already supplies
 the sampled stop token. The chat program consumes its textual marker before
 tokenizing the continuation.
+
+For long continuations, requests can share attention reads from a saved
+conversation. Once per epoch, the program compares the physical page IDs in
+the active requests' page tables. Prompt attention groups up to four
+16-query bands when this saves a tile and every required page matches.
+Verification can share a shorter prefix ending at the first differing page.
+Each request handles its own recent tokens and learned position bias.
