@@ -1,0 +1,88 @@
+func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
+
+kernel.decl @inkling_router_project(%rows: i32, %compute_units: i32) launch(%epoch: buffer, %activations: buffer, %weights: buffer, %logits: buffer)
+
+command.def @project() launch(%epoch: buffer, %activations: buffer, %weights: buffer, %logits: buffer) {
+  %count = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %rows = index.cast %count : index to i32
+  %units = scalar.constant 1 : i32
+  kernel.launch @inkling_router_project[%rows, %units](%epoch, %activations, %weights, %logits) : [i32, i32](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @choose_packet(%trial: index, %epoch: buffer) {
+  %counts = vector.constanti [0, 1, 63, 64, 65, 129] : vector<6xi32>
+  %rows = vector.extract %counts[%trial] : vector<6xi32> -> i32
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  view.store %rows, %header[0] : i32, view<1xi32>
+  func.return
+}
+
+// The first coefficient is 1 + 2^-9 + 2^-19. Its low bits distinguish
+// FP32 weights that would tie if they were rounded to one or two BF16 terms.
+func.def @weight_impulses(%weights: buffer) {
+  %origin = index.constant 0 : offset
+  %matrix = buffer.view %weights[%origin] : buffer -> view<128x2304xf32>
+  %begin = index.constant 0 : index
+  %end = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %stride = index.constant 13 : index
+  %phase = index.constant 9 : index
+  %gap = index.constant 531 : index
+  %gain = scalar.constant 1.0019550323486328 : f32
+  %second_weight = scalar.constant -2.0 : f32
+  scf.for %expert = [%begin to %end step %c1] {
+    %k0 = index.madd %expert, %stride, %phase : index
+    %k1 = index.add %k0, %gap : index
+    view.store %gain, %matrix[%expert, %k0] : f32, view<128x2304xf32>
+    view.store %second_weight, %matrix[%expert, %k1] : f32, view<128x2304xf32>
+  }
+  func.return
+}
+
+func.def @reference(%epoch: buffer, %activations: buffer, %weights: buffer, %logits: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %inputs = buffer.view %activations[%origin] : buffer -> view<[%rows]x2304xbf16>
+  %scores = buffer.view %logits[%origin] : buffer -> view<[%rows]x128xf32>
+  %begin = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %experts = index.constant 128 : index
+  %stride = index.constant 13 : index
+  %phase = index.constant 9 : index
+  %gap = index.constant 531 : index
+  %gain = scalar.constant 1.0019550323486328 : f64
+  %second_weight = scalar.constant -2.0 : f64
+  scf.for %row = [%begin to %rows step %c1] {
+    scf.for %expert = [%begin to %experts step %c1] {
+      %k0 = index.madd %expert, %stride, %phase : index
+      %k1 = index.add %k0, %gap : index
+      %a = view.load %inputs[%row, %k0] : view<[%rows]x2304xbf16> -> bf16
+      %b = view.load %inputs[%row, %k1] : view<[%rows]x2304xbf16> -> bf16
+      %a64 = scalar.extf %a : bf16 to f64
+      %b64 = scalar.extf %b : bf16 to f64
+      %right = scalar.mulf %b64, %second_weight : f64
+      %dot = scalar.fmaf %a64, %gain, %right : f64
+      %score = scalar.fptrunc %dot : f64 to f32
+      view.store %score, %scores[%row, %expert] : f32, view<[%rows]x128xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @project_expert_scores {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[6](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    check.generate<@choose_packet>(%trial, %epoch) : (index, tensor<1xi32>) -> ()
+    %input = check.generate.iota offset(-13.0) step(1.0) period(29) : tensor<130x2304xbf16>
+    %weights = check.generate.fill value(0.0) : tensor<128x2304xf32>
+    check.generate<@weight_impulses>(%weights) : (tensor<128x2304xf32>) -> ()
+    %out = check.generate.fill value(-512.0) : tensor<130x128xf32>
+    check.compare<@project, @reference>(%epoch, %input, %weights, %out) : (tensor<1xi32>, tensor<130x2304xbf16>, tensor<128x2304xf32>, tensor<130x128xf32>) -> () {
+      check.expect.approximate actual(%out) expected(%out) atol(1.9999999999999999e-06) rtol(0.0) nan(different) : tensor<130x128xf32>, tensor<130x128xf32>
+    }
+  }
+  check.return
+}

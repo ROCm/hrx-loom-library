@@ -48,6 +48,13 @@ uses its own pair to update its BF16 output before the router mixes them.
 All factors are F32. The base and adapted embedding kernels specialize one
 template. A base registration supplies only the original embedding parameters.
 
+The router projects each 2,304-channel BF16 activation onto 128 FP32
+expert weight rows. Short packets share a weight row across four tokens.
+From 64 live tokens, a wave computes scores for 32 tokens and 16 experts.
+It reads the original FP32 coefficients and uses extra BF16 terms when a
+tile contains weights with more precision. Each K16 partial is added to
+an FP32 sum.
+
 The router assigns eight distinct experts to each token. Gate and down
 projections share one sorted list of token/choice assignments per expert.
 Sparse projections group these assignments into panels of up to eight tokens
