@@ -1,0 +1,148 @@
+kernel.decl @inkling_attention_prepare(%rows: i32, %units: i32) launch(%full: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coordinates: buffer, %projection: buffer, %auxiliary: buffer, %key_taps: buffer, %value_taps: buffer, %query_scale: buffer, %relative_scale: buffer, %history: buffer, %kv: buffer, %qr: buffer)
+
+command.def @prepare(%mode: index) launch(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %aux: buffer, %kt: buffer, %vt: buffer, %qs: buffer, %rs: buffer, %history: buffer, %kv: buffer, %qr: buffer) {
+  %base = index.constant 0 : offset
+  %header = buffer.view %epoch[%base] : buffer -> view<2xi32>
+  %rows = view.load %header[0] : view<2xi32> -> i32
+  %c0 = index.constant 0 : index
+  %full = index.cmp ne, %mode, %c0 : index
+  %sliding_visit = scalar.constant 0 : i32
+  %full_visit = scalar.constant 5 : i32
+  %visit = scf.select %full, %full_visit, %sliding_visit : i32
+  %units = target.execution.unit.count : index
+  %units_word = index.cast %units : index to i32
+  kernel.launch @inkling_attention_prepare[%rows, %units_word](%full, %visit, %origins, %epoch, %coords, %projection, %aux, %kt, %vt, %qs, %rs, %history, %kv, %qr) : [i32, i32](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Three rows span two sessions. The second resumes at 16,383 from the other
+// endpoint. Its first lag comes from ring slot 2, then from the preceding row.
+func.def @inputs(%trial: index, %mode: index, %origins: buffer, %epoch: buffer, %coords: buffer, %aux: buffer, %kt: buffer, %vt: buffer, %history: buffer) {
+  %base = index.constant 0 : offset
+  %header = buffer.view %epoch[%base] : buffer -> view<2xi32>
+  %counts = vector.constanti [0, 1, 3] : vector<3xi32>
+  %rows = vector.extract %counts[%trial] : vector<3xi32> -> i32
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %full = index.cmp ne, %mode, %c0 : index
+  %sliding_visit = scalar.constant 0 : i32
+  %full_visit = scalar.constant 5 : i32
+  %visit = scf.select %full, %full_visit, %sliding_visit : i32
+  view.store %rows, %header[0] : i32, view<2xi32>
+  view.store %visit, %header[1] : i32, view<2xi32>
+  %orig = buffer.view %origins[%base] : buffer -> view<10xi64>
+  %other_endpoint = scalar.constant 798720 : i64
+  view.store %other_endpoint, %orig[6] : i64, view<10xi64>
+  %positions = buffer.view %coords[%base] : buffer -> view<3x4xi32>
+  %fresh = vector.constanti [0, 0, 0, 1] : vector<4xi32>
+  %resume = vector.constanti [1, 16383, 1, 16385] : vector<4xi32>
+  %next = vector.constanti [1, 16384, 1, 16385] : vector<4xi32>
+  vector.store %fresh, %positions[0, 0] : vector<4xi32>, view<3x4xi32>
+  vector.store %resume, %positions[1, 0] : vector<4xi32>, view<3x4xi32>
+  vector.store %next, %positions[2, 0] : vector<4xi32>, view<3x4xi32>
+  %saved = buffer.view %history[%base] : buffer -> view<2x6x10x6656xbf16>
+  %layer = index.cast %visit : i32 to index
+  %past = scalar.constant -2.0 : bf16
+  %width = index.constant 2048 : index
+  scf.for %i = [%c0 to %width step %c1] {
+    view.store %past, %saved[1, %layer, 2, %i] : bf16, view<2x6x10x6656xbf16>
+  }
+  %keys = buffer.view %kt[%base] : buffer -> view<1024x4xf32>
+  %values = buffer.view %vt[%base] : buffer -> view<1024x4xf32>
+  %plus = scalar.constant 1.0 : f32
+  %minus = scalar.constant -1.0 : f32
+  %channels = index.constant 1024 : index
+  scf.for %c = [%c0 to %channels step %c1] {
+    view.store %plus, %keys[%c, 2] : f32, view<1024x4xf32>
+    view.store %minus, %values[%c, 2] : f32, view<1024x4xf32>
+  }
+  %learned = buffer.view %aux[%base] : buffer -> view<3x22x4xbf16>
+  %tokens = index.constant 3 : index
+  %skip_sinks = index.constant 6 : index
+  %end_taps = index.constant 22 : index
+  %gain = scalar.constant -0.5 : bf16
+  scf.for %r = [%c0 to %tokens step %c1] {
+    scf.for %h = [%skip_sinks to %end_taps step %c1] {
+      view.store %gain, %learned[%r, %h, 0] : bf16, view<3x22x4xbf16>
+    }
+  }
+  func.return
+}
+
+// Projected channels are 4. K adds its previous input and V subtracts it.
+// Full visits also subtract half the current input. The key norm clips at
+// 2 per channel and constant values RMS-normalize to their sign. Full query
+// heads stretch by 1 + 0.1 log(2) near the two later positions.
+func.def @expected(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %aux: buffer, %kt: buffer, %vt: buffer, %qs: buffer, %rs: buffer, %history: buffer, %kv: buffer, %qr: buffer) {
+  %base = index.constant 0 : offset
+  %header = buffer.view %epoch[%base] : buffer -> view<2xi32>
+  %count = view.load %header[0] : view<2xi32> -> i32
+  %visit = view.load %header[1] : view<2xi32> -> i32
+  %raw = index.cast %count : i32 to index
+  %rows = index.assume %raw [range(%raw, 0, 3)] : index
+  %first_visit = scalar.constant 0 : i32
+  %full = scalar.cmpi ne, %visit, %first_visit : i32
+  %key_window = vector.constantf [1.7890625, 0.89453125, 2.0] : vector<3xbf16>
+  %key_full = vector.constantf [0.66796875, 0.0, 2.0] : vector<3xbf16>
+  %value_window = vector.constantf [1.0, 1.0, 0.0] : vector<3xbf16>
+  %value_full = vector.constantf [1.0, 1.0, -1.0] : vector<3xbf16>
+  %query = scalar.constant 2.0 : bf16
+  %relative = scalar.constant 1.0 : bf16
+  %long_query = scalar.constant 2.140625 : bf16
+  %long_relative = scalar.constant 1.0703125 : bf16
+  %kv_out = buffer.view %kv[%base] : buffer -> view<4x2x1024xbf16>
+  %qr_out = buffer.view %qr[%base] : buffer -> view<4x24x144xbf16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 1024 : index
+  %heads = index.constant 24 : index
+  %channels = index.constant 144 : index
+  %content = index.constant 128 : index
+  scf.for %row = [%c0 to %rows step %c1] {
+    %ks = vector.extract %key_window[%row] : vector<3xbf16> -> bf16
+    %kf = vector.extract %key_full[%row] : vector<3xbf16> -> bf16
+    %vs = vector.extract %value_window[%row] : vector<3xbf16> -> bf16
+    %vf = vector.extract %value_full[%row] : vector<3xbf16> -> bf16
+    %k = scf.select %full, %kf, %ks : bf16
+    %v = scf.select %full, %vf, %vs : bf16
+    scf.for %c = [%c0 to %width step %c1] {
+      view.store %k, %kv_out[%row, 0, %c] : bf16, view<4x2x1024xbf16>
+      view.store %v, %kv_out[%row, 1, %c] : bf16, view<4x2x1024xbf16>
+    }
+    %later = index.cmp ne, %row, %c0 : index
+    %stretch = scalar.andi %full, %later : i1
+    %q = scf.select %stretch, %long_query, %query : bf16
+    %r = scf.select %stretch, %long_relative, %relative : bf16
+    scf.for %h = [%c0 to %heads step %c1] {
+      scf.for %c = [%c0 to %channels step %c1] {
+        %is_content = index.cmp ult, %c, %content : index
+        %value = scf.select %is_content, %q, %r : bf16
+        view.store %value, %qr_out[%row, %h, %c] : bf16, view<4x24x144xbf16>
+      }
+    }
+  }
+  func.return
+}
+
+check.scenario public @resumed_attention_heads configure[2](%mode: index, %configuration_entropy: check.entropy) {
+  check.trial[3](%trial: index, %entropy: check.entropy) {
+    %origins = check.generate.fill value(0) : tensor<10xi64>
+    %epoch = check.generate.fill value(0) : tensor<2xi32>
+    %coords = check.generate.fill value(0) : tensor<3x4xi32>
+    %projection = check.generate.fill value(4.0) : tensor<3x8576xbf16>
+    %aux = check.generate.fill value(0.0) : tensor<3x88xbf16>
+    %kt = check.generate.fill value(0.0) : tensor<1024x4xf32>
+    %vt = check.generate.fill value(0.0) : tensor<1024x4xf32>
+    %qs = check.generate.fill value(1.0) : tensor<3072xf32>
+    %rs = check.generate.fill value(0.25) : tensor<384xf32>
+    %history = check.generate.fill value(11.0) : tensor<2x6x10x6656xbf16>
+    %kv = check.generate.fill value(-77.0) : tensor<4x2x1024xbf16>
+    %qr = check.generate.fill value(-77.0) : tensor<4x24x144xbf16>
+    check.generate<@inputs>(%trial, %mode, %origins, %epoch, %coords, %aux, %kt, %vt, %history) : (index, index, tensor<10xi64>, tensor<2xi32>, tensor<3x4xi32>, tensor<3x88xbf16>, tensor<1024x4xf32>, tensor<1024x4xf32>, tensor<2x6x10x6656xbf16>) -> ()
+    check.compare<@prepare, @expected>[%mode](%origins, %epoch, %coords, %projection, %aux, %kt, %vt, %qs, %rs, %history, %kv, %qr) : [index](tensor<10xi64>, tensor<2xi32>, tensor<3x4xi32>, tensor<3x8576xbf16>, tensor<3x88xbf16>, tensor<1024x4xf32>, tensor<1024x4xf32>, tensor<3072xf32>, tensor<384xf32>, tensor<2x6x10x6656xbf16>, tensor<4x2x1024xbf16>, tensor<4x24x144xbf16>) -> () {
+      check.expect.equal actual(%kv) expected(%kv) : tensor<4x2x1024xbf16>
+      check.expect.equal actual(%qr) expected(%qr) : tensor<4x24x144xbf16>
+    }
+  }
+  check.return
+}

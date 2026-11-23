@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "attention_history.h"
 #include "matrix_fragment.h"
 
 #include <loomcxx/math.h>
@@ -26,17 +27,6 @@ constexpr unsigned channels = 128;
 constexpr unsigned kv_width = 2 * kv_heads * channels;
 constexpr unsigned threads = 192;
 
-struct HistoryGeometry {
-  // BF16 words per token across the eight full target visits and the draft.
-  unsigned page_stride;
-  // BF16 offset of the first target sliding window in a writable endpoint.
-  unsigned window_origin;
-  // Positions retained per head, including tentative draft tokens.
-  unsigned window_slots;
-};
-
-HistoryGeometry inkling_target_kv_geometry();
-
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
 
 LOOM_INLINE static bool use_prompt_tiles(unsigned rows, unsigned spans) { return rows >= 16 && rows >= spans * 8; }
@@ -54,8 +44,7 @@ static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned
 // Sliding windows belong to a writable endpoint and have an adjacent K/V pair
 // per position. Seven extra positions preserve history during draft verification.
 LOOM_INLINE static Size window_head(HistoryGeometry geometry, const Word64* origins, unsigned slot, unsigned start, unsigned visit, unsigned head) {
-  unsigned endpoint = Word64(start) != origins[5 * slot + 3];
-  Size base = Size(origins[5 * slot + endpoint]) / sizeof(BFloat);
+  Size base = inkling::history::readable_endpoint(origins, slot, start);
   unsigned local = visit - visit / 6;
   return base + geometry.window_origin + Size(local * kv_heads + head) * geometry.window_slots * (2 * channels);
 }
