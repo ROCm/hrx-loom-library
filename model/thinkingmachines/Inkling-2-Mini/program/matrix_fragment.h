@@ -36,6 +36,31 @@ LOOM_INLINE static unsigned row(unsigned first, unsigned half, unsigned element)
   return first + element * word(geometry.element_stride) + half * word(geometry.half_stride);
 }
 
+LOOM_INLINE static bool split_k() { return word(layout().operand_elements) == 8; }
+
+// Produces a lane operand for multiply from a logical K16 row. Each lane
+// reads only its native K portion. On split-K layouts the fixed C++ carrier
+// repeats that portion so either physical half selects the same payload.
+LOOM_INLINE static Operand load_operand(const Operand* row) {
+  if (split_k()) {
+    auto half = reinterpret_cast<const HalfOperand*>(row)[loom::kernel::subgroup::lane_id() / 16];
+    return loom::vector::concat<0, Operand>(half, half);
+  }
+  return *row;
+}
+
+// Rounds an accumulator tile to BF16 and rearranges its elements into the
+// left operand of the next matrix product. The logical tile stays in registers.
+LOOM_INLINE static Operand repack_lhs(Accumulator value) {
+  constexpr fragment::shape<unsigned, unsigned> tile{16, 16};
+  auto result = fragment::attach<fragment::role::result>(value, tile);
+  if (split_k()) {
+    auto half = fragment::repack<fragment::role::lhs, HalfOperand>(result, tile);
+    return loom::vector::concat<0, Operand>(half, half);
+  }
+  return fragment::repack<fragment::role::lhs, Operand>(result, tile);
+}
+
 LOOM_INLINE static HalfOperand half_operand(Operand value) {
   return loom::kernel::subgroup::lane_id() < 16 ? loom::vector::slice<HalfOperand>(value, 0u) : loom::vector::slice<HalfOperand>(value, 8u);
 }
@@ -52,7 +77,7 @@ LOOM_INLINE static Accumulator multiply_native(NativeOperand left, NativeOperand
 // Inputs are complete K16 rows/columns. Some wave32 operands distribute K
 // across half-waves; the accumulator always has eight FP32 elements per lane.
 LOOM_INLINE static Accumulator multiply(Operand left, Operand right, Accumulator prior) {
-  if (word(layout().operand_elements) == 8) return multiply_native(half_operand(left), half_operand(right), prior);
+  if (split_k()) return multiply_native(half_operand(left), half_operand(right), prior);
   return multiply_native(left, right, prior);
 }
 

@@ -1,0 +1,112 @@
+kernel.decl @inkling_attention_prompt(%rows: i32, %spans: i32, %units: i32) launch(%full: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer)
+
+command.def @attend(%visit: index) launch(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer) {
+  %rows = scalar.constant 33 : i32
+  %spans = scalar.constant 2 : i32
+  %units = scalar.constant 4 : i32
+  %begin = index.constant 0 : index
+  %full = index.cmp ne, %visit, %begin : index
+  %local_visit = scalar.constant 0 : i32
+  %global_visit = scalar.constant 5 : i32
+  %layer = scf.select %full, %global_visit, %local_visit : i32
+  kernel.launch @inkling_attention_prompt[%rows, %spans, %units](%full, %layer, %origins, %epoch, %coords, %projection, %qr, %aux, %staged, %cache, %relative, %partial, %out) : [i32, i32, i32](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// The first group crosses a request boundary. The second group has one live
+// row. Row 33 stays outside both requests and retains its output sentinel.
+func.def @coordinates(%epoch: buffer, %coords: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %v = buffer.view %coords[%origin] : buffer -> view<34x4xi32>
+  %counts = vector.constanti [33, 17, 2] : vector<3xi32>
+  vector.store %counts, %header[0] : vector<3xi32>, view<3xi32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %split = index.constant 17 : index
+  %rows = index.constant 33 : index
+  %first_slot = scalar.constant 0 : i32
+  %second_slot = scalar.constant 1 : i32
+  %first_end = scalar.constant 17 : i32
+  %second_end = scalar.constant 16 : i32
+  scf.for %r = [%begin to %rows step %step] {
+    %second = index.cmp uge, %r, %split : index
+    %slot = scf.select %second, %second_slot, %first_slot : i32
+    %first = scf.select %second, %split, %begin : index
+    %first_word = index.cast %first : index to i32
+    %position = index.sub %r, %first : index
+    %position_word = index.cast %position : index to i32
+    %end = scf.select %second, %second_end, %first_end : i32
+    %record = vector.from_elements %slot, %position_word, %first_word, %end : vector<4xi32>
+    vector.store %record, %v[%r, 0] : vector<4xi32>, view<34x4xi32>
+  }
+  func.return
+}
+
+// With zero scores, every visible value and the learned sink have unit mass.
+// Values repeat over time and differ by channel. The learned gate is 1/2.
+func.def @reference(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %source = buffer.view %staged[%origin] : buffer -> view<34x2048xbf16>
+  %result = buffer.view %out[%origin] : buffer -> view<34x3072xbf16>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %packet = index.constant 8 : index
+  %split = index.constant 17 : index
+  %rows = index.constant 33 : index
+  %width = index.constant 3072 : index
+  %group = index.constant 384 : index
+  %channels = index.constant 128 : index
+  %value_offset = index.constant 1024 : index
+  %sink_mass = scalar.constant 1.0 : f32
+  %gate = vector.splatf 0.5 : vector<8xf32>
+  scf.for %r = [%begin to %rows step %step] {
+    %second = index.cmp uge, %r, %split : index
+    %first = scf.select %second, %split, %begin : index
+    %position = index.sub %r, %first : index
+    %length = index.add %position, %step : index
+    %word = index.cast %length : index to i32
+    %count = scalar.uitofp %word : i32 to f32
+    %mass = scalar.addf %count, %sink_mass : f32
+    %counts = vector.splat %count : vector<8xf32>
+    %masses = vector.splat %mass : vector<8xf32>
+    scf.for %col = [%begin to %width step %packet] {
+      %head = index.div %col, %group : index
+      %channel = index.rem %col, %channels : index
+      %kv = index.madd %head, %channels, %channel : index
+      %offset = index.add %value_offset, %kv : index
+      %raw = vector.load %source[0, %offset] : view<34x2048xbf16> -> vector<8xbf16>
+      %value = vector.extf %raw : vector<8xbf16> to vector<8xf32>
+      %sum = vector.mulf %value, %counts : vector<8xf32>
+      %mean = vector.divf %sum, %masses : vector<8xf32>
+      %rounded = vector.fptrunc %mean : vector<8xf32> to vector<8xbf16>
+      %wide = vector.extf %rounded : vector<8xbf16> to vector<8xf32>
+      %gated = vector.mulf %wide, %gate : vector<8xf32>
+      %stored = vector.fptrunc %gated : vector<8xf32> to vector<8xbf16>
+      vector.store %stored, %result[%r, %col] : vector<8xbf16>, view<34x3072xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @causal_prompt configure[2](%visit: index, %configuration_entropy: check.entropy) {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %origins = check.generate.fill value(0) : tensor<10xi64>
+    %epoch = check.generate.fill value(0) : tensor<3xi32>
+    %coords = check.generate.fill value(0) : tensor<34x4xi32>
+    %projection = check.generate.fill value(0.0) : tensor<34x8576xbf16>
+    %qr = check.generate.fill value(0.0) : tensor<34x24x144xbf16>
+    %aux = check.generate.fill value(0.0) : tensor<34x88xbf16>
+    %staged = check.generate.iota offset(-32.0) step(0.125) period(512) : tensor<34x2048xbf16>
+    %cache = check.generate.fill value(0.0) : tensor<5306368xbf16>
+    %relative = check.generate.fill value(0.0) : tensor<1024x16xf32>
+    %partial = check.generate.fill value(0.0) : tensor<34x24x145xf32>
+    %out = check.generate.fill value(-512.0) : tensor<34x3072xbf16>
+    check.generate<@coordinates>(%epoch, %coords) : (tensor<3xi32>, tensor<34x4xi32>) -> ()
+    check.compare<@attend, @reference>[%visit](%origins, %epoch, %coords, %projection, %qr, %aux, %staged, %cache, %relative, %partial, %out) : [index](tensor<10xi64>, tensor<3xi32>, tensor<34x4xi32>, tensor<34x8576xbf16>, tensor<34x24x144xbf16>, tensor<34x88xbf16>, tensor<34x2048xbf16>, tensor<5306368xbf16>, tensor<1024x16xf32>, tensor<34x24x145xf32>, tensor<34x3072xbf16>) -> () {
+      check.expect.bitwise actual(%out) expected(%out) : tensor<34x3072xbf16>
+    }
+  }
+  check.return
+}

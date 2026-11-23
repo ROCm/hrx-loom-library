@@ -9,6 +9,11 @@ overlapping windows onto a weight table. A single nonzero coefficient per
 weight row gives an exact result for every output channel. Empty epochs
 and the unused tail of a partially filled panel preserve the output sentinel.
 
+The causal prompt scenario puts two requests in one 32-row tile and one
+live row in the following tile. It checks every attention head against
+the closed-form mean including the learned sink, for both the sliding
+window and full history. The first inactive row must retain its sentinel.
+
 ```sh
 python dev.py test --target=//model/thinkingmachines/Inkling-2-Mini/test/... -- --config=amdgpu
 ```
