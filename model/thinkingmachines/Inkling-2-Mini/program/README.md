@@ -109,10 +109,11 @@ sorted lists directly, so the panel directory dispatch has zero workgroups.
 In a matrix projection, two neighboring 16-row fragments reuse one staged
 panel spanning 64 reduction channels. Its logical strides describe the
 transposed weights. Each subgroup loads both operands as matrix fragments.
-The NVFP4 gate/up and down kernels share this C++ loop. Gate/up gathers
-one input row per token and fuses both projections with the capped SwiGLU.
-Down reads each intermediate at its original token/choice slot. Both use
-the router's sorted row list for output placement. The quantization
+The NVFP4 loop contracts each activation fragment with two weight panels.
+Gate/up gathers one input row per token and combines the two products with
+the capped SwiGLU. Down reads each intermediate at its original token/choice
+slot and writes the two products to adjacent 64-column panels. Both look up
+the destination row once per pair in the router's sorted list. The quantization
 codebook turns each 16-weight packet into a BF16 vector. The Q8_0 packet
 carries signed codes with two separate scales, one for each 32-value dot
 product. Both paths accumulate into F32.

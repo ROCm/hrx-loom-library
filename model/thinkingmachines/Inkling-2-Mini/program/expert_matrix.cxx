@@ -36,15 +36,20 @@ struct ActivationOrigin {
   Index channel;
 };
 
-struct Accumulators {
-  // First tile of sixteen assignments.
+// One routed activation tile feeds two weight panels: gate and up, or two
+// adjacent groups of down-projection output columns.
+struct Products {
+  // Product with the first weight panel.
   Sum first;
-  // Next sixteen assignments in the same wave.
+  // Product with the second weight panel.
   Sum second;
-  // Up-projection for the first sixteen assignments when computing SwiGLU.
-  Sum first_up;
-  // Up-projection for the next sixteen assignments.
-  Sum second_up;
+};
+
+struct Accumulators {
+  // Products for the first sixteen routed assignments in this wave.
+  Products first;
+  // Products for the next sixteen assignments.
+  Products second;
 };
 
 LOOM_INLINE unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
@@ -60,39 +65,41 @@ LOOM_INLINE float swiglu(float gate, float up) {
   return (g * sigmoid) * u;
 }
 
-// Each subgroup computes sixteen columns. Both sets of sixteen assignments
-// reuse each weight fragment before the next K16 is read from workgroup memory.
-template <bool Gate, bool Second, class Native, class Input, class Right>
-LOOM_INLINE Accumulators accumulate(Input input, Right weight, Right up, unsigned row, unsigned column, Accumulators sums) {
+template <class Native>
+LOOM_INLINE Products dot(Native input, Native first, Native second, Products prior) {
+  constexpr fragment::shape<unsigned, unsigned> tile{16, 16};
+  return {
+      loom::vector::mma(input, first, fragment::attach<fragment::role::init>(prior.first, tile)),
+      loom::vector::mma(input, second, fragment::attach<fragment::role::init>(prior.second, tile)),
+  };
+}
+
+template <bool SecondRows, class Native, class Input, class Right>
+LOOM_INLINE Accumulators accumulate(Input input, Right first, Right second, unsigned row, unsigned column, Accumulators sums) {
   constexpr fragment::shape<unsigned, unsigned> tile{16, 16};
   [[loom::unroll]] for (unsigned k = 0; k < panel; k += 16) {
     Native a = fragment::load<fragment::role::lhs, Native>(input, {row, k}, tile);
-    Native b = fragment::load<fragment::role::rhs, Native>(weight, {k, column}, tile);
-    sums.first = loom::vector::mma(a, b, fragment::attach<fragment::role::init>(sums.first, tile));
-    Native a_next{};
-    if constexpr (Second) {
-      a_next = fragment::load<fragment::role::lhs, Native>(input, {row + 16, k}, tile);
-      sums.second = loom::vector::mma(a_next, b, fragment::attach<fragment::role::init>(sums.second, tile));
-    }
-    if constexpr (Gate) {
-      Native b_up = fragment::load<fragment::role::rhs, Native>(up, {k, column}, tile);
-      sums.first_up = loom::vector::mma(a, b_up, fragment::attach<fragment::role::init>(sums.first_up, tile));
-      if constexpr (Second) sums.second_up = loom::vector::mma(a_next, b_up, fragment::attach<fragment::role::init>(sums.second_up, tile));
+    Native b0 = fragment::load<fragment::role::rhs, Native>(first, {k, column}, tile);
+    Native b1 = fragment::load<fragment::role::rhs, Native>(second, {k, column}, tile);
+    sums.first = dot(a, b0, b1, sums.first);
+    if constexpr (SecondRows) {
+      Native next = fragment::load<fragment::role::lhs, Native>(input, {row + 16, k}, tile);
+      sums.second = dot(next, b0, b1, sums.second);
     }
   }
   return sums;
 }
 
-template <bool Gate, bool Second, class Input, class Right>
-LOOM_INLINE Accumulators consume(Input input, Right weight, Right up, unsigned row, unsigned column, Accumulators sums) {
-  if (matrix::split_k()) return accumulate<Gate, Second, matrix::HalfOperand>(input, weight, up, row, column, sums);
-  return accumulate<Gate, Second, Operand>(input, weight, up, row, column, sums);
+template <bool SecondRows, class Input, class Right>
+LOOM_INLINE Accumulators consume(Input input, Right first, Right second, unsigned row, unsigned column, Accumulators sums) {
+  if (matrix::split_k()) return accumulate<SecondRows, matrix::HalfOperand>(input, first, second, row, column, sums);
+  return accumulate<SecondRows, Operand>(input, first, second, row, column, sums);
 }
 
 template <bool Gate, class Output>
-LOOM_INLINE void publish(Output output, const unsigned* routes, unsigned count, unsigned rows, unsigned first, unsigned column, Sum sum, Sum sum_up, float scale) {
-  auto values = loom::convert<matrix::HalfOperand>(sum * scale);
-  auto up = loom::convert<matrix::HalfOperand>(sum_up * scale);
+LOOM_INLINE void publish(Output output, const unsigned* routes, unsigned count, unsigned rows, unsigned first, unsigned column, Products products, float scale) {
+  auto primary = loom::convert<matrix::HalfOperand>(products.first * scale);
+  auto secondary = loom::convert<matrix::HalfOperand>(products.second * scale);
   unsigned step = matrix::word(matrix::layout().element_stride);
   unsigned start = matrix::row(first, unsigned(kernel::subgroup::lane_id()) / 16, 0);
   unsigned end = minimum(count, start + 8 * step);
@@ -100,9 +107,12 @@ LOOM_INLINE void publish(Output output, const unsigned* routes, unsigned count, 
     unsigned record = routes[i];
     loom::assume(record < rows * choices);
     unsigned element = (i - start) / step;
-    BFloat v = values[element];
-    if constexpr (Gate) v = BFloat(swiglu(float(v), float(up[element])));
-    output[record, column] = v;
+    if constexpr (Gate) {
+      output[record, column] = BFloat(swiglu(float(primary[element]), float(secondary[element])));
+    } else {
+      output[record, column] = primary[element];
+      output[record, column + panel] = secondary[element];
+    }
   }
 }
 
@@ -118,7 +128,8 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
   unsigned wave = kernel::subgroup::id();
   unsigned producer = thread / 4, part = thread % 4;
   unsigned wave_row = wave / 4 * 32, wave_column = wave % 4 * 16;
-  unsigned column = group * panel + wave_column + unsigned(kernel::subgroup::lane_id()) % 16;
+  unsigned first_column = group * (Gate ? panel : 2 * panel);
+  unsigned column = first_column + wave_column + unsigned(kernel::subgroup::lane_id()) % 16;
   unsigned rows = epoch[0], count = plan[expert];
   loom::assume(rows > 0u);
   loom::assume(rows <= 1048576u);
@@ -129,18 +140,18 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
   unsigned input_rows = Gate ? rows : choices * rows;
   auto input = loom::buffer::view<loom::type::dynamic, k>(acts, {input_rows});
   auto output = loom::buffer::view<loom::type::dynamic, n>(result, {rows * choices});
-  unsigned weight_row = expert * hidden + group * panel + producer;
-  Offset primary{weight_row * row_bytes}, secondary{(weight_row + intermediate) * row_bytes};
+  unsigned weight_row = expert * hidden + first_column + producer;
+  Offset primary{weight_row * row_bytes}, secondary{(weight_row + (Gate ? intermediate : panel)) * row_bytes};
   auto codebook = ggml_nvfp4_bf16_codebook();
   float scale = scales[expert];
 
-  BFloat* other = weight_rows + (Gate ? panel * stride : 0);
+  BFloat* other = weight_rows + panel * stride;
   auto input_tile = loom::buffer::view<panel, stride>(activations, {});
   auto weight_tile = loom::buffer::view<panel, stride>(weight_rows, {});
-  auto up_tile = loom::buffer::view<panel, stride>(other, {});
+  auto second_tile = loom::buffer::view<panel, stride>(other, {});
   auto transpose = loom::encoding::layout::strided(1u, stride);
   auto right = loom::buffer::view<panel, panel>(weight_rows, {}, transpose);
-  auto right_up = loom::buffer::view<panel, panel>(other, {}, transpose);
+  auto second_right = loom::buffer::view<panel, panel>(other, {}, transpose);
   for (unsigned chunk = 0; chunk < count; chunk += panel) {
     // Duplicate the last real source row into the inactive tail of the tile.
     // All waves reach both barriers, and only occupied assignments store.
@@ -152,37 +163,35 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
     loom::assume(loom::predicate::lt(token, bound));
     Operand current = loom::vector::load<Operand>(input, ActivationOrigin{token, Index{16 * part}});
     Packet first = ggml_nvfp4_load_chunk16(weights, primary, Index{part});
-    Packet second{};
-    if constexpr (Gate) second = ggml_nvfp4_load_chunk16(weights, secondary, Index{part});
+    Packet second = ggml_nvfp4_load_chunk16(weights, secondary, Index{part});
     Accumulators sums{};
     unsigned base = chunk + wave_row;
     for (unsigned block = 0; block < blocks; ++block) {
       unsigned next_packet = minimum(block + 1, blocks - 1) * 4 + part;
       Operand next = loom::vector::load<Operand>(input, ActivationOrigin{token, Index{16 * next_packet}});
       Packet next_first = ggml_nvfp4_load_chunk16(weights, primary, Index{next_packet});
-      Packet next_second{};
-      if constexpr (Gate) next_second = ggml_nvfp4_load_chunk16(weights, secondary, Index{next_packet});
+      Packet next_second = ggml_nvfp4_load_chunk16(weights, secondary, Index{next_packet});
       loom::vector::store(current, input_tile, {producer, 16 * part});
       loom::vector::store(ggml_nvfp4_scaled_bf16(codebook, first.scale, first.codes), weight_tile, {producer, 16 * part});
-      if constexpr (Gate) loom::vector::store(ggml_nvfp4_scaled_bf16(codebook, second.scale, second.codes), up_tile, {producer, 16 * part});
+      loom::vector::store(ggml_nvfp4_scaled_bf16(codebook, second.scale, second.codes), second_tile, {producer, 16 * part});
       synchronize();
       if (base + 16 < count) {
-        sums = consume<Gate, true>(input_tile, right, right_up, wave_row, wave_column, sums);
+        sums = consume<true>(input_tile, right, second_right, wave_row, wave_column, sums);
       } else if (base < count) {
-        sums = consume<Gate, false>(input_tile, right, right_up, wave_row, wave_column, sums);
+        sums = consume<false>(input_tile, right, second_right, wave_row, wave_column, sums);
       }
       synchronize();
       current = next;
       first = next_first;
-      if constexpr (Gate) second = next_second;
+      second = next_second;
     }
-    publish<Gate>(output, routes, count, rows, base, column, sums.first, sums.first_up, scale);
-    publish<Gate>(output, routes, count, rows, base + 16, column, sums.second, sums.second_up, scale);
+    publish<Gate>(output, routes, count, rows, base, column, sums.first, scale);
+    publish<Gate>(output, routes, count, rows, base + 16, column, sums.second, scale);
   }
 }
 
 static kernel::configuration gate_grid(bool matrix) { return {{matrix ? intermediate / panel : 0, experts, 1}, {256, 1, 1}}; }
-static kernel::configuration down_grid(bool matrix) { return {{matrix ? hidden / panel : 0, experts, 1}, {256, 1, 1}}; }
+static kernel::configuration down_grid(bool matrix) { return {{matrix ? hidden / (2 * panel) : 0, experts, 1}, {256, 1, 1}}; }
 }  // namespace
 
 [[loom::kernel(gate_grid)]] void inkling_routed_gate_matrix(const unsigned* epoch, const unsigned* plan, const BFloat* acts, Weights weights, const float* scales, BFloat* out) {
@@ -193,6 +202,6 @@ static kernel::configuration down_grid(bool matrix) { return {{matrix ? hidden /
 
 [[loom::kernel(down_grid)]] void inkling_routed_down_matrix(const unsigned* epoch, const unsigned* plan, const BFloat* acts, Weights weights, const float* scales, BFloat* out) {
   LOOM_WORKGROUP alignas(64) BFloat activations[panel * stride];
-  LOOM_WORKGROUP alignas(64) BFloat weight_rows[panel * stride];
+  LOOM_WORKGROUP alignas(64) BFloat weight_rows[2 * panel * stride];
   project<false>(epoch, plan, acts, weights, scales, out, activations, weight_rows);
 }
