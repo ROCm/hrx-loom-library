@@ -35,6 +35,15 @@ LOOM_INLINE static unsigned complete_prefix(unsigned packet_start, unsigned posi
   return position < prefix_threshold ? 0 : minimum(packet_start, position + 1 - window) & ~31u;
 }
 
+// Each packed interval owns the request-relative tiles whose first row is
+// inside it. A tile may end in the next packed interval. This keeps all
+// matrix columns on the same history without splitting a tile at a neighbor.
+LOOM_INLINE static unsigned first_span_tile(const unsigned* coords, unsigned row, unsigned width) {
+  const unsigned* coordinate = coords + row * 4;
+  unsigned phase = (row - coordinate[2]) % width;
+  return phase ? row + minimum(width - phase, coordinate[3] - coordinate[1]) : row;
+}
+
 static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned compute_units) {
   unsigned groups = ((rows + 31) / 32) * kv_heads;
   return {{use_prompt_tiles(rows, spans) ? minimum(groups, compute_units * 8) : 0, 1, 1}, {threads, 1, 1}};
@@ -69,9 +78,8 @@ LOOM_INLINE static void synchronize() {
   kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>();
 }
 
-// Six waves share one K/V tile across two groups of 16 queries and all three
-// query heads belonging to this K/V head. Each 32-row group may straddle an
-// independent request. Its causal history starts afresh at every span.
+// Six waves share one K/V tile across 32 queries from a single request and
+// the three query heads belonging to this K/V head.
 [[loom::kernel(prompt_grid)]] void inkling_attention_prompt(bool full, unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* projection, const BFloat* query_relative, const BFloat* aux, const BFloat* staged, const BFloat* cache, const float* relative, const float* partial, BFloat* output) {
   const auto geometry = inkling_target_kv_geometry();
   LOOM_WORKGROUP Half key_low[8 * 16];
@@ -85,9 +93,9 @@ LOOM_INLINE static void synchronize() {
   for (unsigned task = kernel::workgroup::id.x; task < ((rows + 31) / 32) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
     unsigned h = task % kv_heads, band = wave / 3, head = wave % 3, qh = h * 3 + head;
     unsigned tile_start = task / kv_heads * 32, tile_end = minimum(tile_start + 32, rows);
-    for (unsigned first = tile_start; first < tile_end;) {
+    for (unsigned first = first_span_tile(coords, tile_start, 32); first < tile_end;) {
       unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
-      unsigned count = minimum(tile_end - first, coords[4 * first + 3] - position);
+      unsigned count = minimum(32u, coords[4 * first + 3] - position);
       unsigned start = position - (first - packet_first), end = position + count;
       unsigned prefix = complete_prefix(start, position);
       unsigned first_key = full ? prefix : (position < window ? 0 : position + 1 - window);
@@ -276,12 +284,11 @@ LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* hig
   unsigned column = lane % 16, half = lane / 16, band = wave / 3, rows = epoch[0];
   for (unsigned task = kernel::workgroup::id.x; task < ((rows + 63) / 64) * kv_heads; task += unsigned(kernel::workgroup::count.x)) {
     unsigned h = task % kv_heads, qh = h * 3 + wave % 3, begin = task / kv_heads * 64, end = minimum(begin + 64, rows);
-    for (unsigned first = begin; first < end;) {
+    for (unsigned first = first_span_tile(coords, begin, 64); first < end;) {
       unsigned slot = coords[4 * first], position = coords[4 * first + 1], packet_first = coords[4 * first + 2];
-      unsigned start = position - (first - packet_first), available = minimum(end - first, coords[4 * first + 3] - position);
-      unsigned count = available == 64 ? 64 : minimum(available, 32 - first % 32);
+      unsigned start = position - (first - packet_first), count = minimum(64u, coords[4 * first + 3] - position);
       unsigned before = complete_prefix(start, position);
-      unsigned after = available == 64 ? complete_prefix(start, position + 32) : before;
+      unsigned after = count > 32 ? complete_prefix(start, position + 32) : before;
       unsigned cutoff = band < 2 ? before : after;
       if (after) {
         unsigned row = first + minimum(16 * band + column, count - 1);
