@@ -38,23 +38,35 @@ LOOM_INLINE static float clip_scale(float squares, float limit) {
   return norm > limit ? limit / norm : 1.f;
 }
 
-// The four channels in each of 32 lanes share one signed-byte scale. A
-// power of two makes every decoded byte exact in BF16. The minimum also
-// survives storing the scale in FP16 when the head is published.
-LOOM_INLINE static float head_scale(Float4 rounded) {
-  float magnitude = 0.f;
-  [[loom::unroll]] for (unsigned part = 0; part < 4; ++part)
-    magnitude = loom::scalar::maxnumf(magnitude, __builtin_fabsf(rounded[part]));
-  float peak = kernel::workgroup::reduce::maxnumf(magnitude);
-  float needed = loom::scalar::maxnumf(peak / 127.f, 0x1p-24f);
-  unsigned power = (__builtin_bit_cast(unsigned, needed) + 0x007fffffu) & 0x7f800000u;
-  return __builtin_bit_cast(float, power);
-}
+struct PreparedHead {
+  // A coefficient times the scale is a BF16 prompt operand. Floating
+  // coefficients retain the sign when a small value rounds to zero.
+  Float4 coefficients;
+  // Power of two shared by the head, or one for dense BF16.
+  float scale;
+};
 
-// Keep the rounded operand floating until its consumers split. BF16 prompt
-// operands retain the sign of rounded zero. The integer dot uses byte zero.
-LOOM_INLINE static float signed_code(float value, float reciprocal) {
-  return loom::scalar::minnumf(127.f, loom::scalar::maxnumf(-127.f, loom::scalar::roundevenf(value * reciprocal)));
+LOOM_INLINE static PreparedHead prepare_head(Float4 input, float gain, bool compact) {
+  Float4 rounded{};
+  [[loom::unroll]] for (unsigned part = 0; part < 4; ++part)
+    rounded[part] = float(BFloat(input[part] * gain));
+  float scale = 1.f;
+  if (compact) {
+    float largest = 0.f;
+    [[loom::unroll]] for (unsigned part = 0; part < 4; ++part)
+      largest = loom::scalar::maxnumf(largest, __builtin_fabsf(rounded[part]));
+    float peak = kernel::workgroup::reduce::maxnumf(largest);
+    // Round up to a power of two that survives the FP16 page scale.
+    float needed = loom::scalar::maxnumf(peak / 127.f, 0x1p-24f);
+    unsigned exponent = (__builtin_bit_cast(unsigned, needed) + 0x007fffffu) & 0x7f800000u;
+    scale = __builtin_bit_cast(float, exponent);
+    float reciprocal = 1.f / scale;
+    [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
+      float code = loom::scalar::roundevenf(rounded[part] * reciprocal);
+      rounded[part] = loom::scalar::minnumf(127.f, loom::scalar::maxnumf(-127.f, code));
+    }
+  }
+  return {rounded, scale};
 }
 
 // Projection rows and history rows have different pitches. The first row in
@@ -98,18 +110,13 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       }
       float key_gain = clip_scale(squared_norm(keys), 22.627416998f);
       float value_gain = approx::rsqrtf(squared_norm(values) / head_width + 1.e-6f);
-      [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
-        keys[part] = float(BFloat(keys[part] * key_gain));
-        values[part] = float(BFloat(values[part] * value_gain));
-      }
+      auto key = prepare_head(keys, key_gain, full);
+      if (full && lane == 0) key_value[Size(rows) * 2 * key_width + row * key_heads + head] = BFloat(key.scale);
+      values = prepare_head(values, value_gain, false).coefficients;
       if (full) {
-        float scale = head_scale(keys);
-        float reciprocal = 1.f / scale;
-        if (lane == 0) key_value[Size(rows) * 2 * key_width + row * key_heads + head] = BFloat(scale);
+        // RMS bounds each channel by sqrt(128). Multiplying by 32 uses
+        // the upper E4M3 exponents while keeping finite values in range.
         [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
-          keys[part] = signed_code(keys[part], reciprocal) * scale;
-          // RMS normalization bounds each channel by sqrt(128). Scaling by
-          // 32 uses E4M3's range without overflowing a finite normalized V.
           auto code = loom::convert<loom::type::float8_e4m3fn_t>(values[part] * 32.f);
           values[part] = loom::convert<float>(code) * (1.f / 32.f);
         }
@@ -117,7 +124,7 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
         unsigned column = lane + part * threads;
         Size index = row * (2 * key_width) + head * head_width + column;
-        key_value[index] = BFloat(keys[part]);
+        key_value[index] = BFloat(key.coefficients[part] * key.scale);
         key_value[index + key_width] = BFloat(values[part]);
       }
     }
@@ -137,24 +144,22 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       float relative_gain = clip_scale(kernel::workgroup::reduce::addf(relative * relative), 8.f);
       unsigned position = coordinates[4 * row + 1];
       float stretch = full && position >= 8192 ? 1.f + 0.1f * approx::logf((float(position) + 1.f) / 8192.f) : 1.f;
-      [[loom::unroll]] for (unsigned part = 0; part < 4; ++part)
-        values[part] = float(BFloat(float(BFloat(values[part] * query_gain)) * stretch));
+      [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
+        values[part] = float(BFloat(values[part] * query_gain));
+      }
+      auto prepared = prepare_head(values, stretch, full);
       if (full) {
-        float scale = head_scale(values);
-        float reciprocal = 1.f / scale;
         Size heads = Size(rows) * query_heads, index = row * query_heads + query;
         auto* codes = reinterpret_cast<signed char*>(query_relative + heads * (head_width + relative_width));
         [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
-          float code = signed_code(values[part], reciprocal);
-          codes[index * head_width + lane + part * threads] = static_cast<signed char>(code);
-          values[part] = code * scale;
+          codes[index * head_width + lane + part * threads] = static_cast<signed char>(prepared.coefficients[part]);
         }
-        if (lane == 0) reinterpret_cast<BFloat*>(codes + heads * head_width)[index] = BFloat(scale);
+        if (lane == 0) reinterpret_cast<BFloat*>(codes + heads * head_width)[index] = BFloat(prepared.scale);
       }
       BFloat* output = query_relative + (row * query_heads + query) * (head_width + relative_width);
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
         unsigned column = lane + part * threads;
-        output[column] = BFloat(values[part]);
+        output[column] = BFloat(prepared.coefficients[part] * prepared.scale);
       }
       if (lane < relative_width) output[head_width + lane] = BFloat(float(BFloat(relative * relative_gain)) * stretch);
     }
