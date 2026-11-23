@@ -68,9 +68,9 @@ struct History {
   unsigned first_row;
   // First channel of this KV head in a compact token row.
   unsigned channel;
-  // First BF16 word of the attention field in a physical record.
+  // BF16 word offset of the draft field within a page or a private endpoint.
   unsigned field;
-  // BF16 words between successive physical records.
+  // Shared page words per position, or BF16 words in a sliding K/V head pair.
   unsigned stride;
   // Page-table origin in u32 words, or sliding endpoint origin in BF16 words.
   Size origin;

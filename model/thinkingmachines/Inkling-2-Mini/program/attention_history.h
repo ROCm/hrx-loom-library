@@ -16,7 +16,7 @@ struct ConvolutionGeometry {
 ConvolutionGeometry inkling_target_convolution_geometry();
 
 struct HistoryGeometry {
-  // BF16 words per token across the eight full target visits and the draft.
+  // Total 16-bit words in a shared page divided by its position count.
   unsigned page_stride;
   // BF16 offset of the first target sliding window in a writable endpoint.
   unsigned window_origin;
@@ -42,11 +42,14 @@ LOOM_INLINE static Size page_word(HistoryGeometry geometry, unsigned page) {
   return Size(page) * page_positions * geometry.page_stride;
 }
 
-// Four full-attention head planes occupy each token's target portion. The
-// last words at that stride belong to the full-attention draft layer.
+// The page starts with one equally sized plane per target visit and K/V
+// head. The drafter owns the final sixteen rows of BF16 keys and values.
 LOOM_INLINE static Size page_head(HistoryGeometry geometry, unsigned visit, unsigned head) {
+  constexpr unsigned full_visits = 8;
+  constexpr unsigned draft_words_per_position = 2 * kv_heads * head_channels;
+  unsigned target_words = page_positions * (geometry.page_stride - draft_words_per_position);
   unsigned plane = visit / 6 * kv_heads + head;
-  return Size(plane / 4) * geometry.page_stride + (plane % 4) * page_positions * (2 * head_channels);
+  return Size(plane) * (target_words / (full_visits * kv_heads));
 }
 
 // A private endpoint holds one ring per sliding visit and K/V head.

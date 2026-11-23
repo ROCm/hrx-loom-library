@@ -13,12 +13,13 @@ changes the work without compiling another kernel. Zero live rows skip the
 embedding. A single row skips expert panel construction. Each embedding
 workgroup retains a whole row through normalization and stores its result.
 
-The storage program puts the eight full-attention target visits and the
-full-attention draft layer in the same 16-token pages. Together they use
-36 KiB per token. Each writable endpoint carries the 1,024-position sliding
-windows, space for seven tentative successors, and the convolution and draft
-states. Saving a conversation shares its pages. Forking gives the child a
-writable endpoint so rejected guesses leave the parent intact.
+Each 16-token page starts with 64 target K/V head planes, eight for each
+full-attention visit. The last 64 KiB holds sixteen BF16 draft rows. The BF16
+target and draft together use 36 KiB per token. Each writable endpoint carries
+the 1,024-position sliding windows, space for seven tentative successors, and
+the convolution and draft states. Saving a conversation shares its pages.
+Forking gives the child a writable endpoint so rejected guesses leave the
+parent intact.
 
 `@inkling_state_commit` publishes one target visit after its attention and
 expert outputs are available. At a full-attention visit it follows the
