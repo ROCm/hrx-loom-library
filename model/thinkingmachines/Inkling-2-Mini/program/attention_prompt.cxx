@@ -62,14 +62,26 @@ LOOM_INLINE static Operand key_operand(const Half* low, const Half* high, unsign
   return loom::vector::concat<0, Operand>(low[index], high[index]);
 }
 
-LOOM_INLINE static Accumulator accumulate_values(Operand high, Operand low, Operand values, Accumulator scaled) {
-  return matrix::multiply(low, values, matrix::multiply(high, values, scaled));
+struct Probability {
+  // Nearest BF16 weights in the right operand of V * P.
+  Operand high;
+  // BF16 residual of the FP32 softmax weights in the same layout.
+  Operand low;
+};
+
+LOOM_INLINE static Probability probability_operand(Accumulator weights) {
+  Half rounded = loom::convert<Half>(weights);
+  return {matrix::repack_rhs(rounded), matrix::repack_rhs(loom::convert<Half>(weights - loom::convert<Accumulator>(rounded)))};
 }
 
-LOOM_INLINE static void publish(Accumulator sum, Accumulator mass, BFloat* tile, unsigned channel, unsigned half) {
+LOOM_INLINE static Accumulator accumulate_values(Operand values, Probability probability, Accumulator scaled) {
+  return matrix::multiply(values, probability.low, matrix::multiply(values, probability.high, scaled));
+}
+
+LOOM_INLINE static void publish(Accumulator sum, float mass, BFloat* row, unsigned channel, unsigned half) {
   Half normalized = loom::convert<Half>(sum / mass);
   [[loom::unroll]] for (unsigned element = 0; element < 8; ++element) {
-    tile[matrix::row(0, half, element) * 384 + channel] = normalized[element];
+    row[channel + matrix::row(0, half, element)] = normalized[element];
   }
 }
 
@@ -87,6 +99,7 @@ LOOM_INLINE static void synchronize() {
   LOOM_WORKGROUP Operand bias_high[48];
   LOOM_WORKGROUP Operand bias_low[48];
   LOOM_WORKGROUP BFloat attended[16 * 3 * channels];
+  constexpr unsigned query_packets = (threads / 32) * 16;
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
   unsigned column = lane % 16, half = lane / 16, rows = epoch[0];
   unsigned ranges = kernel::workgroup::count.y;
@@ -107,50 +120,33 @@ LOOM_INLINE static void synchronize() {
       // two K16 packets here leaves registers for the eight running value sums.
       if (lane < 16) {
         reinterpret_cast<Operand*>(attended)[wave * 16 + column] = packets[0];
-        reinterpret_cast<Operand*>(attended)[96 + wave * 16 + column] = packets[1];
+        reinterpret_cast<Operand*>(attended)[query_packets + wave * 16 + column] = packets[1];
       }
       Operand query2 = matrix::load_operand(packets + 2), query3 = matrix::load_operand(packets + 3), query4 = matrix::load_operand(packets + 4);
       Operand query5 = matrix::load_operand(packets + 5), query6 = matrix::load_operand(packets + 6), query7 = matrix::load_operand(packets + 7), rel = matrix::load_operand(packets + 8);
-      Accumulator peak{}, mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
-      [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-        unsigned row = first + minimum(matrix::row(16 * band, half, i), count - 1);
-        peak[i] = float(aux[row * 88 + qh]);
-        mass[i] = column == 0 ? 1.f : 0.f;
-      }
+      float peak = float(aux[query_row * 88 + qh]);
+      Accumulator mass{}, sum0{}, sum1{}, sum2{}, sum3{}, sum4{}, sum5{}, sum6{}, sum7{};
+      mass[0] = half == 0 ? 1.f : 0.f;
       if (full && prefix) {
-        // The distant-prefix pass publishes 16 mass terms, one row maximum,
-        // and 128 unnormalized value sums for each query head.
-        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-          unsigned row = first + minimum(matrix::row(16 * band, half, i), count - 1);
-          Size record = (Size(row) * query_heads + qh) * 145;
-          mass[i] = partial[record + column];
-          peak[i] = partial[record + 16];
-          sum0[i] = partial[record + 17 + column]; sum1[i] = partial[record + 33 + column];
-          sum2[i] = partial[record + 49 + column]; sum3[i] = partial[record + 65 + column];
-          sum4[i] = partial[record + 81 + column]; sum5[i] = partial[record + 97 + column];
-          sum6[i] = partial[record + 113 + column]; sum7[i] = partial[record + 129 + column];
-          if (ranges > 1) {
-            Size plane_stride = Size(rows) * query_heads * 145;
-            float maximum = peak[i];
-            for (unsigned range = 1; range < ranges; ++range) {
-              maximum = loom::scalar::maxnumf(maximum, partial[record + Size(range) * plane_stride + 16]);
-            }
-            // Each range used its own maximum for the softmax. Rescale both
-            // the denominator and the value sums before adding recent keys.
-            float scale = approx::expf(peak[i] - maximum);
-            mass[i] *= scale;
-            sum0[i] *= scale; sum1[i] *= scale; sum2[i] *= scale; sum3[i] *= scale;
-            sum4[i] *= scale; sum5[i] *= scale; sum6[i] *= scale; sum7[i] *= scale;
-            for (unsigned range = 1; range < ranges; ++range) {
-              const float* next = partial + record + Size(range) * plane_stride;
-              float weight = approx::expf(next[16] - maximum);
-              mass[i] += weight * next[column];
-              sum0[i] += weight * next[17 + column]; sum1[i] += weight * next[33 + column];
-              sum2[i] += weight * next[49 + column]; sum3[i] += weight * next[65 + column];
-              sum4[i] += weight * next[81 + column]; sum5[i] += weight * next[97 + column];
-              sum6[i] += weight * next[113 + column]; sum7[i] += weight * next[129 + column];
-            }
-            peak[i] = maximum;
+        // Both passes assign one query to a matrix column. Its prefix ranges
+        // contribute 16 mass terms and 128 value sums relative to their peaks.
+        Size record = (Size(query_row) * query_heads + qh) * 145;
+        Size stride = Size(rows) * query_heads * 145;
+        peak = partial[record + 16];
+        for (unsigned range = 1; range < ranges; ++range) {
+          peak = loom::scalar::maxnumf(peak, partial[record + Size(range) * stride + 16]);
+        }
+        mass = {};
+        for (unsigned range = 0; range < ranges; ++range) {
+          const float* source = partial + record + Size(range) * stride;
+          float scale = ranges == 1 ? 1.f : approx::expf(source[16] - peak);
+          [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+            unsigned component = matrix::row(0, half, i);
+            mass[i] += source[component] * scale;
+            sum0[i] += source[17 + component] * scale; sum1[i] += source[33 + component] * scale;
+            sum2[i] += source[49 + component] * scale; sum3[i] += source[65 + component] * scale;
+            sum4[i] += source[81 + component] * scale; sum5[i] += source[97 + component] * scale;
+            sum6[i] += source[113 + component] * scale; sum7[i] += source[129 + component] * scale;
           }
         }
       }
@@ -200,60 +196,65 @@ LOOM_INLINE static void synchronize() {
           bias_low[thread] = loom::convert<Operand>(weights - loom::convert<Float16>(high));
         }
         synchronize();
-        auto first_packet = reinterpret_cast<const Operand*>(attended)[wave * 16 + column];
-        Accumulator dots = matrix::multiply(first_packet, key_operand(key_low, key_high, 0, column), {});
-        dots = matrix::multiply(matrix::load_operand(reinterpret_cast<const Operand*>(attended) + 96 + wave * 16 + column), key_operand(key_low, key_high, 1, column), dots);
-        dots = matrix::multiply(query2, key_operand(key_low, key_high, 2, column), dots);
-        dots = matrix::multiply(query3, key_operand(key_low, key_high, 3, column), dots);
-        dots = matrix::multiply(query4, key_operand(key_low, key_high, 4, column), dots);
-        dots = matrix::multiply(query5, key_operand(key_low, key_high, 5, column), dots);
-        dots = matrix::multiply(query6, key_operand(key_low, key_high, 6, column), dots);
-        dots = matrix::multiply(query7, key_operand(key_low, key_high, 7, column), dots);
+        const Operand* queries = reinterpret_cast<const Operand*>(attended) + wave * 16 + column;
+        Accumulator dots = matrix::multiply(key_operand(key_low, key_high, 0, column), matrix::load_operand(queries), {});
+        dots = matrix::multiply(key_operand(key_low, key_high, 1, column), matrix::load_operand(queries + query_packets), dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 2, column), query2, dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 3, column), query3, dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 4, column), query4, dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 5, column), query5, dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 6, column), query6, dots);
+        dots = matrix::multiply(key_operand(key_low, key_high, 7, column), query7, dots);
         Accumulator bias{};
         if (has_relative) {
-          unsigned left = 16 * band + column, right = left + 16;
-          auto lower = matrix::multiply(rel, bias_low[left], {}), upper = matrix::multiply(rel, bias_low[right], {});
-          lower = matrix::multiply(rel, bias_high[left], lower);
-          upper = matrix::multiply(rel, bias_high[right], upper);
+          unsigned distance = 16 * band + 15 - column;
+          auto lower = matrix::multiply(bias_low[distance], rel, {});
+          auto upper = matrix::multiply(bias_low[distance + 16], rel, {});
+          lower = matrix::multiply(bias_high[distance], rel, lower);
+          upper = matrix::multiply(bias_high[distance + 16], rel, upper);
+          // A key row needs the score at distance query - key. Rotate the
+          // distance rows by the query column in the unused half of attended.
+          auto* diagonal = reinterpret_cast<float*>(reinterpret_cast<Operand*>(attended) + 2 * query_packets) + wave * 16 * 16;
           [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-            unsigned diagonal = matrix::row(15, half, i) - column;
-            float lo = kernel::subgroup::shuffle_index(lower[i], diagonal % 16, 16).value;
-            float hi = kernel::subgroup::shuffle_index(upper[i], diagonal % 16, 16).value;
-            bias[i] = diagonal < 16 ? lo : hi;
+            unsigned key_row = matrix::row(0, half, i) + column;
+            diagonal[(key_row % 16) * 16 + column] = key_row < 16 ? lower[i] : upper[i];
+          }
+          synchronize();
+          [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
+            bias[i] = diagonal[matrix::row(0, half, i) * 16 + column];
           }
         }
         Accumulator score{};
+        unsigned query = position + 16 * band + column;
         [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-          unsigned row = matrix::row(0, half, i), q = position + 16 * band + row, k = key + column;
-          bool visible = 16 * band + row < count && k <= q && (full || q - k < window);
+          unsigned k = key + matrix::row(0, half, i);
+          bool visible = 16 * band + column < count && k <= query && (full || query - k < window);
           score[i] = visible ? dots[i] * 0.08838834765f + bias[i] : -loom::infinity();
         }
-        Accumulator next = loom::vector::maxnumf(peak, score);
-        [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) next = loom::vector::maxnumf(next, kernel::subgroup::shuffle_xor(next, 1u << i, 16).value);
-        Accumulator scale{}, probabilities{};
-        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-          scale[i] = approx::expf(peak[i] - next[i]);
-          probabilities[i] = approx::expf(score[i] - next[i]);
-        }
+        float next = loom::vector::reduce::maxnumf(score, peak);
+        next = loom::scalar::maxnumf(next, kernel::subgroup::shuffle_xor(next, 16u, 32u).value);
+        float scale = approx::expf(peak - next);
         peak = next;
+        Accumulator probabilities{};
+        [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) probabilities[i] = approx::expf(score[i] - next);
         mass = mass * scale + probabilities;
-        Operand hi = matrix::repack_lhs(probabilities);
-        Operand lo = matrix::repack_lhs(probabilities - loom::convert<Accumulator>(loom::convert<Half>(probabilities)));
+        Probability probability = probability_operand(probabilities);
         const auto* v = reinterpret_cast<const Operand*>(values) + column;
-        sum0 = accumulate_values(hi, lo, v[0], sum0 * scale); sum1 = accumulate_values(hi, lo, v[16], sum1 * scale);
-        sum2 = accumulate_values(hi, lo, v[32], sum2 * scale); sum3 = accumulate_values(hi, lo, v[48], sum3 * scale);
-        sum4 = accumulate_values(hi, lo, v[64], sum4 * scale); sum5 = accumulate_values(hi, lo, v[80], sum5 * scale);
-        sum6 = accumulate_values(hi, lo, v[96], sum6 * scale); sum7 = accumulate_values(hi, lo, v[112], sum7 * scale);
+        sum0 = accumulate_values(v[0], probability, sum0 * scale); sum1 = accumulate_values(v[16], probability, sum1 * scale);
+        sum2 = accumulate_values(v[32], probability, sum2 * scale); sum3 = accumulate_values(v[48], probability, sum3 * scale);
+        sum4 = accumulate_values(v[64], probability, sum4 * scale); sum5 = accumulate_values(v[80], probability, sum5 * scale);
+        sum6 = accumulate_values(v[96], probability, sum6 * scale); sum7 = accumulate_values(v[112], probability, sum7 * scale);
         synchronize();
       }
-      [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) mass += kernel::subgroup::shuffle_xor(mass, 1u << i, 16).value;
+      float total_mass = loom::vector::reduce::addf(mass, 0.f);
+      total_mass += kernel::subgroup::shuffle_xor(total_mass, 16u, 32u).value;
       for (unsigned part = 0; part < 2; ++part) {
         if (part == band) {
-          unsigned channel = head * channels + column;
-          publish(sum0, mass, attended, channel, half); publish(sum1, mass, attended, channel + 16, half);
-          publish(sum2, mass, attended, channel + 32, half); publish(sum3, mass, attended, channel + 48, half);
-          publish(sum4, mass, attended, channel + 64, half); publish(sum5, mass, attended, channel + 80, half);
-          publish(sum6, mass, attended, channel + 96, half); publish(sum7, mass, attended, channel + 112, half);
+          BFloat* row = attended + column * 384 + head * channels;
+          publish(sum0, total_mass, row, 0, half); publish(sum1, total_mass, row, 16, half);
+          publish(sum2, total_mass, row, 32, half); publish(sum3, total_mass, row, 48, half);
+          publish(sum4, total_mass, row, 64, half); publish(sum5, total_mass, row, 80, half);
+          publish(sum6, total_mass, row, 96, half); publish(sum7, total_mass, row, 112, half);
         }
         synchronize();
         unsigned live = count > 16 * part ? minimum(count - 16 * part, 16) : 0;
@@ -292,9 +293,9 @@ LOOM_INLINE static PageScores add_key_packet(PageScores dots, const Half* key_lo
           matrix::multiply(key_operand(key_low + 128, key_high + 128, packet, column), query, dots.second)};
 }
 
-LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* high, unsigned index, Operand probability, Operand residual, Accumulator prior) {
+LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* high, unsigned index, Probability probability, Accumulator prior) {
   Operand value = loom::vector::concat<0, Operand>(low[index], high[index]);
-  return matrix::multiply(value, residual, matrix::multiply(value, probability, prior));
+  return accumulate_values(value, probability, prior);
 }
 
 struct PromptBand {
@@ -401,18 +402,16 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
               [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) p[i] = approx::expf(scores[i] - next);
               float factor = page == 0 ? scale : 1.f;
               mass = mass * factor + p;
-              Half rounded = loom::convert<Half>(p);
-              Operand probability = matrix::repack_rhs(rounded);
-              Operand residual = matrix::repack_rhs(loom::convert<Half>(p - loom::convert<Accumulator>(rounded)));
+              Probability probability = probability_operand(p);
               unsigned at = page * 128 + column;
-              sum0 = add_value_packet(value_low, value_high, at, probability, residual, sum0 * factor);
-              sum1 = add_value_packet(value_low, value_high, at + 16, probability, residual, sum1 * factor);
-              sum2 = add_value_packet(value_low, value_high, at + 32, probability, residual, sum2 * factor);
-              sum3 = add_value_packet(value_low, value_high, at + 48, probability, residual, sum3 * factor);
-              sum4 = add_value_packet(value_low, value_high, at + 64, probability, residual, sum4 * factor);
-              sum5 = add_value_packet(value_low, value_high, at + 80, probability, residual, sum5 * factor);
-              sum6 = add_value_packet(value_low, value_high, at + 96, probability, residual, sum6 * factor);
-              sum7 = add_value_packet(value_low, value_high, at + 112, probability, residual, sum7 * factor);
+              sum0 = add_value_packet(value_low, value_high, at, probability, sum0 * factor);
+              sum1 = add_value_packet(value_low, value_high, at + 16, probability, sum1 * factor);
+              sum2 = add_value_packet(value_low, value_high, at + 32, probability, sum2 * factor);
+              sum3 = add_value_packet(value_low, value_high, at + 48, probability, sum3 * factor);
+              sum4 = add_value_packet(value_low, value_high, at + 64, probability, sum4 * factor);
+              sum5 = add_value_packet(value_low, value_high, at + 80, probability, sum5 * factor);
+              sum6 = add_value_packet(value_low, value_high, at + 96, probability, sum6 * factor);
+              sum7 = add_value_packet(value_low, value_high, at + 112, probability, sum7 * factor);
             }
           }
           synchronize();
