@@ -15,7 +15,13 @@ or an expanded-weight allocation.
 The NVFP4 reader fetches a sixteen-weight chunk from the original 36-byte
 GGML record. A matrix kernel can retain the packed bits while staging its
 activations. A dot-product kernel can decode the signed integer codes and
-apply the returned coefficient once to the packet sum.
+apply the coefficient once to the packet sum.
+
+The `nvfp4_bf16` provider decodes the same packet into sixteen scaled BF16
+weights, including signed zeros. `ggml_nvfp4_bf16_codebook()` returns the
+immutable 2 KiB table of exact products. A kernel can read it from executable
+storage or receive it as a read-only binding. Both paths call
+`ggml_nvfp4_scaled_bf16(codebook, scale, packed)` and use the same table bytes.
 
 Each source owns its byte layout, alignment, element interpretation, and
 upstream provenance. Consumers declare each format provider whose public
