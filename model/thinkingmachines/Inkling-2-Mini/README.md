@@ -20,3 +20,9 @@ the active requests' page tables. Prompt attention groups up to four
 16-query bands when this saves a tile and every required page matches.
 Verification can share a shorter prefix ending at the first differing page.
 Each request handles its own recent tokens and learned position bias.
+
+A short follow-up can have few queries and thousands of pages to read.
+In that case, several workgroups process disjoint ranges of page pairs for
+the same queries. Their softmax partials use spare rows in the prompt
+workspace. The workgroup processing the recent tokens combines the partials
+using their maxima before it normalizes the result.
