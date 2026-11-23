@@ -15,18 +15,24 @@ using HistoryPacket = BFloat __attribute__((ext_vector_type(4), aligned(2)));
 constexpr unsigned packet_elements = sizeof(HistoryPacket) / sizeof(BFloat);
 constexpr unsigned position_end_word = 1;
 constexpr unsigned draft_owners_word = 4;
+constexpr unsigned owner_shard_capacity = 64;
+constexpr unsigned partial_words = head_width + 2;  // Value sums, peak, and mass.
+
+LOOM_INLINE loom::type::offset inkling_draft_partial_bytes() {
+  return loom::type::offset{owner_shard_capacity * block_rows * query_heads * partial_words * sizeof(float)};
+}
 
 LOOM_INLINE static void copy_history_packet(BFloat* destination, const BFloat* source) {
   *reinterpret_cast<HistoryPacket*>(destination) = *reinterpret_cast<const HistoryPacket*>(source);
 }
 
-// Owners split long histories while their combined partial records fit in
-// sixteen owner-shards. Larger batches already supply independent work.
+// Short windows and cohorts that fill the grid write directly to the output.
+// Other owners divide the shared partial buffer among their long histories.
 LOOM_INLINE static unsigned history_shards(unsigned owners, unsigned position_end, unsigned window) {
   unsigned history = position_end < window ? position_end : window;
-  if (history <= 1024 || owners == 0 || owners >= 16) return 1;
+  if (history <= 1024 || owners == 0 || owners >= owner_shard_capacity) return 1;
   unsigned tiles = 1 + (history - 1) / 1024;
-  unsigned per_owner = 16 / owners;
+  unsigned per_owner = owner_shard_capacity / owners;
   return tiles < per_owner ? tiles : per_owner;
 }
 
@@ -158,7 +164,7 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
       }
       [[loom::unroll]] for (unsigned h = 0; h < queries_per_key; ++h) {
         Size row = first_query + h;
-        Size base = (row * shards + shard) * (head_width + 2);
+        Size base = (row * shards + shard) * partial_words;
         [[loom::unroll]] for (unsigned i = 0; i < columns_per_lane; ++i) {
           unsigned column = stripe + lane + i * width;
           if (column < head_width) {
@@ -182,14 +188,14 @@ LOOM_INLINE static unsigned active_shards(unsigned history, unsigned capacity) {
   for (unsigned row = kernel::workgroup::id.x; row < owners * block_rows * query_heads; row += unsigned(kernel::workgroup::count.x)) {
     unsigned length = lengths[row / (block_rows * query_heads)];
     unsigned count = active_shards(length < window ? length : window, shards);
-    const float* records = partial + Size(row) * shards * (head_width + 2);
+    const float* records = partial + Size(row) * shards * partial_words;
     float peak = -1.e30f;
     for (unsigned shard = 0; shard < count; ++shard) {
-      peak = loom::scalar::maxnumf(peak, records[shard * (head_width + 2) + head_width]);
+      peak = loom::scalar::maxnumf(peak, records[shard * partial_words + head_width]);
     }
     float left = 0.f, right = 0.f, denominator = 0.f;
     for (unsigned shard = 0; shard < count; ++shard) {
-      const float* record = records + shard * (head_width + 2);
+      const float* record = records + shard * partial_words;
       float weight = approximate::expf(record[head_width] - peak);
       left += weight * record[component];
       right += weight * record[component + half_head];
