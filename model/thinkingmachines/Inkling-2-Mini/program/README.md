@@ -32,6 +32,14 @@ Full-attention visits project the key and value into 32 convolution taps each.
 Below 64 live tokens, a workgroup shares each weight read across up to four
 tokens. Larger packets use 16×16 matrix tiles for the same projection.
 
+Preparation combines the current projected keys and values with three earlier
+positions in each request. A resumed span takes those positions from its
+checkpoint until they are available in the current packet. It clips each key
+and query to the model’s norm bound, normalizes values, and adjusts full
+attention's query and relative-position channels beyond 8,192 tokens. One
+workgroup handles the 128 channels of a head. Larger packets reuse that grid
+without adding work for inactive requests.
+
 During prefill, six waves share one K/V tile across 32 positions and the
 three query heads that read that K/V head. Each request span keeps its own
 causal bounds. Full-attention visits merge an earlier prefix and apply the
