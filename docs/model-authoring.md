@@ -122,6 +122,14 @@ DFlash2 checkpoint use the same feedback kernel.
 [Inkling C++ caller](../model/thinkingmachines/Inkling-2-Mini/program/draft_feedback.cxx)
 and [Qwen Loom caller](../kernel/sequence/qwen3_8/accept.loom).
 
+Request sampling can also come from the library. Both families use
+`//program/text:sampling` to resolve defaults, overrides, and the request seed.
+Each model binds the resulting options to its own resident session. Inkling
+resets its estimate of useful draft length when it reuses a resident. When a
+conversation forks, models with the five-word history layout can also use
+`//program/text:resident_origins` to update the fork position and the two
+recurrent-state origins. [Text service providers](../program/text/README.md)
+
 The drafter also decides how many tokens to offer. Flash-Next's MTP head
 offers the token it just computed, then uses confidence to decide whether
 another neural step is worth running. Inkling's DSpark head can leave its
