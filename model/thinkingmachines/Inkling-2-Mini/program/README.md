@@ -224,6 +224,13 @@ The packet packs participating requests together. Its length table contains
 one committed prefix length per participant followed by the corresponding
 resident session IDs. Attention uses those IDs to locate each reader's page
 map and recurrent endpoint.
+
+The target saves its final eight recurrent rows to the writable endpoint.
+When a request drafts again, its first position identifies the endpoint
+holding the last accepted row. A fresh fork reads the parent's row. A
+resumed request reads its own. The proposal packet gathers this row and
+the last accepted token once for each participating request.
+
 Each KV head serves three query heads at all eight tentative positions.
 On wave32 targets with native matrix fragments, two subgroups share a page
 of sixteen keys and values across those 24 queries. Each probability uses
@@ -273,6 +280,11 @@ Several decoding requests share the cost of one verification packet and
 each keeps its first guess. When a longer prompt shares the packet, the VM
 has already accounted for those rows in the depth it assigns each request.
 Only the target decides which tokens to return.
+
+Once the drafter has selected each prefix, it packs the kept guesses in
+front of the following inputs. The packet can also contain prompts or
+externally supplied guesses. A forward copy preserves those inputs when
+the ranges overlap, so verification uses the same token buffer throughout.
 
 The proposal packet begins with the owner count, maximum depth, and span
 count for the sampling launch. When every request is greedy, that launch
