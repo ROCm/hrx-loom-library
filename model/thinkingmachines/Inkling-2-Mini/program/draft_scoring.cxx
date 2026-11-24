@@ -6,6 +6,7 @@
 #include <loomcxx/target.h>
 #include <loomcxx/vector.h>
 #include <stdfloat>
+#include "draft_proposal.h"
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
@@ -15,7 +16,9 @@ using Sums = float __attribute__((ext_vector_type(4)));
 using Index = loom::type::index;
 using Size = __SIZE_TYPE__;
 
-constexpr unsigned proposals = 7;
+using inkling::draft::proposals;
+using inkling::draft::Selection;
+using inkling::draft::vocabulary;
 constexpr unsigned packets = 256 / 8;
 constexpr unsigned nominees = 64;
 constexpr unsigned shard_words = 128;
@@ -38,10 +41,21 @@ struct Ranking {
     }
   }
 
-  void store(unsigned* partial) const {
-    partial[0] = __builtin_bit_cast(unsigned, best);
-    partial[1] = word;
-    partial[2] = __builtin_bit_cast(unsigned, second);
+  void combine(Ranking shard) {
+    if (shard.best > best || (shard.best == best && shard.word < word)) {
+      second = loom::scalar::maxnumf(best, shard.second);
+      best = shard.best;
+      word = shard.word;
+    } else {
+      second = loom::scalar::maxnumf(second, shard.best);
+    }
+  }
+
+  LOOM_INLINE Ranking across_workgroup(unsigned words) const {
+    float peak = kernel::workgroup::reduce::maxnumf(best);
+    unsigned winner = kernel::workgroup::reduce::minui(best == peak ? word : words);
+    float runner = kernel::workgroup::reduce::maxnumf(word == winner ? second : best);
+    return {peak, winner, runner};
   }
 };
 
@@ -82,9 +96,7 @@ static kernel::configuration floor_grid(Index owner) {
     unsigned word = candidates[row * nominees + i];
     if (word < words) ranking.consider(word_score(word, base + row * words, statistics, weights, state), word);
   }
-  float peak = kernel::workgroup::reduce::maxnumf(ranking.best);
-  unsigned winner = kernel::workgroup::reduce::minui(ranking.best == peak ? ranking.word : words);
-  float floor = kernel::workgroup::reduce::maxnumf(ranking.word == winner ? ranking.second : ranking.best);
+  float floor = ranking.across_workgroup(words).second;
   float square = 0.f;
   for (unsigned i = kernel::subgroup::lane_id(); i < packets; i += unsigned(kernel::subgroup::size())) {
     square += packet_dot(state[i], state[i]);
@@ -104,7 +116,7 @@ static kernel::configuration score_grid(Index owners, unsigned compute_units) {
 // In a greedy single-owner round a subgroup first reads 32 or 64 adjacent
 // base scores and row norms. Only words capable of reaching the runner-up
 // need their complete rank-256 coefficient row.
-LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned first, unsigned stride, const BFloat* base, const BFloat* statistics, const Packet* weights, const Packet* state, const float* limits, unsigned* partial) {
+LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned first, unsigned stride, const BFloat* base, const BFloat* statistics, const Packet* weights, const Packet* state, const float* limits, Ranking* partial) {
   unsigned lane = kernel::subgroup::lane_id();
   unsigned width = kernel::subgroup::size();
   for (unsigned shard = first; shard < shards; shard += stride) {
@@ -125,7 +137,7 @@ LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned 
         mask &= mask - 1;
       }
     }
-    if (!lane) ranking.store(partial + Size(shard) * 3);
+    if (!lane) partial[shard] = ranking;
   }
 }
 
@@ -133,7 +145,7 @@ LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned 
 // Sampling consumes all corrected logits in the original packed base row.
 // That row has no subsequent base-score readers. Greedy rounds export just
 // three words per shard. Combining the shards recovers both global leaders.
-[[loom::kernel(score_grid)]] void inkling_draft_score(const unsigned* requests, const unsigned* depths, unsigned step, unsigned words, BFloat* base, const Packet* latents, const Packet* weights, const BFloat* statistics, unsigned* partial, const float* limits) {
+[[loom::kernel(score_grid)]] void inkling_draft_score(const unsigned* requests, const unsigned* depths, unsigned step, unsigned words, BFloat* base, const Packet* latents, const Packet* weights, const BFloat* statistics, Ranking* partial, const float* limits) {
   unsigned owners = requests[0];
   unsigned sampling_span_count = requests[2];
   unsigned lane = kernel::subgroup::lane_id();
@@ -188,8 +200,69 @@ LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned 
       }
       if (!lane) {
         [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) {
-          if (active[i]) ranks[i].store(partial + (Size(owner + i) * shards + shard) * 3);
+          if (active[i]) partial[Size(owner + i) * shards + shard] = ranks[i];
         }
+      }
+    }
+  }
+}
+
+// Conditional acceptance for this trained head, measured on prefixes through
+// the first rejected word. A wider margin gives a more reliable proposal.
+LOOM_INLINE static float acceptance(float gap) {
+  if (gap < 1.f) return .31f;
+  if (gap < 2.f) return .48f;
+  if (gap < 4.f) return .73f;
+  if (gap < 8.f) return .94f;
+  return .996f;
+}
+
+// Compare marginal expected tokens per unit of verification time against
+// the rate already paid for. The curves estimate time for the whole packet.
+LOOM_INLINE static bool stop_before(unsigned spans, unsigned step, float gain, float expected) {
+  float width = float(step + 1);
+  if (spans == 1) {
+    float root = approximate::sqrtf(width);
+    float spent = 7.6f + 15.8f * root + 5.27f + .78f * float(step);
+    float added = 15.8f / (approximate::sqrtf(width + 1.f) + root);
+    return gain * spent <= expected * added;
+  }
+  // Every decoding session keeps its first guess in a shared verifier packet.
+  if (step == 0) return false;
+  float rows = width * float(spans);
+  float root = approximate::sqrtf(rows);
+  float spent = 21.f * root + 19.f;
+  float added = 21.f / (approximate::sqrtf(rows + 1.f) + root);
+  return gain * spent <= (expected * float(spans)) * added;
+}
+
+static kernel::configuration select_grid(Index owners, unsigned compute_units) {
+  unsigned count = unsigned(static_cast<long long>(owners));
+  unsigned capacity = compute_units * 8;
+  return {{count < capacity ? count : capacity, 1, 1}, {128, 1, 1}};
+}
+
+[[loom::kernel(select_grid)]] void inkling_draft_select(unsigned* depths, unsigned step, const Ranking* partial, Selection* selections, const unsigned* epoch) {
+  constexpr unsigned shards = (vocabulary + shard_words - 1) / shard_words;
+  unsigned owners = epoch[4], spans = epoch[2];
+  unsigned lane = kernel::workitem::id.x, stride = kernel::workgroup::count.x;
+  for (unsigned owner = kernel::workgroup::id.x; owner < owners; owner += stride) {
+    if (step >= depths[owner]) continue;
+    Ranking ranking{-__builtin_inff(), vocabulary, -__builtin_inff()};
+    for (unsigned i = lane; i < shards; i += 128) ranking.combine(partial[Size(owner) * shards + i]);
+    if (owner >= stride) kernel::workgroup::barrier();
+    Ranking result = ranking.across_workgroup(vocabulary);
+    if (!lane) {
+      Selection& selection = selections[owner];
+      selection.tokens[step] = result.word;
+      // A prompt can contribute several fixed rows. Then the VM's budget
+      // already accounts for that mix and governs verification depth.
+      if (spans == 1 || epoch[0] - epoch[6] == spans) {
+        float gain = (step ? selection.survival : 1.f) * acceptance(result.best - result.second);
+        float expected = step ? selection.expected : 1.f;
+        if (stop_before(spans, step, gain, expected)) depths[owner] = step;
+        selection.survival = gain;
+        selection.expected = expected + gain;
       }
     }
   }

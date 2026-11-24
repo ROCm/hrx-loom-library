@@ -265,6 +265,15 @@ shares the same word coefficients across up to four recurrent states.
 Each vocabulary shard returns its winning score, the lowest word ID with
 that score, and its runner-up. A tie contributes two scores to the ranking.
 
+The margin between the two highest scores estimates the chance that the
+target will accept this guess. The selector multiplies that chance by the
+probability of accepting the preceding guesses. It shortens the offer
+when the extra expected tokens no longer pay for another verification row.
+Several decoding requests share the cost of one verification packet and
+each keeps its first guess. When a longer prompt shares the packet, the VM
+has already accounted for those rows in the depth it assigns each request.
+Only the target decides which tokens to return.
+
 The proposal packet begins with the owner count, maximum depth, and span
 count for the sampling launch. When every request is greedy, that launch
 has zero spans and the scorer leaves the base rows untouched. When any

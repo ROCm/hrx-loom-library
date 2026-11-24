@@ -3,6 +3,7 @@
 
 #include <loomcxx/kernel.h>
 #include <loomcxx/template.h>
+#include "draft_proposal.h"
 
 namespace kernel = loom::kernel;
 using Index = loom::type::index;
@@ -10,11 +11,10 @@ using Offset = loom::type::offset;
 using Scores = loom::type::buffer<const unsigned char>;
 using Word64 = unsigned long long;
 
-constexpr unsigned vocabulary = 200058;
+using inkling::draft::vocabulary;
 constexpr unsigned span_header_words = 10;
 constexpr unsigned span_words = 18;
 constexpr unsigned verify_width = 8;
-constexpr unsigned selection_pitch = 9;
 
 LOOM_TEMPLATE_DECL("sampling.categorical_excluding")
 unsigned sample_word(bool bf16, Index columns, Scores logits, Offset origin, unsigned excluded,
@@ -81,7 +81,7 @@ void inkling_sample_target(const unsigned* epoch, Scores logits, unsigned* ids, 
 // Each owner reads one packed BF16 logit row for the current proposal. The
 // absolute position couples its Philox draw to the target's verification.
 [[loom::kernel(sample_grid<1>)]]
-void inkling_draft_sample(const unsigned* epoch, Scores logits, unsigned* ids, unsigned proposal, const unsigned* depths) {
+void inkling_draft_sample(const unsigned* epoch, Scores logits, inkling::draft::Selection* selections, unsigned proposal, const unsigned* depths) {
   unsigned step = kernel::workgroup::count.x;
   unsigned spans = epoch[2];
   for (unsigned i = kernel::workgroup::id.x; i < spans; i += step) {
@@ -91,7 +91,7 @@ void inkling_draft_sample(const unsigned* epoch, Scores logits, unsigned* ids, u
     unsigned owner = span[9];
     if (proposal < depths[owner]) {
       if (i >= step) kernel::workgroup::barrier();
-      sample<true>(settings, logits, span[10] + proposal, ids + owner * selection_pitch + proposal, span[1] + proposal + 1);
+      sample<true>(settings, logits, span[10] + proposal, &selections[owner].tokens[proposal], span[1] + proposal + 1);
     }
   }
 }
