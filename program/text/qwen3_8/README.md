@@ -8,13 +8,14 @@ contains no checkpoint paths.
 
 ## Service ownership
 
-The host service calls three separate providers around each queued epoch.
+The host service updates [resident origins](../resident_origins.loom) on ownership changes
+and calls three providers around each queued epoch.
 Their boundary is storage ownership and completion, independent of the model's
 proposal algorithm or numerical stages.
 
 | Provider | Inputs and ownership | Result |
 | --- | --- | --- |
-| `encode` | Validated ownership events, host plans, and retained host packet storage. `text_encode_state_v2` updates resident origins; `text_encode_epoch_v2` packs the first and continuation cohorts. | Borrowed, exact upload ranges. The caller retains their backing until transfer completion. |
+| `encode` | Host plans and retained host packet storage. `text_encode_epoch_v2` packs the first and continuation cohorts. | Borrowed, exact upload ranges. The caller retains their backing until transfer completion. |
 | `epoch` | Prepared stage IDs and retained device bindings. `text_step_v2` submits an isolated step; `text_epoch_v2` composes proposal, verification, and accepted-state catch-up for one or two cohorts. | Work completion. Feedback transfer has its own completion and can overlap catch-up. |
 | `publish` | Immutable completed feedback banks, their original host plans, and caller-owned progress arrays. `text_publish_epoch_v2` resolves continuation owner tags. | Consumed/output counts, accepted tokens, source positions, and actual proposal counts in original-request order. |
 

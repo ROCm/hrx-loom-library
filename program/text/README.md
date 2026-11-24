@@ -13,6 +13,12 @@ the resulting 24-byte policy into the model's resident row. The sampler
 and chat programs share [JSON string decoding](request_strings.loom), so
 escaped option keys and ordinary UTF-8 keys have the same meaning.
 
+The [resident origins provider](resident_origins.loom) applies the service's
+ownership events to a five-word row containing read, write, KV, fork-position,
+and page-map fields. The service can change a few residents in any order when
+forking or resuming conversations. Each event updates the two recurrent byte
+origins and the fork position. Qwen and Inkling use this layout.
+
 [`publication.h`](publication.h) is the C++ source interface to completed-epoch
 publication. Its nested records group borrowed inputs, completed results, and
 caller-owned outputs while flattening to the native fourteen-argument v1 ABI.
