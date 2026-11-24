@@ -389,23 +389,6 @@ Size object_end(Bytes source, Size begin) {
   return depth == 0 ? i : -1;
 }
 
-bool offered(Bytes schemas, Bytes name) {
-  Members all = members(schemas, 0, length(schemas));
-  bool found = false;
-  for (Size i = 0; i < all.count && !found; ++i) {
-    Field object = field(all, i);
-    Members function_fields =
-        members(schemas, object.value.begin, object.value.length);
-    Field wrapped = lookup(schemas, function_fields, LITERAL("function"));
-    if (wrapped.type == kObject) {
-      function_fields =
-          members(schemas, wrapped.value.begin, wrapped.value.length);
-    }
-    Field key = lookup(schemas, function_fields, LITERAL("name"));
-    found = key.type == kString && equal(decoded(schemas, key.value), name);
-  }
-  return found;
-}
 }  // namespace
 
 [[loom::symbol("inkling.tools.call")]] Bytes render_call(Bytes name,
@@ -602,89 +585,14 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   return out.finish();
 }
 
-struct Output {
-  // Zero hides framing, one streams content, and two streams reasoning.
-  Size channel;
-  // First byte in this channel span.
-  Size begin;
-  // Next unread byte, also the origin of native tool parsing on completion.
-  Size end;
-  // Channel for following unframed bytes.
-  Size next_channel;
-};
-
-namespace {
-int marker_status(Bytes source, Size cursor, Bytes marker) {
-  Size available = length(source) - cursor;
-  Size size = length(marker);
-  Size common = available < size ? available : size;
-  int order = loom::buffer::compare::bytes(source, at(cursor), marker, at(0),
-                                           at(common));
-  return order ? 0 : available < size ? 1 : 2;
-}
-}  // namespace
-
-[[loom::symbol("inkling.chat.output")]] Output output(Bytes source, Size cursor,
-                                                      Size channel) {
-  Size size = length(source);
-  Output result = {0, cursor, cursor, channel};
-  if (cursor == size) {
-    return result;
-  }
-  if (byte(source, cursor) == '<') {
-    const Bytes model = LITERAL("<|message_model|>");
-    const Bytes thought = LITERAL("<|content_thinking|>");
-    const Bytes text = LITERAL("<|content_text|>");
-    const Bytes end = LITERAL("<|end_message|>");
-    const Bytes stop = LITERAL("<|content_model_end_sampling|>");
-    // A quoted invocation in text or reasoning belongs to that channel until
-    // its envelope ends. Only an actual assistant header can open a tool call.
-    int m = channel == 0 ? marker_status(source, cursor, model) : 0;
-    int t = channel == 0 ? marker_status(source, cursor, thought) : 0;
-    int v = channel == 0 ? marker_status(source, cursor, text) : 0;
-    int e = marker_status(source, cursor, end);
-    int s = marker_status(source, cursor, stop);
-    if (m == 2) {
-      Size after = cursor + length(model);
-      // A named assistant envelope begins the call suffix. Keep its original
-      // bytes for the completion parser while more streamed tokens arrive.
-      if (after < size && byte(source, after) == '<') {
-        return {0, cursor, after, 0};
-      }
-      return result;
-    }
-    if (t == 2) {
-      return {0, cursor, cursor + length(thought), 2};
-    }
-    if (v == 2) {
-      return {0, cursor, cursor + length(text), 1};
-    }
-    if (e == 2) {
-      return {0, cursor, cursor + length(end), 0};
-    }
-    if (s == 2) {
-      return {0, cursor, cursor + length(stop), 0};
-    }
-    if (m || t || v || e || s) {
-      return result;
-    }
-  }
-  Size next = cursor + 1;
-  while (next < size && byte(source, next) != '<') {
-    ++next;
-  }
-  return {channel, cursor, next, channel};
-}
-
-[[loom::symbol("inkling.tools.parse")]] Bytes parse_calls(Bytes schemas,
-                                                          Bytes source,
+[[loom::symbol("inkling.tools.parse")]] Bytes parse_calls(Bytes source,
                                                           Size truncated) {
   const Bytes model = LITERAL("<|message_model|>");
   const Bytes invoke = LITERAL("<|content_invoke_tool_json|>");
   const Bytes end = LITERAL("<|end_message|>");
   const Bytes none = LITERAL("[]");
   Size size = length(source);
-  // Ordinary text turns have no invocation work or schema materialization.
+  // Ordinary text turns have no invocation envelope to decode.
   if (find(source, 0, invoke) == size) {
     return none;
   }
@@ -733,9 +641,6 @@ int marker_status(Bytes source, Size cursor, Bytes marker) {
     require(compare(source, {name_start, marker - name_start}, name,
                     {0, length(name)}) == 0,
             LITERAL("Inkling tool header and invocation names differ"));
-    require(
-        offered(schemas, name),
-        LITERAL("Inkling invoked a function outside the declared tool set"));
     if (count++) {
       out.put(',');
     }

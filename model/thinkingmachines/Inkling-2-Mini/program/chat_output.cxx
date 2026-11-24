@@ -56,9 +56,22 @@ OutputSpan text_output_next_v2(Buffer response, long long previous, long long st
     const Offset available = size - cursor;
     const bool streaming = phase == 0;
     Delimiter marker{-1, state};
-    marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|message_model|>"), Hidden);
-    marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_thinking|>"), Reasoning);
-    marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_text|>"), Content);
+    if (state == Hidden) {
+      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|message_model|>"), Hidden);
+      if (marker.length > 0) {
+        const long long after = previous + marker.length;
+        loom::assume(after >= 0);  // match consumed bytes inside the response.
+        // A name following the header belongs to the tool decoder. Its input
+        // starts at the header, even when the name arrives in a later chunk.
+        if (after < length) {
+          if (bytes[after] != '<') return {Hidden, previous, previous, state};
+        } else if (streaming) {
+          return {Hidden, previous, previous, state};
+        }
+      }
+      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_thinking|>"), Reasoning);
+      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_text|>"), Content);
+    }
     marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|end_message|>"), Hidden);
     marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_model_end_sampling|>"), Hidden);
     if (marker.length >= 0) return {Hidden, previous, previous + marker.length, marker.channel};

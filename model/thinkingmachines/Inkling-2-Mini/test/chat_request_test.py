@@ -63,7 +63,7 @@ class ChatRequestTest(unittest.TestCase):
 
     def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None):
         request = self.directory / "request.json"
-        request.write_text(json.dumps({"model": "Inkling", "tools": tools, "messages": messages}))
+        request.write_text(json.dumps({"model": "Inkling-2-Mini", "tools": tools, "messages": messages}))
         command = [
             str(CHECKER),
             f"--model={CARD}",
@@ -104,10 +104,11 @@ class ChatRequestTest(unittest.TestCase):
         self.assertEqual(self.run_request(messages)["prompt"], expected)
 
     def test_streamed_calls_and_reasoning(self):
-        args = json.dumps({"a": 'a } "<|end_message|>"'}, separators=(",", ":"))
+        args = json.dumps({"unexpected": 'a } "<|end_message|>"'}, separators=(",", ":"))
         response = MODEL + THOUGHT + "Thinking." + END + call("read", args) + call("edit", "{}")
         for chunk in (1, 7, 0):
-            state = self.run_request([USER], [READ, EDIT], response, chunk)
+            # The caller handles undeclared functions and unexpected arguments.
+            state = self.run_request([USER], [READ], response, chunk)
             self.assertEqual(state["reasoning_content"], "Thinking.")
             self.assertEqual(state["content"], "")
             calls = state["tool_calls"]
@@ -121,12 +122,18 @@ class ChatRequestTest(unittest.TestCase):
         self.assertEqual(state["content"], literal)
         self.assertEqual(state["tool_calls"], [])
 
+    def test_final_partial_delimiter(self):
+        for channel, key, fragment in [(TEXT, "content", "Blue <|con"), (THOUGHT, "reasoning_content", "work<|end_")]:
+            with self.subTest(channel=key):
+                state = self.run_request([USER], response=MODEL + channel + fragment, chunk=1, truncated=True)
+                self.assertEqual(state[key], fragment)
+                self.assertEqual(state["tool_calls"], [])
+
     def test_partial_frame_and_invalid_calls(self):
         raw = call("read", '{"a":"}{","z":7}')
         for suffix in (raw[:12], raw[:-1], raw[:-len(END)-3]):
             state = self.run_request([USER], [READ], suffix, truncated=True)
             self.assertEqual(state["tool_calls"], [])
-        self.run_request([USER], [READ], call("edit", "{}"), error="outside the declared tool set")
         self.run_request([USER], [READ], raw.replace('{"name":"read"', '{"name":"edit"'),
                          error="header and invocation names differ")
         self.run_request([USER, {"role": "tool", "tool_call_id": "unknown", "content": "x"}],
