@@ -224,12 +224,14 @@ both weight panels once and processes successive groups of 16 tokens. Each
 lane computes four complete output elements. Both kernels use the same
 live row count to select their work.
 
-The same controller produces query, key, value, and feed-forward inputs on
-the second and third passes through the core. The caller supplies the
-trained down, gain, forget, and normalization weights for its role. Full
-attention layers have separate query, key, and value normalization weights.
-The controller owns its rank and blended-row buffers until it publishes
-the weighted BF16 output. Successive roles can reuse that storage.
+The depth input command produces query, key, value, and feed-forward
+inputs. In the first pass it normalizes the current depth mixture directly.
+In the second and third passes it selects the controller weights for the
+projection and mixes in the previous pass. Sliding attention computes the
+current mixture once and shares it across all three projections. Full
+attention uses a separate query row and normalization for each. The
+controller releases its rank and blended-row buffers after publishing a
+BF16 projection input. [Depth input command](target_depth_input.loom)
 
 DSpark consumes target features from visits 5, 23, 41, and 48. Each committed
 token supplies four 2,304-element BF16 rows. A learned four-way softmax mixes
