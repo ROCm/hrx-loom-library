@@ -12,6 +12,8 @@ layouts, or aliasing rules remain explicit even when two operations implement
 the same mathematical formula. Each source documents those contracts beside
 its public declarations.
 
+For a projection with one partial sum per lane, `tensor_sum_f32_lanes32` returns the F32 sum to every lane in each group of 32. When each lane owns several rows, pass the row count, logical lane, and vector of partial sums to `tensor.sum_rows_f32.lanes32`. Sixteen rows give lanes 0–1 the sum for row 0, lanes 2–3 the sum for row 1, and so on. Each stage halves the row bank while exchanging contributions with a partner lane. The caller chooses which lanes publish to memory.
+
 For greedy token selection, each lane can scan its share of a vocabulary row with `selection_argmax_f32_pair`. Pass the lane winners to `selection.argmax_f32.workgroup` to get the maximum score and lowest token ID with that score. The result has the same two fields as the input, so a second workgroup can merge partition winners with the same operation.
 
 Target-neutral algorithms coexist with native fragment implementations. A
