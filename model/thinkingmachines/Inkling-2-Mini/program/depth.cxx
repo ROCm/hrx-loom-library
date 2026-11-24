@@ -11,6 +11,30 @@ namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
 using BFloat16 = std::bfloat16_t;
 
+namespace {
+enum Slot : unsigned { embedding, prelude, midpoint, coda, second_midpoint, first_end, second_end };
+
+[[loom::inline]] constexpr depth::Sources with_current(unsigned boundaries, unsigned count) {
+  unsigned shift = 3 * count;
+  return {(boundaries & ((1u << shift) - 1u)) | (depth::current_slot << shift), count + 1};
+}
+}  // namespace
+
+[[loom::inline]] depth::Visit inkling_visit_depth(unsigned visit, unsigned layer) {
+  unsigned block = layer / 6;
+  bool boundary = layer % 6 == 0;
+  bool second_pass = visit >= 18 && visit < 30;
+  // The second pass reads the first midpoint while writing its own. The
+  // third pass can reuse the first midpoint's slot after that pass retires.
+  unsigned middle = second_pass ? second_midpoint : midpoint;
+  unsigned boundaries = embedding | (prelude << 3) | (middle << 6) | (coda << 9);
+  unsigned saved = boundary ? (boundaries >> (3 * block)) & (depth::slots - 1) : depth::current_slot;
+  unsigned previous = 0;
+  if (second_pass) previous = midpoint | (first_end << 3);
+  if (visit >= 30 && visit < 42) previous = second_midpoint | (second_end << 3);
+  return {saved, with_current(boundaries, block + !boundary), with_current(boundaries, block + 1), previous};
+}
+
 // A visit always replaces its current state. A block boundary also retains
 // the same normalized row for later visits and recurrent passes.
 template <typename Input>

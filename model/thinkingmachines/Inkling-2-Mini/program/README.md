@@ -33,6 +33,14 @@ each ring slot, even when a prompt spans several turns of the ring. The
 first accepted row of a fork brings the still-visible window and the two
 preceding convolution taps into the child's endpoint.
 
+The decoder visits six prelude layers, the same twelve core layers three
+times, and six coda layers. Its command carries the active row buffer
+through all 48 visits. Each core pass restarts at the saved prelude and
+can read the preceding pass's midpoint and endpoint. The fifth, 23rd,
+and 41st visits write directly into the draft model's buffers. The last
+normalization produces its fourth feature. Loom specializes this loop
+when it records the command. [Decoder loop](target_layers.loom)
+
 The target command takes a zero-based visit number. Visits 6, 18, and 30
 all read `blk.6` from the checkpoint, but each reads and updates its own
 history. Every sixth visit uses full attention and binds that layer's
