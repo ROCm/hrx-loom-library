@@ -1,0 +1,21 @@
+## Inkling 2 Mini text chat
+
+This package serves the mixed UD-Q4_K_XL target checkpoint together with its Q8_0 DSpark draft head. The target verifies each proposal with the request's sampler. A batch can contain conversations at different prompt lengths and different draft depths. Replies support visible text, reasoning, and tool calls. [Original model](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [GGUF checkpoints](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
+
+The GPU programs target wave32 AMD RDNA graphics. With the Loom SDK and its Hugging Face extra installed, these commands fetch the text package and start the service.
+
+```sh
+loom-fetch https://raw.githubusercontent.com/ROCm/hrx-loom-library/main/model/thinkingmachines/Inkling-2-Mini/model.json \
+  --preset chat --output "$HOME/models/inkling-2-mini"
+loom-serve --model="$HOME/models/inkling-2-mini/model.json" --device=rdna
+```
+
+| Preset | Attention history | Weights |
+| --- | --- | --- |
+| `chat` | BF16 | Target and drafter |
+| `compact` | Compressed full-attention history | Same target and drafter |
+| `lora` | BF16 | Same target and drafter plus an output adapter |
+
+The BF16 preset favors generation quality. Compact history reduces the memory needed to keep long sessions live and can change their generated tokens. The LoRA variant fetches a separate 44 MB adapter and reuses the downloaded base checkpoint. Its strength is the model setting `inkling.lora.scale`, with a default of one.
+
+The deployment tokenizer preserves Inkling’s message markers in the decoded stream so the service can distinguish reasoning, visible text, and function calls. The original model, quantized weights, deployment tokenizer, and optional adapter are distributed under Apache-2.0. [Tokenizer](https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/blob/9b1eedd839ec3d648031f81256fd5fcdd4cf6c10/tokenizer.json)

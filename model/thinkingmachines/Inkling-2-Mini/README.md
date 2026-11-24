@@ -1,5 +1,22 @@
 # Inkling 2 Mini
 
+The [model overview](OVERVIEW.md) covers installation and preset selection. The
+[card](model.json) and [asset lock](model.json.lock) select the target, drafter,
+tokenizer, and optional adapter. Source and relocatable-bytecode releases use
+the same checkpoints and service interfaces.
+
+```sh
+bazel build //model/thinkingmachines/Inkling-2-Mini:source \
+  //model/thinkingmachines/Inkling-2-Mini:archive
+bazel test --config=asan --config=amdgpu \
+  //model/thinkingmachines/Inkling-2-Mini/test/...
+```
+
+The unsuffixed targets select BF16 chat. The `_compact` targets specialize the
+same programs with compressed attention history. The `_lora` targets select
+commands with a binding for the adapter. Each build packages the programs and
+the asset descriptions. `loom-fetch` acquires the selected weights.
+
 Inkling's text decoder owns 24 sets of layer weights. The six-layer prelude
 runs once, the twelve-layer core runs three times, and the six-layer coda
 runs once. Each of the 48 visits owns its own attention and convolution
