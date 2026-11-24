@@ -195,11 +195,12 @@ multiple feature panels to each wave for fused epilogues. These fragments use
 the RDNA wave32 layout; a CDNA/wave64 contraction is a different implementation,
 not an interchangeable target flag.
 
-For a single 16×16 tile, `ggml.q8_0_bf16.wave_dot16` reads the original
+For a single 16×16 tile, `ggml.q8_0_bf16.wave_dot16_blocks` reads the original
 34-byte GGML records directly into wave32 matrix operands. The caller passes
-each lane's activation and weight origins, its wave ordinal, and the number
-of waves sharing the reduction. Each wave visits every Nth K32 record and
-returns eight FP32 accumulator elements per lane. This permits a tile to
+the number of K32 records per row, each lane's activation and weight origins,
+its wave ordinal, and the number of waves sharing the reduction. Successive
+records of the same wave are one wave count apart. The result has eight
+FP32 accumulator elements per lane. This permits a tile to
 span two weight tensors without repacking either one. The row path uses
 `vector.dot2f` by default. A composition can specialize
 `ggml.bf16.grouped_dot` to false to multiply widened operands and sum
