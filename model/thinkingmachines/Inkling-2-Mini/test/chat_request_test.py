@@ -17,7 +17,7 @@ STOP = "<|content_model_end_sampling|>"
 THOUGHT = "<|content_thinking|>"
 TEXT = "<|content_text|>"
 INVOKE = "<|content_invoke_tool_json|>"
-EFFORT = "<|message_system|>" + TEXT + "Thinking effort level: 0" + END
+EFFORT = "<|message_system|>" + TEXT + "Thinking effort level: 0.9" + END
 USER = {"role": "user", "content": "Inspect the records."}
 READ = {
     "type": "function",
