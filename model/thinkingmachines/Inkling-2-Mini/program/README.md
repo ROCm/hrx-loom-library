@@ -164,7 +164,11 @@ the capped SwiGLU. Down reads each intermediate at its original token/choice
 slot and writes the two products to adjacent 64-column panels. Both look up
 the destination row once per pair in the router's sorted list. The quantization
 codebook turns each 16-weight packet into a BF16 vector. Q8_0 stores the
-scale alongside each block of 32 signed weights. NVFP4 also binds one
+scale alongside each block of 32 signed weights. Its matrix path stages the
+integer codes exactly in BF16 and applies the FP32 scale after both K16
+products. Gate and up share an activation tile, while down produces one
+64-column output tile. Both formats use the same fragment-to-routed-row
+mapping to publish their results. NVFP4 also binds one
 FP32 scale per expert for gate/up and another for down. The sparse and
 matrix projections use the same weights and accumulate into F32.
 

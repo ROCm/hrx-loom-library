@@ -1,13 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include "expert.h"
-#include "matrix_fragment.h"
+#include "expert_matrix.h"
 #include "motif/format/ggml/nvfp4_bf16.h"
-
-#include <loomcxx/numeric.h>
-#include <loomcxx/predicate.h>
-#include <loomcxx/view.h>
 
 namespace kernel = loom::kernel;
 namespace matrix = inkling::matrix;
@@ -25,24 +20,14 @@ using inkling::expert::choices;
 using inkling::expert::hidden;
 using inkling::expert::intermediate;
 using inkling::expert::experts;
-constexpr unsigned panel = 64;
-constexpr unsigned stride = 72;
-
-struct ActivationOrigin {
-  // Source row after resolving the routed assignment.
-  Index token;
-  // First reduction channel of the sixteen-element load.
-  Index channel;
-};
-
-// One routed activation tile feeds two weight panels: gate and up, or two
-// adjacent groups of down-projection output columns.
-struct Products {
-  // Product with the first weight panel.
-  Sum first;
-  // Product with the second weight panel.
-  Sum second;
-};
+using inkling::expert::ActivationOrigin;
+using inkling::expert::Products;
+using inkling::expert::input_row;
+using inkling::expert::minimum;
+using inkling::expert::panel;
+using inkling::expert::publish;
+using inkling::expert::stride;
+using inkling::expert::synchronize;
 
 struct Accumulators {
   // Products for the first sixteen routed assignments in this wave.
@@ -50,12 +35,6 @@ struct Accumulators {
   // Products for the next sixteen assignments.
   Products second;
 };
-
-LOOM_INLINE unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
-
-LOOM_INLINE void synchronize() {
-  kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>();
-}
 
 template <class Native>
 LOOM_INLINE Products dot(Native input, Native first, Native second, Products prior) {
@@ -88,25 +67,7 @@ LOOM_INLINE Accumulators consume(Input input, Right first, Right second, unsigne
   return accumulate<SecondRows, Operand>(input, first, second, row, column, sums);
 }
 
-template <bool Gate, class Output>
-LOOM_INLINE void publish(Output output, const unsigned* routes, unsigned count, unsigned rows, unsigned first, unsigned column, Products products, float scale) {
-  auto primary = loom::convert<matrix::HalfOperand>(products.first * scale);
-  auto secondary = loom::convert<matrix::HalfOperand>(products.second * scale);
-  unsigned step = matrix::word(matrix::layout().element_stride);
-  unsigned start = matrix::row(first, unsigned(kernel::subgroup::lane_id()) / 16, 0);
-  unsigned end = minimum(count, start + 8 * step);
-  for (unsigned i = start; i < end; i += step) {
-    unsigned record = routes[i];
-    loom::assume(record < rows * choices);
-    unsigned element = (i - start) / step;
-    if constexpr (Gate) {
-      output[record, column] = BFloat(inkling::expert::clipped_swiglu(float(primary[element]), float(secondary[element])));
-    } else {
-      output[record, column] = primary[element];
-      output[record, column + panel] = secondary[element];
-    }
-  }
-}
+LOOM_INLINE Products scaled(Products products, float scale) { return {products.first * scale, products.second * scale}; }
 
 template <bool Gate>
 LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFloat* acts, Weights weights, const float* scales, BFloat* result, BFloat* activations, BFloat* weight_rows) {
@@ -122,16 +83,9 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
   unsigned wave_row = wave / 4 * 32, wave_column = wave % 4 * 16;
   unsigned first_column = group * (Gate ? panel : 2 * panel);
   unsigned column = first_column + wave_column + unsigned(kernel::subgroup::lane_id()) % 16;
-  unsigned rows = epoch[0], count = plan[expert];
-  loom::assume(rows > 0u);
-  loom::assume(rows <= 1048576u);
-  loom::assume(count <= rows);
-  const unsigned* routes = plan + experts + expert * rows;
-  // Gate/up gathers token rows. Down consumes the intermediate at the original
-  // token/choice slot, which is also where both kernels publish their results.
-  unsigned input_rows = Gate ? rows : choices * rows;
-  auto input = loom::buffer::view<loom::type::dynamic, k>(acts, {input_rows});
-  auto output = loom::buffer::view<loom::type::dynamic, n>(result, {rows * choices});
+  auto routes = inkling::expert::assignments(epoch, plan, expert);
+  auto input = loom::buffer::view<loom::type::dynamic, k>(acts, {Gate ? routes.rows : choices * routes.rows});
+  auto output = loom::buffer::view<loom::type::dynamic, n>(result, {choices * routes.rows});
   unsigned weight_row = expert * hidden + first_column + producer;
   Offset primary{weight_row * row_bytes}, secondary{(weight_row + (Gate ? intermediate : panel)) * row_bytes};
   auto codebook = ggml_nvfp4_bf16_codebook();
@@ -144,15 +98,8 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
   auto transpose = loom::encoding::layout::strided(1u, stride);
   auto right = loom::buffer::view<panel, panel>(weight_rows, {}, transpose);
   auto second_right = loom::buffer::view<panel, panel>(other, {}, transpose);
-  for (unsigned chunk = 0; chunk < count; chunk += panel) {
-    // Duplicate the last real source row into the inactive tail of the tile.
-    // All waves reach both barriers, and only occupied assignments store.
-    unsigned record = routes[minimum(chunk + producer, count - 1)];
-    loom::assume(record < choices * rows);
-    Index token{Gate ? record / choices : record};
-    Index bound = loom::view::dim<0>(input);
-    loom::assume(loom::predicate::ge(token, 0));
-    loom::assume(loom::predicate::lt(token, bound));
+  for (unsigned chunk = 0; chunk < routes.count; chunk += panel) {
+    Index token = input_row<Gate>(routes, chunk + producer, input);
     Operand current = loom::vector::load<Operand>(input, ActivationOrigin{token, Index{16 * part}});
     Packet first = ggml_nvfp4_load_chunk16(weights, primary, Index{part});
     Packet second = ggml_nvfp4_load_chunk16(weights, secondary, Index{part});
@@ -167,9 +114,9 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
       loom::vector::store(ggml_nvfp4_scaled_bf16(codebook, first.scale, first.codes), weight_tile, {producer, 16 * part});
       loom::vector::store(ggml_nvfp4_scaled_bf16(codebook, second.scale, second.codes), second_tile, {producer, 16 * part});
       synchronize();
-      if (base + 16 < count) {
+      if (base + 16 < routes.count) {
         sums = consume<true>(input_tile, right, second_right, wave_row, wave_column, sums);
-      } else if (base < count) {
+      } else if (base < routes.count) {
         sums = consume<false>(input_tile, right, second_right, wave_row, wave_column, sums);
       }
       synchronize();
@@ -177,8 +124,8 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
       first = next_first;
       second = next_second;
     }
-    publish<Gate>(output, routes, count, rows, base, column, sums.first, scale);
-    publish<Gate>(output, routes, count, rows, base + 16, column, sums.second, scale);
+    publish<Gate, true>(output, routes, base, column, scaled(sums.first, scale));
+    publish<Gate, true>(output, routes, base + 16, column, scaled(sums.second, scale));
   }
 }
 
