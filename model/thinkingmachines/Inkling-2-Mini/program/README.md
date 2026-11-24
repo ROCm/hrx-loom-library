@@ -64,8 +64,10 @@ supply separate query, key, and value inputs. Gate and relative position use
 the query input. The subgroup path decodes one weight row across up to
 `inkling.attention.panel` live tokens. Starting at four rows, native wave32
 matrix hardware uses the same 16×16 tile as the vocabulary and attention
-output projections. Each tile reads one of the five weight matrices directly
-and writes its columns into the packed output.
+output projections. Each workgroup takes one tile of output channels and
+live token rows, reads its weights from one of the five matrices, and
+retires after publishing the result. Its four waves synchronize once to
+combine their K32 partials.
 
 For long prompts the input projection and the 3,072-to-2,304 attention
 output projection share a 128-token by 128-channel matrix tile. Eight waves
