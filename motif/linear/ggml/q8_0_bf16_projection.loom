@@ -45,37 +45,80 @@ func.def inline @ggml_q8_0_publish_row(%capped: i1, %cap: f32, %rows: index, %co
   func.return
 }
 
+// Four wave32 subgroups share one workgroup scratch tile. The 16 output
+// columns starting at column_base read rows beginning at weight_base in one
+// matrix. The final row or column tile may be partial. The workgroup can
+// reuse scratch for its next tile when the call returns.
+func.def public inline @ggml_q8_0_project_tile_bf16(%rows: index, %blocks: index, %columns: index, %first: index, %column_base: index, %weight_base: index, %input: buffer, %weight: buffer, %output: buffer, %scratch: view<4x32x8xf32>) {
+  %capped = scalar.constant false : i1
+  %cap = scalar.constant 0.0 : f32
+  func.call @ggml_q8_0_project_tile(%rows, %blocks, %columns, %first, %column_base, %weight_base, %capped, %cap, %input, %weight, %output, %scratch) : (index, index, index, index, index, index, i1, f32, buffer, buffer, buffer, view<4x32x8xf32>)
+  func.return
+}
+
+func.def inline @ggml_q8_0_project_tile(%rows: index, %blocks: index, %columns: index, %first: index, %column_base: index, %weight_base: index, %capped: i1, %cap: f32, %input: buffer, %weight: buffer, %output: buffer, %scratch: view<4x32x8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %input_block_bytes = index.constant 64 : offset
+  %weight_block_bytes = index.constant 34 : offset
+  %input_bytes = index.scale %blocks, %input_block_bytes : index, offset -> offset
+  %row_bytes = index.scale %blocks, %weight_block_bytes : index, offset -> offset
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %sub = index.rem %lane, %tile : index
+  %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %half = index.div %lane, %tile : index
+  %first_row = index.mul %half, %half_stride : index
+  %writer = index.cmp eq, %wave, %c0 : index
+  %column = index.add %column_base, %sub : index
+  %valid_column = index.cmp ult, %column, %columns : index
+  %weight_row = index.add %weight_base, %sub : index
+  %safe_weight = scf.select %valid_column, %weight_row, %c0 : index
+  %token = index.add %first, %sub : index
+  %valid_row = index.cmp ult, %token, %rows : index
+  %safe_row = scf.select %valid_row, %token, %c0 : index
+  %weights = index.scale %safe_weight, %row_bytes : index, offset -> offset
+  %input_origin = index.scale %safe_row, %input_bytes : index, offset -> offset
+  %sum = template.apply<@ggml.q8_0_bf16.wave_dot16_blocks>(%blocks, %wave, %c4, %input_origin, %weights, %input, %weight) : (index, index, index, offset, offset, buffer, buffer) -> (vector<8xf32>)
+  vector.store %sum, %scratch[%wave, %lane, %c0] : vector<8xf32>, view<4x32x8xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %writes = scalar.andi %writer, %valid_column : i1
+  scf.if %writes {
+    %combined = scf.for %i = [%c1 to %c4 step %c1](%acc = %sum : vector<8xf32>) -> (vector<8xf32>) unroll {
+      %other = vector.load %scratch[%i, %lane, %c0] : view<4x32x8xf32> -> vector<8xf32>
+      %joined = vector.addf %acc, %other : vector<8xf32>
+      scf.yield %joined : vector<8xf32>
+    }
+    scf.for %e = [%c0 to %c8 step %c1] unroll {
+      %within = index.madd %e, %element_stride, %first_row : index
+      %row = index.add %first, %within : index
+      %valid = index.cmp ult, %row, %rows : index
+      scf.if %valid {
+        %v = vector.extract %combined[%e] : vector<8xf32> -> f32
+        func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %v, %output) : (i1, f32, index, index, index, index, f32, buffer)
+      }
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
 // The four waves split the K32 records of a 16x16 tile. A single workgroup
 // number enumerates output tiles in row-major order. For short cohorts and
 // portable targets one subgroup shares an original weight row across a panel.
 func.def inline @ggml_q8_0_project_rows(%rows: index, %blocks: index, %columns: index, %matrix: i1, %panel: index, %capped: i1, %cap: f32, %input: buffer, %weight: buffer, %output: buffer) {
-  %block_width = index.constant 32 : index
-  %halfword = index.constant 2 : offset
-  %block_bytes = index.constant 34 : offset
-  %scale_bytes = index.constant 2 : offset
-  %width = index.mul %blocks, %block_width : index
-  %input_bytes = index.scale %width, %halfword : index, offset -> offset
-  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
   scf.if %matrix {
-    %c0 = index.constant 0 : index
-    %c1 = index.constant 1 : index
-    %c4 = index.constant 4 : index
-    %c8 = index.constant 8 : index
     %bias = index.constant 15 : index
     %tile = index.constant 16 : index
     %stage_bytes = index.constant 4096 : offset
     %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
     %origin = index.constant 0 : offset
     %scratch = buffer.view %stage[%origin] : buffer -> view<4x32x8xf32>
-    %lane = kernel.subgroup.lane.id : index
-    %wave = kernel.subgroup.id : index
     %group = kernel.workgroup.id<x> : index
     %groups = kernel.workgroup.count<x> : index
-    %sub = index.rem %lane, %tile : index
-    %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
-    %half = index.div %lane, %tile : index
-    %first_row = index.mul %half, %half_stride : index
-    %writer = index.cmp eq, %wave, %c0 : index
     %rounded = index.add %rows, %bias : index
     %tiles = index.div %rounded, %tile : index
     %rounded_columns = index.add %columns, %bias : index
@@ -85,37 +128,15 @@ func.def inline @ggml_q8_0_project_rows(%rows: index, %blocks: index, %columns: 
       %m = index.div %task, %panels : index
       %p = index.rem %task, %panels : index
       %first = index.mul %m, %tile : index
-      %column = index.madd %p, %tile, %sub : index
-      %valid_column = index.cmp ult, %column, %columns : index
-      %safe_column = scf.select %valid_column, %column, %c0 : index
-      %token = index.add %first, %sub : index
-      %valid_row = index.cmp ult, %token, %rows : index
-      %safe_row = scf.select %valid_row, %token, %c0 : index
-      %weights = index.scale %safe_column, %row_bytes : index, offset -> offset
-      %input_origin = index.scale %safe_row, %input_bytes : index, offset -> offset
-      %sum = template.apply<@ggml.q8_0_bf16.wave_dot16_blocks>(%blocks, %wave, %c4, %input_origin, %weights, %input, %weight) : (index, index, index, offset, offset, buffer, buffer) -> (vector<8xf32>)
-      vector.store %sum, %scratch[%wave, %lane, %c0] : vector<8xf32>, view<4x32x8xf32>
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %writes = scalar.andi %writer, %valid_column : i1
-      scf.if %writes {
-        %combined = scf.for %i = [%c1 to %c4 step %c1](%acc = %sum : vector<8xf32>) -> (vector<8xf32>) unroll {
-          %other = vector.load %scratch[%i, %lane, %c0] : view<4x32x8xf32> -> vector<8xf32>
-          %joined = vector.addf %acc, %other : vector<8xf32>
-          scf.yield %joined : vector<8xf32>
-        }
-        scf.for %e = [%c0 to %c8 step %c1] unroll {
-          %within = index.madd %e, %element_stride, %first_row : index
-          %row = index.add %first, %within : index
-          %valid = index.cmp ult, %row, %rows : index
-          scf.if %valid {
-            %v = vector.extract %combined[%e] : vector<8xf32> -> f32
-            func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %v, %output) : (i1, f32, index, index, index, index, f32, buffer)
-          }
-        }
-      }
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %column_base = index.mul %p, %tile : index
+      func.call @ggml_q8_0_project_tile(%rows, %blocks, %columns, %first, %column_base, %column_base, %capped, %cap, %input, %weight, %output, %scratch) : (index, index, index, index, index, index, i1, f32, buffer, buffer, buffer, view<4x32x8xf32>)
     }
   } else {
+    %block_width = index.constant 32 : index
+    %block_bytes = index.constant 34 : offset
+    %scale_bytes = index.constant 2 : offset
+    %width = index.mul %blocks, %block_width : index
+    %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
     %c1 = index.constant 1 : index
     %extra = index.sub %panel, %c1 : index
     %rounded = index.add %rows, %extra : index

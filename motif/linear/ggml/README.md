@@ -215,6 +215,11 @@ once. `ggml_q8_0_project_rows_capped_f32` writes
 column counts, including an incomplete final tile. The caller chooses the
 schedule and passes the original weights directly.
 
+`ggml_q8_0_project_tile_bf16` writes one 16×16 tile. Its weight-row origin
+and destination-column origin are independent, so neighboring column tiles
+can read different weight matrices and still write into one dense output.
+A four-wave workgroup shares 4 KiB of scratch across successive tiles.
+
 The independent [Q8 matrix suite](../../../kernel/ggml/linear/test/) owns tile,
 wave, staging, stream, layout, tail, and numerical coverage. Model suites retain
 only their distinct launch policy, preparation, and fused state/publication
