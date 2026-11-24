@@ -207,8 +207,11 @@ does not own any retained conversation's lifetime.
 
 The sparse index projects 2,560 BF16 inputs to 128 key features or 512
 query features. For short packets each subgroup computes one dot product.
-At 128 live tokens the command switches to a matrix kernel that shares each
-K64 panel across 128 tokens and 128 features. The dense Q8 and sparse BF16
+The command budgets dot workgroups from the GPU's execution-unit count and
+the number of output features. A 512-feature query uses four times as many
+groups per token as a 128-feature key, so it can switch to the matrix path
+sooner. A full tile of 128 tokens always uses the matrix kernel, which shares
+each K64 panel across 128 tokens and 128 features. The dense Q8 and sparse BF16
 matrix paths use the same wave32 layout as Inkling. Each lane supplies 16
 operand elements on RDNA3 and eight on RDNA4. Both paths accumulate in F32
 and use the layout's row mapping when publishing BF16 results.
