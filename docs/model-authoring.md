@@ -86,6 +86,35 @@ A `loom_model` target selects a card preset and its compiler composition.
 External weights, tokenizers, and recordings retain their acquisition
 descriptors. Small fixtures and swatches can be declared build inputs.
 
+### Add a speculative decoder
+
+A drafter proposes tokens. The target model evaluates the anchor and those
+proposals together, drawing its next token at each position with the request's
+sampler. Once those IDs are available, the same feedback operation works for
+a dense model, a mixture of experts, or a different trained draft head.
+
+For contiguous IDs, the first input row holds the anchor. The C++ helper is
+available from `"motif/sequence/verification.h"` through the
+`//motif/sequence:verification_cxx` dependency.
+
+```cpp
+unsigned count = sequence::publish_verified_prefix(inputs, target_draws, output, limit, eos);
+```
+
+Here `limit` bounds all three spans, including the request's remaining output
+credit. The returned count is both the number of IDs written and the number of
+target input rows whose state can be committed. The last published ID supplies
+the next input if generation continues. A Loom caller can pass independent
+extents and interleaved input records directly to the
+[verification motif](../motif/sequence/README.md).
+
+The model owns the trained proposal and the state associated with those rows.
+Inkling returns the count to its history commit. Qwen also builds a compact
+list of spans for recurrent replay. Both Qwen's MTP head and its separate
+DFlash2 checkpoint use the same feedback kernel.
+[Inkling C++ caller](../model/thinkingmachines/Inkling-2-Mini/program/draft_feedback.cxx)
+and [Qwen Loom caller](../kernel/sequence/qwen3_8/accept.loom).
+
 ### Derive compiler files from provider dependencies
 
 The [Qwen composition](../model/Qwen/Qwen3.8-27B/BUILD.bazel) declares primary
