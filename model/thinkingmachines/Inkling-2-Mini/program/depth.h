@@ -17,6 +17,25 @@ constexpr unsigned current_slot = slots - 1;
 // the next row aligned for four-wide weight and activation loads.
 constexpr unsigned mixture_stride = channels + 4;
 
+// A learned depth query reads the selected bank slots in chronological order.
+struct Sources {
+  // Three bits per slot, oldest first.
+  unsigned order;
+  // Number of contributing slots, including the current row.
+  unsigned count;
+};
+
+struct Visit {
+  // Slot for the incoming normalized row at a six-layer boundary.
+  unsigned snapshot;
+  // Saved boundaries followed by the incoming row.
+  Sources attention;
+  // Includes this visit's boundary, followed by the post-attention row.
+  Sources experts;
+  // Preceding pass midpoint and endpoint, packed oldest first.
+  unsigned previous;
+};
+
 constexpr unsigned threads = 128;
 constexpr unsigned columns_per_thread = channels / threads;
 
@@ -59,3 +78,6 @@ LOOM_INLINE static void normalize_weighted(const unsigned* epoch, const Input* i
 }
 
 }  // namespace inkling::depth
+
+// The command specializes the visit plan before recording any dispatches.
+inkling::depth::Visit inkling_visit_depth(unsigned visit, unsigned layer);
