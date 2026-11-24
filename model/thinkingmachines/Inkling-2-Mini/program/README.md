@@ -210,10 +210,11 @@ buffers store 2,304 channels and an aligned four-float trailer per token.
 The first trailer value holds the inverse RMS. The projection reads the
 original `[64, 4608]` F32 checkpoint tensor. The scalar and matrix entries
 receive the same live row count. Exactly one runs for a nonempty input.
-Short packets share each weight row across up to four tokens. Prompt tiles
-share a 16-row activation fragment across neighboring rank columns when
-enough workgroups are available. The two mixtures retain their separate
-FP32 reductions and inverse RMS values.
+The panel projection shares each weight row across up to four tokens. A
+target with native wave32 matrix fragments switches to 16-row tiles for
+packets of at least 48 tokens and shares activations across neighboring
+rank columns. Other targets run the panel projection at every length. Both
+paths retain the separate FP32 reductions and inverse RMS values.
 
 Two `[2304, 64]` F32 matrices turn those 64 values into a gain and a forget
 gate per channel. The output combines the original mixtures as
