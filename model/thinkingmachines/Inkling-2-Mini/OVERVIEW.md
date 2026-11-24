@@ -20,4 +20,6 @@ The BF16 preset favors generation quality. Compact history reduces the memory ne
 
 All three presets use the publisher’s defaults for chat. Requests sample at temperature 1.0 with high reasoning effort (0.9). Set `"reasoning_effort": "none"` on a request for effort zero. The other named settings are `minimal` (0.1), `low` (0.2), `medium` (0.7), and `xhigh` or `max` (0.99). The renderer also accepts a numeric effort from 0 to 0.99, including through `chat_template_kwargs`. [Chat template](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja) · [Generation settings](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/generation_config.json)
 
+Clients can send instructions with either the OpenAI `developer` or `system` role. Both produce Inkling’s `<|message_system|>` header at the message’s position in the conversation.
+
 The deployment tokenizer preserves Inkling’s message markers in the decoded stream so the service can distinguish reasoning, visible text, and function calls. The original model, quantized weights, deployment tokenizer, and optional adapter are distributed under Apache-2.0. [Tokenizer](https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/blob/9b1eedd839ec3d648031f81256fd5fcdd4cf6c10/tokenizer.json)

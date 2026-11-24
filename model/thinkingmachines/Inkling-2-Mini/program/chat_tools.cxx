@@ -603,7 +603,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
         members(request, entry.value.begin, entry.value.length);
     Bytes role =
         string_value(request, lookup(request, message_fields, LITERAL("role")));
-    bool is_system = equal(role, system);
+    bool is_system = equal(role, system) || equal(role, LITERAL("developer"));
     bool is_user = equal(role, user);
     bool is_assistant = equal(role, assistant);
     bool is_tool = equal(role, tool);
