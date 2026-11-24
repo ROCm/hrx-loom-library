@@ -8,6 +8,10 @@ namespace kernel = loom::kernel;
 using Word64 = unsigned long long;
 constexpr unsigned threads = 128;
 
+LOOM_INLINE loom::type::offset inkling_history_plan_bytes() {
+  return loom::type::offset{sizeof(attention::SharedHistory)};
+}
+
 static kernel::configuration sharing_grid(unsigned spans, unsigned longest) {
   return {{unsigned(attention::can_share(spans, longest)), 1, 1}, {threads, 1, 1}};
 }

@@ -89,6 +89,13 @@ queries and three heads. Keys and values each have two contiguous halves
 in workgroup memory. The dispatch publishes a maximum, 16 denominator
 stripes, and 128 weighted channels per head for the prompt kernel to merge.
 
+When several sessions continue a common checkpoint, the command allocates
+`inkling_history_plan_bytes()` once and launches `inkling_history_sharing`
+before the attention visits. The planner counts consecutive *physical* pages
+shared by every span. Prompt attention can load those pages once for several
+sessions. During speculative verification, each span keeps at least one private
+partition for its suffix.
+
 A rank-two LoRA on the attention output takes the same 3,072 gated features
 as the base projection. Its FP32 factors have shapes `[2, 3072]` and
 `[2304, 2]`. One workgroup computes both rank coordinates once per token
