@@ -195,9 +195,14 @@ those rows for each of the three draft attention layers and the recurrent
 vocabulary head. Each consumer has its own RMS normalization weights.
 
 Each draft attention layer projects its mixture into 1,024 keys and 1,024
-values using original Q8_0 weights. Eight live rows share each weight packet.
-The projector can read one matrix or concatenate two matrices with separate
-origins. A split at the full output width selects a single matrix.
+values using original Q8_0 weights. On RDNA 3 and 4 with 32-lane waves,
+four or more live rows share a 16×16 matrix tile. Four waves split the
+K32 records and combine their FP32 partials before rounding each output to
+BF16. Shorter batches use subgroup dot products. The portable row path
+also serves Vulkan, where each pair of products can be evaluated in FP32.
+The projector can read one matrix or concatenate two with separate byte
+origins, including a split inside a tile. A split at the full output width
+selects a single matrix.
 
 Each draft layer stores 2,048 BF16 key and value elements per token. The
 middle layer keeps them in the token's shared physical page. The other two
