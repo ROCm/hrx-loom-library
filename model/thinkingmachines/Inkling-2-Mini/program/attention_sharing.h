@@ -25,6 +25,10 @@ LOOM_INLINE static bool can_share(unsigned spans, unsigned longest) { return spa
 
 LOOM_INLINE static bool use_prompt_tiles(unsigned rows, unsigned spans) { return rows >= 16 && rows >= 8 * spans; }
 
+LOOM_INLINE static bool use_matrix_verification(unsigned rows, unsigned spans, unsigned longest) {
+  return rows && !use_prompt_tiles(rows, spans) && longest >= 4096 && (rows >= 4 * spans || longest >= 32768);
+}
+
 // Split long histories for parallel attention. Wider packets already expose
 // parallel work across rows and share the same pool of partial reductions.
 LOOM_INLINE static unsigned history_shards(unsigned rows, unsigned length) {
