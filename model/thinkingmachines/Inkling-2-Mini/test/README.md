@@ -55,3 +55,10 @@ The sampling scenario sends a greedy request, a sampled prompt, and a
 sampled verifier through one packet. It checks the absolute positions and
 the two words of the Philox seed against independent draws. A partial target
 score window and a shortened draft leave the remaining output slots untouched.
+
+The proposal selection scenario supplies all 1,563 vocabulary shards with
+known scores. It places ties both within a lane and across shards. One
+decoding request, nine decoding requests, and nine sharing a longer prompt
+exercise the different offer lengths, including a request with only two
+available guesses. The oracle checks the chosen words, depths, and probability
+accumulated at each stopping point.
