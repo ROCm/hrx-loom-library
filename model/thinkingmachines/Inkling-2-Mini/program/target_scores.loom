@@ -1,0 +1,75 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %value: index where [range(%value, 1, 1048576)]
+
+config.decl @inkling.spans : %value: index where [range(%value, 1, 1048576)]
+
+kernel.decl @inkling_head_gather(%rows: index, %units: i32) launch(%epoch: buffer, %first: i32, %capacity: i32, %count: buffer, %selected: buffer, %hidden: buffer, %active: buffer)
+
+kernel.decl @inkling_vocab_project(%rows: index) launch(%count: buffer, %active: buffer, %weights: buffer, %logits: buffer)
+
+kernel.decl @inkling_head_part(%rows: index, %units: i32) launch(%count: buffer, %logits: buffer, %ids: buffer, %scores: buffer)
+
+kernel.decl @inkling_head_select(%rows: index, %units: i32) launch(%count: buffer, %first: i32, %selected: buffer, %ids: buffer, %scores: buffer, %output: buffer)
+
+kernel.decl @inkling_sample_target(%spans: i32, %units: i32) launch(%epoch: buffer, %logits: buffer, %output: buffer, %first: i32, %capacity: i32)
+
+// Each span can request up to eight target decisions. At most four windows
+// cover the reserved rows. Rounding their size to 32 rows keeps consecutive
+// matrix tiles intact and bounds the temporary vocabulary score matrix.
+func.def public pure inline @inkling_target_score_geometry(%tokens: index, %spans: index) -> (index, index) {
+  %per_span = index.constant 8 : index
+  %span_rows = index.mul %spans, %per_span : index
+  %capacity = index.min %tokens, %span_rows : index
+  %round = index.constant 127 : index
+  %band = index.constant 128 : index
+  %tile_rows = index.constant 32 : index
+  %rounded = index.add %capacity, %round : index
+  %tiles = index.div %rounded, %band : index
+  %rows = index.mul %tiles, %tile_rows : index
+  %window = index.min %capacity, %rows : index
+  func.return %capacity, %window : index, index
+}
+
+// Selections map hidden rows to output slots. Finish greedy selection and
+// any seeded draws for a window before reusing its logits for the next one.
+// The caller reads the epoch once and passes its score and sampling counts
+// as workload values to all dependent dispatches.
+command.def public @inkling_target_scores(%rows: index, %sampled: i32) launch(%epoch: buffer, %selections: buffer, %hidden: buffer, %weight: buffer, %target_ids: buffer) {
+  %tokens = config.get @inkling.tokens : index
+  %spans = config.get @inkling.spans : index
+  %capacity, %window = func.call pure @inkling_target_score_geometry(%tokens, %spans) : (index, index) -> (index, index)
+  %device_units = target.execution.unit.count : index
+  %units = index.cast %device_units : index to i32
+  %word = index.constant 4 : offset
+  // Bytes per row for 2,304 BF16 channels, 200,058 FP32 logits, and 128 partition results.
+  %hidden_pitch = index.constant 4608 : offset
+  %score_pitch = index.constant 800232 : offset
+  %partition_pitch = index.constant 512 : offset
+  %hidden_bytes = index.scale %window, %hidden_pitch : index, offset -> offset
+  %score_bytes = index.scale %window, %score_pitch : index, offset -> offset
+  %partition_bytes = index.scale %window, %partition_pitch : index, offset -> offset
+  %header = buffer.alloca<global> align(256) %word : buffer
+  %active = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %score_bytes : buffer
+  %winners = buffer.alloca<global> align(256) %partition_bytes : buffer
+  %scores = buffer.alloca<global> align(256) %partition_bytes : buffer
+  %extent = index.cast %window : index to i32
+  %c0 = index.constant 0 : index
+  %none = scalar.constant 0 : i32
+  scf.for %first = [%c0 to %capacity step %window] unroll {
+    %start = index.cast %first : index to i32
+    %left = index.sub %rows, %first : index
+    %remaining = index.max %left, %c0 : index
+    %live = index.min %window, %remaining : index
+    kernel.launch @inkling_head_gather[%live, %units](%epoch, %start, %extent, %header, %selections, %hidden, %active) : [index, i32](buffer, i32, i32, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_vocab_project[%live](%header, %active, %weight, %logits) : [index](buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_head_part[%live, %units](%header, %logits, %winners, %scores) : [index, i32](buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_head_select[%live, %units](%header, %start, %selections, %winners, %scores, %target_ids) : [index, i32](buffer, i32, buffer, buffer, buffer, buffer)
+    %nonempty = index.cmp sgt, %live, %c0 : index
+    %sampled_spans = scf.select %nonempty, %sampled, %none : i32
+    kernel.launch @inkling_sample_target[%sampled_spans, %units](%epoch, %logits, %target_ids, %start, %extent) : [i32, i32](buffer, buffer, buffer, i32, i32)
+  }
+  command.return
+}
