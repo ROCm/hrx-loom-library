@@ -3,8 +3,15 @@
 Inkling's text decoder owns 24 sets of layer weights. The six-layer prelude
 runs once, the twelve-layer core runs three times, and the six-layer coda
 runs once. Each of the 48 visits owns its own attention and convolution
-history. DSpark consumes four target features and shares the target's input
-embedding and vocabulary projection. [Publisher configuration](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/config.json)
+history. DSpark shares the target's input embedding and vocabulary
+projection. [Publisher configuration](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/config.json)
+
+For each token the target supplies four rows to DSpark, taken after visits
+5, 23, and 41 (counting from one) and after final normalization. The draft
+head mixes those rows into three attention inputs and one recurrent state.
+The library's verifier compares its proposed tokens with the target's draws
+and tells the model how many rows to commit. [Draft history command](program/capture_draft_history.loom)
+and [speculative decoder guide](../../../docs/model-authoring.md#add-a-speculative-decoder).
 
 Within a visit, attention and routed experts each filter their projected
 channels across four token positions. The first tokens of a continuation
