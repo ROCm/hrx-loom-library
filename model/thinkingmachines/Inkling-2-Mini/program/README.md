@@ -425,4 +425,10 @@ they retain the same placement as in the target command. The LoRA variant
 also supplies a binding for the two embedding adapter tensors. Both variants
 use the same host preparation and resident layout. Increasing the session
 capacity preserves existing requests' draft confidence and sampler seeds.
-The next epoch folds the shared draft projection into the new device arena.
+The first epoch in a new device arena folds the draft projection for later
+epochs to reuse.
+
+The encoder requests a proposal only for spans that can run the trained head.
+The target can also verify guesses supplied by token lookup. It writes one
+feedback record per submitted span. Dispatch returns the target work ticket.
+The feedback transfer can finish while later work runs.
