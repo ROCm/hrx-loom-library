@@ -1,17 +1,16 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "expert.h"
 #include "matrix_fragment.h"
 #include "motif/format/ggml/nvfp4_bf16.h"
 
-#include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
 #include <loomcxx/predicate.h>
 #include <loomcxx/view.h>
 
 namespace kernel = loom::kernel;
 namespace matrix = inkling::matrix;
-namespace approx = loom::scalar::approximate;
 namespace fragment = loom::vector::fragment;
 using BFloat = matrix::BFloat;
 using Operand = matrix::Operand;
@@ -22,10 +21,10 @@ using Weights = ggml::nvfp4::Buffer;
 using ggml::nvfp4::Packet;
 
 namespace {
-constexpr unsigned experts = 128;
-constexpr unsigned choices = 8;
-constexpr unsigned hidden = 2304;
-constexpr unsigned intermediate = 1152;
+using inkling::expert::choices;
+using inkling::expert::hidden;
+using inkling::expert::intermediate;
+using inkling::expert::experts;
 constexpr unsigned panel = 64;
 constexpr unsigned stride = 72;
 
@@ -56,13 +55,6 @@ LOOM_INLINE unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
 
 LOOM_INLINE void synchronize() {
   kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>();
-}
-
-LOOM_INLINE float swiglu(float gate, float up) {
-  float sigmoid = 1.0f / (1.0f + approx::expf(-gate));
-  float g = 4.0f * approx::tanhf(gate * 0.25f);
-  float u = 25.0f * approx::tanhf(up * 0.04f);
-  return (g * sigmoid) * u;
 }
 
 template <class Native>
@@ -108,7 +100,7 @@ LOOM_INLINE void publish(Output output, const unsigned* routes, unsigned count, 
     loom::assume(record < rows * choices);
     unsigned element = (i - start) / step;
     if constexpr (Gate) {
-      output[record, column] = BFloat(swiglu(float(primary[element]), float(secondary[element])));
+      output[record, column] = BFloat(inkling::expert::clipped_swiglu(float(primary[element]), float(secondary[element])));
     } else {
       output[record, column] = primary[element];
       output[record, column + panel] = secondary[element];
