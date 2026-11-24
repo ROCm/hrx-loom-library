@@ -145,6 +145,16 @@ once regardless of which compatible head consumes them.
 [library weight projections](../motif/linear/ggml/README.md), and
 [row normalization](../motif/tensor/rmsnorm.loom).
 
+Both Qwen heads use 32 query heads, eight K/V heads, and 128 channels per
+head. DFlash2 uses a 2,048-position sliding window and ordinary rotary
+positions. Radix uses full attention in all five draft layers and YaRN
+rotary scaling. A shared attention kernel needs the head's visible history
+range and correctly rotated queries and keys. A short prompt can exercise
+all the arithmetic and still miss a window that drops the first committed
+token on a longer request.
+[DFlash2 checkpoint](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2/blob/50307d4c4cde6860d4eee73e2547cd786fe8e8a4/config.json) and
+[Radix checkpoint](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/blob/b9a5dbdf03bc999c6c73c426b19c2d9041cea393/config.json).
+
 Even within DSpark, the checkpoint determines how one guess influences the
 next. Inkling updates a 256-element recurrent state after each proposed token.
 Radix's Qwen head looks up a 256-element row for the preceding token and
