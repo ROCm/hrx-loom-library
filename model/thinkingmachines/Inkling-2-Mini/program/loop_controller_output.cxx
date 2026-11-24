@@ -1,8 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
-#include <loomcxx/math.h>
+#include "depth.h"
+
 #include <loomcxx/target.h>
 #include <stdfloat>
 
@@ -12,9 +12,8 @@ using Index = loom::type::index;
 using Float4 = float __attribute__((ext_vector_type(4)));
 
 constexpr unsigned rank = 64;
-constexpr unsigned channels = 2304;
-// The two FP32 mixtures each have an additional four-float normalization trailer.
-constexpr unsigned mixture_stride = channels + 4;
+using inkling::depth::channels;
+using inkling::depth::mixture_stride;
 constexpr unsigned panel_rows = 16;
 constexpr unsigned panel_columns = 32;
 constexpr unsigned column_panels = channels / panel_columns;
@@ -22,13 +21,6 @@ constexpr unsigned rank_packets = rank / 4;
 // One extra vector separates adjacent rank packets in the transposed weight tile.
 constexpr unsigned weight_pitch = panel_columns + 1;
 constexpr unsigned panel_threshold = 2 * panel_rows;
-
-constexpr unsigned normalization_threads = 128;
-
-static kernel::configuration normalization_grid(unsigned rows, unsigned compute_units) {
-  unsigned budget = 4 * compute_units;
-  return {{rows < budget ? rows : budget, 1, 1}, {normalization_threads, 1, 1}};
-}
 
 static kernel::configuration short_grid(Index live_rows, unsigned compute_units) {
   unsigned rows = static_cast<long long>(live_rows);
@@ -145,21 +137,20 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
 
 // Each lane retains its original columns across the workgroup reduction.
 // Both products use FP32, with a single BF16 rounding at publication.
-[[loom::kernel(normalization_grid)]] void inkling_control_norm(const unsigned* epoch, const float* input, const float* weight, std::bfloat16_t* output) {
-  constexpr unsigned columns_per_lane = channels / normalization_threads;
+[[loom::kernel(inkling::depth::row_grid)]] void inkling_control_norm(const unsigned* epoch, const float* input, const float* weight, std::bfloat16_t* output) {
+  constexpr unsigned columns_per_lane = inkling::depth::columns_per_thread;
   unsigned lane = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
     float values[columns_per_lane];
     float squares = 0.f;
     [[loom::unroll]] for (unsigned k = 0; k < columns_per_lane; ++k) {
-      float value = input[row * channels + lane + k * normalization_threads];
+      float value = input[row * channels + lane + k * inkling::depth::threads];
       values[k] = value;
       squares += value * value;
     }
-    float total = kernel::workgroup::reduce::addf(squares);
-    float inverse = approximate::rsqrtf(total / float(channels) + 1.e-6f);
+    float inverse = inkling::depth::inverse_rms(squares);
     [[loom::unroll]] for (unsigned k = 0; k < columns_per_lane; ++k) {
-      unsigned column = k * normalization_threads + lane;
+      unsigned column = k * inkling::depth::threads + lane;
       output[row * channels + column] = std::bfloat16_t(values[k] * inverse * weight[column]);
     }
   }
