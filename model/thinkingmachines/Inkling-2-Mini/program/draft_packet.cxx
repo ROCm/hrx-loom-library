@@ -17,13 +17,13 @@ LOOM_INLINE static Size anchor_word(Size endpoint, unsigned field, unsigned posi
   return endpoint + field + (position % block_rows) * hidden_width;
 }
 
-[[loom::kernel(row_grid<1, 128>)]] void inkling_draft_put_markov(const unsigned* epoch, const unsigned* coordinates, const Word64* origins, const BFloat* source, BFloat* arena, unsigned anchor_field) {
+[[loom::kernel(row_grid<1, 128>)]] void inkling_draft_put_markov(const unsigned* epoch, const inkling::Coordinate* coordinates, const Word64* origins, const BFloat* source, BFloat* arena, unsigned anchor_field) {
   unsigned lane = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
-    const unsigned* coordinate = coordinates + Size(row) * 4;
-    unsigned position = coordinate[1];
-    if (coordinate[3] - position > block_rows) continue;
-    Size endpoint = Size(origins[Size(coordinate[0]) * 5 + 1]) / sizeof(BFloat);
+    const auto& coordinate = coordinates[row];
+    unsigned position = coordinate.position;
+    if (coordinate.end - position > block_rows) continue;
+    Size endpoint = Size(origins[Size(coordinate.resident) * 5 + 1]) / sizeof(BFloat);
     BFloat* output = arena + anchor_word(endpoint, anchor_field, position);
     for (unsigned c = lane; c < hidden_width; c += 128) output[c] = source[Size(row) * hidden_width + c];
   }
