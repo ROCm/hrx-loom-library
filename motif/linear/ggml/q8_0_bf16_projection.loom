@@ -1,0 +1,155 @@
+// Project original GGML Q8_0 weight rows against a dense BF16 activation
+// matrix. Each workgroup contains four subgroups and enumerates its output
+// tasks along X. Weights use complete 34-byte K32 records.
+// The input and output buffers start at row zero and have dense row pitches.
+//
+// The caller selects a native wave32 matrix tile or the subgroup panel.
+// Each panel reuses a weight row across its live activation rows. A matrix
+// tile splits its records among four waves and reduces FP32 partials in
+// workgroup memory. Both output forms accumulate each scaled block in F32.
+
+func.decl @ggml_q8_0_bf16_panel_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %lane: index, %stride: index, %scale_origin: offset, %code_origin: offset, %scale_stride: offset, %code_stride: offset, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+template.decl @ggml.q8_0_bf16.wave_dot16_blocks(%blocks: index, %wave: index, %waves: index, %input_origin: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<8xf32>)
+
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
+// Write the dense FP32 matrix cap * tanh(dot / cap) with a positive cap.
+func.def public inline @ggml_q8_0_project_rows_capped_f32(%rows: index, %blocks: index, %columns: index, %matrix: i1, %panel: index, %cap: f32, %input: buffer, %weight: buffer, %output: buffer) {
+  %capped = scalar.constant true : i1
+  func.call @ggml_q8_0_project_rows(%rows, %blocks, %columns, %matrix, %panel, %capped, %cap, %input, %weight, %output) : (index, index, index, i1, index, i1, f32, buffer, buffer, buffer)
+  func.return
+}
+
+// Write the dense BF16 matrix, rounding the final FP32 sum once.
+func.def public inline @ggml_q8_0_project_rows_bf16(%rows: index, %blocks: index, %columns: index, %matrix: i1, %panel: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %capped = scalar.constant false : i1
+  %unused_cap = scalar.constant 0.0 : f32
+  func.call @ggml_q8_0_project_rows(%rows, %blocks, %columns, %matrix, %panel, %capped, %unused_cap, %input, %weight, %output) : (index, index, index, i1, index, i1, f32, buffer, buffer, buffer)
+  func.return
+}
+
+func.def inline @ggml_q8_0_publish_row(%capped: i1, %cap: f32, %rows: index, %columns: index, %row: index, %column: index, %sum: f32, %output: buffer) {
+  %origin = index.constant 0 : offset
+  scf.if %capped {
+    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
+    %normalized = scalar.divf %sum, %cap : f32
+    %tanh = scalar.tanhf<afn> %normalized : f32
+    %value = scalar.mulf %cap, %tanh : f32
+    view.store %value, %out[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+  } else {
+    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+    %value = scalar.fptrunc %sum : f32 to bf16
+    view.store %value, %out[%row, %column] : bf16, view<[%rows]x[%columns]xbf16>
+  }
+  func.return
+}
+
+// The four waves split the K32 records of a 16x16 tile. A single workgroup
+// number enumerates output tiles in row-major order. For short cohorts and
+// portable targets one subgroup shares an original weight row across a panel.
+func.def inline @ggml_q8_0_project_rows(%rows: index, %blocks: index, %columns: index, %matrix: i1, %panel: index, %capped: i1, %cap: f32, %input: buffer, %weight: buffer, %output: buffer) {
+  %block_width = index.constant 32 : index
+  %halfword = index.constant 2 : offset
+  %block_bytes = index.constant 34 : offset
+  %scale_bytes = index.constant 2 : offset
+  %width = index.mul %blocks, %block_width : index
+  %input_bytes = index.scale %width, %halfword : index, offset -> offset
+  %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  scf.if %matrix {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c4 = index.constant 4 : index
+    %c8 = index.constant 8 : index
+    %bias = index.constant 15 : index
+    %tile = index.constant 16 : index
+    %stage_bytes = index.constant 4096 : offset
+    %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+    %origin = index.constant 0 : offset
+    %scratch = buffer.view %stage[%origin] : buffer -> view<4x32x8xf32>
+    %lane = kernel.subgroup.lane.id : index
+    %wave = kernel.subgroup.id : index
+    %group = kernel.workgroup.id<x> : index
+    %groups = kernel.workgroup.count<x> : index
+    %sub = index.rem %lane, %tile : index
+    %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+    %half = index.div %lane, %tile : index
+    %first_row = index.mul %half, %half_stride : index
+    %writer = index.cmp eq, %wave, %c0 : index
+    %rounded = index.add %rows, %bias : index
+    %tiles = index.div %rounded, %tile : index
+    %rounded_columns = index.add %columns, %bias : index
+    %panels = index.div %rounded_columns, %tile : index
+    %tasks = index.mul %tiles, %panels : index
+    scf.for %task = [%group to %tasks step %groups] {
+      %m = index.div %task, %panels : index
+      %p = index.rem %task, %panels : index
+      %first = index.mul %m, %tile : index
+      %column = index.madd %p, %tile, %sub : index
+      %valid_column = index.cmp ult, %column, %columns : index
+      %safe_column = scf.select %valid_column, %column, %c0 : index
+      %token = index.add %first, %sub : index
+      %valid_row = index.cmp ult, %token, %rows : index
+      %safe_row = scf.select %valid_row, %token, %c0 : index
+      %weights = index.scale %safe_column, %row_bytes : index, offset -> offset
+      %input_origin = index.scale %safe_row, %input_bytes : index, offset -> offset
+      %sum = template.apply<@ggml.q8_0_bf16.wave_dot16_blocks>(%blocks, %wave, %c4, %input_origin, %weights, %input, %weight) : (index, index, index, offset, offset, buffer, buffer) -> (vector<8xf32>)
+      vector.store %sum, %scratch[%wave, %lane, %c0] : vector<8xf32>, view<4x32x8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %writes = scalar.andi %writer, %valid_column : i1
+      scf.if %writes {
+        %combined = scf.for %i = [%c1 to %c4 step %c1](%acc = %sum : vector<8xf32>) -> (vector<8xf32>) unroll {
+          %other = vector.load %scratch[%i, %lane, %c0] : view<4x32x8xf32> -> vector<8xf32>
+          %joined = vector.addf %acc, %other : vector<8xf32>
+          scf.yield %joined : vector<8xf32>
+        }
+        scf.for %e = [%c0 to %c8 step %c1] unroll {
+          %within = index.madd %e, %element_stride, %first_row : index
+          %row = index.add %first, %within : index
+          %valid = index.cmp ult, %row, %rows : index
+          scf.if %valid {
+            %v = vector.extract %combined[%e] : vector<8xf32> -> f32
+            func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %v, %output) : (i1, f32, index, index, index, index, f32, buffer)
+          }
+        }
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  } else {
+    %c1 = index.constant 1 : index
+    %extra = index.sub %panel, %c1 : index
+    %rounded = index.add %rows, %extra : index
+    %panels = index.div %rounded, %panel : index
+    %tasks = index.mul %panels, %columns : index
+    %c0 = index.constant 0 : index
+    %waves = index.constant 4 : index
+    %wave_width = target.subgroup.size : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %group = kernel.workgroup.id<x> : index
+    %groups = kernel.workgroup.count<x> : index
+    %start = index.madd %group, %waves, %wave : index
+    %stride = index.mul %groups, %waves : index
+    %publishes = index.cmp eq, %lane, %c0 : index
+    scf.for %task = [%start to %tasks step %stride] {
+      %column = index.rem %task, %columns : index
+      %ordinal = index.div %task, %columns : index
+      %first = index.mul %ordinal, %panel : index
+      %scale_origin = index.scale %column, %row_bytes : index, offset -> offset
+      %code_origin = index.add %scale_origin, %scale_bytes : offset
+      %partial = func.call @ggml_q8_0_bf16_panel_dot(%width, %panel, %panel, %first, %rows, %lane, %wave_width, %scale_origin, %code_origin, %block_bytes, %block_bytes, %input, %weight) : (index, index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer) -> (vector<[%panel]xf32>)
+      %sums = kernel.subgroup.reduce<addf> %partial : vector<[%panel]xf32>
+      scf.if %publishes {
+        scf.for %i = [%c0 to %panel step %c1] unroll {
+          %row = index.add %first, %i : index
+          %active = index.cmp ult, %row, %rows : index
+          scf.if %active {
+            %sum = vector.extract %sums[%i] : vector<[%panel]xf32> -> f32
+            func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %sum, %output) : (i1, f32, index, index, index, index, f32, buffer)
+          }
+        }
+      }
+    }
+  }
+  func.return
+}

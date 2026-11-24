@@ -206,6 +206,15 @@ span two weight tensors without repacking either one. The row path uses
 `ggml.bf16.grouped_dot` to false to multiply widened operands and sum
 adjacent pairs on profiles with basic FP32 arithmetic.
 
+For dense output, four subgroups share one X grid. A short panel reuses
+one weight row across several input rows. A wave32 matrix tile splits the
+K32 records round-robin among the four subgroups and combines their
+partials before storing. `ggml_q8_0_project_rows_bf16` rounds each sum
+once. `ggml_q8_0_project_rows_capped_f32` writes
+`cap * tanh(sum / cap)` in FP32 for a positive cap. Both accept live row and
+column counts, including an incomplete final tile. The caller chooses the
+schedule and passes the original weights directly.
+
 The independent [Q8 matrix suite](../../../kernel/ggml/linear/test/) owns tile,
 wave, staging, stream, layout, tail, and numerical coverage. Model suites retain
 only their distinct launch policy, preparation, and fused state/publication
