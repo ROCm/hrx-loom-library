@@ -223,6 +223,13 @@ both weight panels once and processes successive groups of 16 tokens. Each
 lane computes four complete output elements. Both kernels use the same
 live row count to select their work.
 
+The same controller produces query, key, value, and feed-forward inputs on
+the second and third passes through the core. The caller supplies the
+trained down, gain, forget, and normalization weights for its role. Full
+attention layers have separate query, key, and value normalization weights.
+The controller owns its rank and blended-row buffers until it publishes
+the weighted BF16 output. Successive roles can reuse that storage.
+
 DSpark consumes target features from visits 5, 23, 41, and 48. Each committed
 token supplies four 2,304-element BF16 rows. A learned four-way softmax mixes
 those rows for each of the three draft attention layers and the recurrent
