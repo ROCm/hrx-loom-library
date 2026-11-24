@@ -3,6 +3,7 @@
 
 #include "draft_block.h"
 #include "epoch.h"
+#include "motif/sequence/verification.h"
 
 #include <loomcxx/target.h>
 
@@ -41,15 +42,10 @@ static kernel::configuration feedback_grid(unsigned spans, unsigned compute_unit
     unsigned proposed = 0;
     if (credit) {
       unsigned limit = credit < length ? credit : length;
-      // The first input is the anchor. Every remaining candidate was offered
-      // to the target, including the suffix after its first disagreement.
+      // Credit limits the proposed count. Acceptance can stop earlier at
+      // EOS or at the first disagreement.
       proposed = limit - 1;
-      for (unsigned j = 0; j < limit; ++j) {
-        unsigned next = predictions[first_prediction + j];
-        result[3 + j] = next;
-        emitted = j + 1;
-        if (next == eos || emitted == limit || next != tokens[first_input + emitted]) break;
-      }
+      emitted = sequence::publish_verified_prefix(tokens + first_input, predictions + first_prediction, result + 3, limit, eos);
       consumed = emitted;
     } else if (span.flags & select_output) {
       result[3] = predictions[first_prediction];
