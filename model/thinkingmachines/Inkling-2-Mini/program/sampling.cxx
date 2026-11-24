@@ -4,6 +4,7 @@
 #include <loomcxx/kernel.h>
 #include <loomcxx/template.h>
 #include "draft_proposal.h"
+#include "epoch.h"
 
 namespace kernel = loom::kernel;
 using Index = loom::type::index;
@@ -12,8 +13,6 @@ using Scores = loom::type::buffer<const unsigned char>;
 using Word64 = unsigned long long;
 
 using inkling::draft::vocabulary;
-constexpr unsigned span_header_words = 10;
-constexpr unsigned span_words = 18;
 constexpr unsigned verify_width = 8;
 
 LOOM_TEMPLATE_DECL("sampling.categorical_excluding")
@@ -41,9 +40,8 @@ struct Policy {
   LOOM_INLINE bool active() const { return temperature > 0.f && top_k != 1; }
 };
 
-LOOM_INLINE static Policy policy(const unsigned* span) {
-  return {__builtin_bit_cast(float, span[12]), __builtin_bit_cast(float, span[13]), span[14],
-          (Word64(span[17]) << 32) | span[16]};
+LOOM_INLINE static Policy policy(const inkling::Span& span) {
+  return {span.temperature, span.top_p, span.top_k, (Word64(span.seed_high) << 32) | span.seed_low};
 }
 
 template <bool BFloat>
@@ -56,23 +54,21 @@ LOOM_INLINE static void sample(Policy settings, Scores logits, unsigned score_ro
 // A prompt selects its successor, while verification selects a successor
 // after each input. The target head can supply a subrange of those rows.
 [[loom::kernel(sample_grid<verify_width>)]]
-void inkling_sample_target(const unsigned* epoch, Scores logits, unsigned* ids, unsigned first_score, unsigned score_count) {
+void inkling_sample_target(const inkling::Epoch* epoch, Scores logits, unsigned* ids, unsigned first_score, unsigned score_count) {
   unsigned step = kernel::workgroup::count.x;
-  unsigned spans = epoch[2];
+  unsigned spans = epoch->spans;
   for (unsigned i = kernel::workgroup::id.x; i < spans; i += step) {
-    const unsigned* span = epoch + span_header_words + i * span_words;
+    const inkling::Span& span = epoch->span(i);
     Policy settings = policy(span);
     if (!settings.active()) continue;
-    unsigned length = span[0];
-    bool verifying = span[7] != 0;
-    unsigned results = verifying ? length : (span[6] & 1u);
+    unsigned results = span.scores();
     for (unsigned j = kernel::workgroup::id.y; j < results; j += verify_width) {
-      unsigned row = span[2] + j;
+      unsigned row = span.first_score + j;
       unsigned relative = row - first_score;
       if (relative < score_count) {
         // Later rows can reuse a previous draw's workgroup scratch.
         if (i >= step || j >= verify_width) kernel::workgroup::barrier();
-        sample<false>(settings, logits, relative, ids + row, span[1] + (verifying ? j + 1 : length));
+        sample<false>(settings, logits, relative, ids + row, span.position + (span.credit ? j + 1 : span.length));
       }
     }
   }
@@ -81,17 +77,17 @@ void inkling_sample_target(const unsigned* epoch, Scores logits, unsigned* ids, 
 // Each owner reads one packed BF16 logit row for the current proposal. The
 // absolute position couples its Philox draw to the target's verification.
 [[loom::kernel(sample_grid<1>)]]
-void inkling_draft_sample(const unsigned* epoch, Scores logits, inkling::draft::Selection* selections, unsigned proposal, const unsigned* depths) {
+void inkling_draft_sample(const inkling::Epoch* epoch, Scores logits, inkling::draft::Selection* selections, unsigned proposal, const unsigned* depths) {
   unsigned step = kernel::workgroup::count.x;
-  unsigned spans = epoch[2];
+  unsigned spans = epoch->spans;
   for (unsigned i = kernel::workgroup::id.x; i < spans; i += step) {
-    const unsigned* span = epoch + span_header_words + i * span_words;
+    const inkling::Span& span = epoch->span(i);
     Policy settings = policy(span);
-    if (!settings.active() || !(span[6] & 2u) || span[0] <= 1) continue;
-    unsigned owner = span[9];
+    if (!settings.active() || !span.drafts()) continue;
+    unsigned owner = span.draft_owner;
     if (proposal < depths[owner]) {
       if (i >= step) kernel::workgroup::barrier();
-      sample<true>(settings, logits, span[10] + proposal, &selections[owner].tokens[proposal], span[1] + proposal + 1);
+      sample<true>(settings, logits, span.first_proposal + proposal, &selections[owner].tokens[proposal], span.position + proposal + 1);
     }
   }
 }

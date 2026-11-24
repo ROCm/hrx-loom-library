@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "draft_block.h"
+#include "epoch.h"
 
 #include <loomcxx/target.h>
 
@@ -22,19 +23,18 @@ static kernel::configuration feedback_grid(unsigned spans, unsigned compute_unit
 // origins. One target prediction follows each verified input, while a prompt
 // requesting its next token has just one prediction for its final position.
 // The host consumes three counts followed by up to eight target-selected IDs.
-[[loom::kernel(feedback_grid)]] void inkling_draft_feedback(const unsigned* epoch, const unsigned* tokens, const unsigned* predictions, unsigned* feedback) {
+[[loom::kernel(feedback_grid)]] void inkling_draft_feedback(const inkling::Epoch* epoch, const unsigned* tokens, const unsigned* predictions, unsigned* feedback) {
   unsigned lanes = kernel::workgroup::size.x;
   unsigned first = unsigned(kernel::workgroup::id.x) * lanes + unsigned(kernel::workitem::id.x);
   unsigned stride = unsigned(kernel::workgroup::count.x) * lanes;
-  unsigned span_count = epoch[2];
-  unsigned eos = epoch[7];
+  unsigned span_count = epoch->spans;
+  unsigned eos = epoch->eos;
   for (unsigned i = first; i < span_count; i += stride) {
-    const unsigned* span = epoch + 10 + i * 18;
-    unsigned length = span[0];
-    unsigned first_prediction = span[2];
-    unsigned first_input = span[4];
-    unsigned flags = span[6];
-    unsigned credit = span[7];
+    const inkling::Span& span = epoch->span(i);
+    unsigned length = span.length;
+    unsigned first_prediction = span.first_score;
+    unsigned first_input = span.first_token;
+    unsigned credit = span.credit;
     unsigned* result = feedback + i * (3 + block_rows);
     unsigned consumed = length;
     unsigned emitted = 0;
@@ -51,7 +51,7 @@ static kernel::configuration feedback_grid(unsigned spans, unsigned compute_unit
         if (next == eos || emitted == limit || next != tokens[first_input + emitted]) break;
       }
       consumed = emitted;
-    } else if (flags & select_output) {
+    } else if (span.flags & select_output) {
       result[3] = predictions[first_prediction];
       emitted = 1;
     }

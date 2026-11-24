@@ -62,3 +62,9 @@ decoding request, nine decoding requests, and nine sharing a longer prompt
 exercise the different offer lengths, including a request with only two
 available guesses. The oracle checks the chosen words, depths, and probability
 accumulated at each stopping point.
+
+The packet scenarios write thirteen target rows into the eight-position
+recurrent ring and read back both a fork and a resumed request. They check
+the full retained rows, parent state, and guard regions. Shortening two
+offers on either side of a prompt also checks an overlapping token copy,
+external guesses, and the rebuilt prediction offsets.

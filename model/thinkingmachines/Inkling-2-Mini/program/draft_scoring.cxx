@@ -7,6 +7,7 @@
 #include <loomcxx/vector.h>
 #include <stdfloat>
 #include "draft_proposal.h"
+#include "epoch.h"
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
@@ -242,9 +243,9 @@ static kernel::configuration select_grid(Index owners, unsigned compute_units) {
   return {{count < capacity ? count : capacity, 1, 1}, {128, 1, 1}};
 }
 
-[[loom::kernel(select_grid)]] void inkling_draft_select(unsigned* depths, unsigned step, const Ranking* partial, Selection* selections, const unsigned* epoch) {
+[[loom::kernel(select_grid)]] void inkling_draft_select(unsigned* depths, unsigned step, const Ranking* partial, Selection* selections, const inkling::Epoch* epoch) {
   constexpr unsigned shards = (vocabulary + shard_words - 1) / shard_words;
-  unsigned owners = epoch[4], spans = epoch[2];
+  unsigned owners = epoch->draft_owners, spans = epoch->spans;
   unsigned lane = kernel::workitem::id.x, stride = kernel::workgroup::count.x;
   for (unsigned owner = kernel::workgroup::id.x; owner < owners; owner += stride) {
     if (step >= depths[owner]) continue;
@@ -257,7 +258,7 @@ static kernel::configuration select_grid(Index owners, unsigned compute_units) {
       selection.tokens[step] = result.word;
       // A prompt can contribute several fixed rows. Then the VM's budget
       // already accounts for that mix and governs verification depth.
-      if (spans == 1 || epoch[0] - epoch[6] == spans) {
+      if (spans == 1 || epoch->rows - epoch->draft_rows == spans) {
         float gain = (step ? selection.survival : 1.f) * acceptance(result.best - result.second);
         float expected = step ? selection.expected : 1.f;
         if (stop_before(spans, step, gain, expected)) depths[owner] = step;
