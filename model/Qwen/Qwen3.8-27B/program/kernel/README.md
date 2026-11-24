@@ -59,6 +59,12 @@ crossover. Other targets retain their matrix providers. The enclosing command
 samples the live count once and forwards it through the layers, allowing all
 indirect launch counts to share one device producer.
 
+DFlash attention assigns a workgroup to a query and a 128-channel head. Its
+subgroups traverse disjoint keys. At 32 lanes, a lane reads four adjacent
+channels and eight subgroups share a workgroup. At 64 lanes, it reads two
+channels and four subgroups share the group. The JIT specializes the vector
+loads, key stride, and scratch size from the target's subgroup width.
+
 Four/eight-row DFlash projections bind the shared Q4_K and Q6_K F32 panel
 templates to 512-workitem wave64 kernels. Every raw weight packet serves the
 complete row bank, and K1024 activation panels serve 64 Q4 or 48 Q6 channels.
