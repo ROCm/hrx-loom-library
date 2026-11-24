@@ -1,0 +1,155 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %value: index where [range(%value, 1, 1048576)]
+
+config.decl @inkling.spans : %value: index where [range(%value, 1, 1048576)]
+
+func.decl pure @inkling_draft_workspace_rows(%tokens: index, %spans: index) -> (index, index)
+
+func.decl pure @inkling_history_geometry() -> (i32, i32, i32, i32)
+
+kernel.decl @inkling_draft_packet(%spans: index, %units: i32) launch(%epoch: buffer, %tokens: buffer, %origins: buffer, %cache: buffer, %requests: buffer, %block_epoch: buffer, %score_epoch: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %recurrent: buffer, %anchor_field: i32)
+
+kernel.decl @inkling_token_embedding(%rows: index) launch(%requests: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer)
+
+kernel.decl @inkling_lora_embedding(%rows: index) launch(%requests: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %scale: f32, %hidden: buffer)
+
+command.decl @inkling_draft_transformer(%owners: index, %token_capacity: index, %span_capacity: index) launch(%draft: buffer, %requests: buffer, %epoch: buffer, %block_epoch: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %origins: buffer, %cache: buffer, %packed: buffer)
+
+kernel.decl @inkling_draft_project(%rows: index, %columns: index) launch(%epoch: buffer, %width: index, %split: index, %total: index, %input: buffer, %left: buffer, %right: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_candidates(%rows: index, %units: i32) launch(%epoch: buffer, %words: i32, %base: buffer, %statistics: buffer, %candidates: buffer)
+
+kernel.decl @inkling_draft_joint(%owners: index, %units: i32) launch(%requests: buffer, %depths: buffer, %features: buffer, %committed: buffer, %weight: buffer, %bias: buffer, %context: buffer)
+
+kernel.decl @inkling_draft_recur(%owners: index, %units: i32) launch(%requests: buffer, %depths: buffer, %step: i32, %previous: buffer, %pitch: i32, %embeddings: buffer, %weight: buffer, %context: buffer, %states: buffer, %latents: buffer)
+
+kernel.decl @inkling_draft_floor(%owners: index) launch(%depths: buffer, %step: i32, %words: i32, %candidates: buffer, %base: buffer, %statistics: buffer, %weights: buffer, %latents: buffer, %limits: buffer)
+
+kernel.decl @inkling_draft_score(%owners: index, %units: i32) launch(%requests: buffer, %depths: buffer, %step: i32, %words: i32, %base: buffer, %latents: buffer, %weights: buffer, %statistics: buffer, %ranking: buffer, %limits: buffer)
+
+kernel.decl @inkling_draft_select(%owners: index, %units: i32) launch(%depths: buffer, %step: i32, %ranking: buffer, %selections: buffer, %epoch: buffer)
+
+kernel.decl @inkling_draft_sample(%spans: i32, %units: i32) launch(%epoch: buffer, %logits: buffer, %selections: buffer, %step: i32, %depths: buffer)
+
+kernel.decl @inkling_draft_scatter(%spans: index) launch(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer)
+
+// One trained pass scores all live positions. Up to seven recurrent steps
+// then condition each owner's next guess on the word it just selected.
+command.def public @inkling_draft_proposal(%adapted: i1, %strength: f32) launch(%embedding: buffer, %normalization: buffer, %vocabulary: buffer, %draft: buffer, %adapter_a: buffer, %adapter_b: buffer, %epoch: buffer, %tokens: buffer, %origins: buffer, %cache: buffer, %folded: buffer, %statistics: buffer) {
+  %embedding_view = command.parameter %embedding, "token_embd.weight" : view<201024x2448xi8>
+  %table = command.parameter.base %embedding_view : view<201024x2448xi8> -> buffer
+  %norm_view = command.parameter %normalization, "token_embd_norm.weight" : view<2304xf32>
+  %gamma = command.parameter.base %norm_view : view<2304xf32> -> buffer
+  %head_view = command.parameter %vocabulary, "output.weight" : view<201024x2448xi8>
+  %head = command.parameter.base %head_view : view<201024x2448xi8> -> buffer
+  %joint_view = command.parameter %draft, "joint_proj.weight" : view<768x5120xbf16>
+  %joint = command.parameter.base %joint_view : view<768x5120xbf16> -> buffer
+  %bias_view = command.parameter %draft, "joint_proj.bias" : view<768xf32>
+  %bias = command.parameter.base %bias_view : view<768xf32> -> buffer
+  %markov_view = command.parameter %draft, "markov_w1.weight" : view<201024x256xbf16>
+  %markov = command.parameter.base %markov_view : view<201024x256xbf16> -> buffer
+
+  %token_capacity = config.get @inkling.tokens : index
+  %span_capacity = config.get @inkling.spans : index
+  %owner_capacity, %score_capacity = func.call pure @inkling_draft_workspace_rows(%token_capacity, %span_capacity) : (index, index) -> (index, index)
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %span_count = view.load %header[2] : view<10xi32> -> i32
+  %owner_count = view.load %header[4] : view<10xi32> -> i32
+  %depth = view.load %header[5] : view<10xi32> -> i32
+  %score_count = view.load %header[6] : view<10xi32> -> i32
+  %sampling = view.load %header[8] : view<10xi32> -> i32
+  %span_index = index.cast %span_count : i32 to index
+  %spans = index.assume %span_index [range(%span_index, 0, 1048576)] : index
+  %owner_index = index.cast %owner_count : i32 to index
+  %owners = index.assume %owner_index [range(%owner_index, 0, 1048576)] : index
+  %score_index = index.cast %score_count : i32 to index
+  %rows = index.assume %score_index [range(%score_index, 0, 1048576)] : index
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %one_owner = index.cmp eq, %owners, %c1 : index
+  %greedy = scalar.cmpi eq, %sampling, %c0_i32 : i32
+  %single_greedy = scalar.andi %one_owner, %greedy : i1
+  %candidate_rows = scf.select %single_greedy, %rows, %c0 : index
+
+  %word_bytes = index.constant 4 : offset
+  %pair_bytes = index.constant 8 : offset
+  %request_bytes = index.constant 12 : offset
+  %selection_stride = index.constant 36 : offset
+  %feature_stride = index.constant 4608 : offset
+  %owner_features = index.scale %owner_capacity, %feature_stride : index, offset -> offset
+  %score_features = index.scale %score_capacity, %feature_stride : index, offset -> offset
+  %owner_words = index.scale %owner_capacity, %word_bytes : index, offset -> offset
+  %owner_pairs = index.scale %owner_capacity, %pair_bytes : index, offset -> offset
+  %selection_bytes = index.scale %owner_capacity, %selection_stride : index, offset -> offset
+  %requests = buffer.alloca<global> align(256) %request_bytes : buffer
+  %block_epoch = buffer.alloca<global> align(256) %word_bytes : buffer
+  %score_epoch = buffer.alloca<global> align(256) %word_bytes : buffer
+  %lengths = buffer.alloca<global> align(256) %owner_pairs : buffer
+  %depths = buffer.alloca<global> align(256) %owner_pairs : buffer
+  %anchor_ids = buffer.alloca<global> align(256) %owner_words : buffer
+  %committed = buffer.alloca<global> align(256) %owner_features : buffer
+  %anchors = buffer.alloca<global> align(256) %owner_features : buffer
+  %features = buffer.alloca<global> align(256) %score_features : buffer
+  %selections = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %page_stride, %first, %second, %anchor_field = func.call pure @inkling_history_geometry() : () -> (i32, i32, i32, i32)
+  kernel.launch @inkling_draft_packet[%spans, %units](%epoch, %tokens, %origins, %cache, %requests, %block_epoch, %score_epoch, %lengths, %depths, %anchor_ids, %committed, %anchor_field) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32)
+  scf.if %adapted {
+    kernel.launch @inkling_lora_embedding[%owners](%requests, %anchor_ids, %table, %gamma, %adapter_a, %adapter_b, %strength, %anchors) : [index](buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  } else {
+    kernel.launch @inkling_token_embedding[%owners](%requests, %anchor_ids, %table, %gamma, %anchors) : [index](buffer, buffer, buffer, buffer, buffer)
+  }
+  command.launch @inkling_draft_transformer[%owners, %token_capacity, %span_capacity](%draft, %requests, %epoch, %block_epoch, %lengths, %depths, %anchors, %origins, %cache, %features) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %width = index.constant 2304 : index
+  %vocabulary_size = index.constant 200058 : index
+  %words = index.cast %vocabulary_size : index to i32
+  %proposals = index.constant 7 : index
+  // Each packed score row holds one BF16 value per actual vocabulary word.
+  // Each owner holds seven 768-float contexts and seven 256-BF16 states.
+  %score_stride = index.constant 400116 : offset
+  %context_stride = index.constant 21504 : offset
+  %state_stride = index.constant 3584 : offset
+  // One three-word ranking per 128 vocabulary entries, reused across steps.
+  %ranking_stride = index.constant 18756 : offset
+  %nominee_bytes = index.constant 1792 : offset
+  %score_bytes = index.scale %score_capacity, %score_stride : index, offset -> offset
+  %context_bytes = index.scale %owner_capacity, %context_stride : index, offset -> offset
+  %state_bytes = index.scale %owner_capacity, %state_stride : index, offset -> offset
+  %ranking_bytes = index.scale %owner_capacity, %ranking_stride : index, offset -> offset
+  %base = buffer.alloca<global> align(256) %score_bytes : buffer
+  %candidates = buffer.alloca<global> align(256) %nominee_bytes : buffer
+  %limits = buffer.alloca<global> align(256) %pair_bytes : buffer
+  %context = buffer.alloca<global> align(256) %context_bytes : buffer
+  %states = buffer.alloca<global> align(256) %state_bytes : buffer
+  %latents = buffer.alloca<global> align(256) %state_bytes : buffer
+  %ranking = buffer.alloca<global> align(256) %ranking_bytes : buffer
+  kernel.launch @inkling_draft_project[%rows, %vocabulary_size](%score_epoch, %width, %vocabulary_size, %vocabulary_size, %features, %head, %head, %base) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_draft_candidates[%candidate_rows, %units](%score_epoch, %words, %base, %statistics, %candidates) : [index, i32](buffer, i32, buffer, buffer, buffer)
+  kernel.launch @inkling_draft_joint[%owners, %units](%requests, %depths, %features, %committed, %joint, %bias, %context) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %anchor_pitch = scalar.constant 1 : i32
+  %selection_pitch = scalar.constant 9 : i32
+  scf.for %position = [%c0 to %proposals step %c1] unroll {
+    %step = index.cast %position : index to i32
+    %active = scalar.cmpi ult, %step, %depth : i32
+    %live = scf.select %active, %owners, %c0 : index
+    %floor_owners = scf.select %single_greedy, %live, %c0 : index
+    %sampled = scf.select %active, %sampling, %c0_i32 : i32
+    %first_step = index.cmp eq, %position, %c0 : index
+    %previous = scf.select %first_step, %anchor_ids, %selections : buffer
+    %pitch = scf.select %first_step, %anchor_pitch, %selection_pitch : i32
+    kernel.launch @inkling_draft_recur[%live, %units](%requests, %depths, %step, %previous, %pitch, %markov, %joint, %context, %states, %latents) : [index, i32](buffer, buffer, i32, buffer, i32, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_floor[%floor_owners](%depths, %step, %words, %candidates, %base, %statistics, %folded, %latents, %limits) : [index](buffer, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_score[%live, %units](%requests, %depths, %step, %words, %base, %latents, %folded, %statistics, %ranking, %limits) : [index, i32](buffer, buffer, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_select[%live, %units](%depths, %step, %ranking, %selections, %epoch) : [index, i32](buffer, i32, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_sample[%sampled, %units](%epoch, %base, %selections, %step, %depths) : [i32, i32](buffer, buffer, buffer, i32, buffer)
+  }
+  kernel.launch @inkling_draft_scatter[%spans](%epoch, %selections, %tokens, %depths) : [index](buffer, buffer, buffer, buffer)
+  command.return
+}
