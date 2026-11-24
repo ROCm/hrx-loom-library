@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "depth.h"
 #include "matrix_fragment.h"
 
 #include <loomcxx/numeric.h>
@@ -15,10 +16,9 @@ LOOM_INLINE static bool use_matrix(unsigned rows, bool available) { return avail
 constexpr unsigned rank = 64;
 constexpr unsigned token_panel = 4;
 constexpr unsigned threads = 256;
-constexpr unsigned channels = 2304;
+using inkling::depth::channels;
 constexpr unsigned packets = channels / 4;
-// A producer appends the row's inverse RMS in the first component of the trailer.
-constexpr unsigned row_stride = packets + 1;
+constexpr unsigned row_stride = inkling::depth::mixture_stride / 4;
 
 [[loom::inline]] Index inkling_control_panel_groups(Index rows, unsigned compute_units, bool matrix) {
   unsigned count = static_cast<long long>(rows);

@@ -1,0 +1,90 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include "depth.h"
+
+#include <loomcxx/numeric.h>
+#include <stdfloat>
+
+namespace depth = inkling::depth;
+namespace kernel = loom::kernel;
+namespace approximate = loom::scalar::approximate;
+using BFloat16 = std::bfloat16_t;
+
+// A visit always replaces its current state. A block boundary also retains
+// the same normalized row for later visits and recurrent passes.
+[[loom::kernel(depth::row_grid)]] void inkling_depth_snapshot(const unsigned* epoch, const BFloat16* hidden, unsigned slot, float* bank) {
+  unsigned lane = kernel::workitem::id.x;
+  for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
+    float values[depth::columns_per_thread];
+    float squares = 0.f;
+    [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
+      float value = float(hidden[row * depth::channels + k * depth::threads + lane]);
+      values[k] = value;
+      squares += value * value;
+    }
+    float scale = depth::inverse_rms(squares);
+    [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
+      unsigned channel = k * depth::threads + lane;
+      float value = values[k] * scale;
+      bank[(row * depth::slots + depth::current_slot) * depth::channels + channel] = value;
+      if (slot < depth::current_slot) bank[(row * depth::slots + slot) * depth::channels + channel] = value;
+    }
+  }
+}
+
+// One workgroup owns a token. The visit packs its contributing slots in
+// three-bit fields, oldest first. Keep each loaded row in registers while
+// reducing its dot product so the weighted sum needs no second bank read.
+template <bool ApplyWeight, typename Output>
+LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, Output* output) {
+  unsigned lane = kernel::workitem::id.x;
+  for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
+    float sums[depth::columns_per_thread]{};
+    float peak = -loom::infinity();
+    float mass = 0.f;
+    for (unsigned i = 0; i < count; ++i) {
+      unsigned slot = (order >> (3 * i)) & (depth::slots - 1);
+      float values[depth::columns_per_thread];
+      float dot = 0.f;
+      [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
+        unsigned channel = k * depth::threads + lane;
+        float value = bank[(row * depth::slots + slot) * depth::channels + channel];
+        values[k] = value;
+        dot += value * queries[query_row * depth::channels + channel];
+      }
+      // Attention over depth uses the square root of the hidden width (48).
+      float score = kernel::workgroup::reduce::addf(dot) / 48.f;
+      float next_peak = loom::scalar::maxnumf(peak, score);
+      float retained = approximate::expf(peak - next_peak);
+      float added = approximate::expf(score - next_peak);
+      mass = mass * retained + added;
+      peak = next_peak;
+      [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) sums[k] = sums[k] * retained + values[k] * added;
+    }
+    float squares = 0.f;
+    [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
+      sums[k] /= mass;
+      squares += sums[k] * sums[k];
+    }
+    float scale = depth::inverse_rms(squares);
+    [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
+      unsigned channel = k * depth::threads + lane;
+      if constexpr (ApplyWeight) output[row * depth::channels + channel] = BFloat16(sums[k] * scale * weight[channel]);
+      else output[row * depth::mixture_stride + channel] = sums[k];
+    }
+    if constexpr (!ApplyWeight) {
+      if (lane == 0) output[row * depth::mixture_stride + depth::channels] = scale;
+    }
+  }
+}
+
+// Ordinary visits publish BF16 inputs directly to their projection.
+[[loom::kernel(depth::row_grid)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, BFloat16* output) {
+  mix_depth<true>(epoch, bank, order, count, queries, query_row, weight, output);
+}
+
+// Recurrent visits pass two FP32 mixtures and their scales to the controller.
+[[loom::kernel(depth::row_grid)]] void inkling_depth_raw(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, float* output) {
+  mix_depth<false>(epoch, bank, order, count, queries, query_row, nullptr, output);
+}
