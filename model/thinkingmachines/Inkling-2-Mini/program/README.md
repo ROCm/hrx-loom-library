@@ -156,6 +156,14 @@ codebook turns each 16-weight packet into a BF16 vector. The Q8_0 packet
 carries signed codes with two separate scales, one for each 32-value dot
 product. Both paths accumulate into F32.
 
+For sparse packets a subgroup owns one Q8 output column or two adjacent
+NVFP4 columns. It loads each weight packet once, loads one activation packet
+per live row, and updates all of those rows in registers. A singleton skips
+the panel directory. Longer packets share its row assignments between gate/up
+and down. Both formats use the same BF16 pair reduction as the Qwen Q8 row
+projections. Weight scales are applied after each packet dot. Gate and up
+round separately before the clipped activation.
+
 The down projections return to token and choice order. All 2,304 channels of
 a token share its eight F32 router gains. Each lane weights eight BF16 expert
 values for one channel and rounds the sum once to BF16. A workgroup owns 64
