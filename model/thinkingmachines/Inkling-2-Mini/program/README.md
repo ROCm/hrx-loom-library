@@ -6,6 +6,13 @@ The token embedding reads the original GGML Q8_0 vocabulary and the F32
 use the same function. A learned mask and an encoded image already supply
 hidden vectors.
 
+Both the original and LoRA services export `advance` and `propose`. The
+first embeds the incoming tokens, runs the target, and returns its
+decisions for each span. In the same command the four observed target
+activations feed the trained draft history. The next proposal can read
+that history directly. The two registrations select the embedding and
+projection paths appropriate to their weights. [Target advance](target_advance.loom)
+
 The command samples the live row count from the device packet once and
 passes that value to the kernel launch configurations. Loom computes their
 indirect workgroup counts together. Replaying the command with a new packet
@@ -300,11 +307,10 @@ Long histories split a bounded set of partials among their active owners.
 Each partial supplies its maximum score, denominator, and weighted values
 so the merge produces one softmax over the complete window.
 
-The `propose` and `propose_lora` libraries each export the text service's
-`@propose` command. A registration links the one that matches its weight
-bindings. The LoRA entry takes one additional parameter scope for the two
-embedding factors and reads `inkling.lora.scale`. Both run the same three
-trained blocks and recurrent scorer. Each epoch supplies the live owners,
+The `commands` and `commands_lora` libraries expose the same two entry
+points. The LoRA `@propose` entry takes an additional parameter scope
+for the two embedding factors and reads `inkling.lora.scale`. Both run
+the same three trained blocks and recurrent scorer. Each epoch supplies the live owners,
 their maximum proposal depth, and the number of spans that need sampling.
 The seven recorded steps use those counts to skip work and reuse scratch.
 
