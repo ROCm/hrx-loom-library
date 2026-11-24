@@ -15,8 +15,10 @@ using Offset = loom::type::offset;
 
 // Tags of the native json.members_range record.
 constexpr Size kString = 0;
+constexpr Size kNumber = 1;
 constexpr Size kObject = 2;
 constexpr Size kArray = 3;
+constexpr Size kNull = 6;
 
 struct Members {
   // Immediate key/value ranges relative to the original JSON buffer.
@@ -33,6 +35,18 @@ struct Members {
 [[loom::import("json", "unescape")]] Size unescape(Bytes source, Size begin,
                                                    Size length, Storage target,
                                                    Size offset);
+[[loom::import("json", "parse_f64")]] double parse_number(Bytes source,
+                                                          Size begin,
+                                                          Size length);
+[[loom::symbol("text.format_fraction")]] Bytes format_fraction(double value);
+
+struct Bounds {
+  // First non-whitespace byte.
+  Offset begin;
+  // End of the trimmed UTF-8 range.
+  Offset end;
+};
+[[loom::symbol("text.trim")]] Bounds trim(Bytes source);
 [[loom::import("input", "require")]] void require(int condition,
                                                   Bytes diagnostic);
 
@@ -90,8 +104,11 @@ int compare(Bytes left, Slice a, Bytes right, Slice b) {
   return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
 }
 
+[[loom::inline]] static bool equals_range(Bytes source, Slice range, Bytes name) {
+  return compare(source, range, name, {0, length(name)}) == 0;
+}
 [[loom::inline]] static bool equal(Bytes left, Bytes right) {
-  return compare(left, {0, length(left)}, right, {0, length(right)}) == 0;
+  return equals_range(left, {0, length(left)}, right);
 }
 
 struct Writer {
@@ -413,6 +430,62 @@ Bytes string_value(Bytes source, Field member) {
   return member.type == kString ? decoded(source, member.value) : LITERAL("");
 }
 
+}  // namespace
+
+// Normalize the public request vocabulary to the trained prompt numbers.
+[[loom::symbol("inkling.chat.named_effort")]] Bytes named_effort(Bytes name) {
+  Bounds bounds = trim(name);
+  Size begin = static_cast<unsigned long long>(bounds.begin);
+  Size end = static_cast<unsigned long long>(bounds.end);
+  Slice key{begin, end - begin};
+  if (equals_range(name, key, LITERAL("none"))) return LITERAL("0");
+  if (equals_range(name, key, LITERAL("minimal"))) return LITERAL("0.1");
+  if (equals_range(name, key, LITERAL("low"))) return LITERAL("0.2");
+  if (equals_range(name, key, LITERAL("medium"))) return LITERAL("0.7");
+  if (equals_range(name, key, LITERAL("high"))) return LITERAL("0.9");
+  if (equals_range(name, key, LITERAL("xhigh")) || equals_range(name, key, LITERAL("max"))) return LITERAL("0.99");
+  return LITERAL("");
+}
+
+namespace {
+
+Bytes effort_value(Bytes source, Field field) {
+  if (field.type < 0 || field.type == kNull) return LITERAL("");
+  if (field.type == kNumber) {
+    double value = parse_number(source, field.value.begin, field.value.length);
+    require(value >= 0 && value <= 0.99, LITERAL("reasoning_effort must be in [0, 0.99]"));
+    return format_fraction(value);
+  }
+  require(field.type == kString,
+          LITERAL("reasoning_effort must be a name or a number in [0, 0.99]"));
+  Bytes number = named_effort(decoded(source, field.value));
+  require(length(number) != 0, LITERAL("Unknown Inkling reasoning_effort"));
+  return number;
+}
+
+Bytes reasoning_effort(Bytes request, Members root) {
+  const Bytes key = LITERAL("reasoning_effort");
+  Bytes effort = effort_value(request, lookup(request, root, key));
+  Field kwargs = lookup(request, root, LITERAL("chat_template_kwargs"));
+  if (kwargs.type >= 0 && kwargs.type != kNull) {
+    require(kwargs.type == kObject, LITERAL("chat_template_kwargs must be an object"));
+    Members options = members(request, kwargs.value.begin, kwargs.value.length);
+    Bytes nested = effort_value(request, lookup(request, options, key));
+    if (length(nested)) {
+      require(!length(effort) || equal(effort, nested),
+              LITERAL("Conflicting reasoning_effort values"));
+      return nested;
+    }
+  }
+  return length(effort) ? effort : LITERAL("0.9");
+}
+
+void write_effort(Writer& out, Bytes value) {
+  out.append(LITERAL("<|message_system|><|content_text|>Thinking effort level: "));
+  out.append(value);
+  out.append(LITERAL("<|end_message|>"));
+}
+
 void envelope(Writer& out, Bytes role, Bytes name, Bytes channel,
               Bytes content) {
   out.append(role);
@@ -515,13 +588,11 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
                                                      Bytes schemas) {
   const Bytes system = LITERAL("system"), user = LITERAL("user"),
               assistant = LITERAL("assistant"), tool = LITERAL("tool");
-  const Bytes effort = LITERAL(
-      "<|message_system|><|content_text|>Thinking "
-      "effort level: 0<|end_message|>");
   Writer out = writer(length(request));
   out.append(declare_tools(schemas));
   Writer names = writer(0);
   Members root = members(request, 0, length(request));
+  Bytes effort = reasoning_effort(request, root);
   Field history = lookup(request, root, LITERAL("messages"));
   Members messages =
       members(request, history.value.begin, history.value.length);
@@ -539,7 +610,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     require(is_system || is_user || is_assistant || is_tool,
             LITERAL("Unknown Inkling message role"));
     if (!effort_written && !is_system) {
-      out.append(effort);
+      write_effort(out, effort);
       effort_written = true;
     }
     Bytes header = is_system      ? LITERAL("<|message_system|>")
@@ -580,7 +651,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     }
   }
   if (!effort_written) {
-    out.append(effort);
+    write_effort(out, effort);
   }
   return out.finish();
 }
