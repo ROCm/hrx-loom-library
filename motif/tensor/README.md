@@ -12,6 +12,8 @@ layouts, or aliasing rules remain explicit even when two operations implement
 the same mathematical formula. Each source documents those contracts beside
 its public declarations.
 
+For greedy token selection, each lane can scan its share of a vocabulary row with `selection_argmax_f32_pair`. Pass the lane winners to `selection.argmax_f32.workgroup` to get the maximum score and lowest token ID with that score. The result has the same two fields as the input, so a second workgroup can merge partition winners with the same operation.
+
 Target-neutral algorithms coexist with native fragment implementations. A
 fragment provider names its required subgroup and external target contract;
 the composition leaf supplies the concrete binding. Storage and synchronization
