@@ -108,6 +108,13 @@ the next input if generation continues. A Loom caller can pass independent
 extents and interleaved input records directly to the
 [verification motif](../motif/sequence/README.md).
 
+For example, a drafter offers `A B C`. The target processes `anchor A B C` in
+one batch and draws `A X Y Z` after those inputs. The verifier publishes
+`A X` and returns two. The model commits the rows for `anchor A` and uses
+`X` as the next input. If the target draws `A B C Z` instead, it can publish
+all four IDs, including the bonus token `Z`. EOS or the request's remaining
+output credit can shorten either result.
+
 The model owns the trained proposal and the state associated with those rows.
 Inkling returns the count to its history commit. Qwen also builds a compact
 list of spans for recurrent replay. Both Qwen's MTP head and its separate
@@ -123,6 +130,15 @@ it is expected to save. The verifier consumes the prefix each head actually
 offers. Both choices can vary by request within the same batch.
 [Flash-Next proposal](../kernel/sequence/qwen3_8/mtp_proposal.loom)
 and [Inkling proposal scoring](../model/thinkingmachines/Inkling-2-Mini/program/draft_scoring.cxx).
+
+A head trained on intermediate activations expects particular target layers
+in a fixed order. For example, transformer layer zero produces hidden state
+one in an interface that counts the embedding output as state zero. Two draft
+heads trained on the same ordered layers can consume the same captured values
+from a compatible target. Each can use the
+library's [weight projections](../motif/linear/ggml/README.md) and
+[vocabulary reductions](../motif/tensor/README.md) while choosing its own
+weight traversal and confidence calculation.
 
 ### Derive compiler files from provider dependencies
 
