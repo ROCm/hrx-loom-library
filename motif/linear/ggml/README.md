@@ -202,7 +202,7 @@ of waves sharing the reduction. Each wave visits every Nth K32 record and
 returns eight FP32 accumulator elements per lane. This permits a tile to
 span two weight tensors without repacking either one. The row path uses
 `vector.dot2f` by default. A composition can specialize
-`ggml.q8_0_bf16.grouped_dot` to false to multiply widened operands and sum
+`ggml.bf16.grouped_dot` to false to multiply widened operands and sum
 adjacent pairs on profiles with basic FP32 arithmetic.
 
 The independent [Q8 matrix suite](../../../kernel/ggml/linear/test/) owns tile,
