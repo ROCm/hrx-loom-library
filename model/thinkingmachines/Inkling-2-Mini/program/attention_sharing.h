@@ -17,6 +17,17 @@ struct SharedHistory {
   unsigned prompt_bands;
 };
 
+// One shard of a single query head. The numerator and mass are scaled
+// relative to the peak so they can be rescaled together at reduction.
+struct Partial {
+  // Unnormalized weighted value for each output channel.
+  float values[history::head_channels];
+  // Largest attention score in this shard, including its sink if present.
+  float peak;
+  // Sum of the exponential weights relative to the peak.
+  float mass;
+};
+
 constexpr unsigned page_tokens = history::page_positions;
 constexpr unsigned prefix_threshold = 2048;
 constexpr unsigned bias_window = 1024;

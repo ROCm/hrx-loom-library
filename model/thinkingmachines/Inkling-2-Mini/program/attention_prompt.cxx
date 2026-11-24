@@ -1,9 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include "attention_history.h"
+#include "attention_page.h"
 #include "attention_sharing.h"
-#include "matrix_fragment.h"
 
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
@@ -16,13 +15,11 @@ using BFloat = matrix::BFloat;
 using Operand = matrix::Operand;
 using Half = matrix::HalfOperand;
 using Accumulator = matrix::Accumulator;
-using Float16 = float __attribute__((ext_vector_type(16)));
-using ValueRow = std::float16_t __attribute__((ext_vector_type(16)));
+using inkling::attention::Float16;
+using inkling::attention::ValueRow;
 using ValueHalf = std::float16_t __attribute__((ext_vector_type(8)));
-using ValueWords = unsigned short __attribute__((ext_vector_type(16)));
+using inkling::attention::ValueWords;
 using HalfWords = unsigned short __attribute__((ext_vector_type(8)));
-using KeyPacket = signed char __attribute__((ext_vector_type(16)));
-using ValuePacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(16)));
 using Size = __SIZE_TYPE__;
 using Word64 = unsigned long long;
 
@@ -30,6 +27,9 @@ constexpr unsigned page_positions = inkling::attention::page_tokens;
 constexpr unsigned window = inkling::attention::bias_window;
 using inkling::attention::prefix_threshold;
 using inkling::attention::complete_prefix;
+using inkling::attention::page_keys;
+using inkling::attention::page_values;
+using inkling::attention::tail_values;
 using inkling::attention::use_prompt_tiles;
 constexpr unsigned kv_heads = inkling::history::kv_heads;
 constexpr unsigned query_heads = 24;
@@ -41,57 +41,6 @@ constexpr unsigned threads = 192;
 constexpr float prefix_probability_gain = 8.f;
 
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
-
-LOOM_INLINE static Operand page_keys(const BFloat* base, unsigned packet, unsigned time) {
-  if (!history::compact) {
-    const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
-    return *reinterpret_cast<const Operand*>(page.keys[packet][time]);
-  }
-  const auto& page = *reinterpret_cast<const history::CompactPageHead*>(base);
-  auto codes = *reinterpret_cast<const KeyPacket*>(page.keys[packet][time]);
-  return loom::convert<Operand>(loom::convert<Float16>(codes) * float(page.key_scales[time]));
-}
-
-// E4M3FN and FP16 share the ordering of their exponent and fraction fields.
-// Aligning the three fraction bits yields the E4M3FN value divided by 256,
-// including subnormals and signed zero. Magnitude 127 is the reserved NaN.
-LOOM_INLINE static ValueRow decode_values(ValuePacket codes, float gain) {
-  using Bytes = unsigned char __attribute__((ext_vector_type(16)));
-  using Words = unsigned short __attribute__((ext_vector_type(16)));
-  Words bits = loom::convert<Words>(__builtin_bit_cast(Bytes, codes));
-  Words magnitude = bits & 0x7fu;
-  Words sign = (bits & 0x80u) << 8;
-  Words nan_exponent = ((magnitude + 1u) & 0x80u) << 7;
-  ValueRow scaled = __builtin_bit_cast(ValueRow, sign | (magnitude << 7) | nan_exponent);
-  return scaled * std::float16_t(gain * (256.f / history::value_gain));
-}
-
-// Shared memory holds the sixteen native 16-bit matrix operands, including
-// their original BF16 exponent range in the BF16 specialization.
-LOOM_INLINE static ValueWords page_values(const BFloat* base, unsigned channel, float gain) {
-  if (!history::compact) {
-    const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
-    return *reinterpret_cast<const ValueWords*>(page.values[channel]);
-  }
-  const auto& page = *reinterpret_cast<const history::CompactPageHead*>(base);
-  auto codes = *reinterpret_cast<const ValuePacket*>(page.values[channel]);
-  return __builtin_bit_cast(ValueWords, decode_values(codes, gain));
-}
-
-// Only the last, partly retained page needs sixteen channels at one time.
-// Complete pages load each transposed value packet in one read.
-LOOM_INLINE static Operand tail_values(const BFloat* base, unsigned packet, unsigned time) {
-  if (!history::compact) {
-    const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
-    Operand values{};
-    [[loom::unroll]] for (unsigned i = 0; i < 16; ++i) values[i] = page.values[packet * 16 + i][time];
-    return values;
-  }
-  const auto& page = *reinterpret_cast<const history::CompactPageHead*>(base);
-  ValuePacket codes{};
-  [[loom::unroll]] for (unsigned i = 0; i < 16; ++i) codes[i] = page.values[packet * 16 + i][time];
-  return loom::convert<Operand>(decode_values(codes, 1.f));
-}
 
 // Each packed interval owns the request-relative tiles whose first row is
 // inside it. A tile may end in the next packed interval. This keeps all
