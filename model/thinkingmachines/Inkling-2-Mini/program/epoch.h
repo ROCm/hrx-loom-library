@@ -87,6 +87,8 @@ struct Coordinate {
   unsigned first_token;
   // Exclusive absolute position following the span.
   unsigned end;
+
+  LOOM_INLINE unsigned start_position(unsigned row) const { return position - (row - first_token); }
 };
 
 static_assert(sizeof(Span) == 18 * sizeof(unsigned));

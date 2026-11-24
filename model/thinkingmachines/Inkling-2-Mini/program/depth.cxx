@@ -13,7 +13,8 @@ using BFloat16 = std::bfloat16_t;
 
 // A visit always replaces its current state. A block boundary also retains
 // the same normalized row for later visits and recurrent passes.
-[[loom::kernel(depth::row_grid)]] void inkling_depth_snapshot(const unsigned* epoch, const BFloat16* hidden, unsigned slot, float* bank) {
+template <typename Input>
+LOOM_INLINE static void snapshot(const unsigned* epoch, const Input* hidden, unsigned slot, float* bank) {
   unsigned lane = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
     float values[depth::columns_per_thread];
@@ -31,6 +32,20 @@ using BFloat16 = std::bfloat16_t;
       if (slot < depth::current_slot) bank[(row * depth::slots + slot) * depth::channels + channel] = value;
     }
   }
+}
+
+[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_snapshot(const unsigned* epoch, const BFloat16* hidden, unsigned slot, float* bank) {
+  snapshot(epoch, hidden, slot, bank);
+}
+
+// Attention publishes its FP32 residual into the transient slot. Saved
+// block and pass endpoints remain available for the feed-forward query.
+[[loom::kernel(depth::row_grid<8>)]] void inkling_depth_post_norm(const unsigned* epoch, const float* residual, float* bank) {
+  snapshot(epoch, residual, depth::current_slot, bank);
+}
+
+[[loom::kernel(depth::row_grid<8>)]] void inkling_norm_input(const unsigned* epoch, const BFloat16* hidden, const float* weight, BFloat16* output) {
+  depth::normalize_weighted<depth::Mean::reciprocal_product>(epoch, hidden, weight, output);
 }
 
 // One workgroup owns a token. The visit packs its contributing slots in
@@ -80,11 +95,11 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
 }
 
 // Ordinary visits publish BF16 inputs directly to their projection.
-[[loom::kernel(depth::row_grid)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, BFloat16* output) {
+[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, BFloat16* output) {
   mix_depth<true>(epoch, bank, order, count, queries, query_row, weight, output);
 }
 
 // Recurrent visits pass two FP32 mixtures and their scales to the controller.
-[[loom::kernel(depth::row_grid)]] void inkling_depth_raw(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, float* output) {
+[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_raw(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, float* output) {
   mix_depth<false>(epoch, bank, order, count, queries, query_row, nullptr, output);
 }

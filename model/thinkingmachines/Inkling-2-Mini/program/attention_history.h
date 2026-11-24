@@ -35,6 +35,9 @@ constexpr unsigned page_positions = 16;
 constexpr unsigned head_channels = 128;
 constexpr unsigned kv_heads = 8;
 constexpr float value_gain = 32.f;
+// A convolution ring position stores projected K/V, attention output, then expert output.
+constexpr unsigned attention_field = 2 * kv_heads * head_channels;
+constexpr unsigned experts_field = attention_field + 2304;
 
 [[loom::config("inkling.attention.history.compact")]] extern const bool compact;
 
@@ -83,6 +86,26 @@ LOOM_INLINE static Size window_head(HistoryGeometry geometry, unsigned visit, un
 LOOM_INLINE static Size readable_endpoint(const unsigned long long* origins, unsigned slot, unsigned start) {
   const auto* record = origins + Size(slot) * 5;
   return Size(record[start != record[3]]) / sizeof(std::bfloat16_t);
+}
+
+// The first few tokens of a span may read taps from the committed ring.
+// Once a tap falls inside the span, its value is in the staged projection.
+// Both pointers start at the first channel of the caller's field. At the
+// maximum 2^20 rows, residual element indices fit in unsigned. The wider
+// K/V projection uses a size_t row to cover its full address range.
+template <unsigned StagedPitch, typename RowIndex>
+LOOM_INLINE static float convolve(const std::bfloat16_t* staged, const std::bfloat16_t* ring, ConvolutionGeometry geometry, const float* weights, const std::bfloat16_t* extra, unsigned position, RowIndex row, unsigned first, unsigned channel, bool dynamic_weights) {
+  float sum = float(staged[row * StagedPitch + channel]);
+  [[loom::unroll]] for (unsigned lag = 0; lag < 4; ++lag) {
+    if (lag <= position) {
+      float past = lag <= row - first ? float(staged[(row - lag) * StagedPitch + channel])
+                                      : float(ring[((position - lag) % geometry.positions) * geometry.channels + channel]);
+      float weight = weights[channel * 4 + 3 - lag];
+      if (dynamic_weights) weight += float(extra[lag]);
+      sum += past * weight;
+    }
+  }
+  return float(std::bfloat16_t(sum * (dynamic_weights ? 1.f / 3.f : 0.4472135955f)));
 }
 
 }  // namespace inkling::history

@@ -6,6 +6,13 @@ runs once. Each of the 48 visits owns its own attention and convolution
 history. DSpark consumes four target features and shares the target's input
 embedding and vocabulary projection. [Publisher configuration](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/config.json)
 
+Within a visit, attention and routed experts each filter their projected
+channels across four token positions. The first tokens of a continuation
+read earlier positions from the session's committed ring. Later tokens read
+their request's preceding rows directly from the current batch. At a six-layer
+boundary attention starts a fresh residual. The experts add to that FP32
+residual, then publish BF16 input for the next visit.
+
 The [decoder and chat programs](program/) and their [checks](test/) build
 independently. Inkling represents one assistant reply as an optional reasoning
 message followed by its visible text and a turn delimiter. Returning both
