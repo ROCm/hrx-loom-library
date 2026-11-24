@@ -6,6 +6,7 @@
 #include <loomcxx/target.h>
 #include <loomcxx/vector.h>
 #include <stdfloat>
+#include "motif/tensor/topk.h"
 #include "draft_proposal.h"
 #include "epoch.h"
 
@@ -52,11 +53,10 @@ struct Ranking {
     }
   }
 
-  LOOM_INLINE Ranking across_workgroup(unsigned words) const {
-    float peak = kernel::workgroup::reduce::maxnumf(best);
-    unsigned winner = kernel::workgroup::reduce::minui(best == peak ? word : words);
-    float runner = kernel::workgroup::reduce::maxnumf(word == winner ? second : best);
-    return {peak, winner, runner};
+  LOOM_INLINE Ranking across_workgroup() const {
+    auto selected = selection::workgroup_argmax(best, word);
+    float runner = kernel::workgroup::reduce::maxnumf(word == selected.id ? second : best);
+    return {selected.score, selected.id, runner};
   }
 };
 
@@ -97,7 +97,7 @@ static kernel::configuration floor_grid(Index owner) {
     unsigned word = candidates[row * nominees + i];
     if (word < words) ranking.consider(word_score(word, base + row * words, statistics, weights, state), word);
   }
-  float floor = ranking.across_workgroup(words).second;
+  float floor = ranking.across_workgroup().second;
   float square = 0.f;
   for (unsigned i = kernel::subgroup::lane_id(); i < packets; i += unsigned(kernel::subgroup::size())) {
     square += packet_dot(state[i], state[i]);
@@ -252,7 +252,7 @@ static kernel::configuration select_grid(Index owners, unsigned compute_units) {
     Ranking ranking{-__builtin_inff(), vocabulary, -__builtin_inff()};
     for (unsigned i = lane; i < shards; i += 128) ranking.combine(partial[Size(owner) * shards + i]);
     if (owner >= stride) kernel::workgroup::barrier();
-    Ranking result = ranking.across_workgroup(vocabulary);
+    Ranking result = ranking.across_workgroup();
     if (!lane) {
       Selection& selection = selections[owner];
       selection.tokens[step] = result.word;

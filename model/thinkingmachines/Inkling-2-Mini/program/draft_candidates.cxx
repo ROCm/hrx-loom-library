@@ -3,6 +3,7 @@
 
 #include <loomcxx/kernel.h>
 #include <stdfloat>
+#include "motif/tensor/topk.h"
 
 namespace kernel = loom::kernel;
 using BFloat = std::bfloat16_t;
@@ -36,8 +37,7 @@ static kernel::configuration candidate_grid(Index rows, unsigned compute_units) 
         winner = word;
       }
     }
-    float peak = kernel::workgroup::reduce::maxnumf(best);
-    unsigned id = kernel::workgroup::reduce::minui(best == peak ? winner : words);
-    if (!lane) candidates[job] = id;
+    auto selected = selection::workgroup_argmax(best, winner);
+    if (!lane) candidates[job] = selected.id;
   }
 }
