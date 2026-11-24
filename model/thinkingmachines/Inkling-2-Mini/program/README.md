@@ -417,3 +417,12 @@ three counts in each record distinguish consumed inputs, emitted words, and
 proposals presented for verification. The latter includes lookup candidates.
 The VM updates trained forecast confidence only when the drafter supplied the
 proposals.
+
+Preparation binds the target and drafter from the card's `model` and
+`draft` parameter scopes. The proposal borrows the target's embedding,
+normalization, and vocabulary weights through distinct checkpoint bindings so
+they retain the same placement as in the target command. The LoRA variant
+also supplies a binding for the two embedding adapter tensors. Both variants
+use the same host preparation and resident layout. Increasing the session
+capacity preserves existing requests' draft confidence and sampler seeds.
+The next epoch folds the shared draft projection into the new device arena.
