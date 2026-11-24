@@ -5,6 +5,7 @@
 #include <loomcxx/math.h>
 #include <stdfloat>
 #include "motif/tensor/topk.h"
+#include "epoch.h"
 #include "vocabulary.h"
 
 namespace kernel = loom::kernel;
@@ -27,8 +28,8 @@ static kernel::configuration score_grid(Index live_rows, unsigned compute_units)
 // Only the live prefix of a window reaches the vocabulary projection. The
 // head count and compact rows are published by the same dispatch.
 [[loom::kernel(score_grid<1>)]]
-void inkling_head_gather(const unsigned* total, unsigned first, unsigned capacity, unsigned* count, const inkling::ScoreRow* selected, const BFloat* hidden, BFloat* active) {
-  unsigned remaining = *total - first;
+void inkling_head_gather(const inkling::Epoch* epoch, unsigned first, unsigned capacity, unsigned* count, const inkling::ScoreRow* selected, const BFloat* hidden, BFloat* active) {
+  unsigned remaining = epoch->scores - first;
   unsigned rows = remaining < capacity ? remaining : capacity;
   unsigned lane = kernel::workitem::id.x;
   if (kernel::workgroup::id.x == 0 && lane == 0) *count = rows;

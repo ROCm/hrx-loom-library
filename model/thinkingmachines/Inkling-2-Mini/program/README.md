@@ -315,6 +315,13 @@ corrected BF16 logit into its packed base row, and the sampler reads the
 complete distribution for each request that needs it. Completed positions
 and inactive sessions keep their previous contents in both modes.
 
+The target scores only the hidden rows that need a next-token decision. Each
+selection names a hidden row and the slot that will receive its token ID.
+For 16 spans with up to eight decisions each, the vocabulary projection
+reuses space for 32 rows even if the prompt has thousands of tokens. Greedy
+selection and any request-seeded sampling finish before the next window
+overwrites its logits.
+
 Target verification and the trained drafter use the same categorical sampler
 as Qwen. A request's seed and absolute prediction position identify its draw.
 The target reads FP32 logits from the current vocabulary projection and writes
