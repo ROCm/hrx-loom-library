@@ -1,0 +1,301 @@
+config.decl @inkling.attention.history.compact : i1
+
+kernel.decl @inkling_attention_score(%rows: i32, %longest: i32, %spans: i32, %units: i32, %full_visit: i1) launch(%full: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partials: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_combine(%rows: i32, %longest: i32, %spans: i32, %units: i32) launch(%full: i1, %epoch: buffer, %coords: buffer, %projection: buffer, %partials: buffer, %output: buffer)
+
+// Direct publication, two-way reduction, four neighboring queries sharing a
+// page, and two independent spans whose old keys must still use global pages.
+func.def pure @dimensions(%configuration: index) -> (i32, i32, i32, i1) {
+  %lengths = vector.constanti [4, 20, 1028, 1026, 1028, 1044] : vector<6xi32>
+  %counts = vector.constanti [1, 1, 1, 2, 2, 1] : vector<6xi32>
+  %rows = vector.constanti [4, 4, 4, 4, 8, 4] : vector<6xi32>
+  %length = vector.extract %lengths[%configuration] : vector<6xi32> -> i32
+  %spans = vector.extract %counts[%configuration] : vector<6xi32> -> i32
+  %active = vector.extract %rows[%configuration] : vector<6xi32> -> i32
+  %fresh = index.constant 0 : index
+  %wrap = index.constant 5 : index
+  %old = index.cmp ne, %configuration, %fresh : index
+  %paged = index.cmp ult, %configuration, %wrap : index
+  %full = scalar.andi %old, %paged : i1
+  func.return %active, %length, %spans, %full : i32, i32, i32, i1
+}
+
+command.def @decode(%configuration: index) launch(%epoch: buffer, %origins: buffer, %coords: buffer, %projection: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %output: buffer) {
+  %rows, %last, %spans, %full = func.call pure @dimensions(%configuration) : (index) -> (i32, i32, i32, i1)
+  %global_visit = scalar.constant 5 : i32
+  %window_visit = scalar.constant 0 : i32
+  %visit = scf.select %full, %global_visit, %window_visit : i32
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+  %partial_bytes = index.constant 1597440 : offset
+  %partial = buffer.alloca<global> align(16) %partial_bytes : buffer
+  kernel.launch @inkling_attention_score[%rows, %last, %spans, %units, %full](%full, %visit, %origins, %epoch, %coords, %projection, %queries, %aux, %staged, %cache, %relative, %partial, %output) : [i32, i32, i32, i32, i1](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_attention_combine[%rows, %last, %spans, %units](%full, %epoch, %coords, %projection, %partial, %output) : [i32, i32, i32, i32](i1, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Physical page zero is empty. Only the last complete logical page of each
+// span maps to page one, whose final position has a winning key in channel 97.
+func.def pure @page_words() -> (index) {
+  %compact = config.get @inkling.attention.history.compact : i1
+  %dense = index.constant 294912 : index
+  %packed = index.constant 164864 : index
+  %words = scf.select %compact, %packed, %dense : index
+  func.return %words : index
+}
+
+// The value in each channel is 1, 2, or 4. Both encodings represent it exactly.
+func.def @make_page(%configuration: index, %cache: buffer) {
+  %origin = index.constant 0 : offset
+  %compact = config.get @inkling.attention.history.compact : i1
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %heads = index.constant 8 : index
+  %width = index.constant 128 : index
+  %dense_stride = index.constant 4096 : index
+  %compact_stride = index.constant 4128 : index
+  %compact_halves = index.constant 2064 : index
+  %scale_offset = index.constant 2063 : index
+  %key_offset = index.constant 1777 : index
+  %value_offset = index.constant 2063 : index
+  %page_width = index.constant 16 : index
+  %stride = scf.select %compact, %compact_stride, %dense_stride : index
+  %key_i8 = scalar.constant 64 : i8
+  %key_bf = scalar.constant 64.0 : bf16
+  %scale = scalar.constant 1.0 : f16
+  %powers = index.constant 3 : index
+  %encoded = vector.constanti [96, 104, 112] : vector<3xi8>
+  %values = vector.constantf [1.0, 2.0, 4.0] : vector<3xbf16>
+  %wrap = index.constant 5 : index
+  %sliding = index.cmp eq, %configuration, %wrap : index
+  scf.if %sliding {
+    // Position 1032 wrapped into ring slot 1. Slot 12 still contains an
+    // older, larger key whose logical position is outside the 1024-key window.
+    %ring = buffer.view %cache[%origin] : buffer -> view<5306368xbf16>
+    %window_origin = index.constant 3194880 : index
+    %head_pitch = index.constant 263936 : index
+    %winner_key = index.constant 353 : index
+    %stale_key = index.constant 3169 : index
+    %winner_values = index.constant 384 : index
+    %stale = scalar.constant 127.0 : bf16
+    scf.for %head = [%begin to %heads step %step] {
+      %base = index.madd %head, %head_pitch, %window_origin : index
+      %key = index.add %base, %winner_key : index
+      %old = index.add %base, %stale_key : index
+      view.store %key_bf, %ring[%key] : bf16, view<5306368xbf16>
+      view.store %stale, %ring[%old] : bf16, view<5306368xbf16>
+      %value_base = index.add %base, %winner_values : index
+      scf.for %column = [%begin to %width step %step] {
+        %logical = index.add %head, %column : index
+        %power = index.rem %logical, %powers : index
+        %value = vector.extract %values[%power] : vector<3xbf16> -> bf16
+        %address = index.add %value_base, %column : index
+        view.store %value, %ring[%address] : bf16, view<5306368xbf16>
+      }
+    }
+  } else {
+    %words = func.call pure @page_words() : () -> (index)
+    %word_bytes = index.constant 2 : index
+    %start = index.mul %words, %word_bytes : index
+    %page_base = index.cast %start : index to offset
+    %bytes = buffer.view %cache[%page_base] : buffer -> view<65536xi8>
+    %half = buffer.view %cache[%page_base] : buffer -> view<32768xf16>
+    %dense = buffer.view %cache[%page_base] : buffer -> view<32768xbf16>
+    scf.for %head = [%begin to %heads step %step] {
+      %base = index.mul %head, %stride : index
+      %key = index.add %base, %key_offset : index
+      scf.if %compact {
+        %s = index.madd %head, %compact_halves, %scale_offset : index
+        view.store %scale, %half[%s] : f16, view<32768xf16>
+        view.store %key_i8, %bytes[%key] : i8, view<65536xi8>
+      } else {
+        view.store %key_bf, %dense[%key] : bf16, view<32768xbf16>
+      }
+      scf.for %column = [%begin to %width step %step] {
+        %logical = index.add %head, %column : index
+        %power = index.rem %logical, %powers : index
+        %local = index.madd %column, %page_width, %value_offset : index
+        %address = index.add %base, %local : index
+        scf.if %compact {
+          %code = vector.extract %encoded[%power] : vector<3xi8> -> i8
+          view.store %code, %bytes[%address] : i8, view<65536xi8>
+        } else {
+          %value = vector.extract %values[%power] : vector<3xbf16> -> bf16
+          view.store %value, %dense[%address] : bf16, view<32768xbf16>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+func.def @make_rows(%configuration: index, %epoch: buffer, %origins: buffer, %coords: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %relative: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %slots = buffer.view %origins[%origin] : buffer -> view<80xi64>
+  %coordinates = buffer.view %coords[%origin] : buffer -> view<8x4xi32>
+  %q = buffer.view %queries[%origin] : buffer -> view<8x24x144xbf16>
+  %sinks = buffer.view %aux[%origin] : buffer -> view<8x88xbf16>
+  %stage = buffer.view %staged[%origin] : buffer -> view<8x2048xbf16>
+  %bias = buffer.view %relative[%origin] : buffer -> view<1024x16xf32>
+  %map_offset = index.constant 80 : offset
+  %maps = buffer.view %origins[%map_offset] : buffer -> view<2x68xi32>
+  %first_map = scalar.constant 80 : i64
+  %second_map = scalar.constant 352 : i64
+  view.store %first_map, %slots[4] : i64, view<80xi64>
+  view.store %second_map, %slots[9] : i64, view<80xi64>
+  %rows, %last, %spans, %full = func.call pure @dimensions(%configuration) : (index) -> (i32, i32, i32, i1)
+  %counts = vector.from_elements %rows, %last, %spans : vector<3xi32>
+  vector.store %counts, %header[0] : vector<3xi32>, view<3xi32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %span_count = index.cast %spans : i32 to index
+  %row_count = index.cast %rows : i32 to index
+  %per_span = index.div %row_count, %span_count : index
+  %end = index.cast %last : i32 to index
+  %long_start = index.sub %end, %per_span : index
+  %mixed_case = index.constant 4 : index
+  %crosses_page = index.cmp eq, %configuration, %mixed_case : index
+  %short_start = index.constant 15 : index
+  %heads = index.constant 8 : index
+  %group = index.constant 3 : index
+  %width = index.constant 128 : index
+  %key_lane = index.constant 97 : index
+  %self_bias = scalar.constant 256.0 : f32
+  %sink = scalar.constant 256.0 : bf16
+  %unit = scalar.constant 1.0 : bf16
+  %query = scalar.constant 128.0 : bf16
+  %first_key = scalar.constant 16.0 : bf16
+  view.store %self_bias, %bias[0, 0] : f32, view<1024x16xf32>
+  scf.for %row = [%begin to %row_count step %step] {
+    %slot = index.div %row, %per_span : index
+    %first = index.mul %slot, %per_span : index
+    %local = index.rem %row, %per_span : index
+    %first_slot = index.cmp eq, %slot, %begin : index
+    %short = scalar.andi %crosses_page, %first_slot : i1
+    %start = scf.select %short, %short_start, %long_start : index
+    %position = index.add %start, %local : index
+    %end_position = index.add %start, %per_span : index
+    %bound = index.cast %end_position : index to i32
+    %a = index.cast %slot : index to i32
+    %b = index.cast %position : index to i32
+    %c = index.cast %first : index to i32
+    %point = vector.from_elements %a, %b, %c, %bound : vector<4xi32>
+    vector.store %point, %coordinates[%row, 0] : vector<4xi32>, view<8x4xi32>
+    %is_first = index.cmp eq, %local, %begin : index
+    %page_length = index.constant 16 : index
+    %has_page = index.cmp uge, %start, %page_length : index
+    %published = scalar.andi %has_page, %full : i1
+    %map_page = scalar.andi %is_first, %published : i1
+    scf.if %map_page {
+      %count = index.div %start, %page_length : index
+      %last_index = index.sub %count, %step : index
+      %last_complete = index.assume %last_index [ge(%last_index, 0), lt(%last_index, 68)] : index
+      %physical_page = scalar.constant 1 : i32
+      view.store %physical_page, %maps[%slot, %last_complete] : i32, view<2x68xi32>
+    }
+    scf.for %head = [%begin to %heads step %step] {
+      %sink_head = index.mul %head, %group : index
+      %self_head = index.add %sink_head, %step : index
+      %key_head = index.add %self_head, %step : index
+      view.store %sink, %sinks[%row, %sink_head] : bf16, view<8x88xbf16>
+      view.store %unit, %q[%row, %self_head, 128] : bf16, view<8x24x144xbf16>
+      view.store %query, %q[%row, %key_head, 97] : bf16, view<8x24x144xbf16>
+      scf.if %is_first {
+        %channel = index.madd %head, %width, %key_lane : index
+        view.store %first_key, %stage[%row, %channel] : bf16, view<8x2048xbf16>
+      }
+    }
+  }
+  func.return
+}
+
+// The three heads sharing a K/V head choose the zero-valued sink, their
+// own staged row, and the largest key respectively. The gate is one half.
+func.def @expected(%epoch: buffer, %origins: buffer, %coords: buffer, %projection: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %stage = buffer.view %staged[%origin] : buffer -> view<8x2048xbf16>
+  %out = buffer.view %output[%origin] : buffer -> view<9x3072xbf16>
+  %coordinates = buffer.view %coords[%origin] : buffer -> view<8x4xi32>
+  %count = view.load %header[0] : view<3xi32> -> i32
+  %active = index.cast %count : i32 to index
+  %rows = index.assume %active [ge(%active, 0), le(%active, 8)] : index
+  %past_key = index.constant 15 : index
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %hidden = index.constant 3072 : index
+  %width = index.constant 128 : index
+  %group = index.constant 3 : index
+  %value_origin = index.constant 1024 : index
+  %values = vector.constantf [1.0, 2.0, 4.0] : vector<3xbf16>
+  %sink = scalar.constant 0.0 : bf16
+  %gate = scalar.constant 0.5 : f32
+  scf.for %row = [%begin to %rows step %step] {
+    %absolute = view.load %coordinates[%row, 1] : view<8x4xi32> -> i32
+    %first_word = view.load %coordinates[%row, 2] : view<8x4xi32> -> i32
+    %position = index.cast %absolute : i32 to index
+    %first_row = index.cast %first_word : i32 to index
+    %base = index.assume %first_row [ge(%first_row, 0), lt(%first_row, 8)] : index
+    %local = index.sub %row, %base : index
+    %start = index.sub %position, %local : index
+    %history = index.cmp ugt, %start, %past_key : index
+    scf.for %channel = [%begin to %hidden step %step] {
+      %head = index.div %channel, %width : index
+      %column = index.rem %channel, %width : index
+      %kv = index.div %head, %group : index
+      %role = index.rem %head, %group : index
+      %from_sink = index.cmp eq, %role, %begin : index
+      %self = index.cmp eq, %role, %step : index
+      %kv_column = index.madd %kv, %width, %column : index
+      %v = index.add %kv_column, %value_origin : index
+      %current = view.load %stage[%row, %v] : view<8x2048xbf16> -> bf16
+      %first = view.load %stage[%base, %v] : view<8x2048xbf16> -> bf16
+      %logical = index.add %kv, %column : index
+      %power = index.rem %logical, %group : index
+      %old = vector.extract %values[%power] : vector<3xbf16> -> bf16
+      %key = scf.select %history, %old, %first : bf16
+      %attended = scf.select %self, %current, %key : bf16
+      %selected = scf.select %from_sink, %sink, %attended : bf16
+      %value = scalar.extf %selected : bf16 to f32
+      %gated = scalar.mulf %value, %gate : f32
+      %bf = scalar.fptrunc %gated : f32 to bf16
+      view.store %bf, %out[%row, %channel] : bf16, view<9x3072xbf16>
+    }
+  }
+  func.return
+}
+
+func.def pure @cache_words(%configuration: index) -> (index) {
+  %wrap = index.constant 5 : index
+  %sliding = index.cmp eq, %configuration, %wrap : index
+  %ring = index.constant 5306368 : index
+  %plane = index.constant 32768 : index
+  %stride = func.call pure @page_words() : () -> (index)
+  %page = index.add %stride, %plane : index
+  %capacity = scf.select %sliding, %ring, %page : index
+  func.return %capacity : index
+}
+
+check.scenario public @decoded_heads configure[6](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<3xi32>
+    %origins = check.generate.fill value(0) : tensor<80xi64>
+    %coords = check.generate.fill value(0) : tensor<8x4xi32>
+    %projection = check.generate.fill value(0.0) : tensor<8x8576xbf16>
+    %queries = check.generate.fill value(0.0) : tensor<8x24x144xbf16>
+    %aux = check.generate.fill value(0.0) : tensor<8x88xbf16>
+    %staged = check.generate.iota offset(0.0) step(1.0) period(7) : tensor<8x2048xbf16>
+    %cache_words = check.generate<@cache_words>(%configuration) : (index) -> (index)
+    %cache = check.generate.fill value(0) : tensor<[%cache_words]xi16>
+    %relative = check.generate.fill value(0.0) : tensor<1024x16xf32>
+    %output = check.generate.fill value(-16.0) : tensor<9x3072xbf16>
+    check.generate<@make_rows>(%configuration, %epoch, %origins, %coords, %queries, %aux, %staged, %relative) : (index, tensor<3xi32>, tensor<80xi64>, tensor<8x4xi32>, tensor<8x24x144xbf16>, tensor<8x88xbf16>, tensor<8x2048xbf16>, tensor<1024x16xf32>) -> ()
+    check.generate<@make_page>(%configuration, %cache) : (index, tensor<[%cache_words]xi16>) -> ()
+    check.compare<@decode, @expected>[%configuration](%epoch, %origins, %coords, %projection, %queries, %aux, %staged, %cache, %relative, %output) : [index](tensor<3xi32>, tensor<80xi64>, tensor<8x4xi32>, tensor<8x8576xbf16>, tensor<8x24x144xbf16>, tensor<8x88xbf16>, tensor<8x2048xbf16>, tensor<[%cache_words]xi16>, tensor<1024x16xf32>, tensor<9x3072xbf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<9x3072xbf16>
+    }
+  }
+  check.return
+}
