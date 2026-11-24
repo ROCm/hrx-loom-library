@@ -115,6 +115,15 @@ DFlash2 checkpoint use the same feedback kernel.
 [Inkling C++ caller](../model/thinkingmachines/Inkling-2-Mini/program/draft_feedback.cxx)
 and [Qwen Loom caller](../kernel/sequence/qwen3_8/accept.loom).
 
+The drafter also decides how many tokens to offer. Flash-Next's MTP head
+offers the token it just computed, then uses confidence to decide whether
+another neural step is worth running. Inkling's DSpark head can leave its
+last guess out of the packet when verifying that guess would cost more than
+it is expected to save. The verifier consumes the prefix each head actually
+offers. Both choices can vary by request within the same batch.
+[Flash-Next proposal](../kernel/sequence/qwen3_8/mtp_proposal.loom)
+and [Inkling proposal scoring](../model/thinkingmachines/Inkling-2-Mini/program/draft_scoring.cxx).
+
 ### Derive compiler files from provider dependencies
 
 The [Qwen composition](../model/Qwen/Qwen3.8-27B/BUILD.bazel) declares primary
