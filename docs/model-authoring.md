@@ -131,14 +131,29 @@ offers. Both choices can vary by request within the same batch.
 [Flash-Next proposal](../kernel/sequence/qwen3_8/mtp_proposal.loom)
 and [Inkling proposal scoring](../model/thinkingmachines/Inkling-2-Mini/program/draft_scoring.cxx).
 
-A head trained on intermediate activations expects particular target layers
-in a fixed order. For example, transformer layer zero produces hidden state
-one in an interface that counts the embedding output as state zero. Two draft
-heads trained on the same ordered layers can consume the same captured values
-from a compatible target. Each can use the
-library's [weight projections](../motif/linear/ggml/README.md) and
-[vocabulary reductions](../motif/tensor/README.md) while choosing its own
-weight traversal and confidence calculation.
+Two heads trained against the same target can also share the activations
+that feed them. A model author adding Radix DSpark to Qwen3.8-27B can reuse
+DFlash2's capture of transformer layers 5, 19, 33, 47, and 61, counting from zero.
+A reference that includes the embedding as hidden state zero calls these
+states 6, 20, 34, 48, and 62. For each token, the Qwen target writes the five
+5,120-element rows side by side. Each head reads that row of 25,600 features,
+applies its own projection to 5,120 values, and normalizes the result. The
+weight format selects the contraction. The target can produce the features
+once regardless of which compatible head consumes them.
+[DSpark checkpoint configuration](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/blob/b9a5dbdf03bc999c6c73c426b19c2d9041cea393/config.json),
+[Qwen's DFlash2 command](../model/Qwen/Qwen3.8-27B/program/dflash_context.loom),
+[library weight projections](../motif/linear/ggml/README.md), and
+[row normalization](../motif/tensor/rmsnorm.loom).
+
+When bringing up a head, freeze the features for a short token prefix and
+feed those exact rows to the reference drafter and the new implementation.
+Compare the proposed IDs in order, including the first prediction after the
+anchor. Then exercise a rejection and continue from the target's correction.
+Matching a whole reply can hide a drafter that gets every guess wrong because
+the target still supplies the right tokens. Measure the number of guesses
+offered, the number accepted, and completed tokens per second at both single
+and concurrent requests. Extra verification rows compete with other live
+requests for the same device.
 
 ### Derive compiler files from provider dependencies
 
