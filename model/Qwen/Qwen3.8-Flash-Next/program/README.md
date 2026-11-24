@@ -222,6 +222,13 @@ matrix paths use the same wave32 layout as Inkling. Each lane supplies 16
 operand elements on RDNA3 and eight on RDNA4. Both paths accumulate in F32
 and use the layout's row mapping when publishing BF16 results.
 
+Below 128 live tokens, the GDN QKV projection reads the prepared Q8 scale and
+code planes directly. Up to four tokens share a dot product's weight reads.
+Larger cohorts use the same BF16 contraction as Inkling, reusing each block
+of 32 weights across 32 tokens and each input across 64 output channels.
+Each wave accumulates in F32 and publishes BF16 directly to the output view.
+A final one-to-three-token tail uses dots in the same dispatch.
+
 Large GDN projection cohorts use 128-token by 256-channel workgroups. Eight
 waves share a K64 input panel; each lane retains two prepared K32 weight
 blocks in registers and exchanges them within its wave to form matrix
