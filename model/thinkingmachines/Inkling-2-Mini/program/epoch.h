@@ -77,7 +77,20 @@ struct Epoch {
   LOOM_INLINE Span& span(unsigned i) { return reinterpret_cast<Span*>(this + 1)[i]; }
 };
 
+// Every live token has one coordinate, including prompt rows without a score.
+struct Coordinate {
+  // Resident session whose attention and convolution state this token uses.
+  unsigned resident;
+  // Absolute token position in that session.
+  unsigned position;
+  // Offset of the span's first token within the packed epoch.
+  unsigned first_token;
+  // Exclusive absolute position following the span.
+  unsigned end;
+};
+
 static_assert(sizeof(Span) == 18 * sizeof(unsigned));
 static_assert(sizeof(Epoch) == 10 * sizeof(unsigned));
+static_assert(sizeof(Coordinate) == 4 * sizeof(unsigned));
 
 }  // namespace inkling
