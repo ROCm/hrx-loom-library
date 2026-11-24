@@ -128,7 +128,13 @@ locates the newest sixteen occurrences, and backward comparison selects the
 longest suffix, breaking ties toward the newest occurrence. A match of at least
 eight tokens supplies the complete remaining proposal tail only when those
 IDs are already committed. The target still verifies every proposed token.
-Sampled requests retain neural drafting.
+Sampled requests give the lookup an empty search range and retain neural
+drafting.
+
+The scan stores one bit per token position. A 32-lane subgroup writes one
+32-bit word per ballot. On a 64-lane subgroup the two halves write adjacent
+words. Each workgroup scans only as far as committed history and publishes
+one summary, so the selector can skip empty regions.
 
 The accepted-ID plane shares the draft KV page map and registered retention
 geometry, so forks, page reuse, and restoration move it with the cache. Pending
