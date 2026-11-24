@@ -61,7 +61,7 @@ LOOM_INLINE static attention::SharedHistory verification_history(const unsigned*
   limit = kernel::workgroup::reduce::minui(limit);
   unsigned pages = common_pages(spans, count, origins, limit);
   if (pages < 256 || pages * 2 < total) return {};
-  unsigned shards = rows <= 8 ? 64 : rows <= 16 ? 32 : 16;
+  unsigned shards = attention::verification_shards(rows, longest);
   unsigned shared = shards * pages / total;
   // The newest page and the current tentative positions belong to each span.
   return {pages, shared < shards ? shared : shards - 1, 0};
