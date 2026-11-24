@@ -10,7 +10,8 @@ using Index = loom::type::index;
 using Float4 = float __attribute__((ext_vector_type(4)));
 
 // Complete 16-row fragments amortize the matrix schedule for longer packets.
-constexpr unsigned matrix_minimum_rows = 48;
+LOOM_INLINE static bool use_matrix(unsigned rows, bool available) { return available && rows >= 48; }
+
 constexpr unsigned rank = 64;
 constexpr unsigned token_panel = 4;
 constexpr unsigned threads = 256;
@@ -19,12 +20,12 @@ constexpr unsigned packets = channels / 4;
 // A producer appends the row's inverse RMS in the first component of the trailer.
 constexpr unsigned row_stride = packets + 1;
 
-static kernel::configuration rank_grid(Index rows, unsigned compute_units) {
+[[loom::inline]] Index inkling_control_panel_groups(Index rows, unsigned compute_units, bool matrix) {
   unsigned count = static_cast<long long>(rows);
   unsigned panels = (count + token_panel - 1) / token_panel;
   unsigned tasks = panels * rank;
   unsigned resident = compute_units * 8;
-  return {{count >= matrix_minimum_rows ? 0u : (tasks < resident ? tasks : resident), 1, 1}, {threads, 1, 1}};
+  return Index(use_matrix(count, matrix) ? 0u : (tasks < resident ? tasks : resident));
 }
 
 template <unsigned Rows>
@@ -59,7 +60,7 @@ LOOM_INLINE void project_rows(unsigned count, unsigned first, unsigned column, c
 
 // Each of the 64 outputs contracts a trained weight row against the two
 // normalized 2,304-channel mixtures. Tokens in a panel share that weight row.
-[[loom::kernel(rank_grid)]] void inkling_control_down(const unsigned* epoch, const Float4* current, const Float4* message, const Float4* weights, float* result) {
+LOOM_DEVICE [[loom::inline]] void inkling_control_down_rows(const unsigned* epoch, const Float4* current, const Float4* message, const Float4* weights, float* result) {
   unsigned rows = epoch[0];
   unsigned tasks = ((rows + token_panel - 1) / token_panel) * rank;
   for (unsigned task = kernel::workgroup::id.x; task < tasks; task += unsigned(kernel::workgroup::count.x)) {
@@ -80,6 +81,22 @@ using Sum = matrix::Accumulator;
 // Four waves reduce independent 16-channel blocks before the final rank sum.
 constexpr unsigned reduction_waves = 4;
 constexpr unsigned matrix_packets = channels / 16;
+
+struct TileGroups {
+  // Rank-column groups across each sixteen-token tile.
+  Index columns;
+  // Resident row tiles before the kernel loops over the next stripe.
+  Index rows;
+};
+
+// Each row tile has four independent 16-column outputs. Share inputs between
+// neighbors once the row tiles can occupy the machine with the narrower grid.
+[[loom::inline]] TileGroups inkling_control_tile_groups(Index rows, unsigned units, bool matrix) {
+  unsigned count = matrix::word(rows), tiles = (count + 15) / 16;
+  unsigned groups = tiles * 3 >= units ? 2u : 4u;
+  unsigned resident = units * 8 / groups;
+  return {Index(use_matrix(count, matrix) ? groups : 0u), Index(tiles < resident ? tiles : resident)};
+}
 
 namespace {
 struct Components {
@@ -142,15 +159,6 @@ LOOM_INLINE void publish(Sum partial, Sum* values, float* result, unsigned first
   }
 }
 
-// Each row tile has four independent 16-column outputs. Share inputs between
-// neighbors once the row tiles can occupy the machine with the narrower grid.
-static kernel::configuration controller_grid(loom::type::index rows, unsigned units) {
-  unsigned count = matrix::word(rows), tiles = (count + 15) / 16;
-  unsigned groups = tiles * 3 >= units ? 2u : 4u;
-  unsigned resident = units * 8 / groups;
-  return {{count < matrix_minimum_rows ? 0u : groups, tiles < resident ? tiles : resident, 1}, {reduction_waves * 32, 1, 1}};
-}
-
 template <unsigned Columns>
 LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float4* message, const Float16* weights, Sum* partial, float* result) {
   unsigned lane = kernel::subgroup::lane_id(), part = kernel::subgroup::id();
@@ -185,8 +193,8 @@ LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float
 }
 }  // namespace
 
-[[loom::kernel(controller_grid)]] void inkling_control_down_matrix(const unsigned* epoch, const Float4* current, const Float4* message, const Float16* weights, float* result) {
-  LOOM_WORKGROUP Sum partial[2 * reduction_waves * 32];
+LOOM_DEVICE [[loom::inline]] void inkling_control_down_tiles(const unsigned* epoch, const Float4* current, const Float4* message, const Float16* weights, float* result) {
+  Sum* partial = loom::buffer::alloca<Sum, loom::memory_space::workgroup, alignof(Sum)>(2 * reduction_waves * 32);
   if (kernel::workgroup::count.x == 2) {
     project_tiles<2>(epoch[0], current, message, weights, partial, result);
   } else {
