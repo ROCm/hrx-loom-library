@@ -245,6 +245,14 @@ Long histories split a bounded set of partials among their active owners.
 Each partial supplies its maximum score, denominator, and weighted values
 so the merge produces one softmax over the complete window.
 
+The `propose` and `propose_lora` libraries each export the text service's
+`@propose` command. A registration links the one that matches its weight
+bindings. The LoRA entry takes one additional parameter scope for the two
+embedding factors and reads `inkling.lora.scale`. Both run the same three
+trained blocks and recurrent scorer. Each epoch supplies the live owners,
+their maximum proposal depth, and the number of spans that need sampling.
+The seven recorded steps use those counts to skip work and reuse scratch.
+
 The trained recurrent head adds a 256-coordinate correction to the draft
 vocabulary scores. At model preparation the target's original Q8 vocabulary
 matrix projects the learned hidden-output weights and bias once. The two BF16
