@@ -23,15 +23,20 @@ static kernel::configuration commit_grid(unsigned rows, unsigned units) {
 }
 
 LOOM_INLINE static void publish_page(HistoryGeometry geometry, const Word64* origins, unsigned slot, unsigned visit,
-                                     unsigned position, unsigned channel, const BFloat* staged, Size row, BFloat* arena) {
+                                     unsigned position, unsigned channel, const BFloat* staged, Size row, unsigned rows, BFloat* arena) {
   unsigned page = history::page_map(origins, slot)[position / history::page_positions];
   unsigned head = channel % key_width / history::head_channels;
   unsigned column = channel % history::head_channels, time = position % history::page_positions;
-  // K tiles hold 16 consecutive channels per position. V tiles transpose
-  // those axes so one matrix operand reads sixteen positions of a channel.
-  unsigned word = channel < key_width ? (column / 16 * 16 + time) * 16 + column % 16 :
-      history::head_channels * history::page_positions + column * history::page_positions + time;
-  arena[history::page_word(geometry, page) + history::page_head(geometry, visit, head) + word] = staged[row * kv_width + channel];
+  Size base = history::page_word(geometry, page) + history::page_head(geometry, visit, head);
+  auto* plane = reinterpret_cast<history::PageHead*>(arena + base);
+  float value = float(staged[row * kv_width + channel]);
+  if (channel < key_width) {
+    float scale = float(staged[Size(rows) * kv_width + row * history::kv_heads + head]);
+    plane->keys[column / 16][time][column % 16] = static_cast<signed char>(value / scale);
+    if (!column) plane->key_scales[time] = std::float16_t(scale);
+  } else {
+    plane->values[column][time] = loom::convert<loom::type::float8_e4m3fn_t>(value * history::value_gain);
+  }
 }
 
 LOOM_INLINE static void publish_window(HistoryGeometry geometry, unsigned visit, unsigned position, unsigned end, unsigned channel,
@@ -92,7 +97,7 @@ LOOM_INLINE static void publish_convolution(ConvolutionGeometry geometry, unsign
     BFloat* writer = arena + Size(endpoint[1]) / sizeof(BFloat);
     bool fork = row == first && position == endpoint[3] && endpoint[0] != endpoint[1];
     if (channel < kv_width) {
-      if (visit % 6 == 5) publish_page(geometry, origins, slot, visit, position, channel, key_value, row, arena);
+      if (visit % 6 == 5) publish_page(geometry, origins, slot, visit, position, channel, key_value, row, epoch[0], arena);
       else publish_window(geometry, visit, position, end, channel, key_value, row, reader, writer, fork);
     }
     publish_convolution(convolution, visit, position, end, channel, row, projection, attention, experts, reader, writer, fork);

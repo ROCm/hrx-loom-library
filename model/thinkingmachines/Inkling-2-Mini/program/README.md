@@ -14,10 +14,12 @@ embedding. A single row skips expert panel construction. Each embedding
 workgroup retains a whole row through normalization and stores its result.
 
 Each 16-token page starts with 64 target K/V head planes, eight for each
-full-attention visit. The last 64 KiB holds sixteen BF16 draft rows. The BF16
-target and draft together use 36 KiB per token. Each writable endpoint carries
-the 1,024-position sliding windows, space for seven tentative successors, and
-the convolution and draft states. Saving a conversation shares its pages.
+full-attention visit. A plane holds 2,048 signed key bytes, 2,048 E4M3FN
+value bytes, and sixteen FP16 key scales. The last 64 KiB holds sixteen
+BF16 draft rows. Together these use 329,728 bytes per page, or 20,608
+bytes per retained token. Each writable endpoint carries the 1,024-position
+sliding windows, space for seven tentative successors, and the convolution
+and draft states. Saving a conversation shares its pages.
 Forking gives the child a writable endpoint so rejected guesses leave the
 parent intact.
 
@@ -57,8 +59,10 @@ without adding work for inactive requests.
 
 On full visits, queries and keys round to signed bytes with a power-of-two
 scale per token and head. Normalized values round to E4M3FN after scaling
-by 32. Prompt attention reads the decoded BF16 values. The verifier can
-read the same query as signed bytes. For `n` live rows, the K/V buffer holds
+by 32. This rounding can change next-token probabilities even with the same
+checkpoint weights. Prompt attention reads BF16 keys and FP16 values. The
+verifier can read the same query as signed bytes. For `n` live rows, the
+K/V buffer holds
 `n × 2,048` BF16 elements followed by `n × 8` BF16 key scales. The query
 buffer holds `n × 24 × 144` BF16 elements, then `n × 24 × 128` signed bytes
 and `n × 24` BF16 scales. Sliding visits use the dense BF16 fields.
@@ -68,9 +72,12 @@ three query heads that read that K/V head. Each request span keeps its own
 causal bounds. Full-attention visits merge an earlier prefix and apply the
 learned position bias within its 1,024-position window. Queries occupy matrix
 columns in both passes. Each pair of lanes shares one query maximum, and
-the probability column feeds the value product directly. The recent-window
-pass rotates the learned distance scores into key order in the space it
-later uses for output. After normalization it gates all 128 channels per head.
+the probability column feeds one FP16 value product with FP32 accumulation.
+The distant prefix scales probabilities by eight and values by one eighth to
+keep small weights representable. Softmax peaks and mass stay in FP32.
+The recent-window pass rotates learned distance scores into key order in the
+space it later uses for output. After normalization it gates all 128 channels
+per head.
 
 For long full-attention visits, an earlier dispatch handles complete pages
 outside the position-bias window. Twelve waves share two pages across 64

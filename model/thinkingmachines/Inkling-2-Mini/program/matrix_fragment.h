@@ -64,11 +64,12 @@ LOOM_INLINE static Operand repack_lhs(Accumulator value) {
 // Convert matrix result columns into the K interval consumed by a right
 // operand. Interleaved result rows use the partner half-wave to restore
 // K order. Contiguous rows are already in native right-operand order.
-LOOM_INLINE static Operand repack_rhs(HalfOperand local) {
-  if (split_k()) return loom::vector::concat<0, Operand>(local, local);
-  HalfOperand partner = loom::kernel::subgroup::shuffle_xor(local, 16u, 32u).value;
+template <class Packet, class Part>
+LOOM_INLINE static Packet repack_rhs(Part local) {
+  if (split_k()) return loom::vector::concat<0, Packet>(local, local);
+  Part partner = loom::kernel::subgroup::shuffle_xor(local, 16u, 32u).value;
   bool upper = loom::kernel::subgroup::lane_id() >= 16;
-  return loom::vector::interleave<0, Operand>(upper ? partner : local, upper ? local : partner);
+  return loom::vector::interleave<0, Packet>(upper ? partner : local, upper ? local : partner);
 }
 
 LOOM_INLINE static HalfOperand half_operand(Operand value) {
