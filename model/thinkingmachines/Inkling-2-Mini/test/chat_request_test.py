@@ -17,7 +17,6 @@ STOP = "<|content_model_end_sampling|>"
 THOUGHT = "<|content_thinking|>"
 TEXT = "<|content_text|>"
 INVOKE = "<|content_invoke_tool_json|>"
-EFFORT = "<|message_system|>" + TEXT + "Thinking effort level: 0.9" + END
 USER = {"role": "user", "content": "Inspect the records."}
 READ = {
     "type": "function",
@@ -47,6 +46,10 @@ def call(name, arguments):
     return MODEL + name + INVOKE + '{"name":"' + name + '","args":' + arguments + "}" + END
 
 
+def effort(level):
+    return "<|message_system|>" + TEXT + "Thinking effort level: " + level + END
+
+
 def history_call(identifier, name, arguments):
     return {"id": identifier, "type": "function", "function": {"name": name, "arguments": arguments}}
 
@@ -61,9 +64,9 @@ class ChatRequestTest(unittest.TestCase):
         vocab["λ"] = 128
         self.tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
 
-    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None):
+    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, **options):
         request = self.directory / "request.json"
-        request.write_text(json.dumps({"model": "Inkling-2-Mini", "tools": tools, "messages": messages}))
+        request.write_text(json.dumps({"model": "Inkling-2-Mini", "tools": tools, "messages": messages, **options}))
         command = [
             str(CHECKER),
             f"--model={CARD}",
@@ -94,14 +97,18 @@ class ChatRequestTest(unittest.TestCase):
             {"role": "tool", "tool_call_id": "first", "content": "Read."},
         ]
         calls = call("read", '{"a":{"z":3,"b":7},"z":12}') + call("edit", "{}")
-        expected = ("<|message_system|>" + TEXT + "System." + END + EFFORT
-                    + "<|message_user|>" + TEXT + USER["content"] + END
-                    + MODEL + THOUGHT + "Looking." + END + calls + STOP
-                    + "<|message_tool|>edit" + TEXT + "Edited." + END
-                    + "<|message_tool|>read" + TEXT + "Read." + END)
-        state = self.run_request(messages, [READ, EDIT])
-        self.assertEqual(state["prompt"], declaration(READ, EDIT) + expected)
-        self.assertEqual(self.run_request(messages)["prompt"], expected)
+        system = "<|message_system|>" + TEXT + "System." + END
+        history = ("<|message_user|>" + TEXT + USER["content"] + END
+                   + MODEL + THOUGHT + "Looking." + END + calls + STOP
+                   + "<|message_tool|>edit" + TEXT + "Edited." + END
+                   + "<|message_tool|>read" + TEXT + "Read." + END)
+        self.assertEqual(self.run_request(messages)["prompt"], system + effort("0.9") + history)
+
+        # Coding clients send developer instructions and replay reasoning and tool results.
+        messages[0] = {**messages[0], "role": "developer"}
+        state = self.run_request(messages, [READ, EDIT],
+                                 chat_template_kwargs={"reasoning_effort": "minimal", "preserve_thinking": True})
+        self.assertEqual(state["prompt"], declaration(READ, EDIT) + system + effort("0.1") + history)
 
     def test_streamed_calls_and_reasoning(self):
         args = json.dumps({"unexpected": 'a } "<|end_message|>"'}, separators=(",", ":"))
