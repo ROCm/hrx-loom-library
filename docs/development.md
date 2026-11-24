@@ -365,17 +365,21 @@ those immutable records.
 
 ### Inspect compiler evidence
 
-Cross-compile the module closure and retain a detailed report as an
-optimization baseline:
+Link the quantization kernel with its format motif, then compile the linked
+kernel for the target and save its report. Linking resolves the template that
+the kernel applies to each quantization group.
 
 ```shell
-LOOM_COMPILE_TOOL="@loom_sdk//:loom-compile"
 LOOM_REPORT_TOOL="@loom_sdk//:loom-compile-report"
+ROOT=ggml_quantize_q8_1_x4_f32
 
-bazelisk run --config=opt "$LOOM_COMPILE_TOOL" -- \
+bazelisk run --config=opt @loom_sdk//:loom-link -- \
   "$LOOM_MODULE" \
   --library="$LOOM_LIBRARY" \
-  --root=@ggml_quantize_q8_1_x4_f32 \
+  --root="$ROOT" --to=bc --output=/tmp/q8_1_x4_f32.linked.loombc
+
+bazelisk run --config=opt @loom_sdk//:loom-compile -- \
+  /tmp/q8_1_x4_f32.linked.loombc --root="$ROOT" \
   --format=amdgpu-hsaco \
   --target=amdgpu:gfx11-generic \
   --compile-report=details \
