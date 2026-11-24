@@ -139,8 +139,10 @@ It reads the original FP32 coefficients and uses extra BF16 terms when a
 tile contains weights with more precision. Each K16 partial is added to
 an FP32 sum.
 
-The router assigns eight distinct experts to each token. Gate and down
-projections share one sorted list of token/choice assignments per expert.
+The router ranks each token's 128 sigmoid scores with a learned per-expert
+bias and selects eight experts, breaking ties by lower expert ID. It scales
+the eight original sigmoid scores to sum to eight. Gate and down projections
+share one sorted list of token/choice assignments per expert.
 Sparse projections group these assignments into panels of up to eight tokens
 and reuse a quantized weight packet across the occupied rows.
 `@inkling_expert_panel_count` reports how many panels to visit.
