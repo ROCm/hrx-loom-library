@@ -28,14 +28,20 @@ LOOM_INLINE static void publish_page(HistoryGeometry geometry, const Word64* ori
   unsigned head = channel % key_width / history::head_channels;
   unsigned column = channel % history::head_channels, time = position % history::page_positions;
   Size base = history::page_word(geometry, page) + history::page_head(geometry, visit, head);
-  auto* plane = reinterpret_cast<history::PageHead*>(arena + base);
-  float value = float(staged[row * kv_width + channel]);
-  if (channel < key_width) {
-    float scale = float(staged[Size(rows) * kv_width + row * history::kv_heads + head]);
-    plane->keys[column / 16][time][column % 16] = static_cast<signed char>(value / scale);
-    if (!column) plane->key_scales[time] = std::float16_t(scale);
+  BFloat value = staged[row * kv_width + channel];
+  if (history::compact) {
+    auto* plane = reinterpret_cast<history::CompactPageHead*>(arena + base);
+    if (channel < key_width) {
+      float scale = float(staged[Size(rows) * kv_width + row * history::kv_heads + head]);
+      plane->keys[column / 16][time][column % 16] = static_cast<signed char>(float(value) / scale);
+      if (!column) plane->key_scales[time] = std::float16_t(scale);
+    } else {
+      plane->values[column][time] = loom::convert<loom::type::float8_e4m3fn_t>(float(value) * history::value_gain);
+    }
   } else {
-    plane->values[column][time] = loom::convert<loom::type::float8_e4m3fn_t>(value * history::value_gain);
+    auto* plane = reinterpret_cast<history::BFloatPageHead*>(arena + base);
+    if (channel < key_width) plane->keys[column / 16][time][column % 16] = value;
+    else plane->values[column][time] = value;
   }
 }
 

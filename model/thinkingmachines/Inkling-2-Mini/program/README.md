@@ -14,10 +14,12 @@ embedding. A single row skips expert panel construction. Each embedding
 workgroup retains a whole row through normalization and stores its result.
 
 Each 16-token page starts with 64 target K/V head planes, eight for each
-full-attention visit. A plane holds 2,048 signed key bytes, 2,048 E4M3FN
-value bytes, and sixteen FP16 key scales. The last 64 KiB holds sixteen
-BF16 draft rows. Together these use 329,728 bytes per page, or 20,608
-bytes per retained token. Each writable endpoint carries the 1,024-position
+full-attention visit. By default each head stores 2,048 BF16 keys and
+2,048 BF16 values. Setting `inkling.attention.history.compact` to `true`
+stores 2,048 signed key bytes, 2,048 E4M3FN value bytes, and sixteen FP16
+key scales per head. The last 64 KiB holds sixteen BF16 draft rows in
+both formats. A full page takes 589,824 bytes in BF16 or 329,728 bytes in
+compact mode. Each writable endpoint carries the 1,024-position
 sliding windows, space for seven tentative successors, and the convolution
 and draft states. Saving a conversation shares its pages.
 Forking gives the child a writable endpoint so rejected guesses leave the
@@ -57,10 +59,11 @@ attention's query and relative-position channels beyond 8,192 tokens. One
 workgroup handles the 128 channels of a head. Larger packets reuse that grid
 without adding work for inactive requests.
 
-On full visits, queries and keys round to signed bytes with a power-of-two
-scale per token and head. Normalized values round to E4M3FN after scaling
+In compact mode, full-attention queries and keys round to signed bytes with
+a power-of-two scale per token and head. Normalized values round to E4M3FN after scaling
 by 32. This rounding can change next-token probabilities even with the same
-checkpoint weights. Prompt attention reads BF16 keys and FP16 values. The
+checkpoint weights. Prompt attention expands stored keys to BF16 and values
+to FP16 for its matrix products. The
 verifier can read the same query as signed bytes. For `n` live rows, the
 K/V buffer holds
 `n × 2,048` BF16 elements followed by `n × 8` BF16 key scales. The query
@@ -72,8 +75,9 @@ three query heads that read that K/V head. Each request span keeps its own
 causal bounds. Full-attention visits merge an earlier prefix and apply the
 learned position bias within its 1,024-position window. Queries occupy matrix
 columns in both passes. Each pair of lanes shares one query maximum, and
-the probability column feeds one FP16 value product with FP32 accumulation.
-The distant prefix scales probabilities by eight and values by one eighth to
+the value product accumulates in FP32. BF16 mode splits a probability into
+its leading BF16 term and its rounding remainder. Compact mode uses one FP16
+product and scales distant probabilities by eight and values by one eighth to
 keep small weights representable. Softmax peaks and mass stay in FP32.
 The recent-window pass rotates learned distance scores into key order in the
 space it later uses for output. After normalization it gates all 128 channels

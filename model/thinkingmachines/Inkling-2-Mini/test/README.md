@@ -18,6 +18,9 @@ The distant-history scenario uses repeated physical pages with distinct
 values per head, channel, and position. Two query bands see different
 numbers of pages. It checks every partial sum and denominator, including
 the sink, and the untouched state of a request with no earlier history.
+The same prompt and preparation scenarios run with the default BF16 history
+and the compact binding. Page publication checks a fork spanning two physical
+pages in each format, including the rejected token and the adjacent draft state.
 
 ```sh
 python dev.py test --target=//model/thinkingmachines/Inkling-2-Mini/test/... -- --config=amdgpu

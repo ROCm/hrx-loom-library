@@ -94,6 +94,7 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
   Size first_row = kernel::workgroup::id.y;
   Size row_stride = kernel::workgroup::count.y;
   unsigned rows = epoch[0];
+  bool compact = full && inkling::history::compact;
   if (head < key_heads) {
     auto geometry = inkling_target_convolution_geometry();
     for (Size row = first_row; row < rows; row += row_stride) {
@@ -110,10 +111,10 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       }
       float key_gain = clip_scale(squared_norm(keys), 22.627416998f);
       float value_gain = approx::rsqrtf(squared_norm(values) / head_width + 1.e-6f);
-      auto key = prepare_head(keys, key_gain, full);
-      if (full && lane == 0) key_value[Size(rows) * 2 * key_width + row * key_heads + head] = BFloat(key.scale);
+      auto key = prepare_head(keys, key_gain, compact);
+      if (compact && lane == 0) key_value[Size(rows) * 2 * key_width + row * key_heads + head] = BFloat(key.scale);
       values = prepare_head(values, value_gain, false).coefficients;
-      if (full) {
+      if (compact) {
         // RMS bounds each channel by sqrt(128). Multiplying by 32 uses
         // the upper E4M3 exponents while keeping finite values in range.
         [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
@@ -147,8 +148,8 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
         values[part] = float(BFloat(values[part] * query_gain));
       }
-      auto prepared = prepare_head(values, stretch, full);
-      if (full) {
+      auto prepared = prepare_head(values, stretch, compact);
+      if (compact) {
         Size heads = Size(rows) * query_heads, index = row * query_heads + query;
         auto* codes = reinterpret_cast<signed char*>(query_relative + heads * (head_width + relative_width));
         [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {

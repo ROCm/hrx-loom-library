@@ -14,6 +14,15 @@ a saved conversation. After a completed turn, the saved state already supplies
 the sampled stop token. The chat program consumes its textual marker before
 tokenizing the continuation.
 
+Full-attention history uses BF16 by default. To retain more long conversations
+on the same device, set `"inkling.attention.history.compact": true` in the
+model variant’s service `config` before loading it. Compact history can change
+the generated tokens. Both modes use the same target and DSpark checkpoints.
+Including the drafter, the shared pages use 36,864 bytes per retained token
+in BF16 and 20,608 in compact mode. For 262,144 independently retained positions,
+that is 9 GiB or 5.03 GiB, respectively. Sessions that share a prefix also share
+its pages within a model instance.
+
 For long continuations, requests can share attention reads from a saved
 conversation. Once per epoch, the program compares the physical page IDs in
 the active requests' page tables. Prompt attention groups up to four
