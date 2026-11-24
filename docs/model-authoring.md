@@ -190,7 +190,11 @@ inputs = [
 ],
 libraries = [
     "//model/Qwen/Qwen3.8-27B/program:commands",
+    "//program/text:resident_origins",
+    "//program/text/qwen3_8:encode",
     "//program/text/qwen3_8:epoch",
+    "//program/text/qwen3_8:epoch_dispatch",
+    "//program/text/qwen3_8:publish",
     "//program/text/qwen3_8:vision_pixels",
     "//program/text/qwen3_8:vision_stages",
 ],
