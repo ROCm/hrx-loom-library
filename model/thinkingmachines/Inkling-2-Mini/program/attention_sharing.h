@@ -25,6 +25,23 @@ LOOM_INLINE static bool can_share(unsigned spans, unsigned longest) { return spa
 
 LOOM_INLINE static bool use_prompt_tiles(unsigned rows, unsigned spans) { return rows >= 16 && rows >= 8 * spans; }
 
+// Split long histories for parallel attention. Wider packets already expose
+// parallel work across rows and share the same pool of partial reductions.
+LOOM_INLINE static unsigned history_shards(unsigned rows, unsigned length) {
+  unsigned pages = (length + page_tokens - 1) / page_tokens;
+  unsigned limit = 16;
+  if (rows > 128) {
+    unsigned available = 2048 / rows;
+    limit = available > 2 ? available : 2;
+  }
+  return pages < limit ? pages : limit;
+}
+
+LOOM_INLINE static unsigned verification_shards(unsigned rows, unsigned longest) {
+  if (longest >= 32768 && rows <= 16) return rows <= 8 ? 64 : 32;
+  return history_shards(rows, longest);
+}
+
 // The prompt kernel owns the remaining keys, including its learned position bias.
 LOOM_INLINE static unsigned complete_prefix(unsigned start, unsigned position) {
   if (position < prefix_threshold) return 0;
