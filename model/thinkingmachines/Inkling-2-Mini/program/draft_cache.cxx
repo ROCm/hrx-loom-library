@@ -5,6 +5,8 @@
 
 #include <loomcxx/math.h>
 
+#include "motif/tensor/head_pair.h"
+
 using namespace inkling::draft;
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
@@ -69,12 +71,12 @@ LOOM_INLINE static Phase rotary_phase(unsigned position, unsigned component) {
 LOOM_INLINE static void rotate_head(const BFloat* input, const float* gamma, Phase phase, unsigned component, BFloat* output) {
   float left = float(input[component]);
   float right = float(input[component + half_head]);
-  float squares = kernel::workgroup::reduce::addf(left * left + right * right);
-  float gain = approximate::rsqrtf(squares / float(head_width) + 1.e-6f);
+  float gain = normalization::rms_inverse_pair(left, right, 1.0f / float(head_width), 1.e-6f);
   left = float(BFloat(left * gain * gamma[component]));
   right = float(BFloat(right * gain * gamma[component + half_head]));
-  output[component] = BFloat(left * phase[0] - right * phase[1]);
-  output[component + half_head] = BFloat(right * phase[0] + left * phase[1]);
+  auto rotated = attention::rotate_pair(left, right, phase[0], phase[1]);
+  output[component] = BFloat(rotated[0]);
+  output[component + half_head] = BFloat(rotated[1]);
 }
 
 // Publish committed target rows into the trained drafter's history. At the
