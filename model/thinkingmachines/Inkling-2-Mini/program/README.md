@@ -161,9 +161,10 @@ Gate/up gathers one input row per token and combines the two products with
 the capped SwiGLU. Down reads each intermediate at its original token/choice
 slot and writes the two products to adjacent 64-column panels. Both look up
 the destination row once per pair in the router's sorted list. The quantization
-codebook turns each 16-weight packet into a BF16 vector. The Q8_0 packet
-carries signed codes with two separate scales, one for each 32-value dot
-product. Both paths accumulate into F32.
+codebook turns each 16-weight packet into a BF16 vector. Q8_0 stores the
+scale alongside each block of 32 signed weights. NVFP4 also binds one
+FP32 scale per expert for gate/up and another for down. The sparse and
+matrix projections use the same weights and accumulate into F32.
 
 For sparse packets a subgroup owns one Q8 output column or two adjacent
 NVFP4 columns. It loads each weight packet once, loads one activation packet

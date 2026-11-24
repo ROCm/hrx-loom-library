@@ -95,6 +95,9 @@ LOOM_INLINE float contribution(Weight w, Values x) {
   return ggml_bf16_code_dot16(w.coefficients, x) * w.scale;
 }
 
+LOOM_INLINE float expert_scale(const float* scales, unsigned expert) { return scales[expert]; }
+LOOM_INLINE float expert_scale(float scale, unsigned) { return scale; }
+
 // Panel construction only publishes assignments from the live input packet.
 LOOM_INLINE Index routed_row(unsigned slot, auto view) {
   Index row{slot};
@@ -118,7 +121,7 @@ LOOM_INLINE BFloat finish(float primary, float gate_up, float scale) {
 // share an activation packet, and each vector accumulator carries every live
 // token assigned to this expert without addressable scratch.
 template <bool Gate, bool Nvfp4, unsigned Rows>
-LOOM_INLINE void columns(const ExpertPanel& panel, unsigned column, auto input, Weights weights, const float* scales, auto output) {
+LOOM_INLINE void columns(const ExpertPanel& panel, unsigned column, auto input, Weights weights, auto scales, auto output) {
   constexpr unsigned width = Gate ? hidden : intermediate;
   constexpr unsigned outputs = Gate ? intermediate : hidden;
   constexpr unsigned row_bytes = Nvfp4 ? (width / 64) * 36 : (width / 32) * 34;
@@ -154,7 +157,7 @@ LOOM_INLINE void columns(const ExpertPanel& panel, unsigned column, auto input, 
     if constexpr (Gate && Nvfp4) next_up[r] = kernel::subgroup::reduce::addf(next_up[r]);
   }
   if (lane == 0) {
-    float scale = Nvfp4 ? scales[expert] : 1.f;
+    float scale = expert_scale(scales, expert);
     [[loom::unroll, loom::schedule("linear")]] for (unsigned r = 0; r < Rows; ++r) {
       if (Rows < 8 || r < count) {
         Index row = routed_row(panel.slots[r], output);
@@ -166,7 +169,7 @@ LOOM_INLINE void columns(const ExpertPanel& panel, unsigned column, auto input, 
 }
 
 template <Projection projection, Format format>
-LOOM_INLINE void project(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, const float* scales, BFloat* result) {
+LOOM_INLINE void project(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, auto scales, BFloat* result) {
   constexpr bool gated = projection == Projection::gate_up;
   constexpr bool nvfp4 = format == Format::nvfp4;
   constexpr unsigned span = nvfp4 ? 2 : 1;
@@ -211,10 +214,10 @@ LOOM_INLINE void project(const unsigned* epoch, Words routes, Words plan, const 
   project<Projection::down, Format::nvfp4>(epoch, routes, plan, activations, weights, scales, result);
 }
 
-[[loom::kernel(sparse_grid)]] void inkling_routed_gate_global_q8(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, const float* scales, BFloat* result) {
-  project<Projection::gate_up, Format::q8_0>(epoch, routes, plan, activations, weights, scales, result);
+[[loom::kernel(sparse_grid)]] void inkling_routed_gate_global_q8(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, BFloat* result) {
+  project<Projection::gate_up, Format::q8_0>(epoch, routes, plan, activations, weights, 1.f, result);
 }
 
-[[loom::kernel(sparse_grid)]] void inkling_routed_down_global_q8(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, const float* scales, BFloat* result) {
-  project<Projection::down, Format::q8_0>(epoch, routes, plan, activations, weights, scales, result);
+[[loom::kernel(sparse_grid)]] void inkling_routed_down_global_q8(const unsigned* epoch, Words routes, Words plan, const BFloat* activations, Weights weights, BFloat* result) {
+  project<Projection::down, Format::q8_0>(epoch, routes, plan, activations, weights, 1.f, result);
 }
