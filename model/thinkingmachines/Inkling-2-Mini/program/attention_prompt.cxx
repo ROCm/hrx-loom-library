@@ -10,12 +10,17 @@
 
 namespace kernel = loom::kernel;
 namespace matrix = inkling::matrix;
+namespace history = inkling::history;
 namespace approx = loom::scalar::approximate;
 using BFloat = matrix::BFloat;
 using Operand = matrix::Operand;
 using Half = matrix::HalfOperand;
 using Accumulator = matrix::Accumulator;
 using Float16 = float __attribute__((ext_vector_type(16)));
+using ValueRow = std::float16_t __attribute__((ext_vector_type(16)));
+using ValueHalf = std::float16_t __attribute__((ext_vector_type(8)));
+using KeyPacket = signed char __attribute__((ext_vector_type(16)));
+using ValuePacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(16)));
 using Size = __SIZE_TYPE__;
 using Word64 = unsigned long long;
 
@@ -29,8 +34,43 @@ constexpr unsigned query_heads = 24;
 constexpr unsigned channels = inkling::history::head_channels;
 constexpr unsigned kv_width = 2 * kv_heads * channels;
 constexpr unsigned threads = 192;
+// In the distant prefix, multiplying probabilities by eight preserves more
+// small softmax terms in FP16. Decode the values with the reciprocal factor.
+constexpr float prefix_probability_gain = 8.f;
 
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
+
+LOOM_INLINE static Operand page_keys(const history::PageHead& page, unsigned packet, unsigned time) {
+  auto codes = *reinterpret_cast<const KeyPacket*>(page.keys[packet][time]);
+  return loom::convert<Operand>(loom::convert<Float16>(codes) * float(page.key_scales[time]));
+}
+
+// E4M3FN and FP16 share the ordering of their exponent and fraction fields.
+// Aligning the three fraction bits yields the E4M3FN value divided by 256,
+// including subnormals and signed zero. Magnitude 127 is the reserved NaN.
+LOOM_INLINE static ValueRow decode_values(ValuePacket codes, float gain) {
+  using Bytes = unsigned char __attribute__((ext_vector_type(16)));
+  using Words = unsigned short __attribute__((ext_vector_type(16)));
+  Words bits = loom::convert<Words>(__builtin_bit_cast(Bytes, codes));
+  Words magnitude = bits & 0x7fu;
+  Words sign = (bits & 0x80u) << 8;
+  Words nan_exponent = ((magnitude + 1u) & 0x80u) << 7;
+  ValueRow scaled = __builtin_bit_cast(ValueRow, sign | (magnitude << 7) | nan_exponent);
+  return scaled * std::float16_t(gain * (256.f / history::value_gain));
+}
+
+LOOM_INLINE static ValueRow page_values(const history::PageHead& page, unsigned channel, float gain) {
+  auto codes = *reinterpret_cast<const ValuePacket*>(page.values[channel]);
+  return decode_values(codes, gain);
+}
+
+// Only the last, partly retained page needs sixteen channels at one time.
+// Complete pages load each transposed value packet in one read.
+LOOM_INLINE static ValueRow tail_values(const history::PageHead& page, unsigned packet, unsigned time) {
+  ValuePacket codes{};
+  [[loom::unroll]] for (unsigned i = 0; i < 16; ++i) codes[i] = page.values[packet * 16 + i][time];
+  return decode_values(codes, 1.f);
+}
 
 // Each packed interval owns the request-relative tiles whose first row is
 // inside it. A tile may end in the next packed interval. This keeps all
@@ -62,20 +102,14 @@ LOOM_INLINE static Operand key_operand(const Half* low, const Half* high, unsign
   return loom::vector::concat<0, Operand>(low[index], high[index]);
 }
 
-struct Probability {
-  // Nearest BF16 weights in the right operand of V * P.
-  Operand high;
-  // BF16 residual of the FP32 softmax weights in the same layout.
-  Operand low;
-};
-
-LOOM_INLINE static Probability probability_operand(Accumulator weights) {
-  Half rounded = loom::convert<Half>(weights);
-  return {matrix::repack_rhs(rounded), matrix::repack_rhs(loom::convert<Half>(weights - loom::convert<Accumulator>(rounded)))};
-}
-
-LOOM_INLINE static Accumulator accumulate_values(Operand values, Probability probability, Accumulator scaled) {
-  return matrix::multiply(values, probability.low, matrix::multiply(values, probability.high, scaled));
+// Split-K layouts assign one eight-value half to each half-wave. The
+// probability fragment already duplicates its native half when repacked.
+LOOM_INLINE static Accumulator accumulate_values(ValueRow values, ValueRow probability, Accumulator prior) {
+  if (matrix::split_k()) {
+    ValueHalf half = kernel::subgroup::lane_id() < 16 ? loom::vector::slice<ValueHalf>(values, 0u) : loom::vector::slice<ValueHalf>(values, 8u);
+    return matrix::multiply_native(half, loom::vector::slice<ValueHalf>(probability, 0u), prior);
+  }
+  return matrix::multiply_native(values, probability, prior);
 }
 
 LOOM_INLINE static void publish(Accumulator sum, float mass, BFloat* row, unsigned channel, unsigned half) {
@@ -95,7 +129,7 @@ LOOM_INLINE static void synchronize() {
   const auto geometry = inkling_target_kv_geometry();
   LOOM_WORKGROUP Half key_low[8 * 16];
   LOOM_WORKGROUP Half key_high[8 * 16];
-  LOOM_WORKGROUP BFloat values[channels * 16];
+  LOOM_WORKGROUP std::float16_t values[channels * 16];
   LOOM_WORKGROUP Operand bias_high[48];
   LOOM_WORKGROUP Operand bias_low[48];
   LOOM_WORKGROUP BFloat attended[16 * 3 * channels];
@@ -154,30 +188,32 @@ LOOM_INLINE static void synchronize() {
       const unsigned* pages = inkling::history::page_map(origins, slot);
       Size plane_origin = full ? inkling::history::page_head(geometry, visit, h) :
           inkling::history::readable_endpoint(origins, slot, start) + inkling::history::window_head(geometry, visit, h);
-      const BFloat* history = cache + plane_origin;
+      const BFloat* head_memory = cache + plane_origin;
       for (unsigned key = first_key; key < end; key += 16) {
         bool has_relative = key + 15 >= relative_begin;
         Size page = full && key < start ? inkling::history::page_word(geometry, pages[key / page_positions]) : 0;
-        const BFloat* retained = history + page;
+        const BFloat* retained = head_memory + page;
         unsigned residue = full ? 0 : key % geometry.window_slots;
         if (full && key + 16 <= start) {
           if (thread < 128) {
             unsigned packet = thread / 16, time = thread % 16, entry = packet * 16 + (time + packet) % 16;
-            const auto* blocks = reinterpret_cast<const Operand*>(retained);
-            Operand k = blocks[thread];
+            const auto& page_head = *reinterpret_cast<const history::PageHead*>(retained);
+            Operand k = page_keys(page_head, packet, time);
             key_low[entry] = loom::vector::slice<Half>(k, 0u);
             key_high[entry] = loom::vector::slice<Half>(k, 8u);
-            reinterpret_cast<Operand*>(values)[thread] = blocks[128 + thread];
+            reinterpret_cast<ValueRow*>(values)[thread] = page_values(page_head, thread, 1.f);
           }
         } else if (thread < 128) {
           unsigned time = thread % 16, packet = thread / 16, k = minimum(key + time, end - 1);
           unsigned index = residue + (k - key);
           index = index >= geometry.window_slots ? index - geometry.window_slots : index;
           const BFloat* memory = k >= start ? staged + Size(packet_first + k - start) * kv_width + h * channels : retained + index * 256;
-          Operand k_values{}, v{};
+          Operand k_values{};
+          Operand v{};
           if (full && k < start) {
-            k_values = reinterpret_cast<const Operand*>(retained)[packet * 16 + k % 16];
-            [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) v[j] = retained[2048 + (packet * 16 + j) * 16 + k % 16];
+            const auto& page_head = *reinterpret_cast<const history::PageHead*>(retained);
+            k_values = page_keys(page_head, packet, k % page_positions);
+            v = loom::convert<Operand>(tail_values(page_head, packet, k % page_positions));
           } else {
             k_values = reinterpret_cast<const Operand*>(memory)[packet];
             v = reinterpret_cast<const Operand*>(memory + (k >= start ? 1024 : channels))[packet];
@@ -185,7 +221,7 @@ LOOM_INLINE static void synchronize() {
           unsigned entry = packet * 16 + (time + packet) % 16;
           key_low[entry] = loom::vector::slice<Half>(k_values, 0u);
           key_high[entry] = loom::vector::slice<Half>(k_values, 8u);
-          [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) values[(packet * 16 + j) * 16 + time] = v[j];
+          [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) values[(packet * 16 + j) * 16 + time] = std::float16_t(v[j]);
         }
         if (has_relative && thread < 48) {
           int distance = int(position) - int(key) - 15 + int(thread);
@@ -238,8 +274,8 @@ LOOM_INLINE static void synchronize() {
         Accumulator probabilities{};
         [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) probabilities[i] = approx::expf(score[i] - next);
         mass = mass * scale + probabilities;
-        Probability probability = probability_operand(probabilities);
-        const auto* v = reinterpret_cast<const Operand*>(values) + column;
+        ValueRow probability = matrix::repack_rhs<ValueRow>(loom::convert<ValueHalf>(probabilities));
+        const auto* v = reinterpret_cast<const ValueRow*>(values) + column;
         sum0 = accumulate_values(v[0], probability, sum0 * scale); sum1 = accumulate_values(v[16], probability, sum1 * scale);
         sum2 = accumulate_values(v[32], probability, sum2 * scale); sum3 = accumulate_values(v[48], probability, sum3 * scale);
         sum4 = accumulate_values(v[64], probability, sum4 * scale); sum5 = accumulate_values(v[80], probability, sum5 * scale);
@@ -293,9 +329,9 @@ LOOM_INLINE static PageScores add_key_packet(PageScores dots, const Half* key_lo
           matrix::multiply(key_operand(key_low + 128, key_high + 128, packet, column), query, dots.second)};
 }
 
-LOOM_INLINE static Accumulator add_value_packet(const Half* low, const Half* high, unsigned index, Probability probability, Accumulator prior) {
-  Operand value = loom::vector::concat<0, Operand>(low[index], high[index]);
-  return accumulate_values(value, probability, prior);
+LOOM_INLINE static Accumulator add_value_packet(const ValueHalf* low, const ValueHalf* high, unsigned index, ValueRow probability, Accumulator prior) {
+  ValueRow values = loom::vector::concat<0, ValueRow>(low[index], high[index]);
+  return accumulate_values(values, probability, prior);
 }
 
 struct PromptBand {
@@ -326,7 +362,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
 [[loom::kernel(prefix_grid)]] void inkling_attention_prefix(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* query_relative, const BFloat* aux, const BFloat* cache, float* partial, const inkling::attention::SharedHistory* plan) {
   const auto geometry = inkling_target_kv_geometry();
   LOOM_WORKGROUP Half key_low[256], key_high[256];
-  LOOM_WORKGROUP Half value_low[256], value_high[256];
+  LOOM_WORKGROUP ValueHalf value_low[256], value_high[256];
   LOOM_WORKGROUP Operand first_query[12 * 16];
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
   unsigned column = lane % 16, half = lane / 16, band = wave / 3, rows = epoch[0];
@@ -373,14 +409,15 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
           if (thread < 256) {
             unsigned which = thread / 128, piece = thread % 128, packet = piece / 16, time = piece % 16;
             Size offset = inkling::history::page_word(geometry, pages[key / page_positions + which]);
-            const auto* blocks = reinterpret_cast<const Operand*>(head + offset);
-            Operand keys = blocks[piece], values = blocks[128 + piece];
+            const auto& page_head = *reinterpret_cast<const history::PageHead*>(head + offset);
+            Operand keys = page_keys(page_head, packet, time);
+            ValueRow values = page_values(page_head, piece, 1.f / prefix_probability_gain);
             unsigned skew = which * 128 + packet * 16 + (time + packet) % 16;
             key_low[skew] = loom::vector::slice<Half>(keys, 0u);
             key_high[skew] = loom::vector::slice<Half>(keys, 8u);
             // Consecutive lanes read consecutive 128-bit halves from each array.
-            value_low[thread] = loom::vector::slice<Half>(values, 0u);
-            value_high[thread] = loom::vector::slice<Half>(values, 8u);
+            value_low[thread] = loom::vector::slice<ValueHalf>(values, 0u);
+            value_high[thread] = loom::vector::slice<ValueHalf>(values, 8u);
           }
           synchronize();
           if (key < cutoff) {
@@ -402,7 +439,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
               [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) p[i] = approx::expf(scores[i] - next);
               float factor = page == 0 ? scale : 1.f;
               mass = mass * factor + p;
-              Probability probability = probability_operand(p);
+              ValueRow probability = matrix::repack_rhs<ValueRow>(loom::convert<ValueHalf>(p * prefix_probability_gain));
               unsigned at = page * 128 + column;
               sum0 = add_value_packet(value_low, value_high, at, probability, sum0 * factor);
               sum1 = add_value_packet(value_low, value_high, at + 16, probability, sum1 * factor);

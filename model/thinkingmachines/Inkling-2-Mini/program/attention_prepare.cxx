@@ -117,8 +117,8 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
         // RMS bounds each channel by sqrt(128). Multiplying by 32 uses
         // the upper E4M3 exponents while keeping finite values in range.
         [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
-          auto code = loom::convert<loom::type::float8_e4m3fn_t>(values[part] * 32.f);
-          values[part] = loom::convert<float>(code) * (1.f / 32.f);
+          auto code = loom::convert<loom::type::float8_e4m3fn_t>(values[part] * inkling::history::value_gain);
+          values[part] = loom::convert<float>(code) * (1.f / inkling::history::value_gain);
         }
       }
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
