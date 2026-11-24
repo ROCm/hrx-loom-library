@@ -400,8 +400,9 @@ writes the live guesses in session order for the vocabulary projection.
 The VM packs each epoch from the live text plans. A prompt reserves its
 known input rows before the VM shares spare verification positions among
 generating sessions. Each resident session tracks how often its trained
-prefix reaches a third accepted token. Rejections shorten future offers,
-and a periodic probe gives short prefixes a chance to grow again. When two to
+prefix reaches a third accepted token. Rejections shorten future offers.
+Each request probes every sixteen trained verification rounds, so traffic
+from earlier requests cannot shift its probe schedule. When two to
 sixteen sessions can all draft, the VM shares 32 target rows among them.
 With eight sessions, each can verify an anchor plus three guesses. With
 sixteen, each can verify an anchor plus one. Remainder rows go to the first
