@@ -50,3 +50,8 @@ The feedback scenario packs known prompts, external continuations, and trained
 proposals together. The expected counts and token IDs cover early and late
 mismatches, all proposals accepted, EOS, and output credit. Inactive records
 and unfilled token slots retain their sentinels.
+
+The sampling scenario sends a greedy request, a sampled prompt, and a
+sampled verifier through one packet. It checks the absolute positions and
+the two words of the Philox seed against independent draws. A partial target
+score window and a shortened draft leave the remaining output slots untouched.

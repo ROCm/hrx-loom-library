@@ -265,12 +265,20 @@ shares the same word coefficients across up to four recurrent states.
 Each vocabulary shard returns its winning score, the lowest word ID with
 that score, and its runner-up. A tie contributes two scores to the ranking.
 
-The proposal packet begins with the owner count, maximum depth, and
-number of sampled spans. When any span requests sampling, the scorer
-writes every corrected BF16 logit into the corresponding packed base row.
-The sampler can read the complete distribution there. Greedy packets leave
-the base rows untouched. Completed positions and inactive sessions keep
-their previous contents in both modes.
+The proposal packet begins with the owner count, maximum depth, and span
+count for the sampling launch. When every request is greedy, that launch
+has zero spans and the scorer leaves the base rows untouched. When any
+request samples, the launch covers every span. The scorer writes each
+corrected BF16 logit into its packed base row, and the sampler reads the
+complete distribution for each request that needs it. Completed positions
+and inactive sessions keep their previous contents in both modes.
+
+Target verification and the trained drafter use the same categorical sampler
+as Qwen. A request's seed and absolute prediction position identify its draw.
+The target reads FP32 logits from the current vocabulary projection and writes
+IDs in prediction order. The drafter reads BF16 logits from its packed score
+rows and writes IDs in proposal order. A prompt takes its draw after the
+last input token. A verifier takes one after each input it scores.
 
 For `n` active sessions the depth buffer holds `n` proposal counts followed
 by `n` offsets into the packed proposal features. A session can use zero
