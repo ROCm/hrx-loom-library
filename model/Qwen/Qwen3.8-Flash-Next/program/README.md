@@ -205,6 +205,14 @@ does not own any retained conversation's lifetime.
 
 ## Panel reuse within an epoch
 
+The sparse index projects 2,560 BF16 inputs to 128 key features or 512
+query features. For short packets each subgroup computes one dot product.
+At 128 live tokens the command switches to a matrix kernel that shares each
+K64 panel across 128 tokens and 128 features. The dense Q8 and sparse BF16
+matrix paths use the same wave32 layout as Inkling. Each lane supplies 16
+operand elements on RDNA3 and eight on RDNA4. Both paths accumulate in F32
+and use the layout's row mapping when publishing BF16 results.
+
 Large GDN projection cohorts use 128-token by 256-channel workgroups. Eight
 waves share a K64 input panel; each lane retains two prepared K32 weight
 blocks in registers and exchanges them within its wave to form matrix
