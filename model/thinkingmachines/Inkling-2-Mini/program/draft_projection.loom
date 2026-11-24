@@ -5,6 +5,76 @@ func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
 
 func.decl @ggml_q8_0_bf16_panel_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %lane: index, %stride: index, %scale_origin: offset, %code_origin: offset, %scale_stride: offset, %code_stride: offset, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
+template.decl pure @inkling.matrix.wmma16() -> (i1)
+
+template.decl @ggml.q8_0_bf16.wave_dot16(%width: index, %wave: index, %waves: index, %input_origin: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<8xf32>)
+
+template.decl @tensor.matrix.store_bf16_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %values: vector<8xf32>, %out: view<[%rows]x[%columns]xbf16>)
+
+// Four waves divide the Q8 blocks of one 16x16 result. Each chooses its
+// weight bank per column, so a tile can straddle the split between tensors.
+func.def inline @inkling_draft_project_tiles(%rows: index, %width: index, %split: index, %columns: index, %input: buffer, %left: buffer, %right: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %tile = index.constant 16 : index
+  %rounding = index.constant 15 : index
+  %block_width = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %halfword = index.constant 2 : offset
+  %block_bytes = index.constant 34 : offset
+  %blocks = index.div %width, %block_width : index
+  %input_stride = index.scale %width, %halfword : index, offset -> offset
+  %weight_stride = index.scale %blocks, %block_bytes : index, offset -> offset
+  %end_x = index.add %columns, %rounding : index
+  %end_y = index.add %rows, %rounding : index
+  %panels = index.div %end_x, %tile : index
+  %tiles = index.div %end_y, %tile : index
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+  %scratch_bytes = index.constant 4096 : offset
+  %scratch = buffer.alloca<workgroup> align(16) %scratch_bytes : buffer
+  %partials = buffer.view %scratch[%origin] : buffer -> view<4x32x8xf32>
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %lane_column = index.rem %lane, %tile : index
+  %publishes = index.cmp eq, %wave, %c0 : index
+  %group_x = kernel.workgroup.id<x> : index
+  %group_y = kernel.workgroup.id<y> : index
+  %groups_x = kernel.workgroup.count<x> : index
+  %groups_y = kernel.workgroup.count<y> : index
+  scf.for %y = [%group_y to %tiles step %groups_y] {
+    %first_row = index.mul %y, %tile : index
+    %row = index.add %first_row, %lane_column : index
+    %live_row = index.cmp ult, %row, %rows : index
+    %input_row = scf.select %live_row, %row, %c0 : index
+    %input_origin = index.scale %input_row, %input_stride : index, offset -> offset
+    scf.for %x = [%group_x to %panels step %groups_x] {
+      %first_column = index.mul %x, %tile : index
+      %column = index.add %first_column, %lane_column : index
+      %live_column = index.cmp ult, %column, %columns : index
+      %source_column = scf.select %live_column, %column, %c0 : index
+      %in_left = index.cmp ult, %source_column, %split : index
+      %bank_start = scf.select %in_left, %c0, %split : index
+      %local_column = index.sub %source_column, %bank_start : index
+      %weight = scf.select %in_left, %left, %right : buffer
+      %weight_origin = index.scale %local_column, %weight_stride : index, offset -> offset
+      %partial = template.apply<@ggml.q8_0_bf16.wave_dot16>(%width, %wave, %waves, %input_origin, %weight_origin, %input, %weight) : (index, index, index, offset, offset, buffer, buffer) -> (vector<8xf32>)
+      vector.store %partial, %partials[%wave, %lane, 0] : vector<8xf32>, view<4x32x8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.if %publishes {
+        %combined = scf.for %i = [%c1 to %waves step %c1](%sum = %partial : vector<8xf32>) -> (vector<8xf32>) unroll {
+          %other = vector.load %partials[%i, %lane, 0] : view<4x32x8xf32> -> vector<8xf32>
+          %next = vector.addf %sum, %other : vector<8xf32>
+          scf.yield %next : vector<8xf32>
+        }
+        template.apply<@tensor.matrix.store_bf16_wave32>(%rows, %columns, %first_row, %first_column, %combined, %out) : (index, index, index, index, vector<8xf32>, view<[%rows]x[%columns]xbf16>)
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+  }
+  func.return
+}
+
 kernel.def @inkling_draft_project(%rows: index, %total: index) {
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -20,23 +90,38 @@ kernel.def @inkling_draft_project(%rows: index, %total: index) {
   %divisor = index.max %groups_y, %c1 : index
   %budget = index.mul %cu, %c8 : index
   %per_panel = index.div %budget, %divisor : index
-  %padded_columns = index.add %total, %c3 : index
+  %columns = index.assume %total [range(%total, 0, 200058)] : index
+  %padded_columns = index.add %columns, %c3 : index
   %groups = index.div %padded_columns, %c4 : index
   %groups_x = index.min %groups, %per_panel : index
   kernel.launch.config workgroups(%groups_x, %groups_y, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%epoch: buffer, %width: index, %split: index, %total: index, %input: buffer, %left: buffer, %right: buffer, %output: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %width_bound = index.assume %width [range(%width, 32, 9216), multiple_of(%width, 32)] : index
+  %native = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  %minimum = index.constant 4 : index
+  %enough_rows = index.cmp uge, %rows, %minimum : index
+  %matrix = scalar.andi %native, %enough_rows : i1
+  scf.if %matrix {
+    // Every launched projection has at least one column. The shared target
+    // vocabulary is the widest of the draft's trained output matrices.
+    %columns = index.assume %total [range(%total, 1, 200058)] : index
+    func.call @inkling_draft_project_tiles(%rows, %width_bound, %split, %columns, %input, %left, %right, %output) : (index, index, index, index, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @inkling_draft_project_panel(%rows, %width_bound, %split, %total, %input, %left, %right, %output) : (index, index, index, index, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+func.def inline @inkling_draft_project_panel(%rows: index, %input_width: index, %split: index, %total: index, %input: buffer, %left: buffer, %right: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %block_elements = index.constant 32 : index
   %origin = index.constant 0 : offset
-  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
   %scale_bytes = index.constant 2 : offset
   %block_bytes = index.constant 34 : offset
-  // Draft projections contract complete Q8_0 blocks. The widest trained
-  // input is the 9,216-channel gated feed-forward intermediate.
-  %input_width = index.assume %width [range(%width, 32, 9216), multiple_of(%width, 32)] : index
   %weight_blocks = index.div %input_width, %block_elements : index
   %row_bytes = index.scale %weight_blocks, %block_bytes : index, offset -> offset
   %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%total]xbf16>
@@ -75,5 +160,5 @@ kernel.def @inkling_draft_project(%rows: index, %total: index) {
       }
     }
   }
-  kernel.return
+  func.return
 }
