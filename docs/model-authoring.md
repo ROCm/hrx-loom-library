@@ -145,6 +145,16 @@ once regardless of which compatible head consumes them.
 [library weight projections](../motif/linear/ggml/README.md), and
 [row normalization](../motif/tensor/rmsnorm.loom).
 
+Even within DSpark, the checkpoint determines how one guess influences the
+next. Inkling updates a 256-element recurrent state after each proposed token.
+Radix's Qwen head looks up a 256-element row for the preceding token and
+projects it into a bias over the vocabulary. Each head can use the library's
+weight projections and return a per-request prefix of token IDs to the same
+verifier. Their trained updates and the activations they read belong in the
+proposal program.
+[Inkling's recurrent step](../model/thinkingmachines/Inkling-2-Mini/program/draft_recurrence.cxx)
+and [Radix's Qwen head](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/blob/b9a5dbdf03bc999c6c73c426b19c2d9041cea393/dspark.py).
+
 When bringing up a head, freeze the features for a short token prefix and
 feed those exact rows to the reference drafter and the new implementation.
 Compare the proposed IDs in order, including the first prediction after the
