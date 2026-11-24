@@ -401,10 +401,12 @@ The VM packs each epoch from the live text plans. A prompt reserves its
 known input rows before the VM shares spare verification positions among
 generating sessions. Each resident session tracks how often its trained
 prefix reaches a third accepted token. Rejections shorten future offers,
-and a periodic probe gives short prefixes a chance to grow again. When a
-full 16-row fragment consists entirely of eligible decode anchors, the VM
-requests one trained guess per anchor. The target can then verify two
-scored rows per session together. Output credit bounds every reservation.
+and a periodic probe gives short prefixes a chance to grow again. When two to
+sixteen sessions can all draft, the VM shares 32 target rows among them.
+With eight sessions, each can verify an anchor plus three guesses. With
+sixteen, each can verify an anchor plus one. Remainder rows go to the first
+eligible spans. Each session's learned depth and remaining output credit
+bound its offer.
 
 The target returns one feedback record for each span in the epoch. A prompt
 span consumes all of its input and can request a single next token. On a

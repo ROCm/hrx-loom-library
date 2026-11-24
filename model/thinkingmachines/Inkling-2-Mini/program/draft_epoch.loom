@@ -12,9 +12,9 @@ func.def pure inline @inkling_resident_capacity(%state: buffer) -> (index) {
   func.return %capacity : index
 }
 
-// Count unavoidable target rows before distributing spare positions in a
-// 16-row matrix fragment. A prompt consumes all its known rows. A generating
-// session consumes an anchor and may also have credit for trained guesses.
+// Reserve each span's mandatory inputs first. When every span is drafting and
+// its anchors fit in one matrix tile, share two tiles between those requests.
+// The quotient and remainder apply to the whole epoch.
 func.def readonly inline @inkling_forecast_budget(%count: index, %source: view<[%count]x9xi32>) -> (i32, i32, i1) {
   %begin = index.constant 0 : index
   %step = index.constant 1 : index
@@ -38,22 +38,27 @@ func.def readonly inline @inkling_forecast_budget(%count: index, %source: view<[
     %total = scalar.addi %fixed, %required_rows : i32
     scf.yield %next, %total : i32, i32
   }
-  %panel = scalar.constant 16 : i32
-  %deduct = scalar.minui %fixed_rows, %panel : i32
-  %budget = scalar.subi %panel, %deduct : i32
-  %full = scalar.cmpi eq, %eligible_sessions, %panel : i32
-  %only_decode = scalar.cmpi eq, %fixed_rows, %eligible_sessions : i32
-  %full_decode = scalar.andi %full, %only_decode : i1
+  %tile = scalar.constant 16 : i32
+  %two_tiles = scalar.constant 32 : i32
+  %sessions = index.cast %count : index to i32
+  %all_drafting = scalar.cmpi eq, %eligible_sessions, %sessions : i32
+  %multiple = scalar.cmpi ugt, %sessions, %c1 : i32
+  %fits = scalar.cmpi ule, %sessions, %tile : i32
+  %cohort = scalar.andi %multiple, %fits : i1
+  %paired = scalar.andi %all_drafting, %cohort : i1
+  %rows = scf.select %paired, %two_tiles, %tile : i32
+  %reserved = scalar.minui %fixed_rows, %rows : i32
+  %budget = scalar.subi %rows, %reserved : i32
   %divisor = scalar.maxui %eligible_sessions, %c1 : i32
   %share = scalar.divui %budget, %divisor : i32
   %remainder = scalar.remui %budget, %divisor : i32
-  func.return %share, %remainder, %full_decode : i32, i32, i1
+  func.return %share, %remainder, %paired : i32, i32, i1
 }
 
-// Width includes the anchor. Probe new sessions and periodically revisit a
-// low-confidence prefix. At full decode occupancy, one guess per session
-// lets the target reuse expert weights across two scored rows per anchor.
-func.def pure inline @inkling_forecast_width(%history: i32, %sessions: i32, %ordinal: i32, %share: i32, %remainder: i32, %probe_round: i1, %full_decode: i1) -> (i32) {
+// Width includes the anchor. A confident session or periodic probe can use
+// spare work on a mixed epoch. In a two-tile decode epoch each request gets
+// at most its share, including when its learned depth could use more.
+func.def pure inline @inkling_forecast_width(%history: i32, %sessions: i32, %ordinal: i32, %share: i32, %remainder: i32, %probe_round: i1, %paired: i1) -> (i32) {
   %c0 = scalar.constant 0 : i32
   %c1 = scalar.constant 1 : i32
   %mask = scalar.constant 15 : i32
@@ -67,17 +72,18 @@ func.def pure inline @inkling_forecast_width(%history: i32, %sessions: i32, %ord
   %has_extra = scalar.cmpi ult, %ordinal, %remainder : i32
   %extra_row = scalar.extui %has_extra : i1 to i32
   %allowance = scalar.addi %share, %extra_row : i32
-  %budgeted_depth = scalar.minui %depth, %allowance : i32
   %confidence_shift = scalar.constant 4 : i32
   %confidence = scalar.shrui %history, %confidence_shift : i32
   %threshold = scalar.constant 176 : i32
   %confident = scalar.cmpi uge, %confidence, %threshold : i32
-  %unseen = scalar.cmpi eq, %prior_depth, %c0 : i32
-  %probe = scalar.ori %unseen, %probe_round : i1
+  %probe = scalar.ori %init, %probe_round : i1
   %confident_depth = scalar.maxui %depth, %c3 : i32
-  %probe_depth = scf.select %probe, %c3, %budgeted_depth : i32
-  %available = scf.select %confident, %confident_depth, %probe_depth : i32
-  %guesses = scf.select %full_decode, %c1, %available : i32
+  %probe_depth = scf.select %probe, %c3, %depth : i32
+  %wanted = scf.select %confident, %confident_depth, %probe_depth : i32
+  %bounded = scalar.minui %wanted, %allowance : i32
+  %can_extend = scalar.ori %confident, %probe : i1
+  %adaptive = scf.select %can_extend, %wanted, %bounded : i32
+  %guesses = scf.select %paired, %bounded, %adaptive : i32
   %width = scalar.addi %guesses, %c1 : i32
   func.return %width : i32
 }
@@ -105,7 +111,7 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
   %policy_at = index.constant 152 : offset
   %residents = func.call pure @inkling_resident_capacity(%control_state) : (buffer) -> (index)
   %policies = buffer.view %control_state[%policy_at] : buffer -> view<[%residents]x8xi32>
-  %share, %remainder, %full_decode = func.call readonly @inkling_forecast_budget(%count, %plan_rows) : (index, view<[%count]x9xi32>) -> (i32, i32, i1)
+  %share, %remainder, %paired = func.call readonly @inkling_forecast_budget(%count, %plan_rows) : (index, view<[%count]x9xi32>) -> (i32, i32, i1)
   %round_offset = index.constant 144 : offset
   %round_state = buffer.view %control_state[%round_offset] : buffer -> view<1xi32>
   %round = view.load %round_state[0] : view<1xi32> -> i32
@@ -146,7 +152,7 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
       view.store %first_count, %header[8] : i32, view<10xi32>
     }
     %history = view.load %policies[%slot_id, 0] : view<[%residents]x8xi32> -> i32
-    %width = func.call pure @inkling_forecast_width(%history, %first_count, %ordinal, %share, %remainder, %sample, %full_decode) : (i32, i32, i32, i32, i32, i1, i1) -> (i32)
+    %width = func.call pure @inkling_forecast_width(%history, %first_count, %ordinal, %share, %remainder, %sample, %paired) : (i32, i32, i32, i32, i32, i1, i1) -> (i32)
     %requested = scalar.minui %length, %limit : i32
     %drafted = scalar.minui %requested, %width : i32
     %checked = scf.select %generate, %drafted, %requested : i32
