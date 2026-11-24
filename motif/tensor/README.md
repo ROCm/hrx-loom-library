@@ -22,6 +22,8 @@ or model-wide configuration.
 
 For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
 
+A contraction that returns a row-major bank of 16×16 F32 accumulators can pass the whole bank to `tensor.matrix.store_bf16_tile_wave32`. Supply the number of fragments per row and the first row and column in the output view. For example, a 32×64 wave tile supplies eight fragments, four per row. Each live element rounds once to BF16, including partial tiles at the matrix edges. A projection with a fused activation can still use `tensor.matrix.store_bf16_wave32` for each transformed fragment.
+
 The gated-delta update retains a 128-key state column in four adjacent lanes.
 It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
