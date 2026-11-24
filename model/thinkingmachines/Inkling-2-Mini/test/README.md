@@ -26,6 +26,8 @@ pages in each format, including the rejected token and the adjacent draft state.
 python dev.py test --target=//model/thinkingmachines/Inkling-2-Mini/test/... -- --config=amdgpu
 ```
 
+The target vocabulary test gathers nonconsecutive hidden rows into a short window. Equal maxima occur on successive visits by one lane, on different lanes, and in different vocabulary partitions. The last vocabulary entry wins a second row. It checks the scattered token IDs, every gathered BF16 element, and the buffers retained across an empty window.
+
 The draft context scenario sends two sessions to different physical pages.
 Four distinct features and sparse Q8 weights give independent expectations
 for every published key, value, and recurrent feature. The single-matrix

@@ -3,9 +3,22 @@
 
 #pragma once
 
-namespace inkling::draft {
+namespace inkling {
 
 constexpr unsigned vocabulary = 200058;
+
+// Unpacking a request produces one record for each target prediction.
+struct ScoreRow {
+  // Row in the final normalized hidden states.
+  unsigned hidden;
+  // Slot in the complete epoch's target token IDs.
+  unsigned destination;
+};
+
+static_assert(sizeof(ScoreRow) == 2 * sizeof(unsigned));
+
+namespace draft {
+
 constexpr unsigned proposals = 7;
 
 // One request's tentative words and the running estimate used to decide
@@ -21,4 +34,5 @@ struct Selection {
 
 static_assert(sizeof(Selection) == 9 * sizeof(unsigned));
 
-}  // namespace inkling::draft
+}  // namespace draft
+}  // namespace inkling

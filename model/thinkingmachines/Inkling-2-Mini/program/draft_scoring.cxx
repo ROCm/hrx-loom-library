@@ -7,8 +7,8 @@
 #include <loomcxx/vector.h>
 #include <stdfloat>
 #include "motif/tensor/topk.h"
-#include "draft_proposal.h"
 #include "epoch.h"
+#include "vocabulary.h"
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
@@ -20,7 +20,7 @@ using Size = __SIZE_TYPE__;
 
 using inkling::draft::proposals;
 using inkling::draft::Selection;
-using inkling::draft::vocabulary;
+using inkling::vocabulary;
 constexpr unsigned packets = 256 / 8;
 constexpr unsigned nominees = 64;
 constexpr unsigned shard_words = 128;

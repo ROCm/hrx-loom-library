@@ -3,8 +3,8 @@
 
 #include <loomcxx/kernel.h>
 #include <loomcxx/template.h>
-#include "draft_proposal.h"
 #include "epoch.h"
+#include "vocabulary.h"
 
 namespace kernel = loom::kernel;
 using Index = loom::type::index;
@@ -12,7 +12,7 @@ using Offset = loom::type::offset;
 using Scores = loom::type::buffer<const unsigned char>;
 using Word64 = unsigned long long;
 
-using inkling::draft::vocabulary;
+using inkling::vocabulary;
 constexpr unsigned verify_width = 8;
 
 LOOM_TEMPLATE_DECL("sampling.categorical_excluding")

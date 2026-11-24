@@ -3,8 +3,8 @@
 
 #include "attention_history.h"
 #include "draft_block.h"
-#include "draft_proposal.h"
 #include "epoch.h"
+#include "vocabulary.h"
 
 namespace kernel = loom::kernel;
 using namespace inkling::draft;
