@@ -5,6 +5,14 @@ chat formatting, request options, streaming output interpretation, and queued
 execution. Public exports follow the versioned `text_*_vN` ABI. Transport and
 request scheduling remain in the service runtime.
 
+The [sampling provider](sampling.loom) implements `text_request_defaults_v2`
+and `text_request_options_v2`. A text model can list `//program/text:sampling`
+in its primary inputs to use deployment defaults, per-request overrides, and
+the request nonce for an implicit seed. Its `text_bind_request_v2` copies
+the resulting 24-byte policy into the model's resident row. The sampler
+and chat programs share [JSON string decoding](request_strings.loom), so
+escaped option keys and ordinary UTF-8 keys have the same meaning.
+
 [`publication.h`](publication.h) is the C++ source interface to completed-epoch
 publication. Its nested records group borrowed inputs, completed results, and
 caller-owned outputs while flattening to the native fourteen-argument v1 ABI.

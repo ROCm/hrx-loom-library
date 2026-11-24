@@ -184,6 +184,7 @@ For its text service, those roots are:
 ```python
 inputs = [
     "//model/Qwen/Qwen3.8-27B/program:prepare",
+    "//program/text:sampling",
     "//program/text/qwen3_8:chat",
     "//model/Qwen/Qwen3.8-27B/program:identity",
 ],
