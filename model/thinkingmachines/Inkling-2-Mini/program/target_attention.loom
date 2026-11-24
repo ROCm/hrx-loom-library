@@ -1,0 +1,154 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %value: index where [range(%value, 1, 1048576)]
+
+config.decl @inkling.spans : %value: index where [range(%value, 1, 1048576)]
+
+kernel.decl @inkling_attention_project(%rows: index) launch(%live: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_project_matrix(%rows: index) launch(%live: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_aux(%rows: i32, %compute_units: i32) launch(%full: i1, %epoch: buffer, %query: buffer, %key: buffer, %value: buffer, %sink: buffer, %key_taps: buffer, %value_taps: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_prepare(%rows: i32, %compute_units: i32) launch(%full: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coordinates: buffer, %projection: buffer, %auxiliary: buffer, %key_taps: buffer, %value_taps: buffer, %query_scale: buffer, %relative_scale: buffer, %history: buffer, %key_value: buffer, %query_relative: buffer)
+
+kernel.decl @inkling_attention_score(%rows: i32, %longest: i32, %spans: i32, %units: i32, %paged_grid: i1) launch(%paged_history: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coordinates: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partials: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_verify(%rows: i32, %longest: i32, %spans: i32, %units: i32) launch(%visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %plan: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partials: buffer)
+
+kernel.decl @inkling_attention_combine(%rows: i32, %longest: i32, %spans: i32, %units: i32) launch(%full: i1, %epoch: buffer, %coordinates: buffer, %projection: buffer, %partials: buffer, %output: buffer)
+
+kernel.decl @inkling_attention_prefix(%rows: i32, %spans: i32, %longest: i32, %units: i32, %capacity: i32) launch(%visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %query_relative: buffer, %aux: buffer, %cache: buffer, %partial: buffer, %plan: buffer)
+
+kernel.decl @inkling_attention_prompt(%rows: i32, %spans: i32, %compute_units: i32, %longest: i32, %capacity: i32, %paged_grid: i1) launch(%paged_history: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %query_relative: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %output: buffer)
+
+// Visits 0..5 play the prelude, 6..41 play the twelve core layers three
+// times, and 42..47 play the coda. Only the checkpoint position repeats.
+func.def public pure inline @inkling_weight_layer(%visit: index) -> (index) {
+  %first_repeat = index.constant 18 : index
+  %second_repeat = index.constant 30 : index
+  %core = index.constant 12 : index
+  %two_cores = index.constant 24 : index
+  %c0 = index.constant 0 : index
+  %first = index.cmp slt, %visit, %first_repeat : index
+  %before_last = index.cmp slt, %visit, %second_repeat : index
+  %repeated = scf.select %before_last, %core, %two_cores : index
+  %shift = scf.select %first, %c0, %repeated : index
+  %layer = index.sub %visit, %shift : index
+  func.return %layer : index
+}
+
+// Prompt and verification reuse the same allocation. A verification row
+// has a 130-float partial per head per history shard. Up to eight rows may
+// use 64 shards and sixteen rows may use 32; both fit in 512 records.
+// Larger verification packets budget 16 shards per row up to 2,048 records,
+// with room for at least two per row. A prompt uses 145 floats per head per
+// reserved token, including spare rows that hold additional history ranges.
+func.def public pure inline @inkling_attention_partial_bytes(%tokens: index, %spans: index) -> (offset) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %c2048 = index.constant 2048 : index
+  %span_rows = index.mul %spans, %c8 : index
+  %prompt_minimum = index.max %span_rows, %c16 : index
+  %last_short = index.sub %prompt_minimum, %c1 : index
+  %short_rows = index.min %tokens, %last_short : index
+  %two_shards = index.mul %short_rows, %c2 : index
+  %normal_limit = index.max %two_shards, %c2048 : index
+  %sixteen_shards = index.mul %short_rows, %c16 : index
+  %normal_records = index.min %sixteen_shards, %normal_limit : index
+  %wide_shards = index.mul %short_rows, %c64 : index
+  %small_records = index.min %wide_shards, %c512 : index
+  %records = index.max %normal_records, %small_records : index
+  %verification_words = index.constant 130 : index
+  %prompt_words = index.constant 145 : index
+  %verification = index.mul %records, %verification_words : index
+  %prompt = index.mul %tokens, %prompt_words : index
+  %words = index.max %verification, %prompt : index
+  // Each word occupies four bytes across each of the 24 query heads.
+  %head_bytes = index.constant 96 : offset
+  %bytes = index.scale %words, %head_bytes : index, offset -> offset
+  func.return %bytes : offset
+}
+
+// The epoch supplies its live counts once. The visit selects the history
+// slot; its physical layer selects the checkpoint bindings. Projection and
+// staged K/V survive until history commit, and gated rows feed the output
+// projection and its optional adapter. All other storage is visit-local.
+command.def public @inkling_target_attention(%visit: index, %rows: i32, %longest: i32, %spans: i32) launch(%weights: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %sharing: buffer, %query: buffer, %key: buffer, %value: buffer, %projection: buffer, %key_value: buffer, %gated: buffer) {
+  %layer = func.call pure @inkling_weight_layer(%visit) : (index) -> (index)
+  %period = index.constant 6 : index
+  %paged_layer = index.constant 5 : index
+  %position = index.rem %layer, %period : index
+  %full = index.cmp eq, %position, %paged_layer : index
+  %slot = index.cast %visit : index to i32
+  %signed_rows = index.cast %rows : i32 to index
+  %live = index.assume %signed_rows [ge(%signed_rows, 0)] : index
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+  %tokens = config.get @inkling.tokens : index
+  %span_capacity = config.get @inkling.spans : index
+  %capacity = index.cast %tokens : index to i32
+
+  %q = command.parameter %weights, "blk.{}.attn_q.weight"[%layer] : view<3072x2448xi8>
+  %k = command.parameter %weights, "blk.{}.attn_k.weight"[%layer] : view<1024x2448xi8>
+  %v = command.parameter %weights, "blk.{}.attn_v.weight"[%layer] : view<1024x2448xi8>
+  %gate = command.parameter %weights, "blk.{}.attn_gate.weight"[%layer] : view<3072x2448xi8>
+  %rel = command.parameter %weights, "blk.{}.attn_rel.weight"[%layer] : view<384x2448xi8>
+  %qw = command.parameter.base %q : view<3072x2448xi8> -> buffer
+  %kw = command.parameter.base %k : view<1024x2448xi8> -> buffer
+  %vw = command.parameter.base %v : view<1024x2448xi8> -> buffer
+  %gw = command.parameter.base %gate : view<3072x2448xi8> -> buffer
+  %rw = command.parameter.base %rel : view<384x2448xi8> -> buffer
+  kernel.launch @inkling_attention_project[%live](%epoch, %query, %key, %value, %qw, %kw, %vw, %gw, %rw, %projection) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_attention_project_matrix[%live](%epoch, %query, %key, %value, %qw, %kw, %vw, %gw, %rw, %projection) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %sink_view = command.parameter %weights, "blk.{}.attn_sink_proj.weight"[%layer] : view<24x2304xbf16>
+  %sink = command.parameter.base %sink_view : view<24x2304xbf16> -> buffer
+  %key_taps, %value_taps = scf.if %full -> (buffer, buffer) {
+    %kt = command.parameter %weights, "blk.{}.attn_k_conv_proj.weight"[%layer] : view<32x2304xbf16>
+    %vt = command.parameter %weights, "blk.{}.attn_v_conv_proj.weight"[%layer] : view<32x2304xbf16>
+    %key_base = command.parameter.base %kt : view<32x2304xbf16> -> buffer
+    %value_base = command.parameter.base %vt : view<32x2304xbf16> -> buffer
+    scf.yield %key_base, %value_base : buffer, buffer
+  } else {
+    // Sliding visits only project the attention sink.
+    scf.yield %sink, %sink : buffer, buffer
+  }
+  %aux_pitch = index.constant 176 : offset
+  %aux_bytes = index.scale %tokens, %aux_pitch : index, offset -> offset
+  %aux = buffer.alloca<global> align(256) %aux_bytes : buffer
+  kernel.launch @inkling_attention_aux[%rows, %units](%full, %epoch, %query, %key, %value, %sink, %key_taps, %value_taps, %aux) : [i32, i32](i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %k_conv = command.parameter %weights, "blk.{}.attn_k_conv.weight"[%layer] : view<1024x4xf32>
+  %v_conv = command.parameter %weights, "blk.{}.attn_v_conv.weight"[%layer] : view<1024x4xf32>
+  %q_clip = command.parameter %weights, "blk.{}.attn_q_clip.weight"[%layer] : view<24x128xf32>
+  %r_clip = command.parameter %weights, "blk.{}.attn_rel_clip.weight"[%layer] : view<24x16xf32>
+  %key_filter = command.parameter.base %k_conv : view<1024x4xf32> -> buffer
+  %value_filter = command.parameter.base %v_conv : view<1024x4xf32> -> buffer
+  %query_clip = command.parameter.base %q_clip : view<24x128xf32> -> buffer
+  %relative_clip = command.parameter.base %r_clip : view<24x16xf32> -> buffer
+  %query_pitch = index.constant 10032 : offset
+  %query_bytes = index.scale %tokens, %query_pitch : index, offset -> offset
+  %queries = buffer.alloca<global> align(256) %query_bytes : buffer
+  kernel.launch @inkling_attention_prepare[%rows, %units](%full, %slot, %origins, %epoch, %coordinates, %projection, %aux, %key_filter, %value_filter, %query_clip, %relative_clip, %history, %key_value, %queries) : [i32, i32](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %bias_view = command.parameter %weights, "blk.{}.attn_rel_bias.weight"[%layer] : view<1024x16xf32>
+  %bias = command.parameter.base %bias_view : view<1024x16xf32> -> buffer
+  %partial_bytes = func.call pure @inkling_attention_partial_bytes(%tokens, %span_capacity) : (index, index) -> (offset)
+  %partials = buffer.alloca<global> align(256) %partial_bytes : buffer
+  kernel.launch @inkling_attention_score[%rows, %longest, %spans, %units, %full](%full, %slot, %origins, %epoch, %coordinates, %projection, %queries, %aux, %key_value, %history, %bias, %partials, %gated) : [i32, i32, i32, i32, i1](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  scf.if %full {
+    kernel.launch @inkling_attention_verify[%rows, %longest, %spans, %units](%slot, %origins, %epoch, %coordinates, %sharing, %queries, %aux, %key_value, %history, %bias, %partials) : [i32, i32, i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @inkling_attention_combine[%rows, %longest, %spans, %units](%full, %epoch, %coordinates, %projection, %partials, %gated) : [i32, i32, i32, i32](i1, buffer, buffer, buffer, buffer, buffer)
+  scf.if %full {
+    kernel.launch @inkling_attention_prefix[%rows, %spans, %longest, %units, %capacity](%slot, %origins, %epoch, %coordinates, %queries, %aux, %history, %partials, %sharing) : [i32, i32, i32, i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @inkling_attention_prompt[%rows, %spans, %units, %longest, %capacity, %full](%full, %slot, %origins, %epoch, %coordinates, %projection, %queries, %aux, %key_value, %history, %bias, %partials, %gated) : [i32, i32, i32, i32, i32, i1](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -4,6 +4,12 @@ The embedding scenario replays one device command at five live row counts.
 Synthetic GGML blocks give a closed-form reference for every channel and
 make an out-of-range write visible in the inactive rows.
 
+The target attention checks walk all 48 visits against the three passes
+through the checkpoint's twelve-layer core. They also enumerate the live
+packet sizes that fit each tested token and span capacity to find the largest
+prompt or verification workspace. This covers the small-packet shard
+expansion and the two-shard minimum for wide verification.
+
 The attention projection scenario uses distinct input streams and five
 overlapping windows onto a weight table. A single nonzero coefficient per
 weight row gives an exact result for every output channel. Empty epochs

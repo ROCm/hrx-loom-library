@@ -33,6 +33,15 @@ each ring slot, even when a prompt spans several turns of the ring. The
 first accepted row of a fork brings the still-visible window and the two
 preceding convolution taps into the child's endpoint.
 
+The target command takes a zero-based visit number. Visits 6, 18, and 30
+all read `blk.6` from the checkpoint, but each reads and updates its own
+history. Every sixth visit uses full attention and binds that layer's
+learned key and value tap projections. The other visits use sliding
+attention. The caller can pass a single hidden row for query, key, and
+value, or three independently controlled rows during recurrence. The
+packed projection and staged K/V remain live through history commit.
+The gated rows feed the output projection and its optional adapter.
+
 The attention input projection reads the five original Q8_0 matrices in one
 launch. It writes 8,576 BF16 values per live token in query, key, value,
 gate, and relative-position order. Full attention and recurrent messages can
