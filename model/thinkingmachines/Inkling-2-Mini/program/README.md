@@ -54,8 +54,11 @@ The attention input projection reads the five original Q8_0 matrices in one
 launch. It writes 8,576 BF16 values per live token in query, key, value,
 gate, and relative-position order. Full attention and recurrent messages can
 supply separate query, key, and value inputs. Gate and relative position use
-the query input. Each subgroup decodes one weight row across consecutive tokens.
-The `inkling.attention.panel` config sets the maximum rows sharing each read.
+the query input. The subgroup path decodes one weight row across up to
+`inkling.attention.panel` live tokens. Starting at four rows, native wave32
+matrix hardware uses the same 16×16 tile as the vocabulary and attention
+output projections. Each tile reads one of the five weight matrices directly
+and writes its columns into the packed output.
 
 For long prompts the input projection and the 3,072-to-2,304 attention
 output projection share a 128-token by 128-channel matrix tile. Eight waves
