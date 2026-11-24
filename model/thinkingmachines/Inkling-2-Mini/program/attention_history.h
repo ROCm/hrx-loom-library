@@ -36,13 +36,22 @@ constexpr unsigned head_channels = 128;
 constexpr unsigned kv_heads = 8;
 constexpr float value_gain = 32.f;
 
-struct PageHead {
+[[loom::config("inkling.attention.history.compact")]] extern const bool compact;
+
+struct CompactPageHead {
   // A matrix row reads sixteen signed key channels from one position.
   signed char keys[head_channels / 16][page_positions][16];
   // A matrix column reads the same value channel across sixteen positions.
   loom::type::float8_e4m3fn_t values[head_channels][page_positions];
   // Power-of-two multiplier for all key channels at each position.
   std::float16_t key_scales[page_positions];
+};
+
+struct BFloatPageHead {
+  // Sixteen consecutive key channels at a single position form a matrix row.
+  std::bfloat16_t keys[head_channels / 16][page_positions][16];
+  // Sixteen consecutive positions of a value channel form a matrix column.
+  std::bfloat16_t values[head_channels][page_positions];
 };
 
 LOOM_INLINE static const unsigned* page_map(const unsigned long long* origins, unsigned slot) {

@@ -1,3 +1,5 @@
+config.decl @inkling.attention.history.compact : i1
+
 kernel.decl @inkling_attention_prompt(%rows: i32, %spans: i32, %units: i32, %longest: i32, %capacity: i32, %full_visit: i1) launch(%full: i1, %visit: i32, %origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer)
 
 command.def @attend(%visit: index) launch(%origins: buffer, %epoch: buffer, %coords: buffer, %projection: buffer, %qr: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %partial: buffer, %out: buffer) {
@@ -200,6 +202,8 @@ func.def @prefix_coordinates(%origins: buffer, %epoch: buffer, %coords: buffer) 
 func.def @page_sums(%origins: buffer, %epoch: buffer, %coords: buffer, %qr: buffer, %aux: buffer, %cache: buffer, %partial: buffer) {
   %origin = index.constant 0 : offset
   %cache_values = buffer.view %cache[%origin] : buffer -> view<33024xf8E4M3>
+  %cache_words = buffer.view %cache[%origin] : buffer -> view<32768xbf16>
+  %compact = config.get @inkling.attention.history.compact : i1
   %result = buffer.view %partial[%origin] : buffer -> view<65x24x145xf32>
   %begin = index.constant 0 : index
   %step = index.constant 1 : index
@@ -210,11 +214,13 @@ func.def @page_sums(%origins: buffer, %epoch: buffer, %coords: buffer, %qr: buff
   %columns = index.constant 145 : index
   %page_width = index.constant 16 : index
   %value_field = index.constant 17 : index
-  %plane_size = index.constant 4128 : index
+  %compact_plane = index.constant 4128 : index
+  %dense_plane = index.constant 4096 : index
+  %plane_size = scf.select %compact, %compact_plane, %dense_plane : index
   %value_offset = index.constant 2048 : index
   %c0_f32 = scalar.constant 0.0 : f32
   %sink = scalar.constant 1.0 : f32
-  %gain = scalar.constant 0.03125 : f32
+  %gain = vector.splatf 0.03125 : vector<16xf32>
   %early_pages = scalar.constant 64.0 : f32
   %late_pages = scalar.constant 66.0 : f32
   scf.for %head = [%begin to %heads step %step] {
@@ -230,10 +236,17 @@ func.def @page_sums(%origins: buffer, %epoch: buffer, %coords: buffer, %qr: buff
       %per_page = scf.if %is_value -> (f32) {
         %channel = index.sub %field, %value_field : index
         %address = index.madd %channel, %page_width, %values : index
-        %packed = vector.load %cache_values[%address] : view<33024xf8E4M3> -> vector<16xf8E4M3>
-        %wide = vector.extf %packed : vector<16xf8E4M3> to vector<16xf32>
-        %raw_sum = vector.reduce<addf> %wide, %c0_f32 : vector<16xf32>, f32
-        %sum = scalar.mulf %raw_sum, %gain : f32
+        %wide = scf.if %compact -> (vector<16xf32>) {
+          %packed = vector.load %cache_values[%address] : view<33024xf8E4M3> -> vector<16xf8E4M3>
+          %raw = vector.extf %packed : vector<16xf8E4M3> to vector<16xf32>
+          %values_f32 = vector.mulf %raw, %gain : vector<16xf32>
+          scf.yield %values_f32 : vector<16xf32>
+        } else {
+          %packed = vector.load %cache_words[%address] : view<32768xbf16> -> vector<16xbf16>
+          %values_f32 = vector.extf %packed : vector<16xbf16> to vector<16xf32>
+          scf.yield %values_f32 : vector<16xf32>
+        }
+        %sum = vector.reduce<addf> %wide, %c0_f32 : vector<16xf32>, f32
         scf.yield %sum : f32
       } else {
         scf.yield %stripe : f32
@@ -259,10 +272,11 @@ check.scenario public @distant_prompt {
     %coords = check.generate.fill value(0) : tensor<65x4xi32>
     %qr = check.generate.fill value(0.0) : tensor<65x24x144xbf16>
     %aux = check.generate.fill value(0.0) : tensor<65x88xbf16>
-    %cache = check.generate.iota offset(56) step(1) period(37) : tensor<33024xi8>
+    // These words encode finite values as BF16 and in each E4M3 byte.
+    %cache = check.generate.iota offset(15360) step(1) period(37) : tensor<32768xi16>
     %partial = check.generate.fill value(-65536.0) : tensor<65x24x145xf32>
     check.generate<@prefix_coordinates>(%origins, %epoch, %coords) : (tensor<48xi64>, tensor<3xi32>, tensor<65x4xi32>) -> ()
-    check.compare<@read_prefix, @page_sums>(%origins, %epoch, %coords, %qr, %aux, %cache, %partial) : (tensor<48xi64>, tensor<3xi32>, tensor<65x4xi32>, tensor<65x24x144xbf16>, tensor<65x88xbf16>, tensor<33024xi8>, tensor<65x24x145xf32>) -> () {
+    check.compare<@read_prefix, @page_sums>(%origins, %epoch, %coords, %qr, %aux, %cache, %partial) : (tensor<48xi64>, tensor<3xi32>, tensor<65x4xi32>, tensor<65x24x144xbf16>, tensor<65x88xbf16>, tensor<32768xi16>, tensor<65x24x145xf32>) -> () {
       check.expect.bitwise actual(%partial) expected(%partial) : tensor<65x24x145xf32>
     }
   }
@@ -301,25 +315,42 @@ func.def @range_inputs(%origins: buffer, %epoch: buffer, %coords: buffer, %cache
   %pages = index.constant 2 : index
   %heads = index.constant 8 : index
   %field = index.constant 2048 : index
-  %pitch = index.constant 329728 : offset
+  %compact = config.get @inkling.attention.history.compact : i1
+  %compact_pitch = index.constant 329728 : offset
+  %dense_pitch = index.constant 589824 : offset
+  %pitch = scf.select %compact, %compact_pitch, %dense_pitch : offset
   %low_key = vector.splati -42 : vector<16xi8>
   %high_key = vector.splati 7 : vector<16xi8>
   %scale = vector.splatf 0.015625 : vector<16xf16>
   %low_value = vector.splati -32 : vector<16xi8>
   %high_value = vector.constanti [70, 70, 70, 70, 70, 70, 70, 70, -58, -58, -58, -58, -58, -58, -58, -58] : vector<16xi8>
+  %dense_low_key = vector.splatf -0.65625 : vector<16xbf16>
+  %dense_high_key = vector.splatf 0.109375 : vector<16xbf16>
+  %dense_low_value = vector.splatf -1.0 : vector<16xbf16>
+  %dense_high_value = vector.constantf [0.109375, 0.109375, 0.109375, 0.109375, 0.109375, 0.109375, 0.109375, 0.109375, -0.109375, -0.109375, -0.109375, -0.109375, -0.109375, -0.109375, -0.109375, -0.109375] : vector<16xbf16>
   scf.for %page = [%begin to %pages step %step] {
     %distinct = index.cmp ne, %page, %begin : index
     %key = scf.select %distinct, %high_key, %low_key : vector<16xi8>
     %value = scf.select %distinct, %high_value, %low_value : vector<16xi8>
+    %dense_key = scf.select %distinct, %dense_high_key, %dense_low_key : vector<16xbf16>
+    %dense_value = scf.select %distinct, %dense_high_value, %dense_low_value : vector<16xbf16>
     %base = index.scale %page, %pitch : index, offset -> offset
     %bytes = buffer.view %cache[%base] : buffer -> view<8x4128xi8>
     %words = buffer.view %cache[%base] : buffer -> view<8x2064xf16>
+    %dense = buffer.view %cache[%base] : buffer -> view<8x4096xbf16>
     scf.for %head = [%begin to %heads step %step] {
-      vector.store %scale, %words[%head, 2048] : vector<16xf16>, view<8x2064xf16>
+      scf.if %compact {
+        vector.store %scale, %words[%head, 2048] : vector<16xf16>, view<8x2064xf16>
+      }
       scf.for %i = [%begin to %field step %rows] {
         %v = index.add %i, %field : index
-        vector.store %key, %bytes[%head, %i] : vector<16xi8>, view<8x4128xi8>
-        vector.store %value, %bytes[%head, %v] : vector<16xi8>, view<8x4128xi8>
+        scf.if %compact {
+          vector.store %key, %bytes[%head, %i] : vector<16xi8>, view<8x4128xi8>
+          vector.store %value, %bytes[%head, %v] : vector<16xi8>, view<8x4128xi8>
+        } else {
+          vector.store %dense_key, %dense[%head, %i] : vector<16xbf16>, view<8x4096xbf16>
+          vector.store %dense_value, %dense[%head, %v] : vector<16xbf16>, view<8x4096xbf16>
+        }
       }
     }
   }
@@ -363,17 +394,17 @@ check.scenario public @distant_ranges configure[3](%configuration: index, %confi
     %qr = check.generate.fill value(1.0) : tensor<16x24x144xbf16>
     %aux = check.generate.fill value(0.0) : tensor<16x88xbf16>
     %staged = check.generate.fill value(-1.0) : tensor<16x2048xbf16>
-    %cache = check.generate.fill value(0) : tensor<362752xi8>
+    %cache = check.generate.fill value(0) : tensor<655360xi8>
     %relative = check.generate.fill value(0.0) : tensor<1024x16xf32>
     %out = check.generate.fill value(-8.0) : tensor<16x3072xbf16>
-    check.generate<@range_inputs>(%origins, %epoch, %coords, %cache) : (tensor<1029xi64>, tensor<3xi32>, tensor<16x4xi32>, tensor<362752xi8>) -> ()
+    check.generate<@range_inputs>(%origins, %epoch, %coords, %cache) : (tensor<1029xi64>, tensor<3xi32>, tensor<16x4xi32>, tensor<655360xi8>) -> ()
     // The full special page cancels. Its nine cached tail values sum to 49/64.
     // Each cached low key has weight exp((-42/64) sqrt(128)), each live key has
     // weight exp(-sqrt(128)), and the 25 special keys have H = exp((7/64) sqrt(128)).
     // With L the sum of low and live weights, ((49/64)H - L) / (2(25H + L + 1))
     // rounds to the same BF16 value on all sixteen rows, including FP16 matrix rounding.
     %expected = check.generate.fill value(-0.0791015625) : tensor<16x3072xbf16>
-    check.compare<@attend_ranges, @keep_attention>[%configuration](%origins, %epoch, %coords, %projection, %qr, %aux, %staged, %cache, %relative, %out) : [index](tensor<1029xi64>, tensor<3xi32>, tensor<16x4xi32>, tensor<16x8576xbf16>, tensor<16x24x144xbf16>, tensor<16x88xbf16>, tensor<16x2048xbf16>, tensor<362752xi8>, tensor<1024x16xf32>, tensor<16x3072xbf16>) -> () {
+    check.compare<@attend_ranges, @keep_attention>[%configuration](%origins, %epoch, %coords, %projection, %qr, %aux, %staged, %cache, %relative, %out) : [index](tensor<1029xi64>, tensor<3xi32>, tensor<16x4xi32>, tensor<16x8576xbf16>, tensor<16x24x144xbf16>, tensor<16x88xbf16>, tensor<16x2048xbf16>, tensor<655360xi8>, tensor<1024x16xf32>, tensor<16x3072xbf16>) -> () {
       check.expect.bitwise actual(%out) expected(%expected) : tensor<16x3072xbf16>
     }
   }
