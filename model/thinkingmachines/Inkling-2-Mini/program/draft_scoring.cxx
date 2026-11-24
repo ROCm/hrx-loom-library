@@ -135,13 +135,13 @@ LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned 
 // three words per shard. Combining the shards recovers both global leaders.
 [[loom::kernel(score_grid)]] void inkling_draft_score(const unsigned* requests, const unsigned* depths, unsigned step, unsigned words, BFloat* base, const Packet* latents, const Packet* weights, const BFloat* statistics, unsigned* partial, const float* limits) {
   unsigned owners = requests[0];
-  unsigned sampled_owners = requests[2];
+  unsigned sampling_span_count = requests[2];
   unsigned lane = kernel::subgroup::lane_id();
   unsigned width = kernel::subgroup::size();
   unsigned first = 4 * unsigned(kernel::workgroup::id.x) + unsigned(kernel::subgroup::id());
   unsigned stride = 4 * unsigned(kernel::workgroup::count.x);
   unsigned shards = words / shard_words + unsigned(words % shard_words != 0);
-  if (owners == 1 && !sampled_owners) {
+  if (owners == 1 && !sampling_span_count) {
     if (step < depths[0]) {
       score_bounded(words, shards, first, stride, base + Size(depths[1] + step) * words, statistics, weights, latents + Size(step) * packets, limits, partial);
     }
@@ -181,7 +181,7 @@ LOOM_INLINE static void score_bounded(unsigned words, unsigned shards, unsigned 
             if (!lane) {
               float score = corrected(float(base[origins[i] + word]), float(statistics[word]), dot);
               ranks[i].consider(score, word);
-              if (sampled_owners) base[origins[i] + word] = BFloat(score);
+              if (sampling_span_count) base[origins[i] + word] = BFloat(score);
             }
           }
         }
