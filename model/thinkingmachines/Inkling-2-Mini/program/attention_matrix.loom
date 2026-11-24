@@ -4,6 +4,10 @@
 
 func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
 
+func.decl pure @inkling_use_large_projection(%rows: index, %column_tiles: index, %units: index, %supported: i1) -> (i1)
+
+template.decl pure @inkling.matrix.wmma16() -> (i1)
+
 func.decl pure @inkling_projection_source(%column: index, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer) -> (buffer, buffer, index)
 
 template.decl @ggml.q8_0_bf16.contract_k64(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
@@ -19,16 +23,10 @@ func.def pure inline @inkling_matrix_projection_tasks(%rows: index, %column_tile
   func.return %tasks : index
 }
 
-// A half-full tile is worthwhile if its output columns occupy the machine.
-// Narrower projections hand off from the short-packet path at a full tile.
-func.def pure inline @inkling_matrix_projection_grid(%rows: index, %column_tiles: index, %units: index) -> (index) {
+func.def pure inline @inkling_matrix_projection_grid(%rows: index, %column_tiles: index, %units: index, %supported: i1) -> (index) {
   %c0 = index.constant 0 : index
   %c8 = index.constant 8 : index
-  %half = index.constant 64 : index
-  %full = index.constant 128 : index
-  %fills_machine = index.cmp uge, %column_tiles, %units : index
-  %threshold = scf.select %fills_machine, %half, %full : index
-  %bulk = index.cmp uge, %rows, %threshold : index
+  %bulk = func.call pure @inkling_use_large_projection(%rows, %column_tiles, %units, %supported) : (index, index, index, i1) -> (i1)
   %tasks = func.call pure @inkling_matrix_projection_tasks(%rows, %column_tiles) : (index, index) -> (index)
   %resident = index.mul %units, %c8 : index
   %active = index.min %resident, %tasks : index
@@ -71,28 +69,32 @@ kernel.def @inkling_attention_project_matrix(%rows: index) {
   %threads = index.constant 256 : index
   %tiles = index.constant 67 : index
   %units = target.execution.unit.count : index
-  %groups = func.call pure @inkling_matrix_projection_grid(%rows, %tiles, %units) : (index, index, index) -> (index)
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  %groups = func.call pure @inkling_matrix_projection_grid(%rows, %tiles, %units, %supported) : (index, index, index, i1) -> (index)
   kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%live: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer) {
-  %origin = index.constant 0 : offset
-  %inputs = index.constant 2304 : index
-  %columns = index.constant 8576 : index
-  %tiles = index.constant 67 : index
-  %tile = index.constant 128 : index
-  %row_bytes = index.constant 2448 : offset
-  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
-  %tasks = func.call pure @inkling_matrix_projection_tasks(%rows, %tiles) : (index, index) -> (index)
-  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
-  %group = kernel.workgroup.id<x> : index
-  %groups = kernel.workgroup.count<x> : index
-  %wave = kernel.subgroup.id : index
-  scf.for %task = [%group to %tasks step %groups] {
-    %y = index.div %task, %tiles : index
-    %x = index.rem %task, %tiles : index
-    %first = index.mul %y, %tile : index
-    %column = index.mul %x, %tile : index
-    %input, %weight, %local = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
-    func.call @inkling_project_q8_tile(%rows, %inputs, %columns, %first, %column, %local, %row_bytes, %wave, %input, %weight, %out) : (index, index, index, index, index, index, offset, index, buffer, buffer, view<[%rows]x[%columns]xbf16>)
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  scf.if %supported {
+    %origin = index.constant 0 : offset
+    %inputs = index.constant 2304 : index
+    %columns = index.constant 8576 : index
+    %tiles = index.constant 67 : index
+    %tile = index.constant 128 : index
+    %row_bytes = index.constant 2448 : offset
+    %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+    %tasks = func.call pure @inkling_matrix_projection_tasks(%rows, %tiles) : (index, index) -> (index)
+    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+    %group = kernel.workgroup.id<x> : index
+    %groups = kernel.workgroup.count<x> : index
+    %wave = kernel.subgroup.id : index
+    scf.for %task = [%group to %tasks step %groups] {
+      %y = index.div %task, %tiles : index
+      %x = index.rem %task, %tiles : index
+      %first = index.mul %y, %tile : index
+      %column = index.mul %x, %tile : index
+      %input, %weight, %local = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
+      func.call @inkling_project_q8_tile(%rows, %inputs, %columns, %first, %column, %local, %row_bytes, %wave, %input, %weight, %out) : (index, index, index, index, index, index, offset, index, buffer, buffer, view<[%rows]x[%columns]xbf16>)
+    }
   }
   kernel.return
 }
@@ -102,27 +104,31 @@ kernel.def @inkling_output_project_matrix(%rows: index) {
   %threads = index.constant 256 : index
   %tiles = index.constant 18 : index
   %units = target.execution.unit.count : index
-  %groups = func.call pure @inkling_matrix_projection_grid(%rows, %tiles, %units) : (index, index, index) -> (index)
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  %groups = func.call pure @inkling_matrix_projection_grid(%rows, %tiles, %units, %supported) : (index, index, index, i1) -> (index)
   kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%live: buffer, %input: buffer, %weight: buffer, %output: buffer) {
-  %origin = index.constant 0 : offset
-  %inputs = index.constant 3072 : index
-  %columns = index.constant 2304 : index
-  %tiles = index.constant 18 : index
-  %tile = index.constant 128 : index
-  %row_bytes = index.constant 3264 : offset
-  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
-  %tasks = func.call pure @inkling_matrix_projection_tasks(%rows, %tiles) : (index, index) -> (index)
-  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
-  %group = kernel.workgroup.id<x> : index
-  %groups = kernel.workgroup.count<x> : index
-  %wave = kernel.subgroup.id : index
-  scf.for %task = [%group to %tasks step %groups] {
-    %y = index.div %task, %tiles : index
-    %x = index.rem %task, %tiles : index
-    %first = index.mul %y, %tile : index
-    %column = index.mul %x, %tile : index
-    func.call @inkling_project_q8_tile(%rows, %inputs, %columns, %first, %column, %column, %row_bytes, %wave, %input, %weight, %out) : (index, index, index, index, index, index, offset, index, buffer, buffer, view<[%rows]x[%columns]xbf16>)
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  scf.if %supported {
+    %origin = index.constant 0 : offset
+    %inputs = index.constant 3072 : index
+    %columns = index.constant 2304 : index
+    %tiles = index.constant 18 : index
+    %tile = index.constant 128 : index
+    %row_bytes = index.constant 3264 : offset
+    %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+    %tasks = func.call pure @inkling_matrix_projection_tasks(%rows, %tiles) : (index, index) -> (index)
+    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+    %group = kernel.workgroup.id<x> : index
+    %groups = kernel.workgroup.count<x> : index
+    %wave = kernel.subgroup.id : index
+    scf.for %task = [%group to %tasks step %groups] {
+      %y = index.div %task, %tiles : index
+      %x = index.rem %task, %tiles : index
+      %first = index.mul %y, %tile : index
+      %column = index.mul %x, %tile : index
+      func.call @inkling_project_q8_tile(%rows, %inputs, %columns, %first, %column, %column, %row_bytes, %wave, %input, %weight, %out) : (index, index, index, index, index, index, offset, index, buffer, buffer, view<[%rows]x[%columns]xbf16>)
+    }
   }
   kernel.return
 }
