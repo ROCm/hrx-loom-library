@@ -5,6 +5,7 @@
 
 #include <loomcxx/kernel.h>
 #include <loomcxx/math.h>
+#include <stdfloat>
 
 namespace inkling::depth {
 
@@ -19,14 +20,42 @@ constexpr unsigned mixture_stride = channels + 4;
 constexpr unsigned threads = 128;
 constexpr unsigned columns_per_thread = channels / threads;
 
+template <unsigned GroupsPerUnit>
 static loom::kernel::configuration row_grid(unsigned rows, unsigned compute_units) {
-  unsigned budget = 4 * compute_units;
+  unsigned budget = GroupsPerUnit * compute_units;
   return {{rows < budget ? rows : budget, 1, 1}, {threads, 1, 1}};
 }
 
+// Embeddings scale by a rounded FP32 reciprocal. The recurrent controller
+// divides the accumulated sum; the two round differently at BF16 ties.
+enum class Mean { quotient, reciprocal_product };
+
+template <Mean Method = Mean::quotient>
 LOOM_INLINE static float inverse_rms(float lane_squares) {
   float squares = loom::kernel::workgroup::reduce::addf(lane_squares);
-  return loom::scalar::approximate::rsqrtf(squares / float(channels) + 1.e-6f);
+  float mean = Method == Mean::reciprocal_product ? squares * (1.f / float(channels)) : squares / float(channels);
+  return loom::scalar::approximate::rsqrtf(mean + 1.e-6f);
+}
+
+// Each lane retains its columns across the reduction. Embedding and
+// controller rows both round once, after applying the learned channel weight.
+template <Mean Method, typename Input>
+LOOM_INLINE static void normalize_weighted(const unsigned* epoch, const Input* input, const float* weight, std::bfloat16_t* output) {
+  unsigned lane = loom::kernel::workitem::id.x;
+  for (unsigned row = loom::kernel::workgroup::id.x; row < epoch[0]; row += unsigned(loom::kernel::workgroup::count.x)) {
+    float values[columns_per_thread];
+    float squares = 0.f;
+    [[loom::unroll]] for (unsigned k = 0; k < columns_per_thread; ++k) {
+      float value = float(input[row * channels + lane + k * threads]);
+      values[k] = value;
+      squares += value * value;
+    }
+    float inverse = inverse_rms<Method>(squares);
+    [[loom::unroll]] for (unsigned k = 0; k < columns_per_thread; ++k) {
+      unsigned column = k * threads + lane;
+      output[row * channels + column] = std::bfloat16_t(values[k] * inverse * weight[column]);
+    }
+  }
 }
 
 }  // namespace inkling::depth

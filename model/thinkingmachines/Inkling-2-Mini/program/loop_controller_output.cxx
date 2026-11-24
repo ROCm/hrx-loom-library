@@ -135,23 +135,6 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
   }
 }
 
-// Each lane retains its original columns across the workgroup reduction.
-// Both products use FP32, with a single BF16 rounding at publication.
-[[loom::kernel(inkling::depth::row_grid)]] void inkling_control_norm(const unsigned* epoch, const float* input, const float* weight, std::bfloat16_t* output) {
-  constexpr unsigned columns_per_lane = inkling::depth::columns_per_thread;
-  unsigned lane = kernel::workitem::id.x;
-  for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
-    float values[columns_per_lane];
-    float squares = 0.f;
-    [[loom::unroll]] for (unsigned k = 0; k < columns_per_lane; ++k) {
-      float value = input[row * channels + lane + k * inkling::depth::threads];
-      values[k] = value;
-      squares += value * value;
-    }
-    float inverse = inkling::depth::inverse_rms(squares);
-    [[loom::unroll]] for (unsigned k = 0; k < columns_per_lane; ++k) {
-      unsigned column = k * inkling::depth::threads + lane;
-      output[row * channels + column] = std::bfloat16_t(values[k] * inverse * weight[column]);
-    }
-  }
+[[loom::kernel(inkling::depth::row_grid<4>)]] void inkling_control_norm(const unsigned* epoch, const float* input, const float* weight, std::bfloat16_t* output) {
+  inkling::depth::normalize_weighted<inkling::depth::Mean::quotient>(epoch, input, weight, output);
 }

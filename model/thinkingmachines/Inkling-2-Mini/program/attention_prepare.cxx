@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "attention_history.h"
+#include "epoch.h"
 
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
@@ -69,26 +70,10 @@ LOOM_INLINE static PreparedHead prepare_head(Float4 input, float gain, bool comp
   return {rounded, scale};
 }
 
-// Projection rows and history rows have different pitches. The first row in
-// each request span selects which earlier taps still live in the history ring.
-LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* history, ConvolutionGeometry geometry, const float* weights, const BFloat* taps, unsigned position, Size row, unsigned first, unsigned channel, bool full) {
-  float sum = float(projection[row * projected_width + channel]);
-  [[loom::unroll]] for (unsigned lag = 0; lag < 4; ++lag) {
-    if (lag <= position) {
-      float past = lag <= row - first ? float(projection[(row - lag) * projected_width + channel])
-                                      : float(history[((position - lag) % geometry.positions) * geometry.channels + channel]);
-      float weight = weights[channel * 4 + 3 - lag];
-      if (full) weight += float(taps[lag]);
-      sum += past * weight;
-    }
-  }
-  return float(BFloat(sum * (full ? 1.f / 3.f : 0.4472135955f)));
-}
-
 // A workgroup owns one head and stripes its 128 channels across 32 lanes.
 // Short packets distribute every row and head independently. Long packets
 // revisit rows of the same head, reusing its weights on a bounded grid.
-[[loom::kernel(preparation_grid)]] void inkling_attention_prepare(bool full, unsigned visit, const unsigned long long* origins, const unsigned* epoch, const unsigned* coordinates, const BFloat* projection, const BFloat* auxiliary, const float* key_taps, const float* value_taps, const float* query_scale, const float* relative_scale, const BFloat* history, BFloat* __restrict key_value, BFloat* __restrict query_relative) {
+[[loom::kernel(preparation_grid)]] void inkling_attention_prepare(bool full, unsigned visit, const unsigned long long* origins, const unsigned* epoch, const inkling::Coordinate* coordinates, const BFloat* projection, const BFloat* auxiliary, const float* key_taps, const float* value_taps, const float* query_scale, const float* relative_scale, const BFloat* history, BFloat* __restrict key_value, BFloat* __restrict query_relative) {
   unsigned head = kernel::workgroup::id.x;
   unsigned lane = kernel::workitem::id.x;
   Size first_row = kernel::workgroup::id.y;
@@ -98,16 +83,15 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
   if (head < key_heads) {
     auto geometry = inkling_target_convolution_geometry();
     for (Size row = first_row; row < rows; row += row_stride) {
-      unsigned slot = coordinates[4 * row], position = coordinates[4 * row + 1], first = coordinates[4 * row + 2];
-      unsigned start = position - unsigned(row - first);
-      const BFloat* ring = history + inkling::history::readable_endpoint(origins, slot, start) + Size(visit) * geometry.positions * geometry.channels;
+      const auto& coordinate = coordinates[row];
+      const BFloat* ring = history + inkling::history::readable_endpoint(origins, coordinate.resident, coordinate.start_position(unsigned(row))) + Size(visit) * geometry.positions * geometry.channels;
       const BFloat* taps = auxiliary + row * auxiliary_width + query_heads + head * 4;
       Float4 keys{}, values{};
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
         unsigned column = lane + part * threads;
         unsigned channel = head * head_width + column;
-        keys[part] = convolve(projection + query_width, ring, geometry, key_taps, taps, position, row, first, channel, full);
-        values[part] = convolve(projection + query_width + key_width, ring + key_width, geometry, value_taps, taps + key_heads * 4, position, row, first, channel, full);
+        keys[part] = inkling::history::convolve<projected_width>(projection + query_width, ring, geometry, key_taps, taps, coordinate.position, row, coordinate.first_token, channel, full);
+        values[part] = inkling::history::convolve<projected_width>(projection + query_width + key_width, ring + key_width, geometry, value_taps, taps + key_heads * 4, coordinate.position, row, coordinate.first_token, channel, full);
       }
       float key_gain = clip_scale(squared_norm(keys), 22.627416998f);
       float value_gain = approx::rsqrtf(squared_norm(values) / head_width + 1.e-6f);
@@ -143,7 +127,7 @@ LOOM_INLINE static float convolve(const BFloat* projection, const BFloat* histor
       float relative = lane < relative_width ? float(input[projected_width - query_heads * relative_width + channel]) * relative_scale[channel] : 0.f;
       float query_gain = clip_scale(squared_norm(values), 22.627416998f);
       float relative_gain = clip_scale(kernel::workgroup::reduce::addf(relative * relative), 8.f);
-      unsigned position = coordinates[4 * row + 1];
+      unsigned position = coordinates[row].position;
       float stretch = full && position >= 8192 ? 1.f + 0.1f * approx::logf((float(position) + 1.f) / 8192.f) : 1.f;
       [[loom::unroll]] for (unsigned part = 0; part < 4; ++part) {
         values[part] = float(BFloat(values[part] * query_gain));

@@ -74,15 +74,15 @@ LOOM_INLINE static void publish_convolution(ConvolutionGeometry geometry, unsign
   if (end - position <= geometry.positions) {
     BFloat* destination = writer + ring + (position % geometry.positions) * geometry.channels;
     if (channel < kv_width) destination[channel] = projection[row * projection_width + query_width + channel];
-    destination[kv_width + channel] = attention[row * hidden_width + channel];
-    destination[kv_width + hidden_width + channel] = experts[row * hidden_width + channel];
+    destination[history::attention_field + channel] = attention[row * hidden_width + channel];
+    destination[history::experts_field + channel] = experts[row * hidden_width + channel];
   }
   if (fork) {
     for (unsigned lag = 1; lag <= position && lag < 3 && end - position + lag <= geometry.positions; ++lag) {
       Size at = ring + ((position - lag) % geometry.positions) * geometry.channels + channel;
       if (channel < kv_width) writer[at] = reader[at];
-      writer[at + kv_width] = reader[at + kv_width];
-      writer[at + kv_width + hidden_width] = reader[at + kv_width + hidden_width];
+      writer[at + history::attention_field] = reader[at + history::attention_field];
+      writer[at + history::experts_field] = reader[at + history::experts_field];
     }
   }
 }
