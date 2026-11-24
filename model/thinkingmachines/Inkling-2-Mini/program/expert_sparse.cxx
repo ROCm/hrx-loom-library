@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "expert.h"
+#include "motif/format/ggml/q8_0.h"
 
 #include <loomcxx/index.h>
 #include <loomcxx/kernel.h>
@@ -19,7 +20,6 @@ using Words = loom::type::buffer<const unsigned>;
 using Weights = loom::type::buffer<const unsigned char>;
 using BFloat = std::bfloat16_t;
 using Values = BFloat __attribute__((ext_vector_type(16)));
-using SignedCodes = signed char __attribute__((ext_vector_type(16)));
 using Slots = unsigned __attribute__((ext_vector_type(8)));
 using Floats = float __attribute__((ext_vector_type(16)));
 
@@ -39,10 +39,12 @@ struct ExpertPanel {
   Slots slots;
 };
 
+using SignedCodes = signed char __attribute__((ext_vector_type(16)));
+
 struct Codes {
-  // Signed integer weights before applying the quantization scale.
+  // Decoded signed NVFP4 magnitudes for the sixteen weights.
   SignedCodes coefficients;
-  // FP32 factor for the whole sixteen-value packet.
+  // FP32 multiplier for this group of codes.
   float scale;
 };
 
@@ -50,7 +52,6 @@ float ggml_bf16_code_dot16(Values coefficients, Values inputs);
 Index inkling_expert_panel_count(Index rows, Words plan);
 ExpertPanel inkling_load_expert_panel(Index rows, Index ordinal, Words routes, Words plan);
 Codes ggml_nvfp4_load_codes16(Weights weights, Offset row_origin, Index packet);
-Codes ggml_q8_0_load_chunk16(Weights weights, Offset scale_origin, Offset code_origin);
 
 namespace {
 using inkling::expert::choices;
@@ -69,12 +70,11 @@ kernel::configuration sparse_grid(Index rows, bool matrix, unsigned compute_unit
 }
 
 template <bool Nvfp4>
-LOOM_INLINE Codes read_codes(Weights weights, unsigned row_origin, unsigned packet) {
+LOOM_INLINE auto read_codes(Weights weights, unsigned row_origin, unsigned packet) {
   if constexpr (Nvfp4) {
     return ggml_nvfp4_load_codes16(weights, Offset{row_origin}, Index{packet});
   } else {
-    unsigned block = row_origin + (packet / 2) * 34;
-    return ggml_q8_0_load_chunk16(weights, Offset{block}, Offset{block + 2 + (packet % 2) * 16});
+    return ggml_q8_0_load_row_chunk16(weights, Offset{row_origin}, Index{packet});
   }
 }
 
@@ -87,7 +87,7 @@ struct Weight {
 
 template <bool Nvfp4>
 LOOM_INLINE Weight weight(Weights weights, unsigned origin, unsigned packet) {
-  Codes codes = read_codes<Nvfp4>(weights, origin, packet);
+  auto codes = read_codes<Nvfp4>(weights, origin, packet);
   return {loom::convert<Values>(loom::convert<Floats>(codes.coefficients)), codes.scale};
 }
 
