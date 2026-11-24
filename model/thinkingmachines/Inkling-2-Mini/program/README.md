@@ -139,6 +139,16 @@ It reads the original FP32 coefficients and uses extra BF16 terms when a
 tile contains weights with more precision. Each K16 partial is added to
 an FP32 sum.
 
+The decoder queries its queue's compute unit count once and passes it to
+every attention and expert visit. It calls `@inkling_target_experts` with
+the visit ordinal, live row count, matrix choice, and adapter setting.
+Attention and experts use the same ordinal to select checkpoint weights.
+Layers 0 through 19 use NVFP4 experts and layers 20 through 23 use Q8_0.
+The command binds the selected layer's parameters,
+routes the input once, and returns the mixed feed-forward row. An adapted
+registration applies its down-projection update at the original token/choice
+slots before the mix. The base registration uses only base checkpoint weights.
+
 The router ranks each token's 128 sigmoid scores with a learned per-expert
 bias and selects eight experts, breaking ties by lower expert ID. It scales
 the eight original sigmoid scores to sum to eight. Gate and down projections
