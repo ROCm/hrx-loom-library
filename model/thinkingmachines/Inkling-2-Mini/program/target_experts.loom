@@ -1,0 +1,98 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %tokens: index where [range(%tokens, 1, 1048576)]
+
+func.decl pure @inkling_weight_layer(%visit: index) -> (index)
+
+func.decl pure @inkling_expert_plan_bytes(%capacity: index) -> (offset)
+
+kernel.decl @inkling_router_project(%rows: i32, %units: i32) launch(%epoch: buffer, %input: buffer, %weights: buffer, %scores: buffer)
+
+kernel.decl @inkling_route(%rows: i32, %units: i32) launch(%epoch: buffer, %scores: buffer, %bias: buffer, %ids: buffer, %gains: buffer)
+
+kernel.decl @inkling_expert_rows(%rows: index) launch(%epoch: buffer, %ids: buffer, %plan: buffer)
+
+kernel.decl @inkling_expert_panels(%rows: index, %matrix: i1) launch(%epoch: buffer, %plan: buffer)
+
+kernel.decl @inkling_routed_gate_global_nvfp4(%rows: index, %matrix: i1, %units: i32) launch(%epoch: buffer, %ids: buffer, %plan: buffer, %input: buffer, %weights: buffer, %scales: buffer, %mid: buffer)
+
+kernel.decl @inkling_routed_gate_matrix(%matrix: i1) launch(%epoch: buffer, %plan: buffer, %input: buffer, %weights: buffer, %scales: buffer, %mid: buffer)
+
+kernel.decl @inkling_routed_down_global_nvfp4(%rows: index, %matrix: i1, %units: i32) launch(%epoch: buffer, %ids: buffer, %plan: buffer, %mid: buffer, %weights: buffer, %scales: buffer, %down: buffer)
+
+kernel.decl @inkling_routed_down_matrix(%matrix: i1) launch(%epoch: buffer, %plan: buffer, %mid: buffer, %weights: buffer, %scales: buffer, %down: buffer)
+
+kernel.decl @inkling_routed_gate_global_q8(%rows: index, %matrix: i1, %units: i32) launch(%epoch: buffer, %ids: buffer, %plan: buffer, %input: buffer, %weights: buffer, %mid: buffer)
+
+kernel.decl @inkling_routed_gate_q8_matrix(%matrix: i1) launch(%epoch: buffer, %plan: buffer, %input: buffer, %weights: buffer, %mid: buffer)
+
+kernel.decl @inkling_routed_down_global_q8(%rows: index, %matrix: i1, %units: i32) launch(%epoch: buffer, %ids: buffer, %plan: buffer, %mid: buffer, %weights: buffer, %down: buffer)
+
+kernel.decl @inkling_routed_down_q8_matrix(%matrix: i1) launch(%epoch: buffer, %plan: buffer, %mid: buffer, %weights: buffer, %down: buffer)
+
+kernel.decl @inkling_lora_experts(%rows: index, %units: i32) launch(%epoch: buffer, %ids: buffer, %mid: buffer, %a: buffer, %b: buffer, %strength: f32, %down: buffer)
+
+kernel.decl @inkling_expert_mix(%rows: index, %units: i32) launch(%epoch: buffer, %down: buffer, %gains: buffer, %out: buffer)
+
+// Each visit routes once and shares the resulting assignment list across gate/up
+// and down. Weight format and adapter bindings specialize by checkpoint layer;
+// sparse and matrix projections can switch with the live epoch on every launch.
+command.def public @inkling_target_experts(%visit: index, %live: index, %units: i32, %matrix: i1, %adapted: i1, %strength: f32) launch(%weights: buffer, %epoch: buffer, %input: buffer, %out: buffer) {
+  %rows = index.cast %live : index to i32
+  %layer = func.call pure @inkling_weight_layer(%visit) : (index) -> (index)
+  %q8_begin = index.constant 20 : index
+  %nvfp4 = index.cmp ult, %layer, %q8_begin : index
+  %capacity = config.get @inkling.tokens : index
+  %score_row = index.constant 512 : offset
+  %choice_row = index.constant 32 : offset
+  %gate_row = index.constant 18432 : offset
+  %down_row = index.constant 36864 : offset
+  %score_bytes = index.scale %capacity, %score_row : index, offset -> offset
+  %choice_bytes = index.scale %capacity, %choice_row : index, offset -> offset
+  %gate_bytes = index.scale %capacity, %gate_row : index, offset -> offset
+  %down_bytes = index.scale %capacity, %down_row : index, offset -> offset
+  %plan_bytes = func.call pure @inkling_expert_plan_bytes(%capacity) : (index) -> (offset)
+
+  %router = command.parameter %weights, "blk.{}.ffn_gate_inp.weight"[%layer] : view<128x2304xf32>
+  %bias = command.parameter %weights, "blk.{}.exp_probs_b.bias"[%layer] : view<128xf32>
+  %scores = buffer.alloca<global> align(256) %score_bytes : buffer
+  kernel.launch @inkling_router_project[%rows, %units](%epoch, %input, %router, %scores) : [i32, i32](buffer, buffer, view<128x2304xf32>, buffer)
+  %ids = buffer.alloca<global> align(256) %choice_bytes : buffer
+  %gains = buffer.alloca<global> align(256) %choice_bytes : buffer
+  kernel.launch @inkling_route[%rows, %units](%epoch, %scores, %bias, %ids, %gains) : [i32, i32](buffer, buffer, view<128xf32>, buffer, buffer)
+  %plan = buffer.alloca<global> align(256) %plan_bytes : buffer
+  kernel.launch @inkling_expert_rows[%live](%epoch, %ids, %plan) : [index](buffer, buffer, buffer)
+  kernel.launch @inkling_expert_panels[%live, %matrix](%epoch, %plan) : [index, i1](buffer, buffer)
+
+  %mid = buffer.alloca<global> align(256) %gate_bytes : buffer
+  scf.if %nvfp4 {
+    %gate = command.parameter %weights, "blk.{}.ffn_gate_up_exps.weight"[%layer] : view<128x2304x1296xi8>
+    %scale = command.parameter %weights, "blk.{}.ffn_gate_up_exps.scale"[%layer] : view<128xf32>
+    kernel.launch @inkling_routed_gate_global_nvfp4[%live, %matrix, %units](%epoch, %ids, %plan, %input, %gate, %scale, %mid) : [index, i1, i32](buffer, buffer, buffer, buffer, view<128x2304x1296xi8>, view<128xf32>, buffer)
+    kernel.launch @inkling_routed_gate_matrix[%matrix](%epoch, %plan, %input, %gate, %scale, %mid) : [i1](buffer, buffer, buffer, view<128x2304x1296xi8>, view<128xf32>, buffer)
+  } else {
+    %gate_q8 = command.parameter %weights, "blk.{}.ffn_gate_up_exps.weight"[%layer] : view<128x2304x2448xi8>
+    kernel.launch @inkling_routed_gate_global_q8[%live, %matrix, %units](%epoch, %ids, %plan, %input, %gate_q8, %mid) : [index, i1, i32](buffer, buffer, buffer, buffer, view<128x2304x2448xi8>, buffer)
+    kernel.launch @inkling_routed_gate_q8_matrix[%matrix](%epoch, %plan, %input, %gate_q8, %mid) : [i1](buffer, buffer, buffer, view<128x2304x2448xi8>, buffer)
+  }
+
+  %down = buffer.alloca<global> align(256) %down_bytes : buffer
+  scf.if %nvfp4 {
+    %weight = command.parameter %weights, "blk.{}.ffn_down_exps.weight"[%layer] : view<128x2304x648xi8>
+    %scale = command.parameter %weights, "blk.{}.ffn_down_exps.scale"[%layer] : view<128xf32>
+    kernel.launch @inkling_routed_down_global_nvfp4[%live, %matrix, %units](%epoch, %ids, %plan, %mid, %weight, %scale, %down) : [index, i1, i32](buffer, buffer, buffer, buffer, view<128x2304x648xi8>, view<128xf32>, buffer)
+    kernel.launch @inkling_routed_down_matrix[%matrix](%epoch, %plan, %mid, %weight, %scale, %down) : [i1](buffer, buffer, buffer, view<128x2304x648xi8>, view<128xf32>, buffer)
+  } else {
+    %weight_q8 = command.parameter %weights, "blk.{}.ffn_down_exps.weight"[%layer] : view<128x2304x1224xi8>
+    kernel.launch @inkling_routed_down_global_q8[%live, %matrix, %units](%epoch, %ids, %plan, %mid, %weight_q8, %down) : [index, i1, i32](buffer, buffer, buffer, buffer, view<128x2304x1224xi8>, buffer)
+    kernel.launch @inkling_routed_down_q8_matrix[%matrix](%epoch, %plan, %mid, %weight_q8, %down) : [i1](buffer, buffer, buffer, view<128x2304x1224xi8>, buffer)
+  }
+  scf.if %adapted {
+    %a = command.parameter %weights, "blk.{}.ffn_down_exps.weight.lora_a"[%layer] : view<128x1x1152xf32>
+    %b = command.parameter %weights, "blk.{}.ffn_down_exps.weight.lora_b"[%layer] : view<128x2304x1xf32>
+    kernel.launch @inkling_lora_experts[%live, %units](%epoch, %ids, %mid, %a, %b, %strength, %down) : [index, i32](buffer, buffer, buffer, view<128x1x1152xf32>, view<128x2304x1xf32>, f32, buffer)
+  }
+  kernel.launch @inkling_expert_mix[%live, %units](%epoch, %down, %gains, %out) : [index, i32](buffer, buffer, buffer, buffer)
+  command.return
+}
