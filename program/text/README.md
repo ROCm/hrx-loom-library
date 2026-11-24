@@ -13,6 +13,8 @@ the resulting 24-byte policy into the model's resident row. The sampler
 and chat programs share [JSON string decoding](request_strings.loom), so
 escaped option keys and ordinary UTF-8 keys have the same meaning.
 
+A chat template that includes a probability or effort in its prompt can call `text.format_fraction` with a validated value in [0, 1]. Equivalent request numbers such as `0.4200` and `4.2e-1` produce the same tokenizable text, `0.42`. The formatter returns the shortest decimal that rounds to the input binary64 value, using scientific notation below `0.0001`. [Request numbers](request_number.cxx)
+
 The [resident origins provider](resident_origins.loom) applies the service's
 ownership events to a five-word row containing read, write, KV, fork-position,
 and page-map fields. The service can change a few residents in any order when
