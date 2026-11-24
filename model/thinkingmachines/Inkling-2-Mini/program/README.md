@@ -63,8 +63,7 @@ In compact mode, full-attention queries and keys round to signed bytes with
 a power-of-two scale per token and head. Normalized values round to E4M3FN after scaling
 by 32. This rounding can change next-token probabilities even with the same
 checkpoint weights. Prompt attention expands stored keys to BF16 and values
-to FP16 for its matrix products. The
-verifier can read the same query as signed bytes. For `n` live rows, the
+to FP16 for its matrix products. The verifier can read the same query as signed bytes. For `n` live rows, the
 K/V buffer holds
 `n × 2,048` BF16 elements followed by `n × 8` BF16 key scales. The query
 buffer holds `n × 24 × 144` BF16 elements, then `n × 24 × 128` signed bytes
@@ -95,6 +94,18 @@ before the attention visits. The planner counts consecutive *physical* pages
 shared by every span. Prompt attention can load those pages once for several
 sessions. During speculative verification, each span keeps at least one private
 partition for its suffix.
+
+When DSpark proposes several tokens, the full-attention verifier computes a
+partial result per query head and history shard. For a shard entirely before
+the learned bias window, each wave puts up to sixteen (token, head) pairs
+in its matrix columns. It reads a committed key or value fragment directly
+from the page and shares that read across the columns. BF16 uses the stored
+keys and queries directly. Compact history takes a signed-byte dot product,
+then applies the token and query scales. Both paths retain a second probability
+term in the value product. For a shard containing recent or tentative tokens,
+three waves stage the page together, apply the learned bias, and mask future
+tokens. The scalar and matrix verifiers publish the same peak, mass, and
+128 weighted channels for the final reduction.
 
 A rank-two LoRA on the attention output takes the same 3,072 gated features
 as the base projection. Its FP32 factors have shapes `[2, 3072]` and

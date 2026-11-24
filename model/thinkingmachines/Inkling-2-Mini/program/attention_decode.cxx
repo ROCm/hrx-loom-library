@@ -29,16 +29,7 @@ constexpr unsigned streams = 4;
 
 LOOM_INLINE static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
 
-// One shard of a single query head. The numerator and mass are scaled
-// relative to the peak so they can be rescaled together at reduction.
-struct Partial {
-  // Unnormalized weighted value for each output channel.
-  float values[channels];
-  // Largest attention score in this shard, including its sink if present.
-  float peak;
-  // Sum of the exponential weights relative to the peak.
-  float mass;
-};
+using attention::Partial;
 
 LOOM_INLINE static void publish(float sum, float mass, BFloat gate, BFloat* output) {
   float attended = float(BFloat(sum / mass));
