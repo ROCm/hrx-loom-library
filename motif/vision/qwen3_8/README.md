@@ -9,6 +9,10 @@ Linear and feed-forward work shares panels across rows and output channels;
 attention retains each image or temporal pair's own rotary coordinates and
 softmax. Caller-supplied head cohorts and byte origins support sequential
 workspace reuse or concurrent disjoint banks without changing the arithmetic.
+The query and key paths share the 2×2 patch ordering and the frequencies for
+their 18 vertical and 18 horizontal rotary pairs. Inkling has its own raster
+order and class token. All three encoders use the same F32 pair rotation.
+
 Both Qwen models and Inkling use the same wave32 matrix layout. RDNA 3 lanes
 read sixteen half-width values and publish alternating rows. RDNA 4 lanes
 read eight and publish consecutive rows. Patch tails, rotary positions, and

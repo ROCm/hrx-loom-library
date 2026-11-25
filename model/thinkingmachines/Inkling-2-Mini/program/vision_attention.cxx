@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "motif/tensor/head_pair.h"
 #include "motif/tensor/matrix_wmma.h"
 #include "vision_geometry.h"
 #include <loomcxx/math.h>
@@ -12,7 +13,7 @@ namespace matrix = tensor::matrix::wave32;
 namespace vision = inkling::vision;
 using vision::element_grid;
 using Half = std::float16_t;
-using Float2 = float __attribute__((ext_vector_type(2)));
+using Float2 = attention::Pair;
 using Half2 = Half __attribute__((ext_vector_type(2)));
 using matrix::Accumulator;
 using matrix::load_operand;
@@ -24,10 +25,6 @@ using Half16 = matrix::Float16x16;
 static kernel::configuration attention_grid(unsigned rows, unsigned units) {
   unsigned groups = (rows + 63) / 64, limit = (4 * units + 15) / 16;
   return {{groups < limit ? groups : limit, 16, 1}, {128, 1, 1}};
-}
-
-[[loom::inline]] static Float2 rotate(Float2 pair, float cosine, float sine) {
-  return {pair[0] * cosine - pair[1] * sine, pair[0] * sine + pair[1] * cosine};
 }
 
 // Each Q/K tile holds sixteen 64-channel rows. V is transposed within
@@ -43,8 +40,10 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
       unsigned coordinate = row ? 1 + (pair < 16 ? (row - 1) % columns : (row - 1) / columns) : 0;
       float angle = float(coordinate) * approximate::exp2f(-float(pair % 16) * 0.8304820237218406f);
       float cosine = approximate::cosf(angle), sine = approximate::sinf(angle);
-      q = rotate(query[i], cosine, sine);
-      k = rotate(key[i], cosine, sine);
+      Float2 query_pair = query[i];
+      q = attention::rotate_pair(query_pair[0], query_pair[1], cosine, sine);
+      Float2 key_pair = key[i];
+      k = attention::rotate_pair(key_pair[0], key_pair[1], cosine, sine);
       v = value[i];
     }
     unsigned element = tile + (row % 16) * 64 + 2 * pair;
