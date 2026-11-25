@@ -9,14 +9,14 @@
 
 namespace attention = inkling::attention;
 namespace history = inkling::history;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 namespace fragment = loom::vector::fragment;
 namespace kernel = loom::kernel;
 namespace approx = loom::scalar::approximate;
 using matrix::Accumulator;
-using matrix::BFloat;
-using matrix::HalfOperand;
-using matrix::Operand;
+using BFloat = std::bfloat16_t;
+using HalfOperand = matrix::BFloat16x8;
+using Operand = matrix::BFloat16x16;
 using attention::Partial;
 using attention::ValueRow;
 using Size = history::Size;
@@ -126,7 +126,7 @@ struct CompactDot {
   }
   static LOOM_INLINE Accumulator scores(Sum sum, const BFloat* base, unsigned half, float gain) {
     const auto& page = *reinterpret_cast<const history::CompactPageHead*>(base);
-    if (matrix::word(matrix::layout().element_stride) == 1) {
+    if (matrix::row_stride() == 1) {
       // Contiguous result rows consume a whole half of this scale vector.
       ValueHalf scales = reinterpret_cast<const ValueHalf*>(page.key_scales)[half];
       return loom::convert<Accumulator>(sum) * loom::convert<Accumulator>(scales) * gain;

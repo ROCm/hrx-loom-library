@@ -1,14 +1,14 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 
 #include <loomcxx/numeric.h>
 #include <loomcxx/target.h>
 
 namespace kernel = loom::kernel;
-namespace matrix = inkling::matrix;
-using BFloat4 = matrix::BFloat __attribute__((ext_vector_type(4)));
+namespace matrix = tensor::matrix::wave32;
+using BFloat4 = std::bfloat16_t __attribute__((ext_vector_type(4)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 using Float16 = float __attribute__((ext_vector_type(16)));
 using Words = unsigned __attribute__((ext_vector_type(16)));
@@ -25,7 +25,7 @@ static kernel::configuration router_grid(unsigned rows, unsigned compute_units) 
   return {{experts / columns_per_group, tiles < compute_units ? tiles : compute_units, 1}, {waves * loom::target::subgroup::size(), 1, 1}};
 }
 
-LOOM_INLINE static void project_matrix(unsigned rows, const matrix::Operand* activations, const Float16* weights, float* logits) {
+LOOM_INLINE static void project_matrix(unsigned rows, const matrix::BFloat16x16* activations, const Float16* weights, float* logits) {
   constexpr unsigned packets = channels / 16;
   unsigned lane = kernel::subgroup::lane_id(), column = lane % 16;
   unsigned expert = unsigned(kernel::workgroup::id.x) * 16 + column;
@@ -39,7 +39,7 @@ LOOM_INLINE static void project_matrix(unsigned rows, const matrix::Operand* act
       Float16 weight = weights[expert * packets + packet];
       // A routing decision can depend on low bits of the FP32 coefficients.
       // Feed their leading BF16 part and both residuals through the same tile.
-      auto high = loom::convert<matrix::Operand>(weight);
+      auto high = loom::convert<matrix::BFloat16x16>(weight);
       auto a = x0[packet], b = x1[packet];
       // Add K16 partials in FP32 so rounding in a native matrix accumulator
       // is confined to a single dot product.
@@ -50,8 +50,8 @@ LOOM_INLINE static void project_matrix(unsigned rows, const matrix::Operand* act
       unsigned bits = loom::vector::reduce::ori(__builtin_bit_cast(Words, weight), 0u);
       if (kernel::subgroup::vote::any((bits & 0xffffu) != 0)) {
         Float16 remainder = weight - loom::convert<Float16>(high);
-        auto low = loom::convert<matrix::Operand>(remainder);
-        auto tail = loom::convert<matrix::Operand>(remainder - loom::convert<Float16>(low));
+        auto low = loom::convert<matrix::BFloat16x16>(remainder);
+        auto tail = loom::convert<matrix::BFloat16x16>(remainder - loom::convert<Float16>(low));
         dot0 += matrix::multiply(a, low, {}) + matrix::multiply(a, tail, {});
         dot1 += matrix::multiply(b, low, {}) + matrix::multiply(b, tail, {});
       }
@@ -71,10 +71,10 @@ LOOM_INLINE static void store_score(Float4 sum, unsigned lane, float* output) {
   if (lane == 0) *output = dot;
 }
 
-[[loom::kernel(router_grid)]] void inkling_router_project(const unsigned* epoch, const matrix::BFloat* activations, const float* weights, float* logits) {
+[[loom::kernel(router_grid)]] void inkling_router_project(const unsigned* epoch, const std::bfloat16_t* activations, const float* weights, float* logits) {
   unsigned rows = epoch[0];
   if (rows >= matrix_threshold) {
-    project_matrix(rows, reinterpret_cast<const matrix::Operand*>(activations), reinterpret_cast<const Float16*>(weights), logits);
+    project_matrix(rows, reinterpret_cast<const matrix::BFloat16x16*>(activations), reinterpret_cast<const Float16*>(weights), logits);
     return;
   }
   constexpr unsigned packets = channels / 4;

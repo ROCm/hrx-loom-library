@@ -4,12 +4,13 @@
 #pragma once
 
 #include "attention_history.h"
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 
 namespace inkling::attention {
+namespace matrix = tensor::matrix::wave32;
 
-using matrix::BFloat;
-using matrix::Operand;
+using BFloat = std::bfloat16_t;
+using Operand = matrix::BFloat16x16;
 using Float16 = float __attribute__((ext_vector_type(16)));
 using ValueRow = std::float16_t __attribute__((ext_vector_type(16)));
 using ValueWords = unsigned short __attribute__((ext_vector_type(16)));

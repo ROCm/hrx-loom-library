@@ -35,6 +35,17 @@ or model-wide configuration.
 
 For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
 
+A C++ kernel can use the same layout through `//motif/tensor:matrix_wmma_cxx`. For example, when multiplying two row-major BF16 packets, each lane reads the K values its hardware consumes. The accumulator stays in registers for the next product. A fused output can use `wmma::row(first_row, lane / 16, element)` to locate the logical row of each result.
+
+```cpp
+#include "motif/tensor/matrix_wmma.h"
+namespace wmma = tensor::matrix::wave32;
+
+auto lhs = wmma::load_operand(activation_row);
+auto rhs = wmma::load_operand(weight_row);
+sum = wmma::multiply(lhs, rhs, sum);
+```
+
 For row-major projections, `tensor.matrix.linear_half_f32` publishes one 64×128 tile with F32 accumulation and an optional F32 bias. A 256-thread workgroup shares each activation panel across 128 output channels and each weight panel across 64 rows. The caller selects F16 or BF16 and can supply either operand as packed half values or as F32 to round on load. Partial rows and final four-element K packets use the same executable. Qwen’s vision merger reads packed activations and weights. Inkling’s encoder projects F32 activations against BF16 weights.
 
 When composing a projection directly from staged panels, pass the layout’s operand width to the activation reader, weight reader, and matrix product. On RDNA 4 each half-wave reads its own eight K values from shared memory. On RDNA 3 each lane reads all sixteen. Both paths accept the same staged weights.

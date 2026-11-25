@@ -5,10 +5,10 @@
 #include "motif/format/ggml/q8_0.h"
 
 namespace kernel = loom::kernel;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 namespace expert = inkling::expert;
 namespace t = loom::type;
-using BFloat = matrix::BFloat;
+using BFloat = std::bfloat16_t;
 using Weights = ggml::q8_0::Buffer;
 using Panel = t::view<t::shape<expert::panel, expert::stride>, BFloat>;
 using Transposed = t::view<t::shape<expert::panel, expert::panel>, BFloat, t::encoding<loom::encoding::role::layout, 2>>;
@@ -28,7 +28,7 @@ using expert::stride;
 
 LOOM_INLINE void stage(Weights weights, unsigned origin, unsigned block, unsigned producer, unsigned part, Panel destination, float* scales) {
   auto packet = ggml_q8_0_load_row_chunk16(weights, t::offset{origin}, t::index{block * 4 + part});
-  auto codes = loom::convert<matrix::Operand>(loom::convert<Floats>(packet.coefficients));
+  auto codes = loom::convert<matrix::BFloat16x16>(loom::convert<Floats>(packet.coefficients));
   loom::vector::store(codes, destination, {producer, 16 * part});
   if (part % 2 == 0) scales[producer * 2 + part / 2] = packet.scale;
 }
@@ -66,7 +66,7 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
     expert::Products first{}, second{};
     unsigned base = chunk + wave_row;
     for (unsigned block = 0; block < k / panel; ++block) {
-      auto values = loom::vector::load<matrix::Operand>(input, expert::ActivationOrigin{token, t::index{block * panel + part * 16}});
+      auto values = loom::vector::load<matrix::BFloat16x16>(input, expert::ActivationOrigin{token, t::index{block * panel + part * 16}});
       loom::vector::store(values, input_panel, {producer, part * 16});
       stage(weights, origin, block, producer, part, weight_panel, scales);
       if constexpr (Gate) stage(weights, origin + intermediate * row_bytes, block, producer, part, up_panel, scales + panel * 2);

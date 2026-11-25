@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 #include "motif/tensor/matrix_panel.h"
 #include "vision_geometry.h"
 #include <loomcxx/math.h>
@@ -9,7 +9,7 @@
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 namespace vision = inkling::vision;
 using vision::element_grid;
 using Half = std::float16_t;
@@ -101,7 +101,7 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
       mass = mass * scale + probability;
       // The native result-to-left-operand transfer rounds to BF16. Carry
       // its rounding remainder through a second FP16 value contraction.
-      auto rounded = loom::convert<matrix::HalfOperand>(probability);
+      auto rounded = loom::convert<matrix::BFloat16x8>(probability);
       Half16 weights = loom::convert<Half16>(matrix::repack_lhs(probability));
       Half16 remainder = loom::convert<Half16>(matrix::repack_lhs(probability - loom::convert<Accumulator>(rounded)));
       const auto* values = reinterpret_cast<const Half16*>(input + 2 * plane_elements + page * 1024) + column;

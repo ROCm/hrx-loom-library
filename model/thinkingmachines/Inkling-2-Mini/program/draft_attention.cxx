@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "draft_block.h"
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
@@ -11,9 +11,9 @@
 using namespace inkling::draft;
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 using matrix::Accumulator;
-using matrix::Operand;
+using Operand = matrix::BFloat16x16;
 
 using Epoch = loom::type::buffer<const unsigned>;
 using HistoryPacket = BFloat __attribute__((ext_vector_type(4), aligned(2)));
@@ -243,7 +243,7 @@ LOOM_INLINE static void attend_matrix(History history, unsigned begin, unsigned 
     peak = next;
     mass = mass * scale + p;
     Operand weights = matrix::repack_lhs(p);
-    Operand remainder = matrix::repack_lhs(p - loom::convert<Accumulator>(loom::convert<matrix::HalfOperand>(p)));
+    Operand remainder = matrix::repack_lhs(p - loom::convert<Accumulator>(loom::convert<matrix::BFloat16x8>(p)));
     const auto* v = reinterpret_cast<const Operand*>(values) + column;
     sum0 = add_values(v, weights, remainder, sum0 * scale);
     sum1 = add_values(v + 16, weights, remainder, sum1 * scale);
