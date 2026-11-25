@@ -21,6 +21,7 @@ def qwen38_vision(name, checkpoint, config, attention):
         srcs = [
             attention,
             "//program/text/qwen3_8:vision_encoder.loom",
+            "//program/text/qwen3_8:vision_grid.loom",
             "//program/text/qwen3_8:vision_projector.loom",
         ],
         deps = [
