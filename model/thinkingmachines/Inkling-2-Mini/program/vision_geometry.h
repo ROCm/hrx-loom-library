@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "vision_input.h"
 #include <loomcxx/kernel.h>
 
 namespace inkling::vision {
@@ -35,7 +36,7 @@ struct Plane {
 // A spatial merge consumes 2x2 patches of 20x20 pixels. Right and bottom
 // padding is independent, preserving the trained row-major patch order.
 [[loom::inline]] static unsigned patch_axis(unsigned pixels) {
-  return ((pixels + 39) / 40) * 2;
+  return 2 * merged_axis(pixels);
 }
 
 [[loom::inline]] static unsigned encoder_rows(const unsigned* merged_rows) {

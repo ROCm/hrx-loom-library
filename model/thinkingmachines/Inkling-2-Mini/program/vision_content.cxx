@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "vision_input.h"
 #include <loomcxx/buffer.h>
 #include <loomcxx/predicate.h>
 #include <loomcxx/view.h>
@@ -81,7 +82,8 @@ struct Fragment {
       require(part[0] == 1, LITERAL("Inkling accepts still images in this message"));
       Size frame = part[3];
       auto dim = loom::buffer::view<2>(dimensions, at(frame * 16), {});
-      unsigned rows = ((dim[0] + 39) / 40) * ((dim[1] + 39) / 40);
+      unsigned rows = admitted_rows(dim[0], dim[1]);
+      require(rows != 0, LITERAL("Inkling image exceeds 256 visual tokens after padding to a 40-pixel grid"));
       auto record = loom::buffer::view<7>(words, at(frame * 28), {});
       record[0] = unsigned(frame);
       record[1] = 1;
