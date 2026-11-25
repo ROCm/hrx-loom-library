@@ -17,6 +17,125 @@
 // from one block, or 32 adjacent lanes may each own one value from four
 // independent blocks.
 
+// A magnitude is significand * 2^(exponent - 150). Subnormals use
+// exponent 1 and have no implicit leading bit. Both components fit in i32.
+template.decl pure @ggml.q8_1_planar.fields(%lanes: index, %magnitude: vector<[%lanes]xf32>) -> (vector<[%lanes]xi32>, vector<[%lanes]xi32>)
+
+template.def<@ggml.q8_1_planar.fields> pure @magnitude_fields(%lanes: index, %magnitude: vector<[%lanes]xf32>) -> (vector<[%lanes]xi32>, vector<[%lanes]xi32>) {
+  %bits = vector.bitcast %magnitude : vector<[%lanes]xf32> to vector<[%lanes]xi32>
+  %exponent_shift = vector.splati 23 : vector<[%lanes]xi32>
+  %field = vector.shrui %bits, %exponent_shift : vector<[%lanes]xi32>
+  %c0 = vector.splati 0 : vector<[%lanes]xi32>
+  %normal = vector.cmpi ne, %field, %c0 : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+  %leading_bit = vector.splati 8388608 : vector<[%lanes]xi32>
+  %implicit = vector.select %normal, %leading_bit, %c0 : vector<[%lanes]xi32>
+  %fraction_mask = vector.splati 8388607 : vector<[%lanes]xi32>
+  %fraction = vector.andi %bits, %fraction_mask : vector<[%lanes]xi32>
+  %significand = vector.ori %implicit, %fraction : vector<[%lanes]xi32>
+  %c1 = vector.splati 1 : vector<[%lanes]xi32>
+  %exponent = vector.maxui %field, %c1 : vector<[%lanes]xi32>
+  template.return %significand, %exponent : vector<[%lanes]xi32>, vector<[%lanes]xi32>
+}
+
+template.decl pure @ggml.q8_1_planar.scale(%native_division: i1, %lanes: index, %maximum: vector<[%lanes]xf32>) -> (vector<[%lanes]xf32>)
+
+template.def<@ggml.q8_1_planar.scale> pure @scale_values(%native_division: i1, %lanes: index, %maximum: vector<[%lanes]xf32>) -> (vector<[%lanes]xf32>) {
+  %answer = scf.if %native_division -> (vector<[%lanes]xf32>) {
+    %limit = vector.splatf 127.0 : vector<[%lanes]xf32>
+    %result = vector.divf %maximum, %limit : vector<[%lanes]xf32>
+    scf.yield %result : vector<[%lanes]xf32>
+  } else {
+    // Shift the significand by six or seven to divide by 127 in its new
+    // binade. Clamping at exponent 1 gives the subnormal result directly.
+    %peak_significand, %peak_exponent = template.apply<@ggml.q8_1_planar.fields>(%lanes, %maximum) pure : (index, vector<[%lanes]xf32>) -> (vector<[%lanes]xi32>, vector<[%lanes]xi32>)
+    %c1 = vector.splati 1 : vector<[%lanes]xi32>
+    %fraction_bits = vector.splati 23 : vector<[%lanes]xi32>
+    // 127 * 2^17 is the first significand whose quotient needs six shifts.
+    %upper_binade = vector.splati 16646144 : vector<[%lanes]xi32>
+    %upper = vector.cmpi uge, %peak_significand, %upper_binade : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+    %c6 = vector.splati 6 : vector<[%lanes]xi32>
+    %c7 = vector.splati 7 : vector<[%lanes]xi32>
+    %normal_shift = vector.select %upper, %c6, %c7 : vector<[%lanes]xi32>
+    %exponent_base = vector.subi %peak_exponent, %c1 : vector<[%lanes]xi32>
+    %shift = vector.minui %normal_shift, %exponent_base : vector<[%lanes]xi32>
+    %numerator = vector.shli %peak_significand, %shift : vector<[%lanes]xi32>
+    // An odd integer divisor has no halfway remainder.
+    %rounding_offset = vector.splati 63 : vector<[%lanes]xi32>
+    %nearest = vector.addi %numerator, %rounding_offset : vector<[%lanes]xi32>
+    %divisor = vector.splati 127 : vector<[%lanes]xi32>
+    %quotient = vector.divui %nearest, %divisor : vector<[%lanes]xi32>
+    %new_exponent = vector.subi %exponent_base, %shift : vector<[%lanes]xi32>
+    %position = vector.shli %new_exponent, %fraction_bits : vector<[%lanes]xi32>
+    %scale_bits = vector.addi %quotient, %position : vector<[%lanes]xi32>
+    %scale = vector.bitcast %scale_bits : vector<[%lanes]xi32> to vector<[%lanes]xf32>
+    scf.yield %scale : vector<[%lanes]xf32>
+  }
+  template.return %answer : vector<[%lanes]xf32>
+}
+
+template.decl pure @ggml.q8_1_planar.codes(%native_division: i1, %lanes: index, %values: vector<[%lanes]xf32>, %scales: vector<[%lanes]xf32>) -> (vector<[%lanes]xi8>)
+
+template.def<@ggml.q8_1_planar.codes> pure @codes_values(%native_division: i1, %lanes: index, %values: vector<[%lanes]xf32>, %scales: vector<[%lanes]xf32>) -> (vector<[%lanes]xi8>) {
+  %answer = scf.if %native_division -> (vector<[%lanes]xi8>) {
+    %c0 = vector.splatf 0.0 : vector<[%lanes]xf32>
+    %quotient = vector.divf %values, %scales : vector<[%lanes]xf32>
+    %rounded = vector.roundf %quotient : vector<[%lanes]xf32>
+    %nonzero = vector.cmpf one, %scales, %c0 : vector<[%lanes]xf32> -> vector<[%lanes]xi1>
+    %selected = vector.select %nonzero, %rounded, %c0 : vector<[%lanes]xf32>
+    %result = vector.fptosi %selected : vector<[%lanes]xf32> to vector<[%lanes]xi8>
+    scf.yield %result : vector<[%lanes]xi8>
+  } else {
+    %magnitude = vector.absf %values : vector<[%lanes]xf32>
+    %input_significand, %input_exponent = template.apply<@ggml.q8_1_planar.fields>(%lanes, %magnitude) pure : (index, vector<[%lanes]xf32>) -> (vector<[%lanes]xi32>, vector<[%lanes]xi32>)
+    %scale_significand, %scale_exponent = template.apply<@ggml.q8_1_planar.fields>(%lanes, %scales) pure : (index, vector<[%lanes]xf32>) -> (vector<[%lanes]xi32>, vector<[%lanes]xi32>)
+    %c1 = vector.splati 1 : vector<[%lanes]xi32>
+    %c0 = vector.splati 0 : vector<[%lanes]xi32>
+    // In units of half the scale exponent, twice the input magnitude is
+    // an exact u32. Smaller binades round to zero.
+    %exponent_delta = vector.subi %input_exponent, %scale_exponent : vector<[%lanes]xi32>
+    %shift = vector.addi %exponent_delta, %c1 : vector<[%lanes]xi32>
+    %at_least_half_binade = vector.cmpi sge, %shift, %c0 : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+    %nonzero = vector.cmpi ne, %scale_significand, %c0 : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+    %live = vector.andi %at_least_half_binade, %nonzero : vector<[%lanes]xi1>
+    %shift_mask = vector.splati 31 : vector<[%lanes]xi32>
+    %amount = vector.andi %shift, %shift_mask : vector<[%lanes]xi32>
+    %shifted = vector.shli %input_significand, %amount : vector<[%lanes]xi32>
+    %twice = vector.select %live, %shifted, %c0 : vector<[%lanes]xi32>
+    // The reciprocal only picks the neighboring integer. Crossing an
+    // integer boundary leaves the final nearest integer unchanged.
+    %positive_divisor = vector.maxui %scale_significand, %c1 : vector<[%lanes]xi32>
+    %denominator = vector.uitofp %positive_divisor : vector<[%lanes]xi32> to vector<[%lanes]xf32>
+    %half = vector.splatf 0.5 : vector<[%lanes]xf32>
+    %reciprocal = vector.divf %half, %denominator : vector<[%lanes]xf32>
+    %numerator = vector.uitofp %twice : vector<[%lanes]xi32> to vector<[%lanes]xf32>
+    %approximate = vector.mulf %numerator, %reciprocal : vector<[%lanes]xf32>
+    %lower = vector.fptoui %approximate : vector<[%lanes]xf32> to vector<[%lanes]xi32>
+    // Compare against (2*k + 1)*D, where D is the scale significand. A
+    // true quotient just below k + 0.5 can round to that exact binary32
+    // midpoint first. The permitted deficit is floor(D * ulp_below(k+0.5)).
+    // For k=0 it vanishes. The final comparison is entirely integer.
+    %leading = vector.ctlzi %lower : vector<[%lanes]xi32>
+    %significand_shift_bias = vector.splati 8 : vector<[%lanes]xi32>
+    %tolerance_shift = vector.subi %leading, %significand_shift_bias : vector<[%lanes]xi32>
+    %allowance = vector.shrui %scale_significand, %tolerance_shift : vector<[%lanes]xi32>
+    %doubled = vector.shli %lower, %c1 : vector<[%lanes]xi32>
+    %odd = vector.ori %doubled, %c1 : vector<[%lanes]xi32>
+    %boundary = vector.muli %odd, %scale_significand : vector<[%lanes]xi32>
+    %threshold = vector.subi %boundary, %allowance : vector<[%lanes]xi32>
+    %round_up = vector.cmpi uge, %twice, %threshold : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+    %increment = vector.select %round_up, %c1, %c0 : vector<[%lanes]xi32>
+    %nearest = vector.addi %lower, %increment : vector<[%lanes]xi32>
+    %code_or_zero = vector.select %nonzero, %nearest, %c0 : vector<[%lanes]xi32>
+    %signed_bits = vector.bitcast %values : vector<[%lanes]xf32> to vector<[%lanes]xi32>
+    %negative = vector.cmpi slt, %signed_bits, %c0 : vector<[%lanes]xi32> -> vector<[%lanes]xi1>
+    %negated = vector.negi %code_or_zero : vector<[%lanes]xi32>
+    %signed_code = vector.select %negative, %negated, %code_or_zero : vector<[%lanes]xi32>
+    %codes = vector.trunci %signed_code : vector<[%lanes]xi32> to vector<[%lanes]xi8>
+    scf.yield %codes : vector<[%lanes]xi8>
+  }
+  template.return %answer : vector<[%lanes]xi8>
+}
+
 // Loads one complete block and its F16-rounded scale and exact integer-code
 // sum. The caller supplies the complete logical layout so the metadata origin
 // remains independent of the selected row and block.
@@ -38,25 +157,27 @@ func.def public inline @ggml_q8_1_planar_load_block32(%row_count0: index, %row0:
   func.return %codes, %scale, %sum : vector<32xi8>, f32, f32
 }
 
-// Publishes one complete block retained by the calling lane.
-func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
+// Rounds and publishes one complete block held by one lane. A composition
+// that proves correctly rounded binary32 division can select its native
+// implementation. Both paths produce the same codes and metadata.
+template.decl @ggml.q8_1_planar.publish_block32(%native_division: i1, %row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer)
+
+template.def<@ggml.q8_1_planar.publish_block32> device @publish_complete_block(%native_division: i1, %row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
   %row_count, %row, %block_count, %block = index.assume %row_count0, %row0, %block_count0, %block0 [range(%row_count0, 1, 8192), lt(%row0, %row_count0), range(%block_count0, 1, 8192), lt(%block0, %block_count0)] : index, index, index, index
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
   %elements_per_block = index.constant 32 : index
   %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
-  %c0_v32f32 = vector.splatf 0.0 : vector<32xf32>
   %absolute = vector.absf %values : vector<32xf32>
   %maximum = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<32xf32>, f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
+  %scale_width = index.constant 1 : index
+  %code_width = index.constant 32 : index
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %block_scales = template.apply<@ggml.q8_1_planar.scale>(%native_division, %scale_width, %maxima) pure : (i1, index, vector<1xf32>) -> (vector<[%scale_width]xf32>)
+  %scale = vector.extract %block_scales[0] : vector<[%scale_width]xf32> -> f32
   %scales = vector.splat %scale : vector<32xf32>
-  %scaled = vector.divf %values, %scales : vector<32xf32>
-  %rounded = vector.roundf %scaled : vector<32xf32>
-  %nonzero_values = vector.splat %nonzero : vector<32xi1>
-  %selected = vector.select %nonzero_values, %rounded, %c0_v32f32 : vector<32xf32>
-  %codes = vector.fptosi %selected : vector<32xf32> to vector<32xi8>
+  %code_packet = template.apply<@ggml.q8_1_planar.codes>(%native_division, %code_width, %values, %scales) pure : (i1, index, vector<32xf32>, vector<32xf32>) -> (vector<[%code_width]xi8>)
+  %codes = vector.slice %code_packet[0] : vector<[%code_width]xi8> -> vector<32xi8>
   %words = vector.bitcast %codes : vector<32xi8> to vector<8xi32>
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x8xi32>
   vector.store %words, %payload[%row, %block, %begin] : vector<8xi32>, view<[%row_count]x[%block_count]x8xi32>
@@ -74,31 +195,37 @@ func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %ro
   %metadata_origin = index.scale %row_count, %row_bytes : index, offset -> offset
   %metadata = buffer.view %output[%metadata_origin] : buffer -> view<[%row_count]x[%block_count]x2xf32>
   vector.store %metadata_values, %metadata[%row, %block, %begin] : vector<2xf32>, view<[%row_count]x[%block_count]x2xf32>
+  template.return
+}
+
+// A fused producer can publish its register packet without a separate launch.
+func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
+  %native_division = scalar.constant false : i1
+  template.apply<@ggml.q8_1_planar.publish_block32>(%native_division, %row_count0, %row0, %block_count0, %block0, %values, %output) : (i1, index, index, index, index, vector<32xf32>, buffer)
   func.return
 }
 
 // Publishes eight contiguous values from each lane in an aligned four-lane
 // cluster. All four lanes pass the same row and block; lane_in_block is 0..3.
 func.def public inline @ggml_q8_1_planar_publish_packet8_cluster4(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %lane_in_block0: index, %values: vector<8xf32>, %output: buffer) {
+  %native_division = scalar.constant false : i1
   %row_count, %row, %block_count, %block, %lane_in_block = index.assume %row_count0, %row0, %block_count0, %block0, %lane_in_block0 [range(%row_count0, 1, 8192), lt(%row0, %row_count0), range(%block_count0, 1, 8192), lt(%block0, %block_count0), range(%lane_in_block0, 0, 3)] : index, index, index, index, index
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
   %words_per_lane = index.constant 2 : index
   %elements_per_block = index.constant 32 : index
   %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
-  %c0_v8f32 = vector.splatf 0.0 : vector<8xf32>
   %absolute = vector.absf %values : vector<8xf32>
   %lane_maximum = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<8xf32>, f32
   %maximum = kernel.subgroup.reduce<maxnumf> %lane_maximum {cluster_size = 4} : f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
+  %scale_width = index.constant 1 : index
+  %code_width = index.constant 8 : index
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %block_scales = template.apply<@ggml.q8_1_planar.scale>(%native_division, %scale_width, %maxima) pure : (i1, index, vector<1xf32>) -> (vector<[%scale_width]xf32>)
+  %scale = vector.extract %block_scales[0] : vector<[%scale_width]xf32> -> f32
   %scales = vector.splat %scale : vector<8xf32>
-  %scaled = vector.divf %values, %scales : vector<8xf32>
-  %rounded = vector.roundf %scaled : vector<8xf32>
-  %nonzero_values = vector.splat %nonzero : vector<8xi1>
-  %selected = vector.select %nonzero_values, %rounded, %c0_v8f32 : vector<8xf32>
-  %codes = vector.fptosi %selected : vector<8xf32> to vector<8xi8>
+  %code_packet = template.apply<@ggml.q8_1_planar.codes>(%native_division, %code_width, %values, %scales) pure : (i1, index, vector<8xf32>, vector<8xf32>) -> (vector<[%code_width]xi8>)
+  %codes = vector.slice %code_packet[0] : vector<[%code_width]xi8> -> vector<8xi8>
   %words = vector.bitcast %codes : vector<8xi8> to vector<2xi32>
   %word = index.mul %lane_in_block, %words_per_lane : index
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x8xi32>
@@ -127,20 +254,22 @@ func.def public inline @ggml_q8_1_planar_publish_packet8_cluster4(%row_count0: i
 // Publishes one value from each lane in an aligned 32-lane cluster. All lanes
 // pass the same row and block; lane_in_block is 0..31.
 func.def public inline @ggml_q8_1_planar_publish_value_cluster32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %lane_in_block0: index, %value: f32, %output: buffer) {
+  %native_division = scalar.constant false : i1
   %row_count, %row, %block_count, %block, %lane_in_block = index.assume %row_count0, %row0, %block_count0, %block0, %lane_in_block0 [range(%row_count0, 1, 8192), lt(%row0, %row_count0), range(%block_count0, 1, 8192), lt(%block0, %block_count0), range(%lane_in_block0, 0, 31)] : index, index, index, index, index
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
   %elements_per_block = index.constant 32 : index
-  %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
   %absolute = scalar.absf %value : f32
   %maximum = kernel.subgroup.reduce<maxnumf> %absolute {cluster_size = 32} : f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
-  %scaled = scalar.divf %value, %scale : f32
-  %rounded = scalar.roundf %scaled : f32
-  %selected = scf.select %nonzero, %rounded, %c0_f32 : f32
-  %code = scalar.fptosi %selected : f32 to i8
+  %scale_width = index.constant 1 : index
+  %code_width = index.constant 1 : index
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %block_scales = template.apply<@ggml.q8_1_planar.scale>(%native_division, %scale_width, %maxima) pure : (i1, index, vector<1xf32>) -> (vector<[%scale_width]xf32>)
+  %scale = vector.extract %block_scales[0] : vector<[%scale_width]xf32> -> f32
+  %scales = vector.splat %scale : vector<1xf32>
+  %as_vector = vector.splat %value : vector<1xf32>
+  %code_packet = template.apply<@ggml.q8_1_planar.codes>(%native_division, %code_width, %as_vector, %scales) pure : (i1, index, vector<1xf32>, vector<1xf32>) -> (vector<[%code_width]xi8>)
+  %code = vector.extract %code_packet[0] : vector<[%code_width]xi8> -> i8
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x32xi8>
   view.store %code, %payload[%row, %block, %lane_in_block] : i8, view<[%row_count]x[%block_count]x32xi8>
   %wide_code = scalar.extsi %code : i8 to i32
@@ -164,6 +293,7 @@ func.def public inline @ggml_q8_1_planar_publish_value_cluster32(%row_count0: in
 // in an aligned cluster pass the same row and first block; lane_in_block is
 // 0..31 and values[n] belongs to first_block + n.
 func.def public inline @ggml_q8_1_planar_publish_columns4_cluster32(%row_count0: index, %row0: index, %block_count0: index, %first_block0: index, %lane_in_block0: index, %values: vector<4xf32>, %output: buffer) {
+  %native_division = scalar.constant false : i1
   %row_count, %row, %block_count, %first_block, %lane_in_block = index.assume %row_count0, %row0, %block_count0, %first_block0, %lane_in_block0 [range(%row_count0, 1, 8192), lt(%row0, %row_count0), range(%block_count0, 4, 8192), range(%first_block0, 0, 8191), range(%lane_in_block0, 0, 31)] : index, index, index, index, index
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
@@ -171,16 +301,14 @@ func.def public inline @ggml_q8_1_planar_publish_columns4_cluster32(%row_count0:
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %elements_per_block = index.constant 32 : index
-  %c0_v4f32 = vector.splatf 0.0 : vector<4xf32>
-  %c127_v4f32 = vector.splatf 127.0 : vector<4xf32>
   %absolute = vector.absf %values : vector<4xf32>
   %maximum = kernel.subgroup.reduce<maxnumf> %absolute {cluster_size = 32} : vector<4xf32>
-  %scale = vector.divf %maximum, %c127_v4f32 : vector<4xf32>
-  %nonzero = vector.cmpf one, %maximum, %c0_v4f32 : vector<4xf32> -> vector<4xi1>
-  %scaled = vector.divf %values, %scale : vector<4xf32>
-  %rounded = vector.roundf %scaled : vector<4xf32>
-  %selected = vector.select %nonzero, %rounded, %c0_v4f32 : vector<4xf32>
-  %codes = vector.fptosi %selected : vector<4xf32> to vector<4xi8>
+  %scale_width = index.constant 4 : index
+  %code_width = index.constant 4 : index
+  %block_scales = template.apply<@ggml.q8_1_planar.scale>(%native_division, %scale_width, %maximum) pure : (i1, index, vector<4xf32>) -> (vector<[%scale_width]xf32>)
+  %scale = vector.slice %block_scales[0] : vector<[%scale_width]xf32> -> vector<4xf32>
+  %code_packet = template.apply<@ggml.q8_1_planar.codes>(%native_division, %code_width, %values, %scale) pure : (i1, index, vector<4xf32>, vector<4xf32>) -> (vector<[%code_width]xi8>)
+  %codes = vector.slice %code_packet[0] : vector<[%code_width]xi8> -> vector<4xi8>
   %wide_codes = vector.extsi %codes : vector<4xi8> to vector<4xi32>
   %sums = kernel.subgroup.reduce<addi> %wide_codes {cluster_size = 32} : vector<4xi32>
   %half_scale = vector.fptrunc %scale : vector<4xf32> to vector<4xf16>
