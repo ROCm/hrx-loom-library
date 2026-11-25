@@ -1,11 +1,13 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "vision_geometry.h"
 #include <stdfloat>
 
 namespace kernel = loom::kernel;
-using Byte = unsigned char;
+using inkling::vision::Byte;
+using inkling::vision::patch_axis;
+using inkling::vision::rgb_plane;
 using Half = std::float16_t;
 
 static kernel::configuration patch_rows(unsigned rows, unsigned units) {
@@ -13,34 +15,8 @@ static kernel::configuration patch_rows(unsigned rows, unsigned units) {
   return {{rows < capacity ? rows : capacity, 1, 1}, {128, 1, 1}};
 }
 
-// The finite stage processes one still-image span at a time. The batch's
-// first range locates the image request; its plane descriptor is relative
-// to that request. RGB8 pixels are packed in encoded row-major order.
-struct Plane {
-  // Encoded RGB8 pixels.
-  const Byte* pixels;
-  // Encoded width in pixels.
-  unsigned width;
-  // Encoded height in pixels.
-  unsigned height;
-};
-
-[[loom::inline]] static Plane rgb_plane(const Byte* batch) {
-  const unsigned* ranges = reinterpret_cast<const unsigned*>(batch);
-  const Byte* image = batch + ranges[0];
-  const unsigned* header = reinterpret_cast<const unsigned*>(image);
-  const unsigned* plane = reinterpret_cast<const unsigned*>(image + header[5]);
-  return {image + plane[6], plane[1], plane[2]};
-}
-
-// A spatial merge consumes 2x2 patches of 20x20 pixels. Right and bottom
-// padding is independent, preserving the trained row-major patch order.
-[[loom::inline]] static unsigned patch_axis(unsigned pixels) {
-  return ((pixels + 39) / 40) * 2;
-}
-
 [[loom::kernel(patch_rows)]] void inkling_vision_patch_pixels(const Byte* batch, Half* normalized) {
-  Plane image = rgb_plane(batch);
+  auto image = rgb_plane(batch);
   unsigned columns = patch_axis(image.width);
   unsigned rows = 1 + columns * patch_axis(image.height);
   for (unsigned row = kernel::workgroup::id.x; row < rows; row += unsigned(kernel::workgroup::count.x)) {
@@ -66,7 +42,7 @@ struct Plane {
 // The first row has its own learned class and position embeddings. Patch rows
 // interpolate the trained 32x32 position grid at their own pixel centers.
 [[loom::kernel(patch_rows)]] void inkling_vision_patch_position(const Byte* batch, const float* positions, const float* class_embedding, const float* class_position, float* output) {
-  Plane image = rgb_plane(batch);
+  auto image = rgb_plane(batch);
   unsigned columns = patch_axis(image.width), height = patch_axis(image.height);
   unsigned rows = 1 + columns * height;
   for (unsigned row = kernel::workgroup::id.x; row < rows; row += unsigned(kernel::workgroup::count.x)) {

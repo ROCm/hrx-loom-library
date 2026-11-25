@@ -19,7 +19,7 @@ using HalfOperand = BFloat __attribute__((ext_vector_type(8)));
 using Accumulator = float __attribute__((ext_vector_type(8)));
 
 struct Layout {
-  // BF16 elements held in each native input register fragment.
+  // Half-width elements held in each native input register fragment.
   Index operand_elements;
   // Logical rows between successive FP32 elements of one lane.
   Index element_stride;
@@ -41,13 +41,16 @@ LOOM_INLINE static bool split_k() { return word(layout().operand_elements) == 8;
 // Produces a lane operand for multiply from a logical K16 row. Each lane
 // reads only its native K portion. On split-K layouts the fixed C++ carrier
 // repeats that portion so either physical half selects the same payload.
-LOOM_INLINE static Operand load_operand(const Operand* row) {
+template <class Packet, class Part>
+LOOM_INLINE static Packet load_operand(const Packet* row) {
   if (split_k()) {
-    auto half = reinterpret_cast<const HalfOperand*>(row)[loom::kernel::subgroup::lane_id() / 16];
-    return loom::vector::concat<0, Operand>(half, half);
+    Part half = reinterpret_cast<const Part*>(row)[loom::kernel::subgroup::lane_id() / 16];
+    return loom::vector::concat<0, Packet>(half, half);
   }
   return *row;
 }
+
+LOOM_INLINE static Operand load_operand(const Operand* row) { return load_operand<Operand, HalfOperand>(row); }
 
 // Rounds an accumulator tile to BF16 and rearranges its elements into the
 // left operand of the next matrix product. The logical tile stays in registers.

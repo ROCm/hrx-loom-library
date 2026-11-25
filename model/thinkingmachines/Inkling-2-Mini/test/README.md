@@ -80,3 +80,5 @@ external guesses, and the rebuilt prediction offsets.
 ## Image-conditioned conversations
 
 With a pixel-capable Inkling registration running, `python3 vision_check.py URL MODEL red.png blue.png green.png` checks ordered and repeated images, references to earlier turns, and new uploads after checkpoint restore. Supply a red landscape, a blue portrait, and a green image. The test sends the original PNG bytes over the chat endpoint. Its two recall requests fork the same checkpoint and verify the server's exact cached-token count.
+
+The attention scenario spans a full tile and one more live key. A single nonzero query/key pair gives a closed-form row mean for every head and channel. It checks the partially filled tile, transposed values, and the untouched row after the output. The HTTP checks exercise the full trained encoder and text decoder, including a checkpoint saved before the assistant has named either picture.
