@@ -142,8 +142,7 @@ prepares antialiased bicubic coefficient tables, preserving
 the decoded RGB/RGBA planes and display orientations. A cohort has one native
 range directory followed by prepared image or frame-pair packets. Their offsets
 address each plane's axis plans and aligned decoded pixels. F32 weights use
-the specified F64 sampling-center evaluation before explicit rounding. The
-[device leaf](kernel/README.md) performs the pixel filtering.
+the specified F64 sampling-center evaluation before explicit rounding. The shared encoder filters the planes on the device. [Encoder entries](../../../../program/text/qwen3_8/vision_encoder.loom)
 
 `vision_prepare.loom` supplies the 5,120-column output width when the projector
 is prepared. The shared Qwen controller uses it to forecast feature storage
@@ -151,8 +150,10 @@ and plan output rows for each batch. It groups compatible requests by selected
 dimensions and temporal plane count. The image service submits the packed
 input to the trained projector and retains the resulting feature rows. Linear
 and feed-forward stages share weights across stacked rows. Attention stays
-within each image or frame pair. Each 32×32 output pixel block produces one
-5,120-element F32 row.
+within each image or frame pair. The four head groups take turns using one
+K/V bank. Each 32×32 output pixel block produces one 5,120-element F32 row.
+[Checkpoint](vision_checkpoint.loom), [attention schedule](../../../../program/text/qwen3_8/vision_attention_serial.loom)
+
 The shared stage provider declares the geometry-specific projector through the
 prepare host; the runner owns device execution and storage. There is no second
 cohort-sized pixel copy.
