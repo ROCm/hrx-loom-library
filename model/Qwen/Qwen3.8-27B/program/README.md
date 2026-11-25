@@ -145,14 +145,14 @@ address each plane's axis plans and aligned decoded pixels. F32 weights use
 the specified F64 sampling-center evaluation before explicit rounding. The
 [device leaf](kernel/README.md) performs the pixel filtering.
 
-`vision_control.loom` binds the model's feature width and projector capacity to
-the shared image service and provides `text_image_prepare_request_v1`,
-`text_image_prepare_batch_v1`, and `text_image_run_v1`. The request callback tags
-compatible groups by selected dimensions and temporal plane count. Batch
-preparation consumes the native packer's canonical directory and describes
-disjoint output feature ranges. Linear and feed-forward stages share weights
-across stacked rows; attention remains local to each image or frame pair. Each
-32×32 output pixel block becomes one 5120-element F32 row.
+`vision_prepare.loom` supplies the 5,120-column output width when the projector
+is prepared. The shared Qwen controller uses it to forecast feature storage
+and plan output rows for each batch. It groups compatible requests by selected
+dimensions and temporal plane count. The image service submits the packed
+input to the trained projector and retains the resulting feature rows. Linear
+and feed-forward stages share weights across stacked rows. Attention stays
+within each image or frame pair. Each 32×32 output pixel block produces one
+5,120-element F32 row.
 The shared stage provider declares the geometry-specific projector through the
 prepare host; the runner owns device execution and storage. There is no second
 cohort-sized pixel copy.

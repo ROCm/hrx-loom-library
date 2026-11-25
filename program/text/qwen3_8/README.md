@@ -229,12 +229,16 @@ height, width, plane count, and cohort size to the composing model's
 `qwen38_vision_projector` command. The prepare host owns stage compilation and
 reuse. `vision_prepare.loom` binds the `vision` parameter scope through the
 model's `weights.loom` placement policy and returns exact service ceilings.
-The model supplies its name and feature width.
+The model supplies its name and feature width once during preparation. The width
+travels in the component state to forecasting and batch planning.
 
-`vision_control.loom` tags compatible projections, consumes the native packer's
-canonical directory, describes disjoint F32 feature ranges, and hands execution
-to the runner. Cohort admission accounts for both patch rows and prepared upload
-bytes. Compatible projections share linear and feed-forward weight reads while
+`vision_control.loom` tags compatible projections and consumes the native
+packer's directory. A packed cohort uses the shared image provider to describe
+contiguous F32 feature rows, submit the device work, and release the completed
+batch. [Image provider](../image.loom)
+
+Cohort admission accounts for patch rows and prepared upload bytes.
+Compatible projections share linear and feed-forward weight reads while
 attention stays within each image or frame pair. Forecasting uses the same
 workspace query as the device command and includes retained features plus one
 shared output root. Native serving keeps those roots alive until their consumers
