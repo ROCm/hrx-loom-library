@@ -19,28 +19,22 @@ func.decl @flash_next_q51_output_pair_partial(%width: index, %rows: vector<4xi32
 
 func.decl @flash_next_q8_rows_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
 
-// A table has at most one record per route and at most one partial record
-// per expert in addition to floor(routes/rows) complete records. This bound
-// keeps large tiles compact even when expert populations are highly skewed.
-// Allocation, production, and consumption share the same logical extent.
+func.decl pure @expert_panel_extent(%routes: index, %experts: index, %width: index) -> (index, index, offset)
+
+func.decl pure @expert_panel_layout(%directory: offset, %width: index) -> (offset, index, offset)
+
+func.decl readonly @expert_panel_read(%table: buffer, %directory: offset, %panel: index, %width: index, %experts: index) -> (index, index, view<[%width]xi32>)
+
+// Bind the Flash-Next router geometry for both projections and their workspace.
 func.def public pure inline @expert_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset) {
-  %routes_per_token = index.constant 10 : index
-  %header_fields = index.constant 2 : index
+  %choices = index.constant 10 : index
   %experts = index.constant 512 : index
-  %word_bytes = index.constant 4 : offset
-  %routes = index.mul %capacity, %routes_per_token : index
-  %full_records = index.div %routes, %record_rows : index
-  %population_bound = index.add %full_records, %experts : index
-  %route_bound_is_smaller = index.cmp ult, %routes, %population_bound : index
-  %records = scf.select %route_bound_is_smaller, %routes, %population_bound : index
-  %fields = index.add %record_rows, %header_fields : index
-  %record_bytes = index.scale %fields, %word_bytes : index, offset -> offset
-  %table_bytes = index.scale %records, %record_bytes : index, offset -> offset
-  %bytes = index.add %table_bytes, %word_bytes : offset
+  %routes = index.mul %capacity, %choices : index
+  %records, %fields, %bytes = func.call pure @expert_panel_extent(%routes, %experts, %record_rows) : (index, index, index) -> (index, index, offset)
   func.return %records, %fields, %bytes : index, index, offset
 }
 
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_routes(%neural_enabled: i1) {
+kernel.def @expert_routes(%neural_enabled: i1) {
   %c1_index = index.constant 1 : index
   %threads = index.constant 512 : index
   %c0_index = index.constant 0 : index
@@ -53,12 +47,12 @@ kernel.def target(@flash_next_expert_bucket_wave32) @expert_routes(%neural_enabl
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %record_capacity, %record_fields, %record_bytes = func.call pure @expert_record_extent(%capacity, %record_rows) : (index, index) -> (index, index, offset)
+  %record_capacity, %fields, %record_bytes = func.call pure @expert_record_extent(%capacity, %record_rows) : (index, index) -> (index, index, offset)
   %c10 = index.constant 10 : index
   %expert_count = index.constant 512 : index
   %last_expert = index.constant 511 : index
   %origin = index.constant 0 : offset
-  %record_origin = index.constant 4 : offset
+  %record_origin, %record_fields, %stride_bytes = func.call pure @expert_panel_layout(%origin, %record_rows) : (offset, index) -> (offset, index, offset)
   %local_bytes = index.constant 2048 : offset
   %c0_word = scalar.constant 0 : i32
   %c1_word = scalar.constant 1 : i32
@@ -162,13 +156,12 @@ func.def inline @expert_bucket_gate_body(%q8: i1, %q5: i1, %input_arg: buffer, %
   %width = index.constant 2560 : index
   %stride = index.constant 32 : index
   %origin = index.constant 0 : offset
-  %record_origin = index.constant 4 : offset
+  %experts = index.constant 512 : index
   %route_capacity = index.mul %tokens, %c10 : index
   %last_route = index.sub %route_capacity, %c1 : index
   %record_capacity, %record_fields, %record_bytes = func.call pure @expert_record_extent(%tokens, %c4) : (index, index) -> (index, index, offset)
   %groups = index.div %features, %c4 : index
   %header = buffer.view %tasks[%origin] : buffer -> view<1xi32>
-  %records = buffer.view %tasks[%record_origin] : buffer -> view<[%record_capacity]x6xi32>
   %result = buffer.view %output[%origin] : buffer -> view<[%route_capacity]x[%features]xbf16>
   %count_word = view.load %header[0] : view<1xi32> -> i32
   %count_value = index.cast %count_word : i32 to index
@@ -182,13 +175,8 @@ func.def inline @expert_bucket_gate_body(%q8: i1, %q5: i1, %input_arg: buffer, %
     %task = index.div %work, %groups : index
     %group = index.rem %work, %groups : index
     %feature = index.madd %group, %c4, %wave : index
-    %expert_word = view.load %records[%task, 0] : view<[%record_capacity]x6xi32> -> i32
-    %expert_value = index.cast %expert_word : i32 to index
-    %expert = index.assume %expert_value [range(%expert_value, 0, 511)] : index
-    %live_word = view.load %records[%task, 1] : view<[%record_capacity]x6xi32> -> i32
-    %live_value = index.cast %live_word : i32 to index
-    %live = index.assume %live_value [range(%live_value, 1, 4)] : index
-    %routes = vector.load %records[%task, 2] : view<[%record_capacity]x6xi32> -> vector<4xi32>
+    %expert, %live, %members = func.call readonly @expert_panel_read(%tasks, %origin, %task, %c4, %experts) : (buffer, offset, index, index, index) -> (index, index, view<[%c4]xi32>)
+    %routes = vector.load %members[0] : view<[%c4]xi32> -> vector<4xi32>
     %row = index.madd %expert, %features, %feature : index
     %slot_count = vector.splati 10 : vector<4xi32>
     %rows = vector.divui %routes, %slot_count : vector<4xi32>
@@ -280,13 +268,12 @@ func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg
   %width = index.constant 640 : index
   %stride = index.constant 32 : index
   %origin = index.constant 0 : offset
-  %record_origin = index.constant 4 : offset
+  %experts = index.constant 512 : index
   %route_capacity = index.mul %tokens, %c10 : index
   %last_route = index.sub %route_capacity, %c1 : index
   %record_capacity, %record_fields, %record_bytes = func.call pure @expert_record_extent(%tokens, %c4) : (index, index) -> (index, index, offset)
   %groups = index.div %features, %outputs_per_group : index
   %header = buffer.view %tasks[%origin] : buffer -> view<1xi32>
-  %records = buffer.view %tasks[%record_origin] : buffer -> view<[%record_capacity]x6xi32>
   %result = buffer.view %output[%origin] : buffer -> view<[%route_capacity]x[%features]xbf16>
   %count_word = view.load %header[0] : view<1xi32> -> i32
   %count_value = index.cast %count_word : i32 to index
@@ -301,13 +288,8 @@ func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg
     %group = index.rem %work, %groups : index
     %wave_output = index.mul %wave, %outputs_per_wave : index
     %feature = index.madd %group, %outputs_per_group, %wave_output : index
-    %expert_word = view.load %records[%task, 0] : view<[%record_capacity]x6xi32> -> i32
-    %expert_value = index.cast %expert_word : i32 to index
-    %expert = index.assume %expert_value [range(%expert_value, 0, 511)] : index
-    %live_word = view.load %records[%task, 1] : view<[%record_capacity]x6xi32> -> i32
-    %live_value = index.cast %live_word : i32 to index
-    %live = index.assume %live_value [range(%live_value, 1, 4)] : index
-    %routes = vector.load %records[%task, 2] : view<[%record_capacity]x6xi32> -> vector<4xi32>
+    %expert, %live, %members = func.call readonly @expert_panel_read(%tasks, %origin, %task, %c4, %experts) : (buffer, offset, index, index, index) -> (index, index, view<[%c4]xi32>)
+    %routes = vector.load %members[0] : view<[%c4]xi32> -> vector<4xi32>
     %row = index.madd %expert, %features, %feature : index
     %partial, %partial_next = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
       %value = func.call @flash_next_q8_rows_partial(%width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
