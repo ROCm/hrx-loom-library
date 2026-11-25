@@ -5,7 +5,6 @@
 import argparse
 import base64
 import json
-import mimetypes
 from pathlib import Path
 import re
 from urllib.error import HTTPError
@@ -14,9 +13,17 @@ from uuid import uuid4
 
 
 def image(path):
-    media_type, _ = mimetypes.guess_type(path.name)
-    if media_type not in ("image/png", "image/jpeg", "image/webp"):
-        raise ValueError(f"Expected a PNG, JPEG, or WebP image: {path}")
+    formats = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".pam": "image/x-portable-arbitrarymap",
+    }
+    media_type = formats.get(path.suffix.lower())
+    if media_type is None:
+        raise ValueError(f"Expected one of {', '.join(formats)} for {path}")
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
 
