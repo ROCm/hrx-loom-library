@@ -17,6 +17,8 @@ same programs with compressed attention history. The `_lora` targets select
 commands with a binding for the adapter. Each build packages the programs and
 the asset descriptions. `loom-fetch` acquires the selected weights.
 
+The library also provides a [pixel projector](program/vision_projector.loom) for upright RGB8 images up to 640 × 640. It binds all 23 layers of the BF16 vision checkpoint in one loop. A landscape and a portrait use the same command. Each group of four patches produces one 2,304-channel row for the text decoder. A pixel-capable registration places those rows among the surrounding text, once for each uploaded picture. The catalog presets above currently serve text. The [image checks](test/README.md#image-conditioned-conversations) exercise a registration with the projector installed.
+
 Inkling's text decoder owns 24 sets of layer weights. The six-layer prelude
 runs once, the twelve-layer core runs three times, and the six-layer coda
 runs once. Each of the 48 visits owns its own attention and convolution
