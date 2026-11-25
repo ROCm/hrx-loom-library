@@ -5,19 +5,21 @@
 
 load("//build_tools/bazel:defs.bzl", "loom_library")
 
-def qwen38_vision_projector(name, command, config, attention):
-    """Links one checkpoint's typed command, request geometry, and attention schedule."""
+def qwen38_vision_projector(name, checkpoint, config, attention):
+    """Compose the typed GGUF projector with request geometry and a head schedule."""
     loom_library(
         name = name,
         srcs = [
-            command,
+            checkpoint,
+            attention,
             "//program/text/qwen3_8:vision_encoder.loom",
+            "//program/text/qwen3_8:vision_projector.loom",
         ],
         deps = [
             config,
-            attention,
             "//motif/vision/qwen3_8:attention",
             "//motif/vision/qwen3_8:ffn",
+            "//motif/vision/qwen3_8:key_value",
             "//motif/vision/qwen3_8:merger",
             "//motif/vision/qwen3_8:normalization",
             "//motif/vision/qwen3_8:patch",

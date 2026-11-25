@@ -1,12 +1,15 @@
-// Flash-Next computes K/V and attention across four head cohorts concurrently.
-// The Z dimension selects an image/frame pair and an independently owned K/V
-// bank. The shared projector stage owns the other encoder dispatches.
+// Four independent K/V banks let the head groups run together. The Z
+// workgroup index selects both the image or temporal pair and its head group.
 
 config.decl @qwen38.vision.image_height : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
 
 config.decl @qwen38.vision.image_width : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
 
 config.decl @qwen38.vision.group_count : %value: index where [range(%value, 1, 16384)]
+
+func.decl pure @qwen38_vision_checkpoint() -> (i1, i1, index)
+
+func.decl pure @qwen38_vision_attention_offsets(%rows: index, %cohorts: index) -> (offset, offset) where [range(%rows, 4, 65536), multiple_of(%rows, 4), range(%cohorts, 1, 4)]
 
 template.decl @qwen38.vision.key_value(%patch_height_value: index, %patch_width_value: index, %bf16: i1, %first_row: index, %cohort: index, %output_offset: offset, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %qkv_weight: buffer, %qkv_bias: buffer, %key: buffer, %value: buffer)
 
@@ -34,7 +37,7 @@ kernel.def @qwen38_vision_key_value() {
   %patch = index.constant 16 : index
   %height = index.div %image_height, %patch : index
   %width = index.div %image_width, %patch : index
-  %bf16 = scalar.constant true : i1
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
   %cohort_raw = kernel.workgroup.id<z> : index
   %heads_per_group = index.constant 4 : index
   %group = index.div %cohort_raw, %heads_per_group : index
@@ -73,7 +76,7 @@ kernel.def @qwen38_vision_attention() {
   %patch = index.constant 16 : index
   %height = index.div %image_height, %patch : index
   %width = index.div %image_width, %patch : index
-  %bf16 = scalar.constant true : i1
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
   %cohort_raw = kernel.workgroup.id<z> : index
   %heads_per_group = index.constant 4 : index
   %group = index.div %cohort_raw, %heads_per_group : index
@@ -86,4 +89,33 @@ kernel.def @qwen38_vision_attention() {
   %first_row = index.mul %group, %rows : index
   template.apply<@qwen38.vision.attention>(%height, %width, %bf16, %first_row, %cohort, %cohort_offset, %residual, %statistics, %layernorm_weight, %layernorm_bias, %qkv_weight, %qkv_bias, %key, %value, %output) : (index, index, i1, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
+}
+
+template.decl @qwen38.vision.command.attention(%layer: index, %rows: index, %groups: index, %pair_rows: index, %parameters: buffer, %input: view<[%rows]x1152xf32>, %statistics: buffer, %activation: buffer)
+
+template.def<@qwen38.vision.command.attention> @qwen38_vision_attention_parallel(%layer: index, %rows: index, %groups: index, %pair_rows: index, %parameters: buffer, %input: view<[%rows]x1152xf32>, %statistics: buffer, %activation: buffer) {
+  %origin = index.constant 0 : offset
+  %c4 = index.constant 4 : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  %key_offset, %value_offset = func.call pure @qwen38_vision_attention_offsets(%rows, %c4) : (index, index) -> (offset, offset)
+  %ln1_weight = command.parameter %parameters, "v.blk.{}.ln1.weight"[%layer] : view<1152xf32>
+  %ln1_bias = command.parameter %parameters, "v.blk.{}.ln1.bias"[%layer] : view<1152xf32>
+  scf.if %bf16 {
+    %context = buffer.view %activation[%origin] : buffer -> view<[%rows]x1152xbf16>
+    %key = buffer.view %activation[%key_offset] : buffer -> view<[%groups]x4x[%pair_rows]x288xbf16>
+    %value = buffer.view %activation[%value_offset] : buffer -> view<[%groups]x4x288x[%pair_rows]xbf16>
+    %qkv_weight = command.parameter %parameters, "v.blk.{}.attn_qkv.weight"[%layer] : view<3456x1152xbf16>
+    %qkv_bias = command.parameter %parameters, "v.blk.{}.attn_qkv.bias"[%layer] : view<3456xf32>
+    kernel.launch @qwen38_vision_key_value(%input, %statistics, %ln1_weight, %ln1_bias, %qkv_weight, %qkv_bias, %key, %value) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<3456x1152xbf16>, view<3456xf32>, view<[%groups]x4x[%pair_rows]x288xbf16>, view<[%groups]x4x288x[%pair_rows]xbf16>)
+    kernel.launch @qwen38_vision_attention(%input, %statistics, %ln1_weight, %ln1_bias, %qkv_weight, %qkv_bias, %key, %value, %context) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<3456x1152xbf16>, view<3456xf32>, view<[%groups]x4x[%pair_rows]x288xbf16>, view<[%groups]x4x288x[%pair_rows]xbf16>, view<[%rows]x1152xbf16>)
+  } else {
+    %context = buffer.view %activation[%origin] : buffer -> view<[%rows]x1152xf16>
+    %key = buffer.view %activation[%key_offset] : buffer -> view<[%groups]x4x[%pair_rows]x288xf16>
+    %value = buffer.view %activation[%value_offset] : buffer -> view<[%groups]x4x288x[%pair_rows]xf16>
+    %qkv_weight = command.parameter %parameters, "v.blk.{}.attn_qkv.weight"[%layer] : view<3456x1152xf16>
+    %qkv_bias = command.parameter %parameters, "v.blk.{}.attn_qkv.bias"[%layer] : view<3456xf32>
+    kernel.launch @qwen38_vision_key_value(%input, %statistics, %ln1_weight, %ln1_bias, %qkv_weight, %qkv_bias, %key, %value) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<3456x1152xf16>, view<3456xf32>, view<[%groups]x4x[%pair_rows]x288xf16>, view<[%groups]x4x288x[%pair_rows]xf16>)
+    kernel.launch @qwen38_vision_attention(%input, %statistics, %ln1_weight, %ln1_bias, %qkv_weight, %qkv_bias, %key, %value, %context) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<3456x1152xf16>, view<3456xf32>, view<[%groups]x4x[%pair_rows]x288xf16>, view<[%groups]x4x288x[%pair_rows]xf16>, view<[%rows]x1152xf16>)
+  }
+  template.return
 }

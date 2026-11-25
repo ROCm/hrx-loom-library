@@ -1,7 +1,7 @@
 # Qwen numerical leaves
 
 These leaves bind checkpoint layouts, model geometry, and launch ABIs to shared
-format, tensor, sequence, and vision algorithms. They own explicit storage and
+format, tensor, and sequence algorithms. They own explicit storage and
 target contracts; model commands own complete layer ordering and intermediate
 lifetimes. A projection's packed representation and rounding boundaries remain
 part of its contract when selecting a native matrix implementation.
@@ -20,7 +20,6 @@ names the families it calls; there is no aggregate numerical provider.
 | `mtp` | NextN input pairing and accepted hidden-carry transitions. |
 | `dflash` | Target feature capture, draft attention/convolution, candidate selection, and private proposal state. |
 | `output` | Vocabulary projection, sampling, and selected-output ownership. It consumes the normalization provider. |
-| `vision` | K/V and attention for one group of four heads. The image command reuses the same storage for the next group. |
 
 These providers stay model-local because they bind checkpoint geometry and
 storage contracts. Their shared motif and kernel dependencies own reusable
@@ -116,11 +115,6 @@ sharing each selected weight row across an owner's proposal positions.
 Greedy and sampled partial selection receive explicit logical
 row/tile coordinates, allowing their groups to stride under the composition's
 budget while preserving tie-breaking, excluded tokens, and output ownership.
-
-The dense projector's two attention kernels process four heads at a time.
-The command reuses their K/V storage for each successive group. The shared
-encoder stage handles the other launches using the dense model's F16 weights
-and 5,120-channel feature rows. [Shared encoder stage](../../../../../program/text/qwen3_8/vision_encoder.loom)
 
 The [program overview](../README.md) explains model-wide ownership.
 [Component authoring](../../../../../docs/component-authoring.md) covers

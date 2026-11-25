@@ -190,11 +190,10 @@ continuation programs to the same immutable parameters for each enabled input
 layout. A packet containing image or video placeholders selects the mixed-input
 handles. Text-only variants prepare the ordinary layout.
 
-The projector reads original BF16 matrices and F32 affine parameters from the
-separate `vision` scope. `vision_projector.loom` owns the complete resize,
-27-layer encoder, and 2560-wide merger command. Its static dispatch leaves
-specialize shared vision motifs with checkpoint dimensions and BF16 precision.
-The dense Qwen model uses those same algorithms with its own F16 policy.
+The image checkpoint supplies BF16 matrices, F32 patch weights, and a
+2,560-channel output. The shared image command binds those tensors in the
+`vision` scope, runs the 27 transformer blocks, and projects the merged
+patches into language features. [Checkpoint](vision_checkpoint.loom), [image command](../../../../program/text/qwen3_8/vision_projector.loom)
 
 Each image or temporal pair keeps all heads' keys and values resident through
 its own attention segment. Compatible groups stack rows across linear and

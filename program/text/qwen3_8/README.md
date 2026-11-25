@@ -232,22 +232,23 @@ model's `weights.loom` placement policy and returns exact service ceilings.
 The model supplies its name and feature width once during preparation. The width
 travels in the component state to forecasting and batch planning.
 
-`qwen38_vision_projector` builds the device command from the model's typed
-weight bindings, its attention schedule, and the shared encoder entries. The
-command source defines `qwen38_vision_checkpoint()`. Its three constants
-specialize the patch projection, transformer, and final merger during linking.
+A model using the 27-layer GGUF encoder supplies three constants in
+`qwen38_vision_checkpoint()` and selects an attention schedule when it
+composes the projector. The family command binds the named weights at their
+original element types and extents, resizes the input planes, alternates the
+F32 residuals through all 27 blocks, and writes the trained merger output.
+The request supplies the image geometry separately. [Projector command](vision_projector.loom), [encoder entries](vision_encoder.loom)
 
-| Checkpoint | Matrix and activation storage | Patch weight storage | F32 features per merged row |
-| --- | --- | --- | ---: |
-| Qwen3.8-27B | F16 | F16 | 5,120 |
-| Qwen3.8-Flash-Next | BF16 | F32 | 2,560 |
+| Checkpoint | Matrix and activation storage | Patch weight storage | F32 features per merged row | Head groups |
+| --- | --- | --- | ---: | --- |
+| Qwen3.8-27B | F16 | F16 | 5,120 | Serial |
+| Qwen3.8-Flash-Next | BF16 | F32 | 2,560 | Parallel |
 
-The request stage supplies geometry separately. The same encoder launches
-resize the planes, project the patches, normalize each row, and run the
-feed-forward and merger projections. Dense Qwen schedules four groups of
-attention heads in turn and reuses their K/V storage. Flash-Next runs those
-groups together in separate banks. Each command keeps its own allocation
-and launch order. [Projector composition](vision.bzl), [encoder entries](vision_encoder.loom)
+Each schedule processes four groups of four attention heads per image or
+frame pair. Serial execution reuses one K/V bank after each group finishes.
+Parallel execution gives the groups separate banks and launches them together.
+Either schedule accepts F16 or BF16 matrices. Both retain the output order
+and share weights across the independent images in a cohort. [Serial schedule](vision_attention_serial.loom), [parallel schedule](vision_attention_parallel.loom)
 
 The encoder consumes two temporal patch weights for 16×16 spatial patches and
 27 blocks with 16 heads of 72 channels and a 4,304-channel feed-forward
