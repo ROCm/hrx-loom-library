@@ -76,3 +76,7 @@ recurrent ring and read back both a fork and a resumed request. They check
 the full retained rows, parent state, and guard regions. Shortening two
 offers on either side of a prompt also checks an overlapping token copy,
 external guesses, and the rebuilt prediction offsets.
+
+## Image-conditioned conversations
+
+With a pixel-capable Inkling registration running, `python3 vision_check.py URL MODEL red.png blue.png green.png` checks ordered and repeated images, references to earlier turns, and new uploads after checkpoint restore. Supply a red landscape, a blue portrait, and a green image. The test sends the original PNG bytes over the chat endpoint. Its two recall requests fork the same checkpoint and verify the server's exact cached-token count.
