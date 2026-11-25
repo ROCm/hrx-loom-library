@@ -64,7 +64,7 @@ class ChatRequestTest(unittest.TestCase):
         vocab["λ"] = 128
         self.tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
 
-    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, **options):
+    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, capacity=None, count_only=False, **options):
         request = self.directory / "request.json"
         request.write_text(json.dumps({"model": "Inkling-2-Mini", "tools": tools, "messages": messages, **options}))
         command = [
@@ -75,6 +75,10 @@ class ChatRequestTest(unittest.TestCase):
             f"--response_chunk_size={chunk}",
             f"--response_truncated={str(truncated).lower()}",
         ]
+        if capacity is not None:
+            command.append(f"--capacity={capacity}")
+        if count_only:
+            command.append("--count_only=true")
         if response is not None:
             sample = self.directory / "response.txt"
             sample.write_text(response)
@@ -86,6 +90,17 @@ class ChatRequestTest(unittest.TestCase):
             return None
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def test_rendered_prompt_exact_fit_and_count_only(self):
+        messages = [{"role": "user", "content": "λx " * 300}]
+        prepared = self.run_request(messages)
+        expected = [128 if char == "λ" else ord(char) for char in prepared["prompt"]]
+        self.assertEqual(prepared["tokens"], expected)
+        self.assertEqual(self.run_request(messages, capacity=len(expected))["tokens"], expected)
+        self.run_request(messages, capacity=len(expected) - 1, error="input exceeds the available context size")
+        measured = self.run_request(messages, capacity=1, count_only=True)
+        self.assertEqual(measured["input_tokens"], len(expected))
+        self.assertNotIn("tokens", measured)
 
     def test_declaration_history_and_id_only_results(self):
         args = '{"z":12, "a":{"z":3,"b":7}}'

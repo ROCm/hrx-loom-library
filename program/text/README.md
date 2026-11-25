@@ -5,6 +5,12 @@ chat formatting, request options, streaming output interpretation, and queued
 execution. Public exports follow the versioned `text_*_vN` ABI. Transport and
 request scheduling remain in the service runtime.
 
+Qwen and Inkling frame a request in their own chat formats, then call
+`text.input.encode` with the rendered UTF-8 and the available token capacity.
+An exact fit returns all IDs. An overflowing request returns the first count
+that exceeds the capacity and an empty ID buffer. The service can then ask
+for the full count without allocating space for the IDs. [Input provider](input.loom)
+
 The [sampling provider](sampling.loom) implements `text_request_defaults_v2`
 and `text_request_options_v2`. A text model can list `//program/text:sampling`
 in its primary inputs to use deployment defaults, per-request overrides, and

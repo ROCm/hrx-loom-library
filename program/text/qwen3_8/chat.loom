@@ -23,6 +23,8 @@ func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
 
 func.decl import("input") @encode(%text: buffer, %flags: i32, %capacity: i64) -> (buffer, i64)
 
+func.decl @text.input.encode(%rendered: buffer, %capacity: i64) -> (buffer, i64)
+
 func.decl @qwen38_chat_media_content(%content: buffer, %parts: buffer, %frames: buffer, %part_count: i64, %media_allowed: i1, %maximum_tokens: i32) -> (buffer, offset, buffer, i64)
 
 func.decl @qwen38_chat_history_cutoff(%request: buffer, %begin: i64, %length: i64) -> (i64)
@@ -41,20 +43,19 @@ global.rodata.def @input_empty_boundary = bytes("")
 
 global.rodata.def @input_mode_error = bytes("756e737570706f7274656420736f7572636520696e70757420666f726d6174206f72207475726e20626f756e64617279")
 
-global.rodata.def @input_capacity_error = bytes("736f7572636520696e70757420746f6b656e206361706163697479206973206f7574206f662072616e6765")
-
 global.rodata.def @input_media_error = bytes("5177656e206d65646961206d61726b657220646f6573206e6f7420656e636f646520746f206974732070726f6a6563746564206665617475726520636f756e74")
 
-// Tokenizes only the ordinary segments between source-owned media markers.
-// Special image/video-pad ranges are independent tokenizer atoms, so their token
-// offsets compose from the preceding segments without rescanning prefixes.
-func.def @prepare_media_spans(%rendered: buffer, %markers: buffer, %marker_count64: i64, %leading_size: offset, %segment_capacity: i64, %tokens: buffer, %token_count: i64) -> (buffer) {
+// Count each ordinary segment once to locate the following marker in the full
+// token stream. Each image/video-pad range must encode to the same IDs here
+// and in the complete prompt.
+func.def @prepare_media_spans(%rendered: buffer, %markers: buffer, %marker_count64: i64, %leading_size: offset, %tokens: buffer, %token_count: i64) -> (buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %zero32 = scalar.constant 0 : i32
   %zero64 = scalar.constant 0 : i64
   %one64 = scalar.constant 1 : i64
+  %measure = scalar.constant -1 : i64
   %c12 = index.constant 12 : index
   %bounded_marker_count = scalar.assume %marker_count64 [range(%marker_count64, 1, 768)] : i64
   %marker_count = index.cast %bounded_marker_count : i64 to index
@@ -82,7 +83,7 @@ func.def @prepare_media_spans(%rendered: buffer, %markers: buffer, %marker_count
     %segment_length = index.sub %marker_begin, %previous_end : offset
     %segment = buffer.alloca<private> align(1) %segment_length : buffer
     buffer.copy %rendered[%previous_end], %segment[%origin], %segment_length
-    %segment_tokens, %segment_count = func.call @encode(%segment, %zero32, %segment_capacity) : (buffer, i32, i64) -> (buffer, i64)
+    %unused_ids, %segment_count = func.call @encode(%segment, %zero32, %measure) : (buffer, i32, i64) -> (buffer, i64)
     %input_offset = scalar.addi %token_cursor, %segment_count : i64
     %marker = buffer.alloca<private> align(1) %marker_length : buffer
     buffer.copy %rendered[%marker_begin], %marker[%origin], %marker_length
@@ -137,14 +138,6 @@ func.def public @text_prepare_input_v2(%text: buffer, %markers: buffer, %marker_
   %valid_modes32 = scalar.extui %valid_modes : i1 to i32
   %mode_error = global.load @input_mode_error : buffer
   func.call @require(%valid_modes32, %mode_error) : (i32, buffer)
-  %capacity_limit = scalar.constant 2305843009213693950 : i64
-  %measure = scalar.constant -1 : i64
-  %measuring = scalar.cmpi eq, %capacity, %measure : i64
-  %within_limit = scalar.cmpi ule, %capacity, %capacity_limit : i64
-  %valid_capacity = scalar.ori %within_limit, %measuring : i1
-  %valid_capacity32 = scalar.extui %valid_capacity : i1 to i32
-  %capacity_error = global.load @input_capacity_error : buffer
-  func.call @require(%valid_capacity32, %capacity_error) : (i32, buffer)
   %user = scalar.cmpi eq, %format, %one32 : i32
   %open = scalar.cmpi eq, %boundary, %one32 : i32
   %terminated = scalar.cmpi eq, %boundary, %two32 : i32
@@ -185,37 +178,33 @@ func.def public @text_prepare_input_v2(%text: buffer, %markers: buffer, %marker_
     }
     scf.yield %result : buffer
   }
-  // A bounded caller needs one extra ID to distinguish an exact fit from
-  // an overflow. Measurement uses identical framing and tokenizer flags.
-  %one64 = scalar.constant 1 : i64
-  %bounded_probe = scalar.addi %capacity, %one64 : i64
-  %probe = scf.select %measuring, %measure, %bounded_probe : i64
-  %tokens, %count = func.call @encode(%rendered, %zero32, %probe) : (buffer, i32, i64) -> (buffer, i64)
-  %fits = scalar.cmpi ule, %count, %capacity : i64
-  %output = scf.select %fits, %tokens, %empty : buffer
+  %tokens, %count = func.call @text.input.encode(%rendered, %capacity) : (buffer, i64) -> (buffer, i64)
   %has_markers = scalar.cmpi ne, %marker_count, %zero64 : i64
+  %fits = scalar.cmpi ule, %count, %capacity : i64
   %validate_markers = scalar.andi %has_markers, %fits : i1
   %spans = scf.if %validate_markers -> (buffer) {
     // Span records and token views use 32-bit positions.
     %position_limit = scalar.constant 4294967295 : i64
     %positions_fit = scalar.cmpi ule, %count, %position_limit : i64
     %positions_fit32 = scalar.extui %positions_fit : i1 to i32
+    %capacity_error = buffer.constant utf8("source input exceeds the media span token position range") : buffer
     func.call @require(%positions_fit32, %capacity_error) : (i32, buffer)
     // A complete measurement retains no IDs. Media validation needs the
     // actual IDs at each marker, so materialize exactly the measured extent.
+    %measure = scalar.constant -1 : i64
+    %measuring = scalar.cmpi eq, %capacity, %measure : i64
     %validation_tokens = scf.if %measuring -> (buffer) {
       %ids, %encoded_count = func.call @encode(%rendered, %zero32, %count) : (buffer, i32, i64) -> (buffer, i64)
       scf.yield %ids : buffer
     } else {
       scf.yield %tokens : buffer
     }
-    %segment_capacity = scf.select %measuring, %measure, %count : i64
-    %value = func.call @prepare_media_spans(%rendered, %markers, %marker_count, %leading_size, %segment_capacity, %validation_tokens, %count) : (buffer, buffer, i64, offset, i64, buffer, i64) -> (buffer)
+    %value = func.call @prepare_media_spans(%rendered, %markers, %marker_count, %leading_size, %validation_tokens, %count) : (buffer, buffer, i64, offset, buffer, i64) -> (buffer)
     scf.yield %value : buffer
   } else {
     scf.yield %empty : buffer
   }
-  func.return %output, %count, %spans : buffer, i64, buffer
+  func.return %tokens, %count, %spans : buffer, i64, buffer
 }
 
 global.rodata.def @tool_open = bytes("3c746f6f6c5f63616c6c3e0a3c66756e6374696f6e3d")
