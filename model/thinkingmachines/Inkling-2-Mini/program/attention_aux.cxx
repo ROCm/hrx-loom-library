@@ -1,13 +1,13 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 
 #include <loomcxx/numeric.h>
 
 namespace kernel = loom::kernel;
-namespace matrix = inkling::matrix;
-using BFloat = matrix::BFloat;
+namespace matrix = tensor::matrix::wave32;
+using BFloat = std::bfloat16_t;
 using BFloat4 = BFloat __attribute__((ext_vector_type(4)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 
@@ -39,8 +39,8 @@ static kernel::configuration auxiliary_grid(unsigned rows, unsigned compute_unit
       const BFloat* input = panel < 2 ? query : (panel < 4 ? key : value);
       const BFloat* weights = panel < 2 ? sink : (panel < 4 ? key_taps : value_taps);
       unsigned input_row = first + column < rows ? first + column : rows - 1;
-      const auto* x = reinterpret_cast<const matrix::Operand*>(input) + input_row * (channels / 16);
-      const auto* w = reinterpret_cast<const matrix::Operand*>(weights) + (valid_column ? local : 0) * (channels / 16);
+      const auto* x = reinterpret_cast<const matrix::BFloat16x16*>(input) + input_row * (channels / 16);
+      const auto* w = reinterpret_cast<const matrix::BFloat16x16*>(weights) + (valid_column ? local : 0) * (channels / 16);
       matrix::Accumulator sum{};
       for (unsigned packet = wave; packet < channels / 16; packet += 4) sum = matrix::multiply(x[packet], w[packet], sum);
       partials[wave * 32 + lane] = sum;

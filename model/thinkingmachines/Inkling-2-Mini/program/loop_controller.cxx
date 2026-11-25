@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "depth.h"
-#include "matrix_fragment.h"
+#include "motif/tensor/matrix_wmma.h"
 
 #include <loomcxx/numeric.h>
 
@@ -73,10 +73,10 @@ LOOM_DEVICE [[loom::inline]] void inkling_control_down_rows(const unsigned* epoc
   }
 }
 
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 using Word16 = unsigned __attribute__((ext_vector_type(16)));
 using Float16 = float __attribute__((ext_vector_type(16)));
-using Operand = matrix::Operand;
+using Operand = matrix::BFloat16x16;
 using Sum = matrix::Accumulator;
 // Four waves reduce independent 16-channel blocks before the final rank sum.
 constexpr unsigned reduction_waves = 4;
@@ -92,7 +92,7 @@ struct TileGroups {
 // Each row tile has four independent 16-column outputs. Share inputs between
 // neighbors once the row tiles can occupy the machine with the narrower grid.
 [[loom::inline]] TileGroups inkling_control_tile_groups(Index rows, unsigned units, bool matrix) {
-  unsigned count = matrix::word(rows), tiles = (count + 15) / 16;
+  unsigned count = static_cast<long long>(rows), tiles = (count + 15) / 16;
   unsigned groups = tiles * 3 >= units ? 2u : 4u;
   unsigned resident = units * 8 / groups;
   return {Index(use_matrix(count, matrix) ? groups : 0u), Index(tiles < resident ? tiles : resident)};

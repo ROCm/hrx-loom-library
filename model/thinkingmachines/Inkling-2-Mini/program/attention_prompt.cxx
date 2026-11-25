@@ -8,12 +8,12 @@
 #include <loomcxx/numeric.h>
 
 namespace kernel = loom::kernel;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 namespace history = inkling::history;
 namespace approx = loom::scalar::approximate;
-using BFloat = matrix::BFloat;
-using Operand = matrix::Operand;
-using Half = matrix::HalfOperand;
+using BFloat = std::bfloat16_t;
+using Operand = matrix::BFloat16x16;
+using Half = matrix::BFloat16x8;
 using Accumulator = matrix::Accumulator;
 using inkling::attention::Float16;
 using inkling::attention::ValueRow;

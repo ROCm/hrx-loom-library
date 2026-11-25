@@ -5,10 +5,10 @@
 #include "motif/format/ggml/nvfp4_bf16.h"
 
 namespace kernel = loom::kernel;
-namespace matrix = inkling::matrix;
+namespace matrix = tensor::matrix::wave32;
 namespace fragment = loom::vector::fragment;
-using BFloat = matrix::BFloat;
-using Operand = matrix::Operand;
+using BFloat = std::bfloat16_t;
+using Operand = matrix::BFloat16x16;
 using Sum = matrix::Accumulator;
 using Index = loom::type::index;
 using Offset = loom::type::offset;
@@ -63,7 +63,7 @@ LOOM_INLINE Accumulators accumulate(Input input, Right first, Right second, unsi
 
 template <bool SecondRows, class Input, class Right>
 LOOM_INLINE Accumulators consume(Input input, Right first, Right second, unsigned row, unsigned column, Accumulators sums) {
-  if (matrix::split_k()) return accumulate<SecondRows, matrix::HalfOperand>(input, first, second, row, column, sums);
+  if (matrix::split_k()) return accumulate<SecondRows, matrix::BFloat16x8>(input, first, second, row, column, sums);
   return accumulate<SecondRows, Operand>(input, first, second, row, column, sums);
 }
 
