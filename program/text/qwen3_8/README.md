@@ -256,10 +256,11 @@ The encoder consumes two temporal patch weights for 16×16 spatial patches and
 layer. The final projection maps four 1,152-channel patches to one feature
 row. Its weight shape is `[feature_width, 4608]`, with one F32 bias per
 output channel. Feature widths divisible by 128 fit the same tiled launch.
-The F16 Qwen3.5-35B-A3B and BF16 Qwen3.6-35B-A3B GGUF projectors both
-use this command with 2,048 output channels. A decoder that consumes
-intermediate vision layers also needs its command to publish those trained
-outputs.
+The F16 Qwen3.5-35B-A3B and BF16 Qwen3.6-35B-A3B projectors use 2,048
+output channels. The same command runs the Ornith 1.5 122B and 9B GGUF
+projectors at their trained widths of 3,072 and 4,096. A decoder that
+consumes intermediate vision layers also needs its command to publish those
+trained outputs.
 
 Feature width determines one storage choice. For example, a 2,048-channel
 output holds 2,048 floats per merged row, while its four patch residuals
@@ -273,12 +274,19 @@ packer's directory. A packed cohort uses the shared image provider to describe
 contiguous F32 feature rows, submit the device work, and release the completed
 batch. [Image provider](../image.loom)
 
-Cohort admission accounts for patch rows and prepared upload bytes.
-Compatible projections share linear and feed-forward weight reads while
-attention stays within each image or frame pair. Forecasting uses the same
-workspace query as the device command and includes retained features plus one
-shared output root. Native serving keeps those roots alive until their consumers
-finish. These providers add no extra upload copy or completion wait.
+A cohort groups pictures by their processed height, width, and plane count.
+Their source sizes, pixel formats, and orientations can differ. For example,
+three pictures resized to 288 × 416 each yield 468 patch rows and 117 decoder
+rows. The linear and feed-forward layers can use one weight tile across the
+boundary between two pictures. Attention stays inside each picture. Its
+features begin at rows 0, 117, and 234 in request order. Pictures with
+different processed shapes enter separate cohorts and keep their place in the
+conversation.
+
+Admission accounts for patch rows and prepared upload bytes. Forecasting
+uses the same workspace query as the device command and includes retained
+features plus one shared output root. Native serving keeps those roots alive
+until their consumers finish.
 
 The [tests](test/) use the real native chat caller, small tokenizers, and VM
 checks for source-defined packet and streaming contracts. Learned service
