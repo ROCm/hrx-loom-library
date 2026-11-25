@@ -173,10 +173,24 @@ proposal program.
 [Inkling's recurrent step](../model/thinkingmachines/Inkling-2-Mini/program/draft_recurrence.cxx)
 and [Radix's Qwen head](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/blob/b9a5dbdf03bc999c6c73c426b19c2d9041cea393/dspark.py).
 
+For a greedy head with a learned correction, even a word far down the base
+ranking can win. Fully scoring a few nominees establishes a lower bound.
+For example, once a word scores 12, another with a base score of 5 and a
+maximum correction of 3 can skip the weight read. A word with a base score
+of 7 and a possible correction of 8 still needs evaluation. For a dot
+product, the product of the two vector norms bounds the correction. The
+bound must cover floating-point roundoff. Keeping candidates at the threshold
+preserves the head's token-ID tiebreak. Inkling uses the runner-up's score
+as its threshold because its confidence depends on the margin. A greedy
+head with a separate confidence projection only needs the winner. Sampling
+also depends on the probability mass of the other words.
+[Inkling's vocabulary scoring](../model/thinkingmachines/Inkling-2-Mini/program/draft_scoring.cxx).
+
 When bringing up a head, freeze the features for a short token prefix and
 feed those exact rows to the reference drafter and the new implementation.
-Compare the proposed IDs in order, including the first prediction after the
-anchor. Then exercise a rejection and continue from the target's correction.
+Use the same target-selected anchor in both runs. Check the proposed IDs
+in order, including the first prediction after that anchor. Then exercise a
+rejection and continue from the serving target's correction.
 Matching a whole reply can hide a drafter that gets every guess wrong because
 the target still supplies the right tokens. Measure the number of guesses
 offered, the number accepted, and completed tokens per second at both single
