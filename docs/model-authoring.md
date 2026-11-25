@@ -153,6 +153,18 @@ once regardless of which compatible head consumes them.
 [library weight projections](../motif/linear/ggml/README.md), and
 [row normalization](../motif/tensor/rmsnorm.loom).
 
+To verify seven guesses, the target processes the anchor followed by all seven
+proposals. The draft forward pass has its own row layout.
+Inkling and Qwen DFlash2 process the anchor and seven masks, then score rows
+1 through 7. Radix DSpark on Qwen processes the anchor and six masks. Row 0
+already predicts the first guess, and row 6 predicts the seventh. Every row in
+this block can attend to every other row. Adding a visible mask changes even
+the earlier predictions, so the trained block length matters before attention
+as well as when selecting the scores.
+[Inkling's feature selection](../model/thinkingmachines/Inkling-2-Mini/program/draft_block.cxx),
+[Qwen's DFlash2 row selection](../model/Qwen/Qwen3.8-27B/program/kernel/dflash_proposal.loom),
+and [Radix's reference generation loop](https://huggingface.co/RadixArk/Qwen3.8-27B-DSpark/blob/b9a5dbdf03bc999c6c73c426b19c2d9041cea393/dflash.py#L434).
+
 Both Qwen heads use 32 query heads, eight K/V heads, and 128 channels per
 head. DFlash2 uses a 2,048-position sliding window and ordinary rotary
 positions. Radix uses full attention in all five draft layers and YaRN
