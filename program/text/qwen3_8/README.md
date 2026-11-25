@@ -238,7 +238,10 @@ A model using the 27-layer GGUF encoder supplies three constants in
 composes the projector. The family command binds the named weights at their
 original element types and extents, resizes the input planes, alternates the
 F32 residuals through all 27 blocks, and writes the trained merger output.
-The request supplies the image geometry separately. [Projector command](vision_projector.loom), [encoder entries](vision_encoder.loom)
+The request supplies the image geometry. For small images, each workgroup
+normalizes one patch row. Larger images and batches reuse the workgroups
+across rows, preserving the 256-thread reduction order within each row.
+Learned positions restart at each image boundary. [Projector command](vision_projector.loom), [encoder entries](vision_encoder.loom)
 
 | Checkpoint | Matrix and activation storage | Patch weight storage | F32 features per merged row | Head groups |
 | --- | --- | --- | ---: | --- |
