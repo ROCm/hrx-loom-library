@@ -4,6 +4,8 @@
 #include <loomcxx/predicate.h>
 #include <loomcxx/view.h>
 
+#include "motif/text/marker.h"
+
 namespace {
 
 using Buffer = loom::type::buffer<const unsigned char>;
@@ -18,14 +20,12 @@ struct Delimiter {
   long long channel;
 };
 
-static Delimiter match(Delimiter found, Buffer response, Offset cursor, Offset available, bool streaming, const unsigned char* spelling, Channel channel) {
+[[loom::inline]] static Delimiter match(Delimiter found, Buffer response, Offset cursor, Offset available, bool streaming, const unsigned char* spelling, Channel channel) {
   if (found.length >= 0) return found;
   auto marker = loom::buffer::root(spelling);
+  if (!text::marker::matches(response, cursor, marker, streaming)) return found;
   Offset length = loom::buffer::length(marker);
-  bool partial = available < length;
-  if (partial && !streaming) return found;
-  if (loom::buffer::compare::bytes(response, cursor, marker, Offset{0}, partial ? available : length) != 0) return found;
-  if (partial) return {0, found.channel};
+  if (available < length) return {0, found.channel};
   return {loom::offset::cast<long long>(length), channel};
 }
 
@@ -50,9 +50,9 @@ OutputSpan text_output_next_v2(Buffer response, long long previous, long long st
   // The service passes the cursor returned for the preceding response prefix.
   loom::assume(previous >= 0);
   if (previous >= length) return {Hidden, previous, previous, state};
+  const Offset cursor = loom::offset::cast(previous);
   auto bytes = loom::buffer::view<loom::type::dynamic>(response, {loom::index::cast(size)});
   if (bytes[previous] == '<') {
-    const Offset cursor = loom::offset::cast(previous);
     const Offset available = size - cursor;
     const bool streaming = phase == 0;
     Delimiter marker{-1, state};
@@ -76,10 +76,6 @@ OutputSpan text_output_next_v2(Buffer response, long long previous, long long st
     marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_model_end_sampling|>"), Hidden);
     if (marker.length >= 0) return {Hidden, previous, previous + marker.length, marker.channel};
   }
-  long long end = previous + 1;
-  for (; end < length; ++end) {
-    loom::assume(end >= 0);
-    if (bytes[end] == '<') break;
-  }
-  return {state, previous, end, state};
+  const auto end = text::bytes::find(response, cursor + Offset{1}, '<');
+  return {state, previous, loom::offset::cast<long long>(end), state};
 }
