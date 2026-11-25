@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-amdgpu.target<gfx11-generic> @flash_next_expert_matrix_wave32 {subgroup_size = 32}
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
@@ -72,27 +72,6 @@ func.decl @expert_block_gate(%q8: i1, %q5: i1, %input: buffer, %tasks: buffer, %
 
 func.decl @expert_down_stream(%q8: i1, %input: buffer, %tasks: buffer, %weight: buffer, %output: buffer)
 
-// Exchange half-wave register payloads to replicate both halves of a native
-// wave32 RHS fragment. The packed gate/up and down schedules share this map.
-func.def public inline @expert_fragment_pair(%own: vector<8xi32>, %second_half: i1) -> (vector<8xi32>, vector<8xi32>) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c8 = index.constant 8 : index
-  %xor_half = scalar.constant 16 : i32
-  %width = scalar.constant 32 : i32
-  %seed = vector.splati 0 : vector<8xi32>
-  %peer = scf.for %element = [%c0 to %c8 step %c1](%values = %seed : vector<8xi32>) -> (vector<8xi32>) unroll schedule(linear) {
-    %word = vector.extract %own[%element] : vector<8xi32> -> i32
-    %exchanged, %valid = kernel.subgroup.shuffle<xor> %word, %xor_half, %width : i32, i32, i32
-    %next = vector.insert %exchanged into %values[%element] : i32, vector<8xi32>
-    scf.yield %next : vector<8xi32>
-  }
-  %mask = vector.splat %second_half : vector<8xi1>
-  %first = vector.select %mask, %peer, %own : vector<8xi32>
-  %second = vector.select %mask, %own, %peer : vector<8xi32>
-  func.return %first, %second : vector<8xi32>, vector<8xi32>
-}
-
 template.decl @flash_next.expert_tile(%routed: i1, %down: i1, %q8: i1, %q5: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input: buffer, %row_metadata: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
 
 // Routed contractions read immutable records naming an expert, a live count,
@@ -113,7 +92,7 @@ template.decl @flash_next.expert_tile(%routed: i1, %down: i1, %q8: i1, %q5: i1, 
 // An 80-byte LDS row pitch separates fragment banks. The operand arena becomes
 // a result tile only after every wave retires its last operand read, then
 // cooperative 16-byte stores scatter live rows to their original route IDs.
-// The scale and row-sum mapping uses the gfx11 wave32 result layout.
+// The native accumulator layout identifies the activation row for each bias correction.
 template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i1, %down: i1, %q8: i1, %q5: i1, %capacity: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %input_arg: buffer, %row_metadata_arg: buffer, %weight_arg: buffer, %up_weight: buffer, %output_arg: buffer) {
   %input, %row_metadata, %weight, %output = buffer.assume.noalias %input_arg, %row_metadata_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %c0 = index.constant 0 : index
@@ -168,7 +147,9 @@ template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %lane_column = index.rem %lane, %c16 : index
-  %lane_row = index.div %lane, %c16 : index
+  %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %lane_half = index.div %lane, %c16 : index
+  %lane_row = index.mul %lane_half, %half_stride : index
   %waves = index.mul %wave_rows, %wave_columns : index
   %threads = index.mul %waves, %c32 : index
   %per_wave_rows = index.div %tile_rows, %wave_rows : index
@@ -365,19 +346,19 @@ template.def<@flash_next.expert_tile> device @flash_next_expert_tiled(%routed: i
         %metadata_column = index.add %fragment_column, %lane_column : index
         %scale_value = view.load %metadata[%metadata_column, 0] : view<[%weight_columns]x2xf32> -> f32
         %scale = vector.splat %scale_value : vector<8xf32>
-        %rhs_zero = vector.fragment.load<rhs> %weight_fragment[%c0, %fragment_column] shape [%c16, %c16] : view<32x[%weight_columns]xbf16, %weight_layout> -> vector<16xbf16>
-        %rhs_half = vector.fragment.load<rhs> %weight_fragment[%c16, %fragment_column] shape [%c16, %c16] : view<32x[%weight_columns]xbf16, %weight_layout> -> vector<16xbf16>
-        %lhs_zero = vector.fragment.load<lhs> %staged_input[%fragment_row, %c0] shape [%c16, %c16] : view<[%tile_rows]x40xbf16> -> vector<16xbf16>
-        %lhs_half = vector.fragment.load<lhs> %staged_input[%fragment_row, %c16] shape [%c16, %c16] : view<[%tile_rows]x40xbf16> -> vector<16xbf16>
-        %half_dot = vector.mma %lhs_zero, %rhs_zero, %initial : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-        %dot = vector.mma %lhs_half, %rhs_half, %half_dot : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+        %rhs_zero = vector.fragment.load<rhs> %weight_fragment[%c0, %fragment_column] shape [%c16, %c16] : view<32x[%weight_columns]xbf16, %weight_layout> -> vector<[%operand_elements]xbf16>
+        %rhs_half = vector.fragment.load<rhs> %weight_fragment[%c16, %fragment_column] shape [%c16, %c16] : view<32x[%weight_columns]xbf16, %weight_layout> -> vector<[%operand_elements]xbf16>
+        %lhs_zero = vector.fragment.load<lhs> %staged_input[%fragment_row, %c0] shape [%c16, %c16] : view<[%tile_rows]x40xbf16> -> vector<[%operand_elements]xbf16>
+        %lhs_half = vector.fragment.load<lhs> %staged_input[%fragment_row, %c16] shape [%c16, %c16] : view<[%tile_rows]x40xbf16> -> vector<[%operand_elements]xbf16>
+        %half_dot = vector.mma %lhs_zero, %rhs_zero, %initial : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
+        %dot = vector.mma %lhs_half, %rhs_half, %half_dot : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
         %accumulator = vector.extract %partial_tile[%ordinal] : vector<[%fragment_count]x8xf32> -> vector<8xf32>
         %scaled = vector.fmaf %dot, %scale, %accumulator : vector<8xf32>
         %next = scf.if %has_bias -> (vector<8xf32>) {
           %bias_value = view.load %metadata[%metadata_column, 1] : view<[%weight_columns]x2xf32> -> f32
           %bias = vector.splat %bias_value : vector<8xf32>
           %sums = scf.for %element = [%c0 to %c8 step %c1](%values = %accumulator_seed : vector<8xf32>) -> (vector<8xf32>) unroll schedule(linear) {
-            %row_part = index.madd %element, %c2, %lane_row : index
+            %row_part = index.madd %element, %element_stride, %lane_row : index
             %sum_row = index.add %fragment_row, %row_part : index
             %value = view.load %row_sums[%sum_row] : view<[%tile_rows]xf32> -> f32
             %updated = vector.insert %value into %values[%element] : f32, vector<8xf32>
@@ -528,7 +509,7 @@ template.def<@flash_next.expert_schedule> device @expert_schedule_down_q8_128(%c
 }
 
 // The physical launch size is independent of the selected contraction.
-kernel.def target(@flash_next_expert_matrix_wave32) @expert_matrix(%neural_enabled: i1) {
+kernel.def @expert_matrix(%neural_enabled: i1) {
   %workers = index.constant 1280 : index
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
@@ -543,7 +524,7 @@ kernel.def target(@flash_next_expert_matrix_wave32) @expert_matrix(%neural_enabl
 // The shared expert uses contiguous 64-token by 64-feature tiles. Gate and up
 // share activation panels and retain F32 through SiLU and multiplication;
 // only the fused hidden result is published to global memory.
-kernel.def target(@flash_next_expert_matrix_wave32) @shared_matrix(%workload_count: index) {
+kernel.def @shared_matrix(%workload_count: index) {
   %rows = index.constant 64 : index
   %rounding = index.constant 63 : index
   %columns = index.constant 10 : index
