@@ -16,6 +16,8 @@ namespace fragment = loom::vector::fragment;
 
 using BFloat16x16 = std::bfloat16_t __attribute__((ext_vector_type(16)));
 using BFloat16x8 = std::bfloat16_t __attribute__((ext_vector_type(8)));
+using Float16x16 = std::float16_t __attribute__((ext_vector_type(16)));
+using Float16x8 = std::float16_t __attribute__((ext_vector_type(8)));
 using Accumulator = float __attribute__((ext_vector_type(8)));
 
 struct Layout {
@@ -41,6 +43,7 @@ LOOM_INLINE static unsigned row(unsigned first, unsigned half, unsigned element)
 
 LOOM_INLINE static bool split_k() { return static_cast<long long>(layout().operand_elements) == 8; }
 
+namespace detail {
 // Produces a lane operand for multiply from a logical K16 row. Each lane
 // reads only its native K portion. On split-K layouts the fixed C++ carrier
 // repeats that portion so either physical half selects the same payload.
@@ -52,8 +55,10 @@ LOOM_INLINE static Packet load_operand(const Packet* row) {
   }
   return *row;
 }
+}  // namespace detail
 
-LOOM_INLINE static BFloat16x16 load_operand(const BFloat16x16* row) { return load_operand<BFloat16x16, BFloat16x8>(row); }
+LOOM_INLINE static BFloat16x16 load_operand(const BFloat16x16* row) { return detail::load_operand<BFloat16x16, BFloat16x8>(row); }
+LOOM_INLINE static Float16x16 load_operand(const Float16x16* row) { return detail::load_operand<Float16x16, Float16x8>(row); }
 
 // Rounds an accumulator tile to BF16 and rearranges its elements into the
 // left operand of the next matrix product. The logical tile stays in registers.
@@ -78,10 +83,8 @@ LOOM_INLINE static Packet repack_rhs(Part local) {
   return loom::vector::interleave<0, Packet>(upper ? partner : local, upper ? local : partner);
 }
 
-LOOM_INLINE static BFloat16x8 half_operand(BFloat16x16 value) {
-  return loom::kernel::subgroup::lane_id() < 16 ? loom::vector::slice<BFloat16x8>(value, 0u) : loom::vector::slice<BFloat16x8>(value, 8u);
-}
-
+// Both operands already have the element type, width, and K interval expected
+// by the native instruction on this wave.
 template <class NativeOperand>
 LOOM_INLINE static Accumulator multiply_native(NativeOperand left, NativeOperand right, Accumulator prior) {
   constexpr fragment::shape<unsigned, unsigned> tile{16, 16};
@@ -91,11 +94,27 @@ LOOM_INLINE static Accumulator multiply_native(NativeOperand left, NativeOperand
   return loom::vector::mma(a, b, c);
 }
 
-// Inputs are complete K16 rows/columns. Some wave32 operands distribute K
-// across half-waves; the accumulator always has eight FP32 elements per lane.
-LOOM_INLINE static Accumulator multiply(BFloat16x16 left, BFloat16x16 right, Accumulator prior) {
-  if (split_k()) return multiply_native(half_operand(left), half_operand(right), prior);
+namespace detail {
+template <class Part, class Packet>
+LOOM_INLINE static Part half_operand(Packet value) {
+  return loom::kernel::subgroup::lane_id() < 16 ? loom::vector::slice<Part>(value, 0u) : loom::vector::slice<Part>(value, 8u);
+}
+
+template <class Part, class Packet>
+LOOM_INLINE static Accumulator multiply(Packet left, Packet right, Accumulator prior) {
+  if (split_k()) return multiply_native(half_operand<Part>(left), half_operand<Part>(right), prior);
   return multiply_native(left, right, prior);
+}
+}  // namespace detail
+
+// Each packet represents a logical K16 row or column. Its C++ element type
+// is also the input type of the native instruction.
+LOOM_INLINE static Accumulator multiply(BFloat16x16 left, BFloat16x16 right, Accumulator prior) {
+  return detail::multiply<BFloat16x8>(left, right, prior);
+}
+
+LOOM_INLINE static Accumulator multiply(Float16x16 left, Float16x16 right, Accumulator prior) {
+  return detail::multiply<Float16x8>(left, right, prior);
 }
 
 }  // namespace tensor::matrix::wave32

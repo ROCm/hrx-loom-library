@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #include "motif/tensor/matrix_wmma.h"
-#include "motif/tensor/matrix_panel.h"
 #include "vision_geometry.h"
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
@@ -15,10 +14,10 @@ using vision::element_grid;
 using Half = std::float16_t;
 using Float2 = float __attribute__((ext_vector_type(2)));
 using Half2 = Half __attribute__((ext_vector_type(2)));
-using Half8 = Half __attribute__((ext_vector_type(8)));
-using Half16 = Half __attribute__((ext_vector_type(16)));
-using tensor::matrix::Accumulator;
-using tensor::matrix::HalfBits;
+using matrix::Accumulator;
+using matrix::load_operand;
+using matrix::multiply;
+using Half16 = matrix::Float16x16;
 
 // One wave owns sixteen queries in one head. Four waves share a workgroup,
 // and the physical grid is bounded across all sixteen heads.
@@ -57,15 +56,9 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
   }
 }
 
-[[loom::inline]] static Half16 load(const Half16* row) { return matrix::load_operand<Half16, Half8>(row); }
-
-[[loom::inline]] static Accumulator product(Half16 left, Half16 right, Accumulator prior) {
-  return tensor::matrix::panel_product(matrix::layout().operand_elements, false, __builtin_bit_cast(HalfBits, left), __builtin_bit_cast(HalfBits, right), prior);
-}
-
 [[loom::inline]] static Accumulator add_values(const Half16* input, Half16 weights, Half16 remainder, Accumulator prior) {
-  Half16 value = load(input);
-  return product(remainder, value, product(weights, value, prior));
+  Half16 value = load_operand(input);
+  return multiply(remainder, value, multiply(weights, value, prior));
 }
 
 // Online softmax keeps the running maximum, unrounded mass, and four
@@ -79,15 +72,15 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
   const Half* input = packed + head * tiles * 1024;
   for (unsigned tile = first; tile < tiles; tile += stride) {
     const auto* query = reinterpret_cast<const Half16*>(input + tile * 1024 + column * 64);
-    Half16 q0 = load(query), q1 = load(query + 1), q2 = load(query + 2), q3 = load(query + 3);
+    Half16 q0 = load_operand(query), q1 = load_operand(query + 1), q2 = load_operand(query + 2), q3 = load_operand(query + 3);
     Accumulator peak{}, mass{}, sum0{}, sum1{}, sum2{}, sum3{};
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) peak[i] = -1.e30f;
     for (unsigned page = 0; page < tiles; ++page) {
       const auto* keys = reinterpret_cast<const Half16*>(input + plane_elements + page * 1024 + column * 64);
-      Accumulator scores = product(q0, load(keys), {});
-      scores = product(q1, load(keys + 1), scores);
-      scores = product(q2, load(keys + 2), scores);
-      scores = product(q3, load(keys + 3), scores);
+      Accumulator scores = multiply(q0, load_operand(keys), {});
+      scores = multiply(q1, load_operand(keys + 1), scores);
+      scores = multiply(q2, load_operand(keys + 2), scores);
+      scores = multiply(q3, load_operand(keys + 3), scores);
       bool live = page * 16 + column < rows;
       [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) scores[i] = live ? scores[i] * 0.125f : -1.e30f;
       Accumulator next = loom::vector::maxnumf(peak, scores);
