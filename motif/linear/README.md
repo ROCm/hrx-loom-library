@@ -8,3 +8,27 @@ grid geometry, and the target execution context.
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
 across all four activation rows. No expanded weight tensor is materialized.
+
+## Routed expert panels
+
+A mixture-of-experts router selects several experts per token. Its gate/up
+and down projections can read each expert's weights once for a group of
+those assignments. The [expert panel motif](expert_panels.loom) describes
+the table they share. One I32 word gives the number of occupied panels.
+Each panel contains the expert ID, a live count, and a fixed-width array of
+token-choice IDs. Producers fill the unused tail of the array with zeros.
+Consumers use the live count when publishing results. The two projections
+see the same IDs even when one reads activations by token and the other
+reads intermediate values by token-choice ID.
+
+The width and the table's byte offset come from the caller. Flash-Next
+uses wider panels for its matrix path. Inkling places its eight-assignment
+panels after its per-expert row lists. Both projections borrow the route IDs
+in place. The Flash-Next producer uses the same record base and stride to
+index a two-dimensional view while adjacent lanes populate different panels.
+The allocator can reserve the maximum before any router scores are available.
+Given `R` assignments, `E` experts, and panel width `W`, let
+`first = min(R, E)`. One assignment can start each of those first panels.
+Each additional panel takes `W` more assignments. The maximum is
+`first + (R - first) / W`, using integer division. Zero assignments need
+just the count word.

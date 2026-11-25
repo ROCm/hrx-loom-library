@@ -175,7 +175,7 @@ the eight original sigmoid scores to sum to eight. Gate and down projections
 share one sorted list of token/choice assignments per expert.
 Sparse projections group these assignments into panels of up to eight tokens
 and reuse a quantized weight packet across the occupied rows.
-`@inkling_expert_panel_count` reports how many panels to visit.
+The [shared expert panel layout](../../../../motif/linear/README.md#routed-expert-panels) starts after the per-expert row lists. `@inkling_expert_panel_count` reports how many panels to visit.
 `@inkling_load_expert_panel` gives the expert, the number of occupied entries
 (one through eight), and their packed row/choice indices. A contraction can
 use the occupied count to specialize its dot-product loop. For a single token
