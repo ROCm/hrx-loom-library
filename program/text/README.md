@@ -6,10 +6,16 @@ execution. Public exports follow the versioned `text_*_vN` ABI. Transport and
 request scheduling remain in the service runtime.
 
 Qwen and Inkling frame a request in their own chat formats, then call
-`text.input.encode` with the rendered UTF-8 and the available token capacity.
+`text.input.prepare` with the rendered UTF-8, image markers, and available
+token capacity. The family supplies the byte lengths it prepended and consumed.
+Qwen can add a user role prefix. Inkling consumes the spelling of a stop token
+already held by the decoder. The provider locates each image in the resulting
+token stream and checks its placeholder IDs before returning its span.
+
 An exact fit returns all IDs. An overflowing request returns the first count
-that exceeds the capacity and an empty ID buffer. The service can then ask
-for the full count without allocating space for the IDs. [Input provider](input.loom)
+that exceeds capacity and an empty ID buffer. The service can request the
+full count without retaining the IDs. Count-only requests with images also
+validate their spans against the complete token stream. [Input provider](input.loom)
 
 For a projector that accepts one packed input and writes a contiguous F32
 output, the image provider implements device submission and batch completion.

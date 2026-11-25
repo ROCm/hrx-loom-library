@@ -7,8 +7,8 @@ func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
 // An overflow returns capacity + 1 and an empty buffer, so a caller never
 // publishes a truncated prefix as the complete input.
 func.def public @text.input.encode(%rendered: buffer, %capacity: i64) -> (buffer, i64) {
-  %zero = scalar.constant 0 : i32
-  %one = scalar.constant 1 : i64
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i64
   %measure = scalar.constant -1 : i64
   // The extra ID must still fit a signed byte length at four bytes per ID.
   %limit = scalar.constant 2305843009213693950 : i64
@@ -17,13 +17,122 @@ func.def public @text.input.encode(%rendered: buffer, %capacity: i64) -> (buffer
   %invalid = scalar.andi %bounded, %out_of_range : i1
   scf.if %invalid {
     %diagnostic = buffer.constant utf8("source input token capacity is out of range") : buffer
-    func.call @require(%zero, %diagnostic) : (i32, buffer)
+    func.call @require(%c0, %diagnostic) : (i32, buffer)
   }
-  %extra = scalar.addi %capacity, %one : i64
+  %extra = scalar.addi %capacity, %c1 : i64
   %probe = scf.select %bounded, %extra, %measure : i64
-  %ids, %count = func.call @encode(%rendered, %zero, %probe) : (buffer, i32, i64) -> (buffer, i64)
+  %ids, %count = func.call @encode(%rendered, %c0, %probe) : (buffer, i32, i64) -> (buffer, i64)
   %fits = scalar.cmpi ule, %count, %capacity : i64
   %empty = buffer.constant utf8("") : buffer
   %output = scf.select %fits, %ids, %empty : buffer
   func.return %output, %count : buffer, i64
+}
+
+// Count ordinary UTF-8 between markers without retaining its IDs. Verify that
+// each independently encoded marker occupies the same IDs in the full stream.
+func.def @text.input.media_spans(%rendered: buffer, %markers: buffer, %marker_count64: i64, %prefix_bytes: offset, %removed_bytes: offset, %tokens: buffer, %token_count: i64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %zero32 = scalar.constant 0 : i32
+  %zero64 = scalar.constant 0 : i64
+  %one64 = scalar.constant 1 : i64
+  %measure = scalar.constant -1 : i64
+  %record_bytes = index.constant 12 : offset
+  %id_bytes = index.constant 4 : offset
+  %count = index.cast %marker_count64 : i64 to index
+  %marker_count = index.assume %count [ge(%count, 1)] : index
+  %span_bytes = index.scale %marker_count, %record_bytes : index, offset -> offset
+  %spans = buffer.alloca<private> align(4) %span_bytes : buffer
+  %marker_records = buffer.view %markers[%origin] : buffer -> view<[%marker_count]x6xi32>
+  %span_records = buffer.view %spans[%origin] : buffer -> view<[%marker_count]x3xi32>
+  %media_error = buffer.constant utf8("media marker does not encode to its projected feature count and token IDs") : buffer
+  // The host supplies ordered and disjoint marker records. Checking the first
+  // keeps every marker in the portion of the source retained by the family.
+  %trimmed = index.cmp ne, %removed_bytes, %origin : offset
+  scf.if %trimmed {
+    %first32 = view.load %marker_records[0, 1] : view<[%marker_count]x6xi32> -> i32
+    %first = index.cast %first32 : i32 to offset
+    %kept = index.cmp uge, %first, %removed_bytes : offset
+    %ok = scalar.extui %kept : i1 to i32
+    %error = buffer.constant utf8("removed prompt prefix overlaps an image marker") : buffer
+    func.call @require(%ok, %error) : (i32, buffer)
+  }
+  %final_end, %final_cursor = scf.for %i = [%c0 to %marker_count step %c1](%previous_end = %origin : offset, %token_cursor = %zero64 : i64) -> (offset, i64) {
+    %image_index = view.load %marker_records[%i, 0] : view<[%marker_count]x6xi32> -> i32
+    %marker_offset32 = view.load %marker_records[%i, 1] : view<[%marker_count]x6xi32> -> i32
+    %marker_length32 = view.load %marker_records[%i, 2] : view<[%marker_count]x6xi32> -> i32
+    %feature_count32 = view.load %marker_records[%i, 3] : view<[%marker_count]x6xi32> -> i32
+    %feature_count64 = scalar.extui %feature_count32 : i32 to i64
+    %marker_offset = index.cast %marker_offset32 : i32 to offset
+    %marker_length = index.cast %marker_length32 : i32 to offset
+    %kept_offset = index.sub %marker_offset, %removed_bytes : offset
+    %marker_begin = index.add %prefix_bytes, %kept_offset : offset
+    %segment_length = index.sub %marker_begin, %previous_end : offset
+    %segment = buffer.alloca<private> align(1) %segment_length : buffer
+    buffer.copy %rendered[%previous_end], %segment[%origin], %segment_length
+    %unused_ids, %segment_count = func.call @encode(%segment, %zero32, %measure) : (buffer, i32, i64) -> (buffer, i64)
+    %input_offset = scalar.addi %token_cursor, %segment_count : i64
+    %marker = buffer.alloca<private> align(1) %marker_length : buffer
+    buffer.copy %rendered[%marker_begin], %marker[%origin], %marker_length
+    %marker_capacity = scalar.addi %feature_count64, %one64 : i64
+    %marker_tokens, %encoded_count = func.call @encode(%marker, %zero32, %marker_capacity) : (buffer, i32, i64) -> (buffer, i64)
+    %same_count = scalar.cmpi eq, %encoded_count, %feature_count64 : i64
+    %input_end = scalar.addi %input_offset, %feature_count64 : i64
+    %within_output = scalar.cmpi ule, %input_end, %token_count : i64
+    %valid = scalar.andi %same_count, %within_output : i1
+    %valid32 = scalar.extui %valid : i1 to i32
+    func.call @require(%valid32, %media_error) : (i32, buffer)
+    %input_offset_index = index.cast %input_offset : i64 to index
+    %feature_extent = index.cast %feature_count64 : i64 to index
+    %byte_position = index.scale %input_offset_index, %id_bytes : index, offset -> offset
+    %byte_count = index.scale %feature_extent, %id_bytes : index, offset -> offset
+    %difference = buffer.compare %tokens[%byte_position], %marker_tokens[%origin], %byte_count
+    %matches = scalar.cmpi eq, %difference, %zero32 : i32
+    %matches32 = scalar.extui %matches : i1 to i32
+    func.call @require(%matches32, %media_error) : (i32, buffer)
+    %input_offset32 = scalar.trunci %input_offset : i64 to i32
+    view.store %image_index, %span_records[%i, 0] : i32, view<[%marker_count]x3xi32>
+    view.store %input_offset32, %span_records[%i, 1] : i32, view<[%marker_count]x3xi32>
+    view.store %feature_count32, %span_records[%i, 2] : i32, view<[%marker_count]x3xi32>
+    %marker_end = index.add %marker_begin, %marker_length : offset
+    scf.yield %marker_end, %input_end : offset, i64
+  }
+  func.return %spans : buffer
+}
+
+// Marker offsets are relative to the original source. Framing may prepend
+// bytes (a role prefix) or consume bytes (a stop token held by the decoder).
+// Prefix and removal lengths describe where the remaining source begins.
+func.def public @text.input.prepare(%rendered: buffer, %markers: buffer, %marker_count: i64, %prefix_bytes: offset, %removed_bytes: offset, %capacity: i64) -> (buffer, i64, buffer) {
+  %zero32 = scalar.constant 0 : i32
+  %zero64 = scalar.constant 0 : i64
+  %tokens, %count = func.call @text.input.encode(%rendered, %capacity) : (buffer, i64) -> (buffer, i64)
+  %has_markers = scalar.cmpi ne, %marker_count, %zero64 : i64
+  %fits = scalar.cmpi ule, %count, %capacity : i64
+  %validate_markers = scalar.andi %has_markers, %fits : i1
+  %spans = scf.if %validate_markers -> (buffer) {
+    // Span records and token views use 32-bit positions.
+    %position_limit = scalar.constant 4294967295 : i64
+    %positions_fit = scalar.cmpi ule, %count, %position_limit : i64
+    %positions_fit32 = scalar.extui %positions_fit : i1 to i32
+    %capacity_error = buffer.constant utf8("source input exceeds the media span token position range") : buffer
+    func.call @require(%positions_fit32, %capacity_error) : (i32, buffer)
+    // A complete measurement retains no IDs. Media validation needs the
+    // actual IDs at each marker, so materialize exactly the measured extent.
+    %measure = scalar.constant -1 : i64
+    %measuring = scalar.cmpi eq, %capacity, %measure : i64
+    %validation_tokens = scf.if %measuring -> (buffer) {
+      %ids, %encoded_count = func.call @encode(%rendered, %zero32, %count) : (buffer, i32, i64) -> (buffer, i64)
+      scf.yield %ids : buffer
+    } else {
+      scf.yield %tokens : buffer
+    }
+    %value = func.call @text.input.media_spans(%rendered, %markers, %marker_count, %prefix_bytes, %removed_bytes, %validation_tokens, %count) : (buffer, buffer, i64, offset, offset, buffer, i64) -> (buffer)
+    scf.yield %value : buffer
+  } else {
+    %empty = buffer.constant utf8("") : buffer
+    scf.yield %empty : buffer
+  }
+  func.return %tokens, %count, %spans : buffer, i64, buffer
 }
