@@ -53,9 +53,9 @@ def check(origin, model, red, blue, green, readings=()):
                 return json.loads(details)
             raise RuntimeError(f"{method} {path}: {error.code} {details.decode()}") from error
 
-    def ask(messages, session, checkpoint=None, *, limit=256):
+    def ask(messages, session, checkpoint=None, *, limit=256, options=None):
         body = {"model": model, "messages": messages, "temperature": 0, "seed": 17,
-                "reasoning_effort": 0, "max_tokens": limit}
+                "max_tokens": limit, **({"reasoning_effort": 0} if options is None else options)}
         reply = request("POST", "/v1/chat/completions", session, body, checkpoint)
         choice = reply["choices"][0]
         if choice["finish_reason"] != ("length" if limit == 1 else "stop"):
@@ -67,17 +67,38 @@ def check(origin, model, red, blue, green, readings=()):
         if actual != expected:
             raise AssertionError((message["content"], expected))
 
-    evidence = {}
+    # A fixed-effort image renderer silently accepts contradictory settings.
+    # Send a real image so this exercises the incremental rendering path.
+    conflict = {"model": model, "messages": [{"role": "user", "content": [red, text("Name its color.")]}],
+                "reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": 0}}
+    error = request("POST", "/v1/chat/completions", "conflicting-effort", conflict, expected_error=400)["error"]
+    if error["code"] != "INVALID_ARGUMENT" or "Conflicting reasoning_effort values" not in error["message"]:
+        raise AssertionError(error)
+    evidence = {"conflicting_effort": error["message"]}
     if readings:
-        answers = []
-        for number, (sign, expected) in enumerate(readings):
+        def read_sign(reading, session, options=None):
+            sign, expected = reading
             prompt = text("Read the sign. Reply with only the printed word and number.")
-            message, _ = ask([{"role": "user", "content": [sign, prompt]}], f"sign-{number}")
+            history = [{"role": "user", "content": [sign, prompt]}]
+            message, _ = ask(history, session, limit=512, options=options)
             actual = message["content"].strip()
             if actual.casefold() != expected.casefold():
-                raise AssertionError((actual, expected))
-            answers.append(actual)
-        evidence["signs"] = answers
+                raise AssertionError((session, actual, expected))
+            return message
+
+        evidence["signs"] = [read_sign(reading, f"sign-{n}")["content"].strip() for n, reading in enumerate(readings)]
+        efforts = {}
+        for label, options in (
+            ("default", {}),
+            ("high", {"reasoning_effort": "high"}),
+            ("numeric", {"reasoning_effort": 0.37}),
+            ("nested", {"reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": 0.1}}),
+        ):
+            efforts[label] = read_sign(readings[0], "effort-" + label, options)
+        # The publisher template produces the same prompt in both cases.
+        if efforts["default"] != efforts["high"]:
+            raise AssertionError("Default and explicit high differ on the same greedy image request")
+        evidence["effort_answers"] = {label: reply["content"] for label, reply in efforts.items()}
 
     def fork(origin, history, questions):
         checkpoint = prefix + "-" + origin

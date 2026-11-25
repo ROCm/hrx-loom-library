@@ -81,6 +81,8 @@ external guesses, and the rebuilt prediction offsets.
 
 With a pixel-capable Inkling registration running, `python3 vision_check.py URL MODEL red.png blue.png green.png` checks ordered and repeated images, references to earlier turns, and new uploads after checkpoint restore. Supply a red landscape, a blue portrait, and a green image. The test sends the original image bytes over the chat endpoint. Add repeated `--read IMAGE "TEXT"` arguments to check a printed sign in several encodings, including EXIF-rotated JPEG and transparent PNG. It varies just the eighth picture at the registration limit and checks the diagnostic for a ninth. Its two recall requests fork the same checkpoint and verify the server's exact cached-token count.
 
+The first sign also exercises the publisher's default effort, explicit high, a numeric value, and an equivalent nested setting. Default and high must yield the same greedy reply, including its reasoning. Conflicting request and template settings must yield a client error.
+
 The epoch scenario places an image prompt immediately after a request that keeps two of four speculative rows. It compares every decoder input channel, including the inactive tail, through both ordinary and adapter embeddings. A host case exercises a feature offset in the upper half of a 32-bit packet.
 
 The merger scenario dispatches the same image projection for one and 65 live rows. Each output is a known row mean. A bitwise check covers the live values and every inactive row after them.
