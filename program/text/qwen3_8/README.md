@@ -229,8 +229,9 @@ height, width, plane count, and cohort size to the composing model's
 `qwen38_vision_projector` command. The prepare host owns stage compilation and
 reuse. `vision_prepare.loom` binds the `vision` parameter scope through the
 model's `weights.loom` placement policy and returns exact service ceilings.
-The model supplies its name and feature width once during preparation. The width
-travels in the component state to forecasting and batch planning.
+Preparation reads the component name and feature width from the same checkpoint
+provider that the device command uses. That width travels in the component state
+to forecasting and batch planning.
 
 A model using the 27-layer GGUF encoder supplies three constants in
 `qwen38_vision_checkpoint()` and selects an attention schedule when it
@@ -255,8 +256,10 @@ The encoder consumes two temporal patch weights for 16×16 spatial patches and
 layer. The final projection maps four 1,152-channel patches to one feature
 row. Its weight shape is `[feature_width, 4608]`, with one F32 bias per
 output channel. Feature widths divisible by 128 fit the same tiled launch.
-A checkpoint that feeds intermediate vision layers into the decoder also
-needs its command to publish those trained outputs.
+The F16 Qwen3.5-35B-A3B and BF16 Qwen3.6-35B-A3B GGUF projectors both
+use this command with 2,048 output channels. A decoder that consumes
+intermediate vision layers also needs its command to publish those trained
+outputs.
 
 Feature width determines one storage choice. For example, a 2,048-channel
 output holds 2,048 floats per merged row, while its four patch residuals

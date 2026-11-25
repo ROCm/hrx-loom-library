@@ -1,21 +1,30 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 
-"""Compose the Qwen3.8 image command and its private encoder entries."""
+"""Compose the Qwen3.8 image service and device projector."""
 
 load("//build_tools/bazel:defs.bzl", "loom_library")
 
-def qwen38_vision_projector(name, checkpoint, config, attention):
-    """Compose the typed GGUF projector with request geometry and a head schedule."""
+def qwen38_vision(name, checkpoint, config, attention):
+    """Declare <name>_prepare and <name>_commands with the same checkpoint."""
     loom_library(
-        name = name,
-        srcs = [
+        name = name + "_prepare",
+        srcs = ["//program/text/qwen3_8:vision_prepare.loom"],
+        data = ["weights.loom"],
+        deps = [
             checkpoint,
+            "//program/text/qwen3_8:vision_stages",
+        ],
+    )
+    loom_library(
+        name = name + "_commands",
+        srcs = [
             attention,
             "//program/text/qwen3_8:vision_encoder.loom",
             "//program/text/qwen3_8:vision_projector.loom",
         ],
         deps = [
+            checkpoint,
             config,
             "//motif/vision/qwen3_8:attention",
             "//motif/vision/qwen3_8:ffn",
