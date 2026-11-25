@@ -41,7 +41,7 @@ static kernel::configuration norm_grid(unsigned rows) { return {{rows, 1, 1}, {6
 // The class row participates in attention. Only spatial rows enter the
 // final projection, in top-left, top-right, bottom-left, bottom-right order.
 [[loom::kernel(element_grid)]] void inkling_vision_merge(const unsigned* merged_rows, const float* hidden, const vision::Byte* batch, float* output) {
-  unsigned columns = vision::patch_axis(vision::rgb_plane(batch).width);
+  unsigned columns = vision::patch_axis(vision::image_plane(batch).width);
   for (unsigned i = vision::first_element(); i < merged_rows[0] * 4096; i += vision::element_stride()) {
     unsigned tile = i / 4096, quadrant = (i / 1024) % 4;
     unsigned y = (tile / (columns / 2)) * 2 + quadrant / 2, x = (tile % (columns / 2)) * 2 + quadrant % 2;
