@@ -10,7 +10,10 @@ Linear and feed-forward work shares panels across rows and output channels;
 attention retains each image or temporal pair's own rotary coordinates and
 softmax. Caller-supplied head cohorts and byte origins support sequential
 workspace reuse or concurrent disjoint banks without changing the arithmetic.
-The source declarations own fragment layouts, rounding, and synchronization.
+Both Qwen models and Inkling use the same wave32 matrix layout. RDNA 3 lanes
+read sixteen half-width values and publish alternating rows. RDNA 4 lanes
+read eight and publish consecutive rows. Patch tails, rotary positions, and
+attention masks use the same logical image row as a full matrix store.
 
 Command composition and service admission use the same workspace query.
 Private intermediates follow dispatch lifetimes, while feature output belongs

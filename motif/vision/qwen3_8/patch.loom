@@ -24,11 +24,13 @@
 // Tail patch rows are zero-staged and publish only valid output. Four F32
 // accumulators retain both temporal slices and both output fragments.
 
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
 func.decl @tensor_matrix_round_packet(%bf16: i1, %values: vector<4xf32>) -> (vector<4xi16>)
 
 func.decl @qwen38_vision_round_scalar(%bf16: i1, %value: f32) -> (i16)
 
-func.decl @qwen38_vision_product(%bf16: i1, %left: vector<16xi16>, %right: vector<16xi16>, %accumulator: vector<8xf32>) -> (vector<8xf32>)
+func.decl @tensor_matrix_panel_product(%elements: index, %bf16: i1, %left: vector<16xi16>, %right: vector<16xi16>, %accumulator: vector<8xf32>) -> (vector<8xf32>)
 
 func.def inline @vision_patch_weight_packet(%weights_f32: i1, %bf16: i1, %weights: buffer, %row: index, %column: index) -> (vector<4xi16>) {
   %origin = index.constant 0 : offset
@@ -45,25 +47,7 @@ func.def inline @vision_patch_weight_packet(%weights_f32: i1, %bf16: i1, %weight
   func.return %values : vector<4xi16>
 }
 
-// Fragment layout is an arithmetic-type contract, even when its backing
-// storage carries raw bits. Select the native layout before loading it.
-func.def inline @vision_patch_input_fragment(%bf16: i1, %stage: buffer, %row: index, %column: index) -> (vector<16xi16>) {
-  %origin = index.constant 0 : offset
-  %tile = index.constant 16 : index
-  %local = buffer.assume.memory_space<workgroup> %stage : buffer
-  %bits = scf.if %bf16 -> (vector<16xi16>) {
-    %view = buffer.view %local[%origin] : buffer -> view<64x72xbf16>
-    %values = vector.fragment.load<lhs> %view[%row, %column] shape [%tile, %tile] : view<64x72xbf16> -> vector<16xbf16>
-    %raw = vector.bitcast %values : vector<16xbf16> to vector<16xi16>
-    scf.yield %raw : vector<16xi16>
-  } else {
-    %view = buffer.view %local[%origin] : buffer -> view<64x72xf16>
-    %values = vector.fragment.load<lhs> %view[%row, %column] shape [%tile, %tile] : view<64x72xf16> -> vector<16xf16>
-    %raw = vector.bitcast %values : vector<16xf16> to vector<16xi16>
-    scf.yield %raw : vector<16xi16>
-  }
-  func.return %bits : vector<16xi16>
-}
+func.decl @tensor_matrix_panel_load_lhs(%elements: index, %bf16: i1, %rows: index, %columns: index, %stage: buffer, %row: index, %column: index) -> (vector<16xi16>)
 
 template.decl @qwen38.vision.patch_embedding(%image_height: index, %image_width: index, %bf16: i1, %weights_f32: i1, %first_row: index, %source_offset: offset, %source1_offset: offset, %source: buffer, %weight0: buffer, %weight1: buffer, %bias: buffer, %output: buffer)
 
@@ -79,6 +63,7 @@ template.def<@qwen38.vision.patch_embedding> device @qwen38_vision_patch_embeddi
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
+  %c72 = index.constant 72 : index
   %c256 = index.constant 256 : index
   %c768 = index.constant 768 : index
   %c1152 = index.constant 1152 : index
@@ -106,6 +91,7 @@ template.def<@qwen38.vision.patch_embedding> device @qwen38_vision_patch_embeddi
   %output_group = kernel.workgroup.id<y> : index
   %workitem = kernel.workitem.id<x> : index
   %subgroup = kernel.subgroup.id : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %lane = kernel.subgroup.lane.id : index
   %lane_column = index.rem %lane, %c16 : index
   %wave_row_group = index.div %subgroup, %c2 : index
@@ -218,9 +204,9 @@ template.def<@qwen38.vision.patch_embedding> device @qwen38_vision_patch_embeddi
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %next00, %next01, %next10, %next11 = scf.for %fragment_column = [%c0 to %c64 step %c16](%fragment_acc00 = %acc00 : vector<8xf32>, %fragment_acc01 = %acc01 : vector<8xf32>, %fragment_acc10 = %acc10 : vector<8xf32>, %fragment_acc11 = %acc11 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) unroll {
-      %lhs = func.call @vision_patch_input_fragment(%bf16, %input_stage, %wave_row, %fragment_column) : (i1, buffer, index, index) -> (vector<16xi16>)
+      %lhs = func.call @tensor_matrix_panel_load_lhs(%elements, %bf16, %c64, %c72, %input_stage, %wave_row, %fragment_column) : (index, i1, index, index, buffer, index, index) -> (vector<16xi16>)
       %lhs1 = scf.if %distinct -> (vector<16xi16>) {
-        %fragment = func.call @vision_patch_input_fragment(%bf16, %input1_stage, %wave_row, %fragment_column) : (i1, buffer, index, index) -> (vector<16xi16>)
+        %fragment = func.call @tensor_matrix_panel_load_lhs(%elements, %bf16, %c64, %c72, %input1_stage, %wave_row, %fragment_column) : (index, i1, index, index, buffer, index, index) -> (vector<16xi16>)
         scf.yield %fragment : vector<16xi16>
       } else {
         scf.yield %lhs : vector<16xi16>
@@ -229,10 +215,10 @@ template.def<@qwen38.vision.patch_embedding> device @qwen38_vision_patch_embeddi
       %weight_values01 = vector.load %weight0_stage_view[%weight_stage_row1, %fragment_column] : view<64x72xi16> -> vector<16xi16>
       %weight_values10 = vector.load %weight1_stage_view[%weight_stage_row0, %fragment_column] : view<64x72xi16> -> vector<16xi16>
       %weight_values11 = vector.load %weight1_stage_view[%weight_stage_row1, %fragment_column] : view<64x72xi16> -> vector<16xi16>
-      %fragment_next00 = func.call @qwen38_vision_product(%bf16, %lhs, %weight_values00, %fragment_acc00) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %fragment_next01 = func.call @qwen38_vision_product(%bf16, %lhs, %weight_values01, %fragment_acc01) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %fragment_next10 = func.call @qwen38_vision_product(%bf16, %lhs1, %weight_values10, %fragment_acc10) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
-      %fragment_next11 = func.call @qwen38_vision_product(%bf16, %lhs1, %weight_values11, %fragment_acc11) : (i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+      %fragment_next00 = func.call @tensor_matrix_panel_product(%elements, %bf16, %lhs, %weight_values00, %fragment_acc00) : (index, i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+      %fragment_next01 = func.call @tensor_matrix_panel_product(%elements, %bf16, %lhs, %weight_values01, %fragment_acc01) : (index, i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+      %fragment_next10 = func.call @tensor_matrix_panel_product(%elements, %bf16, %lhs1, %weight_values10, %fragment_acc10) : (index, i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
+      %fragment_next11 = func.call @tensor_matrix_panel_product(%elements, %bf16, %lhs1, %weight_values11, %fragment_acc11) : (index, i1, vector<16xi16>, vector<16xi16>, vector<8xf32>) -> (vector<8xf32>)
       scf.yield %fragment_next00, %fragment_next01, %fragment_next10, %fragment_next11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
@@ -258,9 +244,10 @@ template.def<@qwen38.vision.patch_embedding> device @qwen38_vision_patch_embeddi
     vector.fragment.store<result> %result0, %output_view[%bounded_result_row, %result_column0] shape [%c16, %c16] : vector<8xf32>, view<[%rows]x1152xf32>
     vector.fragment.store<result> %result1, %output_view[%bounded_result_row, %result_column1] shape [%c16, %c16] : vector<8xf32>, view<[%rows]x1152xf32>
   } else {
-    %lane_row_parity = index.div %lane, %c16 : index
+    %lane_half = index.div %lane, %c16 : index
+    %half_row = index.mul %lane_half, %half_stride : index
     scf.for %element = [%c0 to %c8 step %c1] unroll {
-      %row_delta = index.madd %element, %c2, %lane_row_parity : index
+      %row_delta = index.madd %element, %element_stride, %half_row : index
       %row = index.add %result_row, %row_delta : index
       %valid = index.cmp ult, %row, %rows : index
       scf.if %valid {
