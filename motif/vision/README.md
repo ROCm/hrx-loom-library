@@ -17,6 +17,21 @@ attention. Inkling keeps raster order through attention, skips its class row,
 and gathers the four patches when it projects into the decoder.
 [Spatial patch order](patch_grid.loom)
 
+In the Qwen and Inkling image encoders, a 16 × 16 attention tile has query
+rows and key columns. Each lane owns one key column for eight query rows.
+Lanes 0–15 cover all sixteen keys for one set of rows, and lanes 16–31 cover
+them for the other set. A maximum or sum across sixteen lanes gives each
+query row its own softmax. In Loom, use
+`kernel.subgroup.reduce<maxnumf> %scores {cluster_size = 16}`. In C++, the
+same operation is `loom::kernel::subgroup::reduce::maxnumf<16>(scores)`.
+The [matrix layout](../tensor/README.md) determines which rows each half owns.
+
+The orientation matters when reusing an attention tile. With keys as rows and
+queries as columns, a lane can reduce its eight key values locally and combine
+the result with the lane sixteen positions away. The shared `repack_rhs`
+helper puts those probabilities in the key order needed by the next matrix
+product. [Wave32 matrix operands](../tensor/matrix_wmma.h)
+
 The [Qwen3.8 family](qwen3_8/README.md) shares its 1152-wide feed-forward
 schedule between original F16 and BF16 matrix representations, with F32
 accumulation and residuals.
