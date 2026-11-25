@@ -35,7 +35,7 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
 // the same tile at publication. All three planes reuse the FFN workspace.
 [[loom::kernel(element_grid)]] void inkling_vision_pack(const unsigned* merged_rows, const vision::Byte* batch, const Float2* query, const Float2* key, const Float2* value, Half* packed) {
   unsigned rows = vision::encoder_rows(merged_rows), tiles = (rows + 15) / 16;
-  unsigned plane_elements = 16 * tiles * 1024, columns = vision::patch_axis(vision::rgb_plane(batch).width);
+  unsigned plane_elements = 16 * tiles * 1024, columns = vision::patch_axis(vision::image_plane(batch).width);
   for (unsigned i = vision::first_element(); i < 16 * tiles * 512; i += vision::element_stride()) {
     unsigned row = i / 512, head = (i / 32) % 16, pair = i % 32;
     unsigned tile = (head * tiles + row / 16) * 1024;

@@ -10,22 +10,26 @@ using Byte = unsigned char;
 
 // The finite stage processes one still-image span at a time. The batch's
 // first range locates the image request; its plane descriptor is relative
-// to that request. RGB8 pixels are packed in encoded row-major order.
+// to that request. Pixels stay in encoded row-major order. Display geometry determines the patch grid.
 struct Plane {
-  // Encoded RGB8 pixels.
+  // Encoded RGB8 or straight-alpha RGBA8 pixels.
   const Byte* pixels;
-  // Encoded width in pixels.
+  // Display width in pixels.
   unsigned width;
-  // Encoded height in pixels.
+  // Display height in pixels.
   unsigned height;
+  // EXIF orientation of the encoded plane, in [1, 8].
+  unsigned orientation;
+  // Interleaved bytes per encoded pixel, either three or four.
+  unsigned channels;
 };
 
-[[loom::inline]] static Plane rgb_plane(const Byte* batch) {
+[[loom::inline]] static Plane image_plane(const Byte* batch) {
   const unsigned* ranges = reinterpret_cast<const unsigned*>(batch);
   const Byte* image = batch + ranges[0];
   const unsigned* header = reinterpret_cast<const unsigned*>(image);
   const unsigned* plane = reinterpret_cast<const unsigned*>(image + header[5]);
-  return {image + plane[6], plane[1], plane[2]};
+  return {image + plane[6], plane[3], plane[4], plane[5], plane[8]};
 }
 
 // A spatial merge consumes 2x2 patches of 20x20 pixels. Right and bottom

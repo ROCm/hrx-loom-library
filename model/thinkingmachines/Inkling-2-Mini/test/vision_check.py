@@ -5,6 +5,7 @@
 import argparse
 import base64
 import json
+import mimetypes
 from pathlib import Path
 import re
 from urllib.error import HTTPError
@@ -13,15 +14,18 @@ from uuid import uuid4
 
 
 def image(path):
+    media_type, _ = mimetypes.guess_type(path.name)
+    if media_type not in ("image/png", "image/jpeg", "image/webp"):
+        raise ValueError(f"Expected a PNG, JPEG, or WebP image: {path}")
     data = base64.b64encode(path.read_bytes()).decode("ascii")
-    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
+    return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
 
 
 def text(value):
     return {"type": "text", "text": value}
 
 
-def check(origin, model, red, blue, green):
+def check(origin, model, red, blue, green, readings=()):
     prefix = "vision-" + uuid4().hex
 
     def request(method, path, session=None, body=None, checkpoint=None, *, expected_error=None):
@@ -57,6 +61,16 @@ def check(origin, model, red, blue, green):
             raise AssertionError((message["content"], expected))
 
     evidence = {}
+    if readings:
+        answers = []
+        for number, (sign, expected) in enumerate(readings):
+            prompt = text("Read the sign. Reply with only the printed word and number.")
+            message, _ = ask([{"role": "user", "content": [sign, prompt]}], f"sign-{number}")
+            actual = message["content"].strip()
+            if actual.casefold() != expected.casefold():
+                raise AssertionError((actual, expected))
+            answers.append(actual)
+        evidence["signs"] = answers
 
     def fork(origin, history, questions):
         checkpoint = prefix + "-" + origin
@@ -91,12 +105,15 @@ def check(origin, model, red, blue, green):
             question = text("What color fills this new image? Reply with only its color, in one word.")
             fork(label, history + [reply], [("new_green", [green, question], "green"), ("new_blue", [blue, question], "blue")])
 
-    # The first seven images are identical in both requests. Only the
-    # eighth upload can determine the answer.
+    # Keep the first seven pictures and all text identical. Numbering identifies
+    # the requested span without giving the model its color.
     seven = [red, blue, red, blue, red, blue, red]
     last = text("What is the solid color of the LAST picture? Reply with only that color word.")
     for label, final_image in (("blue", blue), ("green", green)):
-        history = [{"role": "user", "content": [*seven, final_image, last]}]
+        content = []
+        for number, picture in enumerate([*seven, final_image], 1):
+            content.extend([text(f"Picture {number}:"), picture])
+        history = [{"role": "user", "content": [*content, last]}]
         answer, _ = ask(history, "eighth-" + label)
         colors(answer, [label])
         evidence["eighth_" + label] = answer["content"]
@@ -129,5 +146,8 @@ if __name__ == "__main__":
     parser.add_argument("red", type=Path, help="solid-red landscape PNG")
     parser.add_argument("blue", type=Path, help="solid-blue portrait PNG")
     parser.add_argument("green", type=Path, help="distinct solid-green PNG for a later turn")
+    parser.add_argument("--read", nargs=2, metavar=("IMAGE", "TEXT"), action="append", default=[],
+                        help="check an independently encoded printed sign, repeatable")
     args = parser.parse_args()
-    print(json.dumps(check(args.url.rstrip("/"), args.model, image(args.red), image(args.blue), image(args.green)), indent=2))
+    readings = [(image(Path(path)), expected) for path, expected in args.read]
+    print(json.dumps(check(args.url.rstrip("/"), args.model, image(args.red), image(args.blue), image(args.green), readings), indent=2))
