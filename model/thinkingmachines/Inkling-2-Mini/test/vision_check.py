@@ -32,7 +32,11 @@ def text(value):
     return {"type": "text", "text": value}
 
 
-def check(origin, model, red, blue, green, readings=()):
+def check(origin, model, red, blue, green, readings=(), photo_pair=()):
+    if photo_pair:
+        (_, first_subject), (_, second_subject) = photo_pair
+        if first_subject.casefold() == second_subject.casefold():
+            raise ValueError("Expected photographs with different subjects")
     prefix = "vision-" + uuid4().hex
 
     def request(method, path, session=None, body=None, checkpoint=None, *, expected_error=None):
@@ -107,7 +111,9 @@ def check(origin, model, red, blue, green, readings=()):
         try:
             for label, content, expected in questions:
                 reply, reused = ask(history + [{"role": "user", "content": content}], label, checkpoint)
-                colors(reply, [expected])
+                word = reply["content"].strip().removesuffix(".").casefold()
+                if word != expected.casefold():
+                    raise AssertionError((label, reply["content"], expected))
                 if reused != position or not position:
                     raise AssertionError((label, reused, position))
                 evidence[label] = {"answer": reply["content"], "cached_tokens": reused}
@@ -151,19 +157,37 @@ def check(origin, model, red, blue, green, readings=()):
         raise AssertionError(error)
     evidence["ninth"] = error["message"]
 
-    # Save before an assistant can narrate the pictures in private reasoning.
-    # The exact one-token reply is replayed as returned by the chat endpoint.
-    history = [{"role": "user", "content": [
+    def recall(session, content, questions):
+        history = [{"role": "user", "content": content}]
+        acknowledgment, _ = ask(history, session, limit=1)
+        # A subject named anywhere in the saved turn would give away the answer.
+        for field in ("content", "reasoning_content"):
+            words = acknowledgment.get(field) or ""
+            for _, _, subject in questions:
+                if re.search(rf"\b{re.escape(subject)}\b", words, re.I):
+                    raise AssertionError((session, acknowledgment))
+        fork(session, history + [acknowledgment], questions)
+
+    recall("origin", [
         text("First picture:"), red, text("Second picture:"), blue,
         text("I will ask about these pictures in my next message."),
-    ]}]
-    ack, _ = ask(history, "origin", limit=1)
-    if re.search(r"red|blue", (ack.get("reasoning_content") or "") + (ack.get("content") or ""), re.I):
-        raise AssertionError(ack)
-    fork("origin", history + [ack], [
+    ], [
         (ordinal, f"What color was the {ordinal} image? Reply with the color word only.", expected)
         for ordinal, expected in (("first", "red"), ("second", "blue"))
     ])
+    if photo_pair:
+        question = ("What is the main subject of the {ordinal} photograph? "
+                    "Answer with the animal or the person’s occupation, in one word.")
+        for order, photos in (("forward", photo_pair), ("reverse", photo_pair[::-1])):
+            (first, first_subject), (second, second_subject) = photos
+            session = "photo-" + order
+            recall(session, [
+                text("First photograph:"), first, text("Second photograph:"), second,
+                text("Remember both photographs. I will ask about one of them next."),
+            ], [
+                (f"{session}-{ordinal}", question.format(ordinal=ordinal), subject)
+                for ordinal, subject in (("first", first_subject), ("second", second_subject))
+            ])
     return evidence
 
 
@@ -176,6 +200,13 @@ if __name__ == "__main__":
     parser.add_argument("green", type=Path, help="distinct solid-green PNG for a later turn")
     parser.add_argument("--read", nargs=2, metavar=("IMAGE", "TEXT"), action="append", default=[],
                         help="check an independently encoded printed sign, repeatable")
+    parser.add_argument("--photo-pair", nargs=4, metavar=("IMAGE_A", "SUBJECT_A", "IMAGE_B", "SUBJECT_B"),
+                        help="check two different one-word subjects in both upload orders")
     args = parser.parse_args()
     readings = [(image(Path(path)), expected) for path, expected in args.read]
-    print(json.dumps(check(args.url.rstrip("/"), args.model, image(args.red), image(args.blue), image(args.green), readings), indent=2))
+    photo_pair = ()
+    if args.photo_pair:
+        first, first_subject, second, second_subject = args.photo_pair
+        photo_pair = ((image(Path(first)), first_subject), (image(Path(second)), second_subject))
+    result = check(args.url.rstrip("/"), args.model, image(args.red), image(args.blue), image(args.green), readings, photo_pair)
+    print(json.dumps(result, indent=2))
