@@ -480,8 +480,12 @@ Bytes reasoning_effort(Bytes request, Members root) {
   return length(effort) ? effort : LITERAL("0.9");
 }
 
+[[loom::inline]] Bytes effort_prefix() {
+  return LITERAL("<|message_system|><|content_text|>Thinking effort level: ");
+}
+
 void write_effort(Writer& out, Bytes value) {
-  out.append(LITERAL("<|message_system|><|content_text|>Thinking effort level: "));
+  out.append(effort_prefix());
   out.append(value);
   out.append(LITERAL("<|end_message|>"));
 }
@@ -589,6 +593,15 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
 [[loom::symbol("inkling.chat.string_content")]] bool string_content(Bytes message) {
   Members fields = members(message, 0, length(message));
   return lookup(message, fields, LITERAL("content")).type == kString;
+}
+
+// Incremental renderers emit the effort as a single system message. The
+// whole-history renderer can append those same bytes to its existing writer.
+[[loom::symbol("inkling.chat.effort_message")]] Bytes effort_message(Bytes request) {
+  Bytes value = reasoning_effort(request, members(request, 0, length(request)));
+  Writer out = writer(length(effort_prefix()) + length(value) + length(LITERAL("<|end_message|>")));
+  write_effort(out, value);
+  return read_only(out.output);
 }
 
 [[loom::symbol("inkling.chat.prompt")]] Bytes prompt(Bytes request,

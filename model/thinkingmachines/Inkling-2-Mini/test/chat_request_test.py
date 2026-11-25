@@ -125,6 +125,18 @@ class ChatRequestTest(unittest.TestCase):
                                  chat_template_kwargs={"reasoning_effort": "minimal", "preserve_thinking": True})
         self.assertEqual(state["prompt"], declaration(READ, EDIT) + system + effort("0.1") + history)
 
+    def test_request_reasoning_effort(self):
+        suffix = "<|message_user|>" + TEXT + USER["content"] + END
+        for options, level in [
+            ({"reasoning_effort": 0.37}, "0.37"),
+            ({"chat_template_kwargs": {"reasoning_effort": "max"}}, "0.99"),
+            ({"reasoning_effort": "minimal", "chat_template_kwargs": {"reasoning_effort": 0.1}}, "0.1"),
+        ]:
+            with self.subTest(options=options):
+                self.assertEqual(self.run_request([USER], **options)["prompt"], effort(level) + suffix)
+        self.run_request([USER], reasoning_effort="high", chat_template_kwargs={"reasoning_effort": 0},
+                         error="Conflicting reasoning_effort values")
+
     def test_streamed_calls_and_reasoning(self):
         args = json.dumps({"unexpected": 'a } "<|end_message|>"'}, separators=(",", ":"))
         response = MODEL + THOUGHT + "Thinking." + END + call("read", args) + call("edit", "{}")
