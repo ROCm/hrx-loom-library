@@ -24,7 +24,7 @@ def text(value):
 def check(origin, model, red, blue, green):
     prefix = "vision-" + uuid4().hex
 
-    def request(method, path, session=None, body=None, checkpoint=None):
+    def request(method, path, session=None, body=None, checkpoint=None, *, expected_error=None):
         headers = {"Content-Type": "application/json", "X-Loom-Model": model}
         if session:
             headers["X-Loom-Session"] = prefix + "-" + session
@@ -33,9 +33,14 @@ def check(origin, model, red, blue, green):
         data = json.dumps(body).encode() if body is not None else None
         try:
             with urlopen(Request(origin + path, data=data, headers=headers, method=method)) as response:
+                if expected_error is not None:
+                    raise AssertionError((path, expected_error, response.status))
                 return json.load(response)
         except HTTPError as error:
-            raise RuntimeError(f"{method} {path}: {error.code} {error.read().decode()}") from error
+            details = error.read()
+            if error.code == expected_error:
+                return json.loads(details)
+            raise RuntimeError(f"{method} {path}: {error.code} {details.decode()}") from error
 
     def ask(messages, session, checkpoint=None, *, limit=256):
         body = {"model": model, "messages": messages, "temperature": 0, "seed": 17,
@@ -85,6 +90,21 @@ def check(origin, model, red, blue, green):
             # the new upload differs, so the prior answer cannot reveal it.
             question = text("What color fills this new image? Reply with only its color, in one word.")
             fork(label, history + [reply], [("new_green", [green, question], "green"), ("new_blue", [blue, question], "blue")])
+
+    # The first seven images are identical in both requests. Only the
+    # eighth upload can determine the answer.
+    seven = [red, blue, red, blue, red, blue, red]
+    last = text("What is the solid color of the LAST picture? Reply with only that color word.")
+    for label, final_image in (("blue", blue), ("green", green)):
+        history = [{"role": "user", "content": [*seven, final_image, last]}]
+        answer, _ = ask(history, "eighth-" + label)
+        colors(answer, [label])
+        evidence["eighth_" + label] = answer["content"]
+    overflow = {"model": model, "messages": [{"role": "user", "content": [*seven, blue, green, last]}]}
+    error = request("POST", "/v1/chat/completions", "ninth", overflow, expected_error=400)["error"]
+    if error["code"] != "INVALID_ARGUMENT" or "8 image" not in error["message"]:
+        raise AssertionError(error)
+    evidence["ninth"] = error["message"]
 
     # Save before an assistant can narrate the pictures in private reasoning.
     # The exact one-token reply is replayed as returned by the chat endpoint.
