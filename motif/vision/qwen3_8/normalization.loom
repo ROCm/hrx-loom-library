@@ -12,13 +12,44 @@
 // Both row-only operations accept a flat extent across independent image or
 // video segments. Only position_statistics needs spatial dimensions.
 //
-// Each call requires rows 256-thread workgroups, with all other group/item
-// extents one. Geometry is supplied by the composition leaf, and all buffers
-// within a call are disjoint. Only position_statistics mutates its input.
+// One 256-thread workgroup owns the supplied row for the entire call. For
+// positions, the row is local to the image at first_row. Buffers within each
+// call are disjoint. Only position_statistics mutates its residual input.
 
-template.decl @qwen38.vision.statistics(%rows_value: index, %residual: buffer, %statistics: buffer)
+// The row kernels give one whole reduction to each workgroup at a time.
+// Balance consecutive rounds across the physical groups. For five rows and
+// capacity four this gives three groups processing two rounds, with one inactive
+// group in the last round. When the rows fit within capacity, each group owns one row.
+func.def pure inline @qwen38_vision_balance_rows(%rows: index, %capacity: index) -> (index, index) {
+  %c1 = index.constant 1 : index
+  %last = index.sub %rows, %c1 : index
+  %prior_rounds = index.div %last, %capacity : index
+  %rounds = index.add %prior_rounds, %c1 : index
+  %prior_groups = index.div %last, %rounds : index
+  %groups = index.add %prior_groups, %c1 : index
+  func.return %groups, %rounds : index, index
+}
 
-template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%rows_value: index, %residual: buffer, %statistics: buffer) {
+template.decl pure @qwen38.vision.row_grid(%rows: index, %units: index) -> (index, index)
+
+template.def<@qwen38.vision.row_grid> pure @qwen38_vision_deployed_row_grid(%rows: index, %units: index) -> (index, index) where [range(%units, 1, 128)] {
+  %per_unit = index.constant 64 : index
+  %capacity = index.mul %units, %per_unit : index
+  %groups, %rounds = func.call pure @qwen38_vision_balance_rows(%rows, %capacity) : (index, index) -> (index, index)
+  template.return %groups, %rounds : index, index
+}
+
+// The architecture-only case also supplies the saturated budget for devices
+// with more than 128 available execution units.
+template.def<@qwen38.vision.row_grid> pure priority(-1) @qwen38_vision_bounded_row_grid(%rows: index, %units: index) -> (index, index) {
+  %capacity = index.constant 8192 : index
+  %groups, %rounds = func.call pure @qwen38_vision_balance_rows(%rows, %capacity) : (index, index) -> (index, index)
+  template.return %groups, %rounds : index, index
+}
+
+template.decl @qwen38.vision.statistics(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer)
+
+template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -29,8 +60,7 @@ template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%r
   %epsilon = scalar.constant 9.9999999999999995e-07 : f32
 
   %rows = index.assume %rows_value [range(%rows_value, 4, 65536), multiple_of(%rows_value, 4)] : index
-  %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %logical_row [lt(%logical_row, %rows)] : index
   %lane = kernel.workitem.id<x> : index
 
   %residual_noalias, %statistics_noalias = buffer.assume.noalias %residual, %statistics : buffer, buffer
@@ -61,9 +91,9 @@ template.def<@qwen38.vision.statistics> device @qwen38_vision_statistics_body(%r
 
 // Positions remain local to this image/pair; residuals and statistics begin at
 // first_row in their respective stacked buffers.
-template.decl @qwen38.vision.position_statistics(%image_height: index, %image_width: index, %first_row: index, %position_table: buffer, %residual: buffer, %statistics: buffer)
+template.decl @qwen38.vision.position_statistics(%image_height: index, %image_width: index, %first_row: index, %logical_row: index, %position_table: buffer, %residual: buffer, %statistics: buffer)
 
-template.def<@qwen38.vision.position_statistics> device @qwen38_vision_position_statistics_body(%image_height: index, %image_width: index, %first_row: index, %position_table: buffer, %residual: buffer, %statistics: buffer) {
+template.def<@qwen38.vision.position_statistics> device @qwen38_vision_position_statistics_body(%image_height: index, %image_width: index, %first_row: index, %logical_row: index, %position_table: buffer, %residual: buffer, %statistics: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -89,8 +119,7 @@ template.def<@qwen38.vision.position_statistics> device @qwen38_vision_position_
   %block_width0 = index.div %patch_width, %c2 : index
   %block_width = index.assume %block_width0 [range(%block_width0, 1, 200)] : index
 
-  %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %logical_row [lt(%logical_row, %rows)] : index
   %lane = kernel.workitem.id<x> : index
   %merge_block = index.div %row, %c4 : index
   %within_block = index.rem %row, %c4 : index
@@ -189,17 +218,16 @@ template.def<@qwen38.vision.position_statistics> device @qwen38_vision_position_
   template.return
 }
 
-template.decl @qwen38.vision.layernorm_apply(%rows_value: index, %residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+template.decl @qwen38.vision.layernorm_apply(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer)
 
-template.def<@qwen38.vision.layernorm_apply> device @qwen38_vision_layernorm_apply_body(%rows_value: index, %residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+template.def<@qwen38.vision.layernorm_apply> device @qwen38_vision_layernorm_apply_body(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
   %c1152 = index.constant 1152 : index
   %rows = index.assume %rows_value [range(%rows_value, 4, 65536), multiple_of(%rows_value, 4)] : index
-  %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [lt(%row0, %rows)] : index
+  %row = index.assume %logical_row [lt(%logical_row, %rows)] : index
   %lane = kernel.workitem.id<x> : index
   %residual_noalias, %statistics_noalias, %weight_noalias, %bias_noalias, %output_noalias = buffer.assume.noalias %residual, %statistics, %weight, %bias, %output : buffer, buffer, buffer, buffer, buffer
   %residual_view = buffer.view %residual_noalias[%origin] : buffer -> view<[%rows]x1152xf32>
