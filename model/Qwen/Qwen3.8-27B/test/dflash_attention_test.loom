@@ -5,17 +5,19 @@ func.def @tested_block_width() -> (index) {
   func.return %width : index
 }
 
-kernel.decl @qwen38_dflash_query_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+func.decl @qwen38_dflash_rotary_frequencies(%output: buffer)
 
-kernel.decl @qwen38_dflash_block_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer)
+kernel.decl @qwen38_dflash_query_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %spectrum: buffer, %output: buffer)
 
-kernel.decl @qwen38_dflash_context_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer)
+kernel.decl @qwen38_dflash_block_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %spectrum: buffer, %cache: buffer)
+
+kernel.decl @qwen38_dflash_context_prepare(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %key: buffer, %value: buffer, %weight: buffer, %spectrum: buffer, %cache: buffer)
 
 kernel.decl @qwen38_dflash_attention(%tokens: index, %spans: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer)
 
 // The production warm path sizes its grid from the device-resident epoch,
 // independently of the activation allocation capacity.
-command.def @context_from_epoch() launch(%epoch: buffer, %rows: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
+command.def @context_from_epoch() launch(%epoch: buffer, %rows: buffer, %key: buffer, %value: buffer, %weight: buffer, %spectrum: buffer, %cache: buffer) {
   %capacity = index.constant 16 : index
   %spans = index.constant 64 : index
   %layer_origin = index.constant 4096 : offset
@@ -23,14 +25,14 @@ command.def @context_from_epoch() launch(%epoch: buffer, %rows: buffer, %key: bu
   %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
   %extent_word = view.load %header[0] : view<1xi32> -> i32
   %extent = index.cast %extent_word : i32 to index
-  kernel.launch @qwen38_dflash_context_prepare[%extent, %spans](%capacity, %epoch, %rows, %layer_origin, %key, %value, %weight, %cache) : [index, index](index, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+  kernel.launch @qwen38_dflash_context_prepare[%extent, %spans](%capacity, %epoch, %rows, %layer_origin, %key, %value, %weight, %spectrum, %cache) : [index, index](index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
 // One live descriptor uses the second half of the packed activation storage
 // and resident row one. The second dispatch span has poisoned metadata. Page
 // zero and page 65 are guards; the other pages follow a fixed permutation.
-func.def @dflash_fixture(%position: index, %count: index, %epoch: buffer, %rows: buffer) {
+func.def @dflash_fixture(%position: index, %source: index, %count: index, %epoch: buffer, %rows: buffer) {
   %origin = index.constant 0 : offset
   %header = buffer.view %epoch[%origin] : buffer -> view<15xi32>
   %c16 = scalar.constant 16 : i32
@@ -38,7 +40,7 @@ func.def @dflash_fixture(%position: index, %count: index, %epoch: buffer, %rows:
   %c8 = scalar.constant 8 : i32
   %count_word = index.cast %count : index to i32
   %position_word = index.cast %position : index to i32
-  %source_position = scalar.constant 23 : i32
+  %source_position = index.cast %source : index to i32
   %absent = scalar.constant -1 : i32
   view.store %c16, %header[0] : i32, view<15xi32>
   view.store %c1, %header[1] : i32, view<15xi32>
@@ -70,8 +72,8 @@ func.def @dflash_fixture(%position: index, %count: index, %epoch: buffer, %rows:
   func.return
 }
 
-// Independent scalar RMS and rotary oracle. Reduction uses F64; the rotary
-// angle deliberately retains the production F32 transcendental contract.
+// RMS, powers, and trigonometry use F64. The checkpoint rounds the power,
+// its reciprocal, and the position product at three distinct F32 boundaries.
 func.def @dflash_rotary_reference(%tokens: index, %heads: index, %token0: index, %head0: index, %position: index, %channel0: index, %input: buffer, %weight: buffer) -> (f32) {
   %token = index.assume %token0 [ge(%token0, 0), lt(%token0, %tokens)] : index
   %head = index.assume %head0 [ge(%head0, 0), lt(%head0, %heads)] : index
@@ -109,14 +111,21 @@ func.def @dflash_rotary_reference(%tokens: index, %heads: index, %token0: index,
   %sb = scalar.mulf %nb, %wb : f32
   %pair_word = index.cast %pair : index to i32
   %position_word = index.cast %position : index to i32
-  %pair_f = scalar.uitofp %pair_word : i32 to f32
+  %pair_f = scalar.uitofp %pair_word : i32 to f64
   %position_f = scalar.uitofp %position_word : i32 to f32
-  %log_step = scalar.constant -0.25184524454622376 : f32
-  %log_frequency = scalar.mulf %pair_f, %log_step : f32
-  %frequency = scalar.expf<afn> %log_frequency : f32
+  %inverse_half = scalar.constant 0.015625 : f64
+  %exponent = scalar.mulf %pair_f, %inverse_half : f64
+  %theta = scalar.constant 10000000.0 : f64
+  %denominator_wide = scalar.powf %theta, %exponent : f64
+  %denominator = scalar.fptrunc %denominator_wide : f64 to f32
+  %c1 = scalar.constant 1.0 : f32
+  %frequency = scalar.divf %c1, %denominator : f32
   %angle = scalar.mulf %position_f, %frequency : f32
-  %sine = scalar.sinf<afn> %angle : f32
-  %cosine = scalar.cosf<afn> %angle : f32
+  %radians = scalar.extf %angle : f32 to f64
+  %cosine_wide = scalar.cosf %radians : f64
+  %sine_wide = scalar.sinf %radians : f64
+  %cosine = scalar.fptrunc %cosine_wide : f64 to f32
+  %sine = scalar.fptrunc %sine_wide : f64 to f32
   %ac = scalar.mulf %sa, %cosine : f32
   %bs = scalar.mulf %sb, %sine : f32
   %bc = scalar.mulf %sb, %cosine : f32
@@ -128,11 +137,17 @@ func.def @dflash_rotary_reference(%tokens: index, %heads: index, %token0: index,
   func.return %result : f32
 }
 
-func.def @query_reference(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+func.def @reference_source_position(%epoch: buffer) -> (index) {
   %origin = index.constant 0 : offset
   %header = buffer.view %epoch[%origin] : buffer -> view<15xi32>
   %word = view.load %header[7] : view<15xi32> -> i32
   %position = index.cast %word : i32 to index
+  func.return %position : index
+}
+
+func.def @query_reference(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %spectrum: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %position = func.call @reference_source_position(%epoch) : (buffer) -> (index)
   %y = buffer.view %output[%origin] : buffer -> view<16x32x128xf32>
   %c0 = index.constant 0 : index
   %c1_2 = index.constant 1 : index
@@ -178,7 +193,7 @@ func.def @reference_kv_token(%token: index, %position: index, %destination: inde
 
 // Both planes keep their sentinels before the live span at token eight and
 // after its final proposal.
-func.def @block_reference(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
+func.def @block_reference(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %spectrum: buffer, %cache: buffer) {
   %origin = index.constant 0 : offset
   %storage = index.constant 16 : index
   %token_bytes = index.constant 2048 : offset
@@ -186,7 +201,7 @@ func.def @block_reference(%capacity: index, %epoch: buffer, %key: buffer, %value
   %first = index.constant 0 : index
   %c1 = index.constant 1 : index
   %begin = index.constant 8 : index
-  %position = index.constant 23 : index
+  %position = func.call @reference_source_position(%epoch) : (buffer) -> (index)
   %length = config.get @runner.qwen38.verification_width : index
   scf.for %i = [%first to %length step %c1] {
     %token = index.add %begin, %i : index
@@ -199,7 +214,7 @@ func.def @block_reference(%capacity: index, %epoch: buffer, %key: buffer, %value
 // The fixture's page permutation is evaluated directly instead of calling the
 // production map helper. All bytes outside the accepted three-token range keep
 // their sentinels, including the five rejected tokens in the packed block.
-func.def @context_reference(%epoch: buffer, %rows: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
+func.def @context_reference(%epoch: buffer, %rows: buffer, %key: buffer, %value: buffer, %weight: buffer, %spectrum: buffer, %cache: buffer) {
   %storage = index.constant 4224 : index
   %key_origin = index.constant 4352 : offset
   %value_origin = index.constant 8655104 : offset
@@ -209,7 +224,7 @@ func.def @context_reference(%epoch: buffer, %rows: buffer, %key: buffer, %value:
   %c5 = index.constant 5 : index
   %c8_2 = index.constant 8 : index
   %position = index.constant 67 : index
-  %source_position = index.constant 23 : index
+  %source_position = func.call @reference_source_position(%epoch) : (buffer) -> (index)
   %page_width = index.constant 64 : index
   scf.for %relative = [%c0 to %c3 step %c1_2] {
     %token = index.add %relative, %c8_2 : index
@@ -276,11 +291,15 @@ check.scenario public @query_rotary {
     %count = check.generate<@tested_block_width>() : () -> (index)
     %epoch = check.generate.fill value(-99) : tensor<15xi32>
     %rows = check.generate.fill value(-1) : tensor<148xi32>
-    check.generate<@dflash_fixture>(%position, %count, %epoch, %rows) : (index, index, tensor<15xi32>, tensor<148xi32>) -> ()
+    // The last full proposal in the checkpoint's 262144-position context.
+    %source = check.literal value(262136) : index
+    check.generate<@dflash_fixture>(%position, %source, %count, %epoch, %rows) : (index, index, index, tensor<15xi32>, tensor<148xi32>) -> ()
     %input = check.generate.iota offset(-0.5) step(0.001) period(997) : tensor<16x32x128xf32>
     %weight = check.generate.iota offset(0.75) step(0.001) : tensor<128xf32>
+    %spectrum = check.generate.fill value(0.0) : tensor<64xf32>
+    check.generate<@qwen38_dflash_rotary_frequencies>(%spectrum) : (tensor<64xf32>) -> ()
     %output = check.generate.fill value(-9.0) : tensor<16x32x128xf32>
-    check.compare<@qwen38_dflash_query_prepare, @query_reference>[%capacity, %spans](%capacity, %epoch, %input, %weight, %output) : [index, index](index, tensor<15xi32>, tensor<16x32x128xf32>, tensor<128xf32>, tensor<16x32x128xf32>) -> () {
+    check.compare<@qwen38_dflash_query_prepare, @query_reference>[%capacity, %spans](%capacity, %epoch, %input, %weight, %spectrum, %output) : [index, index](index, tensor<15xi32>, tensor<16x32x128xf32>, tensor<128xf32>, tensor<64xf32>, tensor<16x32x128xf32>) -> () {
       check.expect.approximate actual(%output) expected(%output) atol(3.9999999999999998e-06) rtol(3.0000000000000001e-06) nan(different) : tensor<16x32x128xf32>, tensor<16x32x128xf32>
     }
   }
@@ -295,12 +314,15 @@ check.scenario public @proposal_block {
     %count = check.generate<@tested_block_width>() : () -> (index)
     %epoch = check.generate.fill value(-99) : tensor<15xi32>
     %rows = check.generate.fill value(-1) : tensor<148xi32>
-    check.generate<@dflash_fixture>(%position, %count, %epoch, %rows) : (index, index, tensor<15xi32>, tensor<148xi32>) -> ()
+    %source = check.literal value(32768) : index
+    check.generate<@dflash_fixture>(%position, %source, %count, %epoch, %rows) : (index, index, index, tensor<15xi32>, tensor<148xi32>) -> ()
     %key = check.generate.iota offset(-0.5) step(0.001) period(997) : tensor<16x8x128xf32>
     %value = check.generate.iota offset(-0.25) step(0.001) period(499) : tensor<16x8x128xf32>
     %weight = check.generate.iota offset(0.75) step(0.001) : tensor<128xf32>
+    %spectrum = check.generate.fill value(0.0) : tensor<64xf32>
+    check.generate<@qwen38_dflash_rotary_frequencies>(%spectrum) : (tensor<64xf32>) -> ()
     %cache = check.generate.fill value(-9.0) : tensor<2x16x8x128xf16>
-    check.compare<@qwen38_dflash_block_prepare, @block_reference>[%capacity, %spans](%capacity, %epoch, %key, %value, %weight, %cache) : [index, index](index, tensor<15xi32>, tensor<16x8x128xf32>, tensor<16x8x128xf32>, tensor<128xf32>, tensor<2x16x8x128xf16>) -> () {
+    check.compare<@qwen38_dflash_block_prepare, @block_reference>[%capacity, %spans](%capacity, %epoch, %key, %value, %weight, %spectrum, %cache) : [index, index](index, tensor<15xi32>, tensor<16x8x128xf32>, tensor<16x8x128xf32>, tensor<128xf32>, tensor<64xf32>, tensor<2x16x8x128xf16>) -> () {
       check.expect.approximate actual(%cache) expected(%cache) atol(0.001) rtol(0.001) nan(different) : tensor<2x16x8x128xf16>, tensor<2x16x8x128xf16>
     }
   }
@@ -313,12 +335,15 @@ check.scenario public @accepted_context {
     %count = check.literal value(3) : index
     %epoch = check.generate.fill value(-99) : tensor<15xi32>
     %rows = check.generate.fill value(-1) : tensor<148xi32>
-    check.generate<@dflash_fixture>(%position, %count, %epoch, %rows) : (index, index, tensor<15xi32>, tensor<148xi32>) -> ()
+    %source = check.literal value(262136) : index
+    check.generate<@dflash_fixture>(%position, %source, %count, %epoch, %rows) : (index, index, index, tensor<15xi32>, tensor<148xi32>) -> ()
     %key = check.generate.iota offset(-0.5) step(0.001) period(997) : tensor<16x8x128xf32>
     %value = check.generate.iota offset(-0.25) step(0.001) period(499) : tensor<16x8x128xf32>
     %weight = check.generate.iota offset(0.75) step(0.001) : tensor<128xf32>
+    %spectrum = check.generate.fill value(0.0) : tensor<64xf32>
+    check.generate<@qwen38_dflash_rotary_frequencies>(%spectrum) : (tensor<64xf32>) -> ()
     %cache = check.generate.fill value(-9.0) : tensor<8652928xf16>
-    check.compare<@context_from_epoch, @context_reference>(%epoch, %rows, %key, %value, %weight, %cache) : (tensor<15xi32>, tensor<148xi32>, tensor<16x8x128xf32>, tensor<16x8x128xf32>, tensor<128xf32>, tensor<8652928xf16>) -> () {
+    check.compare<@context_from_epoch, @context_reference>(%epoch, %rows, %key, %value, %weight, %spectrum, %cache) : (tensor<15xi32>, tensor<148xi32>, tensor<16x8x128xf32>, tensor<16x8x128xf32>, tensor<128xf32>, tensor<64xf32>, tensor<8652928xf16>) -> () {
       check.expect.approximate actual(%cache) expected(%cache) atol(0.001) rtol(0.001) nan(different) : tensor<8652928xf16>, tensor<8652928xf16>
     }
   }
@@ -436,7 +461,8 @@ check.scenario public @scattered_attention {
     %layer_origin = check.literal value(4096) : offset
     %epoch = check.generate.fill value(-99) : tensor<15xi32>
     %rows = check.generate.fill value(-1) : tensor<148xi32>
-    check.generate<@dflash_fixture>(%position, %count, %epoch, %rows) : (index, index, tensor<15xi32>, tensor<148xi32>) -> ()
+    %source = check.literal value(23) : index
+    check.generate<@dflash_fixture>(%position, %source, %count, %epoch, %rows) : (index, index, index, tensor<15xi32>, tensor<148xi32>) -> ()
     %query = check.generate.iota offset(-0.5) step(0.001) period(997) : tensor<16x32x128xf32>
     %block_cache = check.generate.iota offset(-0.25) step(0.001) period(499) : tensor<2x16x8x128xf16>
     %context = check.generate.iota offset(-0.75) step(0.002) period(751) : tensor<8652928xf16>
@@ -463,7 +489,8 @@ check.scenario public @window_attention {
     %layer_origin = check.literal value(4096) : offset
     %epoch = check.generate.fill value(-99) : tensor<15xi32>
     %rows = check.generate.fill value(-1) : tensor<148xi32>
-    check.generate<@dflash_fixture>(%position, %count, %epoch, %rows) : (index, index, tensor<15xi32>, tensor<148xi32>) -> ()
+    %source = check.literal value(23) : index
+    check.generate<@dflash_fixture>(%position, %source, %count, %epoch, %rows) : (index, index, index, tensor<15xi32>, tensor<148xi32>) -> ()
     %query = check.generate.fill value(0.0) : tensor<16x32x128xf32>
     %block_cache = check.generate.fill value(0.75) : tensor<2x16x8x128xf16>
     %context = check.generate.fill value(0.25) : tensor<8652928xf16>
