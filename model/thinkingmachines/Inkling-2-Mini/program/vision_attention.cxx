@@ -83,8 +83,7 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
       scores = multiply(q3, load_operand(keys + 3), scores);
       bool live = page * 16 + column < rows;
       [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) scores[i] = live ? scores[i] * 0.125f : -1.e30f;
-      Accumulator next = loom::vector::maxnumf(peak, scores);
-      [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) next = loom::vector::maxnumf(next, kernel::subgroup::shuffle_xor(next, 1u << i, 16).value);
+      Accumulator next = kernel::subgroup::reduce::maxnumf<16>(loom::vector::maxnumf(peak, scores));
       Accumulator scale{}, probability{};
       [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
         scale[i] = approximate::expf(peak[i] - next[i]);
@@ -103,7 +102,7 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
       sum2 = add_values(values + 32, weights, remainder, sum2 * scale);
       sum3 = add_values(values + 48, weights, remainder, sum3 * scale);
     }
-    [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) mass += kernel::subgroup::shuffle_xor(mass, 1u << i, 16).value;
+    mass = kernel::subgroup::reduce::addf<16>(mass);
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
       unsigned row = matrix::row(tile * 16, lane / 16, i);
       if (row < rows) {

@@ -306,8 +306,7 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
       unsigned row = matrix::row(0, half, i);
       scores[i] = row < length && key + column <= position + row ? dots[i] * query_gain + bias[i] : -loom::infinity();
     }
-    Accumulator next = loom::vector::maxnumf(peak, scores);
-    [[loom::unroll]] for (unsigned bit = 0; bit < 4; ++bit) next = loom::vector::maxnumf(next, kernel::subgroup::shuffle_xor(next, 1u << bit, 16u).value);
+    Accumulator next = kernel::subgroup::reduce::maxnumf<16>(loom::vector::maxnumf(peak, scores));
     Accumulator scale{}, p{};
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
       scale[i] = approx::expf(peak[i] - next[i]);
@@ -324,7 +323,7 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
     s6 = weighted(high, low, v[96], s6 * scale); s7 = weighted(high, low, v[112], s7 * scale);
     synchronize();
   }
-  [[loom::unroll]] for (unsigned bit = 0; bit < 4; ++bit) mass += kernel::subgroup::shuffle_xor(mass, 1u << bit, 16u).value;
+  mass = kernel::subgroup::reduce::addf<16>(mass);
   [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
     unsigned row = matrix::row(0, half, i);
     if (row < length) {
