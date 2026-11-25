@@ -1,10 +1,9 @@
 # Qwen3.8 vision algorithms
 
 These motifs own the shared vision encoder's arithmetic and storage contracts.
-Dense and Flash-Next compositions supply checkpoint precision, geometry,
-launches, and final feature width. Shared algorithms consume original F16 or
-BF16 matrices, converting only resident panels rather than materializing a
-converted checkpoint.
+The shared encoder stage supplies the ten common launches. Dense and Flash-Next
+bind their original weights, final feature width, and attention schedule.
+The tiled products consume F16 or BF16 matrices directly from the checkpoint.
 
 Linear and feed-forward work shares panels across rows and output channels;
 attention retains each image or temporal pair's own rotary coordinates and

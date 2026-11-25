@@ -249,6 +249,21 @@ attention heads in turn and reuses their K/V storage. Flash-Next runs those
 groups together in separate banks. Each command keeps its own allocation
 and launch order. [Projector composition](vision.bzl), [encoder entries](vision_encoder.loom)
 
+The encoder consumes two temporal patch weights for 16×16 spatial patches and
+27 blocks with 16 heads of 72 channels and a 4,304-channel feed-forward
+layer. The final projection maps four 1,152-channel patches to one feature
+row. Its weight shape is `[feature_width, 4608]`, with one F32 bias per
+output channel. Feature widths divisible by 128 fit the same tiled launch.
+A checkpoint that feeds intermediate vision layers into the decoder also
+needs its command to publish those trained outputs.
+
+Feature width determines one storage choice. For example, a 2,048-channel
+output holds 2,048 floats per merged row, while its four patch residuals
+occupy 4,608 floats. The command uses a second private residual buffer of
+the size returned by the workspace query. At widths of 4,608 or greater,
+the output allocation can host those residuals until the merger writes its
+final features. [Workspace calculation](../../../motif/vision/qwen3_8/workspace.loom)
+
 `vision_control.loom` tags compatible projections and consumes the native
 packer's directory. A packed cohort uses the shared image provider to describe
 contiguous F32 feature rows, submit the device work, and release the completed

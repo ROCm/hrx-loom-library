@@ -117,11 +117,10 @@ Greedy and sampled partial selection receive explicit logical
 row/tile coordinates, allowing their groups to stride under the composition's
 budget while preserving tie-breaking, excluded tokens, and output ownership.
 
-Vision leaves specialize the [shared encoder](../../../../../motif/vision/qwen3_8/)
-with original F16 weights and the dense model's feature width. The command owner
-can reuse K/V and temporary banks after their consumers retire while preserving
-each image's output range. Shared preprocessing and numerical checks live with
-those providers; model tests retain composition and learned service behavior.
+The dense projector's two attention kernels process four heads at a time.
+The command reuses their K/V storage for each successive group. The shared
+encoder stage handles the other launches using the dense model's F16 weights
+and 5,120-channel feature rows. [Shared encoder stage](../../../../../program/text/qwen3_8/vision_encoder.loom)
 
 The [program overview](../README.md) explains model-wide ownership.
 [Component authoring](../../../../../docs/component-authoring.md) covers
