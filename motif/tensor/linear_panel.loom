@@ -1,6 +1,8 @@
 // One 256-thread wave32 workgroup projects 64 rows onto 128 output channels.
 // Weights are contiguous [output_columns,inputs], activations [rows,inputs].
-// Each can supply packed F16/BF16 or F32 rounded once on staging. A
+// F32 operands round to the product precision as they enter LDS. Packed
+// activations use the product format. Packed weights retain their declared
+// F16 or BF16 storage type and convert only when the product differs. A
 // 64x64 activation panel in LDS serves all 128 output channels; a 128x64
 // weight panel serves all 64 rows. Bias, accumulation, and output are F32.
 //
@@ -25,7 +27,8 @@ template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index
 
 // The caller has selected a backed four-element packet. Both operands have
 // four-aligned row strides, including the last packet in a partial K tile.
-func.def inline @tensor_linear_load_packet(%rows: index, %columns: index, %storage_f32: i1, %bf16: i1, %base: buffer, %row: index, %column: index) -> (vector<4xi16>) {
+// Matching packed formats preserve every original bit.
+func.def inline @tensor_linear_load_packet(%rows: index, %columns: index, %storage_f32: i1, %storage_bf16: i1, %bf16: i1, %base: buffer, %row: index, %column: index) -> (vector<4xi16>) {
   %origin = index.constant 0 : offset
   %packet = index.constant 4 : index
   %last_column = index.sub %columns, %packet : index
@@ -37,15 +40,31 @@ func.def inline @tensor_linear_load_packet(%rows: index, %columns: index, %stora
     scf.yield %rounded : vector<4xi16>
   } else {
     %view = buffer.view %base[%origin] : buffer -> view<[%rows]x[%columns]xi16>
-    %bits = vector.load %view[%r, %k] : view<[%rows]x[%columns]xi16> -> vector<4xi16>
-    scf.yield %bits : vector<4xi16>
+    %packed = vector.load %view[%r, %k] : view<[%rows]x[%columns]xi16> -> vector<4xi16>
+    %matches = scalar.cmpi eq, %storage_bf16, %bf16 : i1
+    %encoded = scf.if %matches -> (vector<4xi16>) {
+      scf.yield %packed : vector<4xi16>
+    } else {
+      %wide = scf.if %storage_bf16 -> (vector<4xf32>) {
+        %source = vector.bitcast %packed : vector<4xi16> to vector<4xbf16>
+        %values = vector.extf %source : vector<4xbf16> to vector<4xf32>
+        scf.yield %values : vector<4xf32>
+      } else {
+        %source = vector.bitcast %packed : vector<4xi16> to vector<4xf16>
+        %values = vector.extf %source : vector<4xf16> to vector<4xf32>
+        scf.yield %values : vector<4xf32>
+      }
+      %rounded = func.call @tensor_matrix_round_packet(%bf16, %wide) : (i1, vector<4xf32>) -> (vector<4xi16>)
+      scf.yield %rounded : vector<4xi16>
+    }
+    scf.yield %encoded : vector<4xi16>
   }
   func.return %bits : vector<4xi16>
 }
 
-template.decl @tensor.matrix.linear_half_f32(%row_tile: index, %output_tile: index, %rows: index, %inputs: index, %output_columns: index, %input_f32: i1, %weight_f32: i1, %bf16: i1, %has_bias: i1, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+template.decl @tensor.matrix.linear_half_f32(%row_tile: index, %output_tile: index, %rows: index, %inputs: index, %output_columns: index, %input_f32: i1, %weight_f32: i1, %packed_weight_bf16: i1, %bf16: i1, %has_bias: i1, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
 
-template.def<@tensor.matrix.linear_half_f32> device @tensor_linear_half_f32(%row_tile: index, %output_tile: index, %rows: index, %inputs: index, %output_columns: index, %input_f32: i1, %weight_f32: i1, %bf16: i1, %has_bias: i1, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+template.def<@tensor.matrix.linear_half_f32> device @tensor_linear_half_f32(%row_tile: index, %output_tile: index, %rows: index, %inputs: index, %output_columns: index, %input_f32: i1, %weight_f32: i1, %packed_weight_bf16: i1, %bf16: i1, %has_bias: i1, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -106,7 +125,7 @@ template.def<@tensor.matrix.linear_half_f32> device @tensor_linear_half_f32(%row
       %column_available = scalar.ori %full_inputs, %column_valid : i1
       %input_available = scalar.andi %row_available, %column_available : i1
       %values = scf.if %input_available -> (vector<4xi16>) {
-        %bits = func.call @tensor_linear_load_packet(%rows, %inputs, %input_f32, %bf16, %activation_noalias, %global_input_row, %global_input_column) : (index, index, i1, i1, buffer, index, index) -> (vector<4xi16>)
+        %bits = func.call @tensor_linear_load_packet(%rows, %inputs, %input_f32, %bf16, %bf16, %activation_noalias, %global_input_row, %global_input_column) : (index, index, i1, i1, i1, buffer, index, index) -> (vector<4xi16>)
         scf.yield %bits : vector<4xi16>
       } else {
         %padding = vector.splati 0 : vector<4xi16>
@@ -125,7 +144,7 @@ template.def<@tensor.matrix.linear_half_f32> device @tensor_linear_half_f32(%row
       %weight_valid = index.cmp ult, %global_weight_column, %inputs : index
       %weight_available = scalar.ori %full_inputs, %weight_valid : i1
       %weight_values = scf.if %weight_available -> (vector<4xi16>) {
-        %bits = func.call @tensor_linear_load_packet(%output_columns, %inputs, %weight_f32, %bf16, %weight_noalias, %global_weight_row, %global_weight_column) : (index, index, i1, i1, buffer, index, index) -> (vector<4xi16>)
+        %bits = func.call @tensor_linear_load_packet(%output_columns, %inputs, %weight_f32, %packed_weight_bf16, %bf16, %weight_noalias, %global_weight_row, %global_weight_column) : (index, index, i1, i1, i1, buffer, index, index) -> (vector<4xi16>)
         scf.yield %bits : vector<4xi16>
       } else {
         %padding = vector.splati 0 : vector<4xi16>
