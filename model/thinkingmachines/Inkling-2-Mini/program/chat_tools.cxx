@@ -584,6 +584,13 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
 
 }  // namespace
 
+// Only an empty string has a text envelope. An absent field, null, and []
+// have the same empty decoded span and part directory at the service boundary.
+[[loom::symbol("inkling.chat.string_content")]] bool string_content(Bytes message) {
+  Members fields = members(message, 0, length(message));
+  return lookup(message, fields, LITERAL("content")).type == kString;
+}
+
 [[loom::symbol("inkling.chat.prompt")]] Bytes prompt(Bytes request,
                                                      Bytes schemas) {
   const Bytes system = LITERAL("system"), user = LITERAL("user"),
