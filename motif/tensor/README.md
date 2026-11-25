@@ -35,7 +35,18 @@ or model-wide configuration.
 
 For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
 
-A C++ kernel can use the same layout through `//motif/tensor:matrix_wmma_cxx`. For example, when multiplying two row-major BF16 packets, each lane reads the K values its hardware consumes. The accumulator stays in registers for the next product. A fused output can use `wmma::row(first_row, lane / 16, element)` to locate the logical row of each result.
+The operand width can appear directly in a Loom vector type. For example, a projection stages activations and output-major weights in two 64×72 panels. A transposed view of the weight panel exposes K as its first dimension. The same two fragment loads then express the dot product on both layouts. Here `%tile` is 16 and `%prior` is the accumulator fragment.
+
+```loom
+%elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+%transposed = encoding.layout.strided [1, 72] : encoding<layout>
+%weights = buffer.view %weight_panel[%origin] : buffer -> view<72x64xf16, %transposed>
+%lhs = vector.fragment.load<lhs> %activations[%row, %k] shape [%tile, %tile] : view<64x72xf16> -> vector<[%elements]xf16>
+%rhs = vector.fragment.load<rhs> %weights[%k, %column] shape [%tile, %tile] : view<72x64xf16, %transposed> -> vector<[%elements]xf16>
+%sum = vector.mma %lhs, %rhs, %prior : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+```
+
+A C++ kernel can use the same layout through `//motif/tensor:matrix_wmma_cxx`. For F16 or BF16 packets, each lane reads the K values its hardware consumes. The accumulator stays in registers for the next product. A fused output can use `wmma::row(first_row, lane / 16, element)` to locate the logical row of each result.
 
 ```cpp
 #include "motif/tensor/matrix_wmma.h"
@@ -50,7 +61,7 @@ For row-major projections, `tensor.matrix.linear_half_f32` publishes one 64×128
 
 When composing a projection directly from staged panels, pass the layout’s operand width to the activation reader, weight reader, and matrix product. On RDNA 4 each half-wave reads its own eight K values from shared memory. On RDNA 3 each lane reads all sixteen. Both paths accept the same staged weights.
 
-Compositions that already hold a 16×16 tile in registers can call the same product directly. Loom exports `tensor_matrix_panel_product`, and C++ exposes it as `tensor::matrix::panel_product` in `motif/tensor/matrix_panel.h`. Inkling’s image attention uses it for query/key and probability/value tiles. The dense projection controls shared memory and bias separately.
+Staged panels store the original 16-bit words. `tensor_matrix_panel_product` takes those words and the panel's precision. In C++, `wmma::multiply` takes typed packets and keeps their F16 or BF16 element type through the native matrix instruction. Inkling uses F16 for its image query/key and probability/value tiles, and BF16 for its text projections. A kernel that already holds the native per-lane fragments can pass them to `wmma::multiply_native`.
 
 A contraction that returns a row-major bank of 16×16 F32 accumulators can pass the whole bank to `tensor.matrix.store_bf16_tile_wave32`. Supply the number of fragments per row and the first row and column in the output view. For example, a 32×64 wave tile supplies eight fragments, four per row. Each live element rounds once to BF16, including partial tiles at the matrix edges. A projection with a fused activation can still use `tensor.matrix.store_bf16_wave32` for each transformed fragment.
 
