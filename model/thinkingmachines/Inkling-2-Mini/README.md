@@ -17,7 +17,9 @@ same programs with compressed attention history. The `_lora` targets select
 commands with a binding for the adapter. Each build packages the programs and
 the asset descriptions. `loom-fetch` acquires the selected weights.
 
-The library also provides a [pixel projector](program/vision_projector.loom) for upright RGB8 images up to 640 × 640. It binds all 23 layers of the BF16 vision checkpoint in one loop. A landscape and a portrait use the same command. Each group of four patches produces one 2,304-channel row for the text decoder. A pixel-capable registration places those rows among the surrounding text, once for each uploaded picture. The catalog presets above currently serve text. The [image checks](test/README.md#image-conditioned-conversations) exercise a registration with the projector installed.
+The [pixel projector](program/vision_projector.loom) accepts RGB8 and straight-alpha RGBA8 images up to 640 × 640, including all eight EXIF orientations. The same command runs all 23 encoder layers for landscape, portrait, and square images. Qwen and Inkling share the tiled matrix products and display-pixel addressing. Inkling supplies its trained patch projection, gray checkerboard for transparency, and merge in groups of four patches. Each group produces one 2,304-channel row.
+
+A pixel-capable registration enables `inkling.input.images`. Each row then carries either a vocabulary ID or the byte offset of its projected features in the device input. If another request accepts fewer speculative tokens, its neighbors carry their image rows with them during compaction. The catalog presets above serve text. The [image checks](test/README.md#image-conditioned-conversations) exercise the projected rows and image-enabled chat.
 
 Inkling's text decoder owns 24 sets of layer weights. The six-layer prelude
 runs once, the twelve-layer core runs three times, and the six-layer coda
