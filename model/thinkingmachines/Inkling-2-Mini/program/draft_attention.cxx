@@ -233,8 +233,7 @@ LOOM_INLINE static void attend_matrix(History history, unsigned begin, unsigned 
     score = matrix::multiply(q6, matrix::load_operand(k + 6), score);
     score = matrix::multiply(q7, matrix::load_operand(k + 7), score);
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) score[i] = first + column < end ? score[i] * 0.08838834764831844f : -1.e30f;
-    Accumulator next = loom::vector::maxnumf(peak, score);
-    [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) next = loom::vector::maxnumf(next, kernel::subgroup::shuffle_xor(next, 1u << i, 16).value);
+    Accumulator next = kernel::subgroup::reduce::maxnumf<16>(loom::vector::maxnumf(peak, score));
     Accumulator scale{}, p{};
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
       scale[i] = approximate::expf(peak[i] - next[i]);
@@ -255,7 +254,7 @@ LOOM_INLINE static void attend_matrix(History history, unsigned begin, unsigned 
     sum7 = add_values(v + 112, weights, remainder, sum7 * scale);
     kernel::workgroup::barrier();
   }
-  [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) mass += kernel::subgroup::shuffle_xor(mass, 1u << i, 16).value;
+  mass = kernel::subgroup::reduce::addf<16>(mass);
   [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
     unsigned r = matrix::row(16 * wave, half, i);
     if (r < block_rows * queries_per_key) {
