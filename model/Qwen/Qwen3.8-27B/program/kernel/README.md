@@ -20,7 +20,7 @@ names the families it calls; there is no aggregate numerical provider.
 | `mtp` | NextN input pairing and accepted hidden-carry transitions. |
 | `dflash` | Target feature capture, draft attention/convolution, candidate selection, and private proposal state. |
 | `output` | Vocabulary projection, sampling, and selected-output ownership. It consumes the normalization provider. |
-| `vision` | Checkpoint-shaped adapters for shared encoder algorithms. Resize has its own `vision_resize` provider. |
+| `vision` | K/V and attention for one group of four heads. The image command reuses the same storage for the next group. |
 
 These providers stay model-local because they bind checkpoint geometry and
 storage contracts. Their shared motif and kernel dependencies own reusable
