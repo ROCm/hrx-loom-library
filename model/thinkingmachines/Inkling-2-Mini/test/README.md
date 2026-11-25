@@ -83,4 +83,6 @@ With a pixel-capable Inkling registration running, `python3 vision_check.py URL 
 
 The epoch scenario places an image prompt immediately after a request that keeps two of four speculative rows. It compares every decoder input channel, including the inactive tail, through both ordinary and adapter embeddings. A host case exercises a feature offset in the upper half of a 32-bit packet.
 
+The merger scenario dispatches the same image projection for one and 65 live rows. Each output is a known row mean. A bitwise check covers the live values and every inactive row after them.
+
 The attention scenario spans a full tile and one more live key. A single nonzero query/key pair gives a closed-form row mean for every head and channel. It checks the partially filled tile, transposed values, and the untouched row after the output. The HTTP checks exercise the full trained encoder and text decoder, including a checkpoint saved before the assistant has named either picture.
