@@ -1,0 +1,115 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @ggml_quantize_q8_1_planar_f32(%rows: index, %width: index) launch(%rows_argument: index, %width_argument: index, %input: buffer, %output: buffer)
+
+// Zero, one, and two rows with a one-lane tail, followed by decode,
+// batched decode, and prefill shapes. Small cases reserve a second row so a
+// misplaced metadata plane or a write from a disabled launch stays visible.
+func.def @row_shape(%configuration: index) -> (index, index, index, index, index, index, index) {
+  %row_counts = vector.constanti [0, 1, 2, 1, 17, 128] : vector<6xi32>
+  %block_counts = vector.constanti [65, 65, 65, 28, 128, 256] : vector<6xi32>
+  %rows_word = vector.extract %row_counts[%configuration] : vector<6xi32> -> i32
+  %blocks_word = vector.extract %block_counts[%configuration] : vector<6xi32> -> i32
+  %rows = index.cast %rows_word : i32 to index
+  %blocks = index.cast %blocks_word : i32 to index
+  %elements_per_block = index.constant 32 : index
+  %words_per_block = index.constant 10 : index
+  %guard_words = index.constant 8 : index
+  %minimum_capacity = index.constant 2 : index
+  %capacity = index.max %rows, %minimum_capacity : index
+  %capacity_blocks = index.mul %capacity, %blocks : index
+  %width = index.mul %blocks, %elements_per_block : index
+  %input_count = index.mul %capacity_blocks, %elements_per_block : index
+  %output_count = index.mul %capacity_blocks, %words_per_block : index
+  %input_storage = index.add %input_count, %guard_words : index
+  %output_storage = index.add %output_count, %guard_words : index
+  func.return %rows, %width, %capacity_blocks, %input_count, %output_count, %input_storage, %output_storage : index, index, index, index, index, index, index
+}
+
+// Blocks have alternating signs and halfway values in both directions.
+// Repeating the sequence keeps its scale exactly representable in F16.
+func.def @prepare_activations(%blocks: index, %input: buffer) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %parity_period = index.constant 2 : index
+  %packets = index.constant 8 : index
+  %period = index.constant 130 : index
+  %origin = index.constant 0 : offset
+  %pattern = vector.constantf [127.0, -125.0, 0.5, -0.5] : vector<4xf32>
+  %values = buffer.view %input[%origin] : buffer -> view<[%blocks]x8x4xf32>
+  scf.for %block = [%begin to %blocks step %step] {
+    %position = index.rem %block, %period : index
+    %ordinal = index.cast %position : index to i32
+    %magnitude = scalar.uitofp %ordinal : i32 to f32
+    %negated = scalar.negf %magnitude : f32
+    %parity = index.rem %block, %parity_period : index
+    %odd = index.cmp ne, %parity, %begin : index
+    %factor = scf.select %odd, %negated, %magnitude : f32
+    %factors = vector.splat %factor : vector<4xf32>
+    %value = vector.mulf %pattern, %factors : vector<4xf32>
+    scf.for %packet = [%begin to %packets step %step] {
+      vector.store %value, %values[%block, %packet, %begin] : vector<4xf32>, view<[%blocks]x8x4xf32>
+    }
+  }
+  func.return
+}
+
+// Metadata follows the live rows. Any backing beyond it retains the sentinel.
+func.def @reference(%rows: index, %width: index, %input: buffer, %output: buffer) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %parity_period = index.constant 2 : index
+  %packets = index.constant 8 : index
+  %block_width = index.constant 32 : index
+  %blocks_per_row = index.div %width, %block_width : index
+  %blocks = index.mul %rows, %blocks_per_row : index
+  %origin = index.constant 0 : offset
+  %code_bytes = index.constant 32 : offset
+  %metadata_offset = index.scale %blocks, %code_bytes : index, offset -> offset
+  %codes = buffer.view %output[%origin] : buffer -> view<[%blocks]x8x4xi8>
+  %metadata = buffer.view %output[%metadata_offset] : buffer -> view<[%blocks]x2xf32>
+  %zero_codes = vector.splati 0 : vector<4xi8>
+  %positive = vector.constanti [127, -125, 1, -1] : vector<4xi8>
+  %negative = vector.constanti [-127, 125, -1, 1] : vector<4xi8>
+  %zero_sum = scalar.constant 0.0 : f32
+  %positive_sum = scalar.constant 16.0 : f32
+  %negative_sum = scalar.constant -16.0 : f32
+  %period = index.constant 130 : index
+  scf.for %block = [%begin to %blocks step %step] {
+    %position = index.rem %block, %period : index
+    %ordinal = index.cast %position : index to i32
+    %scale = scalar.uitofp %ordinal : i32 to f32
+    %parity = index.rem %block, %parity_period : index
+    %odd = index.cmp ne, %parity, %begin : index
+    %empty = index.cmp eq, %position, %begin : index
+    %signed = scf.select %odd, %negative, %positive : vector<4xi8>
+    %expected = scf.select %empty, %zero_codes, %signed : vector<4xi8>
+    %signed_sum = scf.select %odd, %negative_sum, %positive_sum : f32
+    %sum = scf.select %empty, %zero_sum, %signed_sum : f32
+    scf.for %packet = [%begin to %packets step %step] {
+      vector.store %expected, %codes[%block, %packet, %begin] : vector<4xi8>, view<[%blocks]x8x4xi8>
+    }
+    view.store %scale, %metadata[%block, 0] : f32, view<[%blocks]x2xf32>
+    view.store %sum, %metadata[%block, 1] : f32, view<[%blocks]x2xf32>
+  }
+  func.return
+}
+
+check.scenario public @row_planes configure[6](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %rows, %width, %capacity_blocks, %input_count, %output_count, %input_storage, %output_storage = check.generate<@row_shape>(%configuration) : (index) -> (index, index, index, index, index, index, index)
+    %inputs = check.generate.fill value(17.5) : tensor<[%input_storage]xf32>
+    %input = check.tensor.view %inputs offset(16) : tensor<[%input_storage]xf32> -> tensor<[%input_count]xf32>
+    check.generate<@prepare_activations>(%capacity_blocks, %input) : (index, tensor<[%input_count]xf32>) -> ()
+    %outputs = check.generate.fill value(-99) : tensor<[%output_storage]xi32>
+    %output = check.tensor.view %outputs offset(16) : tensor<[%output_storage]xi32> -> tensor<[%output_count]xi32>
+    check.compare<@ggml_quantize_q8_1_planar_f32, @reference>[%rows, %width](%rows, %width, %input, %output) : [index, index](index, index, tensor<[%input_count]xf32>, tensor<[%output_count]xi32>) -> () {
+      check.expect.bitwise actual(%outputs) expected(%outputs) : tensor<[%output_storage]xi32>
+      check.expect.bitwise actual(%inputs) expected(%inputs) : tensor<[%input_storage]xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@row_planes> @pack_row_planes
