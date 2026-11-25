@@ -13,6 +13,26 @@ reuse its weight coefficients across tokens and choose when to round each
 product. The Qwen3.5 attention value projection rounds both products before
 adding them.
 
+The [planar Q6_K projection](q6_k_q8_1_planar.loom) keeps each token's
+32 activation codes in registers while visiting an output panel. One decoded
+weight group serves every token in the tile. Its F32 contraction rounds the
+low product, fuses the high product into it, and applies the activation scale.
+The reduction uses descending XOR distances within each 32-lane group, then
+adds the group results in order. A single group publishes directly.
+Profiles with F64 arithmetic can specialize `ggml.q6k.q8_1_planar.widen_product`
+to true when fused F32 is unavailable. The two integer dot products share a
+single F16 block scale, so the widened sum is exact before rounding to F32.
+
+A kernel supplies its matrix width and tile dimensions at preparation. Its
+launch configuration calls `ggml_q6k_q8_1_planar_geometry` for the two
+workgroup counts and the physical workgroup size. The same kernel applies
+`ggml.q6k.q8_1_planar.panels` to the live row and channel counts. An admitted
+worker budget bounds the grid. Workers stride across any additional tiles,
+including partial rows and channels. A zero budget disables the projection.
+The [execution example](../../../kernel/ggml/linear/test/q6_planar_test.loom)
+passes both counts as launch workload and kernel arguments. Its score checks
+exercise cancellation and accumulation with the native and widened forms.
+
 Sixteen lanes own one 256-value weight block. A 32-lane subgroup visits two
 blocks per iteration, and a 64-lane subgroup visits four. Two lanes split each
 32-value affine group, each applying half its minimum correction. Incomplete
