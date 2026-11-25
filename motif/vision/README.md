@@ -4,7 +4,7 @@ Vision motifs own reusable image-encoder arithmetic and storage contracts.
 Their callers supply geometry, precision, and buffers. Model composition owns
 checkpoint names, launches, and output lifetimes.
 
-Qwen and Inkling read JPEG and PNG pixels in display coordinates. The shared
+Qwen and Inkling read decoded pixels in display coordinates. The shared
 pixel routines resolve the EXIF orientation to an origin and two signed strides
 outside the pixel loop. Each caller reads the original pixel storage and supplies its
 trained alpha background, white for Qwen and an 8-pixel checkerboard for Inkling.

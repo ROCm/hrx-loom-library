@@ -197,6 +197,20 @@ offered, the number accepted, and completed tokens per second at both single
 and concurrent requests. Extra verification rows compete with other live
 requests for the same device.
 
+### Attach a pixel projector
+
+A picture contributes a run of feature rows at its position in the prompt. The chat formatter knows where the picture occurs. The projector knows how many channels it produces. The formatter computes the number of rows from the trained image geometry and puts it in the image descriptor. The encoder consumes that count. For example, a 223 × 117 Inkling image covers a 6 × 3 grid after merging, so its marker covers 18 decoder positions of 2,304 channels each. The learned image header occupies its own vocabulary position. [Inkling content formatter](../model/thinkingmachines/Inkling-2-Mini/program/vision_content.cxx)
+
+For a projector that writes consecutive F32 rows, the model's finite batch callback can describe the result in one call. Here `%one` counts the picture in the batch, `%rows` comes from its prepared header, and `%channels` is the decoder feature width.
+
+```loom
+%plan = func.call @text.image.dense_rows(%one, %rows, %channels) : (index, index, index) -> (buffer)
+```
+
+The shared text provider submits the stage, collects its output, and gives the service the offsets it needs to gather the rows into the decoder's input. The model binds its weights, chooses its encoder command, and describes which bytes are the image placeholders. Qwen and Inkling use the same tiled matrix primitives, while each supplies the patch layout and alpha background its checkpoint expects. [Finite image provider](../program/text/image.loom), [Qwen model composition](../model/Qwen/Qwen3.8-Flash-Next/BUILD.bazel), [Inkling projector](../model/thinkingmachines/Inkling-2-Mini/program/vision_projector.loom)
+
+The Inkling end-to-end check puts two distinguishable pictures of different sizes in one message, saves a checkpoint before the assistant names either picture, and forks two questions about the same history. Changing only the referenced picture should change the answer. The projector should run twice for the initial message, zero times for either question about a retained picture, and once for a single new upload. A separate device check that shortens a preceding speculative request exercises the row movement that single-request chat tests miss. [Inkling image checks](../model/thinkingmachines/Inkling-2-Mini/test/README.md#image-conditioned-conversations)
+
 ### Derive compiler files from provider dependencies
 
 The [Qwen composition](../model/Qwen/Qwen3.8-27B/BUILD.bazel) declares primary
