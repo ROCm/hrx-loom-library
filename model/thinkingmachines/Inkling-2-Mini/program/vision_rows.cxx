@@ -1,13 +1,14 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "motif/vision/patch_grid.h"
 #include "vision_geometry.h"
 #include <loomcxx/math.h>
 
 namespace kernel = loom::kernel;
-namespace vision = inkling::vision;
+namespace image = inkling::vision;
 namespace approximate = loom::scalar::approximate;
-using vision::element_grid;
+using image::element_grid;
 
 static kernel::configuration norm_grid(unsigned rows) { return {{rows, 1, 1}, {64, 1, 1}}; }
 
@@ -26,25 +27,36 @@ static kernel::configuration norm_grid(unsigned rows) { return {{rows, 1, 1}, {6
 }
 
 [[loom::kernel(element_grid)]] void inkling_vision_residual(const unsigned* merged_rows, float* hidden, const float* update, const float* gain) {
-  unsigned values = vision::encoder_rows(merged_rows) * 1024;
-  for (unsigned i = vision::first_element(); i < values; i += vision::element_stride()) hidden[i] += update[i] * gain[i % 1024];
+  unsigned values = image::encoder_rows(merged_rows) * 1024;
+  for (unsigned i = image::first_element(); i < values; i += image::element_stride()) hidden[i] += update[i] * gain[i % 1024];
 }
 
 [[loom::kernel(element_grid)]] void inkling_vision_gelu(const unsigned* merged_rows, unsigned encoder, float* activation) {
-  unsigned rows = encoder ? vision::encoder_rows(merged_rows) : merged_rows[0];
-  for (unsigned i = vision::first_element(); i < rows * 4096; i += vision::element_stride()) {
+  unsigned rows = encoder ? image::encoder_rows(merged_rows) : merged_rows[0];
+  for (unsigned i = image::first_element(); i < rows * 4096; i += image::element_stride()) {
     float x = activation[i];
     activation[i] = 0.5f * x * (1.0f + approximate::erff(x * 0.7071067811865475f));
   }
 }
 
-// The class row participates in attention. Only spatial rows enter the
-// final projection, in top-left, top-right, bottom-left, bottom-right order.
-[[loom::kernel(element_grid)]] void inkling_vision_merge(const unsigned* merged_rows, const float* hidden, const vision::Byte* batch, float* output) {
-  unsigned columns = vision::patch_axis(vision::image_plane(batch).width);
-  for (unsigned i = vision::first_element(); i < merged_rows[0] * 4096; i += vision::element_stride()) {
-    unsigned tile = i / 4096, quadrant = (i / 1024) % 4;
-    unsigned y = (tile / (columns / 2)) * 2 + quadrant / 2, x = (tile % (columns / 2)) * 2 + quadrant % 2;
-    output[i] = hidden[(1 + y * columns + x) * 1024 + i % 1024];
+using FourChannels = float __attribute__((ext_vector_type(4)));
+
+static kernel::configuration merge_grid(unsigned values, unsigned units) {
+  unsigned groups = values / 512, limit = 4 * units;
+  return {{groups < limit ? groups : limit, 1, 1}, {128, 1, 1}};
+}
+
+// Each group copies half of a 1,024-channel spatial patch. Its 128 lanes
+// each move four consecutive channels and share the same source row.
+// The class row participates in attention and is skipped in this projection.
+[[loom::kernel(merge_grid)]] void inkling_vision_merge(const unsigned* merged_rows, const FourChannels* hidden, const image::Byte* batch, FourChannels* output) {
+  unsigned columns = image::patch_axis(image::image_plane(batch).width);
+  auto cells_per_row = loom::index::cast(columns / 2);
+  unsigned lane = kernel::workitem::id.x;
+  unsigned halves = merged_rows[0] * 8;
+  for (unsigned half = kernel::workgroup::id.x; half < halves; half += unsigned(kernel::workgroup::count.x)) {
+    auto patch = vision::patch::position_2x2(loom::index::cast(half / 2), cells_per_row);
+    unsigned row = 1 + loom::index::cast<unsigned>(patch.row) * columns + loom::index::cast<unsigned>(patch.column);
+    output[half * 128 + lane] = hidden[row * 256 + (half % 2) * 128 + lane];
   }
 }
