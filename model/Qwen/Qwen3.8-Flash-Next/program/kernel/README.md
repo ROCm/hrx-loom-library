@@ -34,6 +34,12 @@ sample, preserving the observation without a separate read per projection.
 | PLE | Checkpoint hash multipliers and primes, packed IQ4_NL n-gram lookup, two prior token IDs, and nine prior BF16 convolution vectors. |
 | MTP and output | Accepted IDs in a registered I32 plane sharing draft KV page ownership, accepted-history vocabulary membership, independent embedding/hidden projection rounding, private draft cache, target-authoritative acceptance, and selected output-row publication. |
 
+The expert matrix schedules use the [wave32 tile layout](../../../../../motif/tensor/matrix_wmma.loom)
+for 64- and 128-route panels. RDNA 3 replicates a K16 operand across
+half-waves. On RDNA 4 each half-wave owns eight K values. Gate/up and down
+share the same packed-panel multiply on both targets. The accumulator row
+mapping also selects each route's affine bias correction and output slot.
+
 The tests use scalar and closed-form references, original encoded bytes,
 canaries, inactive NaNs, retained forks, and exact state comparisons. Matrix
 tiles, wave arrangements, pipeline depths, and preparation layouts have

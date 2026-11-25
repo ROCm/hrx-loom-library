@@ -1,0 +1,91 @@
+// The packed 128-route expert tile holds eight K8 activation planes in
+// workgroup memory. Both the paired gate/up projection and the down projection
+// consume this tile with the native wave32 operand and accumulator layout.
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
+// Two half-waves decode consecutive K16 halves of the same K32 coefficients.
+// A native matrix product consumes one K16 interval. For replicated K each
+// lane needs its partner's whole packet. For split K only the inner two K8
+// quarters cross the half-wave boundary.
+func.def inline @expert_rhs_pair(%elements: index, %upper: i1, %codes: vector<16xf16>) -> (vector<[%elements]xf16>, vector<[%elements]xf16>) {
+  %c0 = index.constant 0 : index
+  %c16 = index.constant 16 : index
+  %xor_half = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  %last = index.sub %c16, %elements : index
+  %low = vector.slice %codes[%c0] : vector<16xf16> -> vector<[%elements]xf16>
+  %high = vector.slice %codes[%last] : vector<16xf16> -> vector<[%elements]xf16>
+  %mask = vector.splat %upper : vector<[%elements]xi1>
+  %own = vector.select %mask, %high, %low : vector<[%elements]xf16>
+  %send = vector.select %mask, %low, %high : vector<[%elements]xf16>
+  %peer, %valid = kernel.subgroup.shuffle<xor> %send, %xor_half, %width : vector<[%elements]xf16>, i32, i32
+  %first = vector.select %mask, %peer, %own : vector<[%elements]xf16>
+  %second = vector.select %mask, %own, %peer : vector<[%elements]xf16>
+  func.return %first, %second : vector<[%elements]xf16>, vector<[%elements]xf16>
+}
+
+// K8 planes are separated by 129 activation rows. The lane reads the one or
+// two planes containing its part of a K16 operand from the resident tile.
+func.def inline @expert_input_operand(%elements: index, %half: index, %plane: index, %row: index, %input: view<8x129x8xf16>) -> (vector<[%elements]xf16>) {
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %split = index.cmp eq, %elements, %c8 : index
+  %operand = scf.if %split -> (vector<[%elements]xf16>) {
+    %selected = index.add %plane, %half : index
+    %value = vector.load %input[%selected, %row, 0] : view<8x129x8xf16> -> vector<[%elements]xf16>
+    scf.yield %value : vector<[%elements]xf16>
+  } else {
+    %next = index.add %plane, %c1 : index
+    %low = vector.load %input[%plane, %row, 0] : view<8x129x8xf16> -> vector<8xf16>
+    %high = vector.load %input[%next, %row, 0] : view<8x129x8xf16> -> vector<8xf16>
+    %value = vector.concat<0> %low, %high : vector<8xf16>, vector<8xf16> -> vector<[%elements]xf16>
+    scf.yield %value : vector<[%elements]xf16>
+  }
+  func.return %operand : vector<[%elements]xf16>
+}
+
+// One subgroup owns 16 output columns. Each live M16 fragment reuses both
+// native K16 weight operands. Gate/up spaces the eight fragment updates so
+// activation staging fits alongside both coefficient banks.
+func.def public inline @expert_panel_accumulate_k32(%order_fragments: i1, %input: view<8x129x8xf16>, %block32: index, %live: index, %values: vector<16xf16>, %sums: vector<8x8xf32>) -> (vector<8x8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %lane = kernel.subgroup.lane.id : index
+  %lane_row = index.rem %lane, %c16 : index
+  %half = index.div %lane, %c16 : index
+  %upper = index.cmp ne, %half, %c0 : index
+  %plane0 = index.mul %block32, %c4 : index
+  %plane1 = index.add %plane0, %c2 : index
+  %weights0, %weights1 = func.call @expert_rhs_pair(%elements, %upper, %values) : (index, i1, vector<16xf16>) -> (vector<[%elements]xf16>, vector<[%elements]xf16>)
+  %rhs0 = vector.fragment<rhs> %weights0 shape [%c16, %c16] : vector<[%elements]xf16>
+  %rhs1 = vector.fragment<rhs> %weights1 shape [%c16, %c16] : vector<[%elements]xf16>
+  %result = scf.for %fragment = [%c0 to %c8 step %c1](%tile = %sums : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+    scf.if %order_fragments {
+      scf.schedule.fence
+    }
+    %row_base = index.mul %fragment, %c16 : index
+    %active = index.cmp ult, %row_base, %live : index
+    %old = vector.extract %tile[%fragment] : vector<8x8xf32> -> vector<8xf32>
+    %new = scf.if %active -> (vector<8xf32>) {
+      %row = index.add %row_base, %lane_row : index
+      %left0 = func.call @expert_input_operand(%elements, %half, %plane0, %row, %input) : (index, index, index, index, view<8x129x8xf16>) -> (vector<[%elements]xf16>)
+      %left1 = func.call @expert_input_operand(%elements, %half, %plane1, %row, %input) : (index, index, index, index, view<8x129x8xf16>) -> (vector<[%elements]xf16>)
+      %lhs0 = vector.fragment<lhs> %left0 shape [%c16, %c16] : vector<[%elements]xf16>
+      %lhs1 = vector.fragment<lhs> %left1 shape [%c16, %c16] : vector<[%elements]xf16>
+      %init = vector.fragment<init> %old shape [%c16, %c16] : vector<8xf32>
+      %first = vector.mma %lhs0, %rhs0, %init : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+      %dot = vector.mma %lhs1, %rhs1, %first : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+      scf.yield %dot : vector<8xf32>
+    } else {
+      scf.yield %old : vector<8xf32>
+    }
+    %next = vector.insert %new into %tile[%fragment] : vector<8xf32>, vector<8x8xf32>
+    scf.yield %next : vector<8x8xf32>
+  }
+  func.return %result : vector<8x8xf32>
+}
