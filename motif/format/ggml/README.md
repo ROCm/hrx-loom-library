@@ -23,6 +23,16 @@ immutable 2 KiB table of exact products. A kernel can read it from executable
 storage or receive it as a read-only binding. Both paths call
 `ggml_nvfp4_scaled_bf16(codebook, scale, packed)` and use the same table bytes.
 
+The planar Q8_1 publisher puts the signed bytes for all rows first, followed
+by one F32 scale and one F32 sum of the signed codes per 32 values. For
+finite activations with a representable signed-byte code, it rounds the
+binary32 quotient to the nearest integer, with halfway values rounded away
+from zero. A zero scale produces zero codes. A quotient just below 8.5 can round to
+8.5 in binary32 and then to the integer 9. All four register layouts use the
+same rule. The portable implementation uses 32-bit significand arithmetic.
+A caller with a correctly rounded division implementation can use it for the
+same result.
+
 Each source owns its byte layout, alignment, element interpretation, and
 upstream provenance. Consumers declare each format provider whose public
 symbols they use; an aggregate dependency does not re-export its symbols.
