@@ -1361,6 +1361,25 @@ class RequestCheckTest(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("media marker does not encode", result.stderr)
 
+    def test_contextual_merge_cannot_replace_the_last_image_position(self):
+        tokenizer = json.loads(self.tokenizer.read_text(encoding="utf-8"))
+        pad = next(t for t in tokenizer["added_tokens"] if t["id"] == 131)
+        merged = pad["content"] + "<|vision_end|>"
+        tokenizer["model"]["vocab"][merged] = 133
+        tokenizer["added_tokens"].append({**pad, "id": 133, "content": merged})
+        self.tokenizer.write_text(json.dumps(tokenizer), encoding="utf-8")
+        request = self.request(
+            messages=[{"role": "user", "content": [self.image((255, 0, 0))]}]
+        )
+        # All 64 pads encode in isolation. In the complete prompt the last
+        # position holds the merged ID, so its embedding cannot be replaced.
+        for capacity, count_only in ((4096, False), (16, True)):
+            with self.subTest(count_only=count_only):
+                result = self.execute(request, capacity=capacity, count_only=count_only)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("media marker does not encode", result.stderr)
+
     def test_capacity_and_model_identity_rejections_are_atomic(self):
         for request, capacity, diagnostic in (
             (self.request(), 1, "input exceeds the available context size"),
