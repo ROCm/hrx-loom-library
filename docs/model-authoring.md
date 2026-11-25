@@ -209,6 +209,17 @@ For a projector that writes consecutive F32 rows, the model's finite batch callb
 
 The shared text provider submits the stage, collects its output, and gives the service the offsets it needs to gather the rows into the decoder's input. The model binds its weights, chooses its encoder command, and describes which bytes are the image placeholders. Qwen and Inkling use the same tiled matrix primitives, while each supplies the patch layout and alpha background its checkpoint expects. [Finite image provider](../program/text/image.loom), [Qwen model composition](../model/Qwen/Qwen3.8-Flash-Next/BUILD.bazel), [Inkling projector](../model/thinkingmachines/Inkling-2-Mini/program/vision_projector.loom)
 
+For the Qwen3.8 encoder, this declaration links the shared stage with the model's weight bindings and attention schedule. The command source supplies three checkpoint facts. For Flash-Next they select BF16 matrices, F32 patch weights, and 2,560 output channels. Image dimensions and the number of planes come from the request. [Encoder contract](../program/text/qwen3_8/README.md), [Flash-Next command](../model/Qwen/Qwen3.8-Flash-Next/program/vision_projector.loom)
+
+```python
+qwen38_vision_projector(
+    name = "vision_commands",
+    command = "vision_projector.loom",
+    config = ":config",
+    attention = "//model/Qwen/Qwen3.8-Flash-Next/program/dispatch:vision",
+)
+```
+
 The Inkling end-to-end check puts two distinguishable pictures of different sizes in one message, saves a checkpoint before the assistant names either picture, and forks two questions about the same history. Changing only the referenced picture should change the answer. The projector should run twice for the initial message, zero times for either question about a retained picture, and once for a single new upload. A separate device check that shortens a preceding speculative request exercises the row movement that single-request chat tests miss. [Inkling image checks](../model/thinkingmachines/Inkling-2-Mini/test/README.md#image-conditioned-conversations)
 
 ### Derive compiler files from provider dependencies
@@ -231,8 +242,6 @@ libraries = [
     "//program/text/qwen3_8:epoch",
     "//program/text/qwen3_8:epoch_dispatch",
     "//program/text/qwen3_8:publish",
-    "//program/text/qwen3_8:vision_pixels",
-    "//program/text/qwen3_8:vision_stages",
 ],
 ```
 
