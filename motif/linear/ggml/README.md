@@ -6,6 +6,13 @@ and the stored activation-sum correction. The format accessors remain in
 [`motif/format/ggml`](../../format/ggml/); this package owns how their packets
 participate in a complete projection.
 
+Planar Q8_1 stores signed activation codes separately from their F32 scales.
+Q6_K uses two signed weight scales per 32 codes. `ggml_q6_k_q8_1_half_dots`
+returns the exact I32 contraction for each 16-code half. A projection can
+reuse its weight coefficients across tokens and choose when to round each
+product. The Qwen3.5 attention value projection rounds both products before
+adding them.
+
 Sixteen lanes own one 256-value weight block. A 32-lane subgroup visits two
 blocks per iteration, and a 64-lane subgroup visits four. Two lanes split each
 32-value affine group, each applying half its minimum correction. Incomplete
