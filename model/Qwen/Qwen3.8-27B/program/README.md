@@ -144,9 +144,9 @@ range directory followed by prepared image or frame-pair packets. Their offsets
 address each plane's axis plans and aligned decoded pixels. F32 weights use
 the specified F64 sampling-center evaluation before explicit rounding. The shared encoder filters the planes on the device. [Encoder entries](../../../../program/text/qwen3_8/vision_encoder.loom)
 
-`vision_prepare.loom` supplies the 5,120-column output width when the projector
-is prepared. The shared Qwen controller uses it to forecast feature storage
-and plan output rows for each batch. It groups compatible requests by selected
+The checkpoint supplies the 5,120-column width for both service preparation
+and the trained output projection. The shared Qwen controller uses it to
+forecast feature storage and plan output rows for each batch. It groups compatible requests by selected
 dimensions and temporal plane count. The image service submits the packed
 input to the trained projector and retains the resulting feature rows. Linear
 and feed-forward stages share weights across stacked rows. Attention stays

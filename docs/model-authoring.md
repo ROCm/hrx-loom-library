@@ -209,14 +209,19 @@ For a projector that writes consecutive F32 rows, the model's finite batch callb
 
 The shared text provider submits the stage, collects its output, and gives the service the offsets it needs to gather the rows into the decoder's input. The model binds its weights, chooses its encoder command, and describes which bytes are the image placeholders. Qwen and Inkling use the same tiled matrix primitives, while each supplies the patch layout and alpha background its checkpoint expects. [Finite image provider](../program/text/image.loom), [Qwen model composition](../model/Qwen/Qwen3.8-Flash-Next/BUILD.bazel), [Inkling projector](../model/thinkingmachines/Inkling-2-Mini/program/vision_projector.loom)
 
-For the Qwen3.8 GGUF encoder, the family command supplies the layer order, scratch lifetimes, and typed weight bindings. The model's checkpoint function gives the matrix precision, patch weight precision, and language feature width. Flash-Next uses BF16, F32, and 2,560 respectively. The build selects its attention schedule. The request supplies the image dimensions and number of planes. [Encoder contract](../program/text/qwen3_8/README.md), [Flash-Next checkpoint](../model/Qwen/Qwen3.8-Flash-Next/program/vision_checkpoint.loom)
+For the Qwen3.8 GGUF encoder, the family command supplies the layer order, scratch lifetimes, and typed weight bindings. The model's checkpoint function gives the matrix precision, patch weight precision, and language feature width. Flash-Next uses BF16, F32, and 2,560 respectively. Both service preparation and device projection read that feature width. The build selects the attention schedule and supplies the model's weight placement policy. The request supplies the image dimensions and number of planes. [Encoder contract](../program/text/qwen3_8/README.md), [Flash-Next checkpoint](../model/Qwen/Qwen3.8-Flash-Next/program/vision_checkpoint.loom)
 
 ```python
-qwen38_vision_projector(
-    name = "vision_commands",
-    checkpoint = "vision_checkpoint.loom",
-    config = ":config",
+loom_library(
+    name = "vision_checkpoint",
+    srcs = ["vision_checkpoint.loom"],
+)
+
+qwen38_vision(
+    name = "vision",
     attention = "//program/text/qwen3_8:vision_attention_parallel.loom",
+    checkpoint = ":vision_checkpoint",
+    config = ":config",
 )
 ```
 
