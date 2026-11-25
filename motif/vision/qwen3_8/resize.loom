@@ -7,8 +7,9 @@
 // bits. Straight alpha composites over white before interpolation. F32 filter
 // results round to nearest-even and clamp to [0,255] on output.
 //
-// A group of 256 threads filters 32 columns by sixteen destination rows.
-// Threads stage eight source rows at a time in an 8x32x3 F32 workgroup panel.
+// A group of 256 threads owns tile_x and tile_count consecutive 16-row bands
+// starting at first_tile_y. The group reads the plane header once and reuses
+// an 8x32x3 F32 panel for both filter axes throughout its bands.
 // The image selects a live directory entry in its cohort. The plane is 0 or 1.
 // Input and output storage are disjoint.
 
@@ -16,9 +17,9 @@ func.decl pure @vision.pixel.strides(%layout: i32, %width: i32, %height: i32) ->
 
 func.decl pure @vision.pixel.composite(%foreground: i32, %alpha: i32, %background: i32) -> (i32)
 
-template.decl @qwen38.vision.resize(%image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer)
+template.decl @qwen38.vision.resize(%tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer)
 
-template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer) {
+template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %range_stride = index.constant 16 : offset
   %range_offset = index.scale %image, %range_stride : index, offset -> offset
@@ -111,27 +112,7 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%image: in
   %thread = kernel.workitem.id<x> : index
   %column = index.rem %thread, %c32 : index
   %source_lane = index.div %thread, %c32 : index
-  %group_x = kernel.workgroup.id<x> : index
-  %group_y = kernel.workgroup.id<y> : index
-  %x0 = index.madd %group_x, %c32, %column : index
-  %first_y0 = index.mul %group_y, %c16 : index
-  %first_y = index.assume %first_y0 [lt(%first_y0, %target_height)] : index
-  %last_target_y = index.sub %target_height, %c1 : index
-  %last_y0 = index.add %first_y, %c15 : index
-  %last_y1 = index.min %last_y0, %last_target_y : index
-  %last_y = index.assume %last_y1 [ge(%last_y1, 0), lt(%last_y1, %target_height)] : index
-  %last_y_next0 = index.add %last_y, %c1 : index
-  %last_y_next = index.assume %last_y_next0 [ge(%last_y_next0, 1), lt(%last_y_next0, %vertical_offsets_count)] : index
-  %band_begin_word = view.load %vertical_starts[%first_y] : view<[%target_height]xi32> -> i32
-  %last_start_word = view.load %vertical_starts[%last_y] : view<[%target_height]xi32> -> i32
-  %last_begin_word = view.load %vertical_offsets[%last_y] : view<[%vertical_offsets_count]xi32> -> i32
-  %last_end_word = view.load %vertical_offsets[%last_y_next] : view<[%vertical_offsets_count]xi32> -> i32
-  %last_count_word = scalar.subi %last_end_word, %last_begin_word : i32
-  %band_end_word = scalar.addi %last_start_word, %last_count_word : i32
-  %band_begin0 = index.cast %band_begin_word : i32 to index
-  %band_end0 = index.cast %band_end_word : i32 to index
-  %band_begin = index.assume %band_begin0 [ge(%band_begin0, 0), lt(%band_begin0, %source_height)] : index
-  %band_end = index.assume %band_end0 [ge(%band_end0, 1), le(%band_end0, %source_height)] : index
+  %x0 = index.madd %tile_x, %c32, %column : index
   %live_x = index.cmp ult, %x0, %target_width : index
   %panel_bytes = index.constant 3072 : offset
   %panel_buffer = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
@@ -139,142 +120,163 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%image: in
   %accumulator_bytes = index.constant 24 : offset
   %accumulator_buffer = buffer.alloca<private> align(4) %accumulator_bytes : buffer
   %accumulators = buffer.view %accumulator_buffer[%origin] : buffer -> view<2x3xf32>
-  scf.for %pixel = [%c0 to %c2 step %c1] unroll {
-    scf.for %channel = [%c0 to %c3 step %c1] unroll {
-      view.store %c0_f32, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
-    }
-  }
-
-  scf.for %panel_begin = [%band_begin to %band_end step %c8] {
-    %source_y0 = index.add %panel_begin, %source_lane : index
-    %live_source_y = index.cmp ult, %source_y0, %band_end : index
-    %live_source = scalar.andi %live_x, %live_source_y : i1
-    %red, %green, %blue = scf.if %live_source -> (f32, f32, f32) {
-      %x = index.assume %x0 [lt(%x0, %target_width)] : index
-      %source_y = index.assume %source_y0 [lt(%source_y0, %source_height)] : index
-      %next_x = index.add %x, %c1 : index
-      %start_word = view.load %horizontal_starts[%x] : view<[%target_width]xi32> -> i32
-      %begin_word = view.load %horizontal_offsets[%x] : view<[%horizontal_offsets_count]xi32> -> i32
-      %end_word = view.load %horizontal_offsets[%next_x] : view<[%horizontal_offsets_count]xi32> -> i32
-      %start = index.cast %start_word : i32 to index
-      %begin0 = index.cast %begin_word : i32 to index
-      %end0 = index.cast %end_word : i32 to index
-      %begin = index.assume %begin0 [ge(%begin0, 0), lt(%begin0, %horizontal_count)] : index
-      %end = index.assume %end0 [ge(%end0, 1), le(%end0, %horizontal_count)] : index
-      %red_sum, %green_sum, %blue_sum = scf.for %tap = [%begin to %end step %c1](%r = %c0_f32 : f32, %g = %c0_f32 : f32, %b = %c0_f32 : f32) -> (f32, f32, f32) {
-        %relative = index.sub %tap, %begin : index
-        %source_x = index.add %start, %relative : index
-        %source_x_i32 = index.cast %source_x : index to i32
-        %source_y_i32 = index.cast %source_y : index to i32
-        %column_delta = scalar.muli %source_x_i32, %column_stride : i32
-        %row_delta = scalar.muli %source_y_i32, %row_stride : i32
-        %row_pixel = scalar.addi %pixel_origin, %row_delta : i32
-        %source_pixel = scalar.addi %row_pixel, %column_delta : i32
-        %byte_index = scalar.muli %source_pixel, %channels : i32
-        %red_index0 = index.cast %byte_index : i32 to index
-        %green_index0 = index.add %red_index0, %c1 : index
-        %blue_index0 = index.add %red_index0, %c2 : index
-        %red_index = index.assume %red_index0 [ge(%red_index0, 0), lt(%red_index0, %source_count)] : index
-        %green_index = index.assume %green_index0 [ge(%green_index0, 0), lt(%green_index0, %source_count)] : index
-        %blue_index = index.assume %blue_index0 [ge(%blue_index0, 0), lt(%blue_index0, %source_count)] : index
-        %red_byte = view.load %source[%red_index] : view<[%source_count]xi8> -> i8
-        %green_byte = view.load %source[%green_index] : view<[%source_count]xi8> -> i8
-        %blue_byte = view.load %source[%blue_index] : view<[%source_count]xi8> -> i8
-        %red_wide = scalar.extui %red_byte : i8 to i32
-        %green_wide = scalar.extui %green_byte : i8 to i32
-        %blue_wide = scalar.extui %blue_byte : i8 to i32
-        // Composite straight-alpha samples over white before interpolation.
-        %red_rgb, %green_rgb, %blue_rgb = scf.if %has_alpha -> (i32, i32, i32) {
-          %alpha_index0 = index.add %red_index, %c3 : index
-          %alpha_index = index.assume %alpha_index0 [ge(%alpha_index0, 0), lt(%alpha_index0, %source_count)] : index
-          %alpha_byte = view.load %source[%alpha_index] : view<[%source_count]xi8> -> i8
-          %alpha = scalar.extui %alpha_byte : i8 to i32
-          %white = scalar.constant 255 : i32
-          %red_composite = func.call pure @vision.pixel.composite(%red_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
-          %green_composite = func.call pure @vision.pixel.composite(%green_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
-          %blue_composite = func.call pure @vision.pixel.composite(%blue_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
-          scf.yield %red_composite, %green_composite, %blue_composite : i32, i32, i32
-        } else {
-          scf.yield %red_wide, %green_wide, %blue_wide : i32, i32, i32
-        }
-        %red_float = scalar.uitofp %red_rgb : i32 to f32
-        %green_float = scalar.uitofp %green_rgb : i32 to f32
-        %blue_float = scalar.uitofp %blue_rgb : i32 to f32
-        %weight_index = index.assume %tap [ge(%tap, 0), lt(%tap, %horizontal_count)] : index
-        %weight = view.load %horizontal_weights[%weight_index] : view<[%horizontal_count]xf32> -> f32
-        %red_product = scalar.mulf %red_float, %weight : f32
-        %green_product = scalar.mulf %green_float, %weight : f32
-        %blue_product = scalar.mulf %blue_float, %weight : f32
-        %next_red = scalar.addf %r, %red_product : f32
-        %next_green = scalar.addf %g, %green_product : f32
-        %next_blue = scalar.addf %b, %blue_product : f32
-        scf.yield %next_red, %next_green, %next_blue : f32, f32, f32
-      }
-      scf.yield %red_sum, %green_sum, %blue_sum : f32, f32, f32
-    } else {
-      scf.yield %c0_f32, %c0_f32, %c0_f32 : f32, f32, f32
-    }
-    view.store %red, %panel[%source_lane, %column, 0] : f32, view<8x32x3xf32>
-    view.store %green, %panel[%source_lane, %column, 1] : f32, view<8x32x3xf32>
-    view.store %blue, %panel[%source_lane, %column, 2] : f32, view<8x32x3xf32>
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.for %tile = [%c0 to %tile_count step %c1] {
+    %tile_y = index.add %first_tile_y, %tile : index
+    %first_y0 = index.mul %tile_y, %c16 : index
+    %first_y = index.assume %first_y0 [lt(%first_y0, %target_height)] : index
+    %last_target_y = index.sub %target_height, %c1 : index
+    %last_y0 = index.add %first_y, %c15 : index
+    %last_y1 = index.min %last_y0, %last_target_y : index
+    %last_y = index.assume %last_y1 [ge(%last_y1, 0), lt(%last_y1, %target_height)] : index
+    %last_y_next0 = index.add %last_y, %c1 : index
+    %last_y_next = index.assume %last_y_next0 [ge(%last_y_next0, 1), lt(%last_y_next0, %vertical_offsets_count)] : index
+    %band_begin_word = view.load %vertical_starts[%first_y] : view<[%target_height]xi32> -> i32
+    %last_start_word = view.load %vertical_starts[%last_y] : view<[%target_height]xi32> -> i32
+    %last_begin_word = view.load %vertical_offsets[%last_y] : view<[%vertical_offsets_count]xi32> -> i32
+    %last_end_word = view.load %vertical_offsets[%last_y_next] : view<[%vertical_offsets_count]xi32> -> i32
+    %last_count_word = scalar.subi %last_end_word, %last_begin_word : i32
+    %band_end_word = scalar.addi %last_start_word, %last_count_word : i32
+    %band_begin0 = index.cast %band_begin_word : i32 to index
+    %band_end0 = index.cast %band_end_word : i32 to index
+    %band_begin = index.assume %band_begin0 [ge(%band_begin0, 0), lt(%band_begin0, %source_height)] : index
+    %band_end = index.assume %band_end0 [ge(%band_end0, 1), le(%band_end0, %source_height)] : index
     scf.for %pixel = [%c0 to %c2 step %c1] unroll {
-      %row_offset = index.madd %pixel, %c8, %source_lane : index
-      %y0 = index.add %first_y, %row_offset : index
-      %live_y = index.cmp ult, %y0, %target_height : index
-      %live = scalar.andi %live_x, %live_y : i1
-      scf.if %live {
-        %y = index.assume %y0 [lt(%y0, %target_height)] : index
-        %next_y = index.add %y, %c1 : index
-        %start_word = view.load %vertical_starts[%y] : view<[%target_height]xi32> -> i32
-        %begin_word = view.load %vertical_offsets[%y] : view<[%vertical_offsets_count]xi32> -> i32
-        %end_word = view.load %vertical_offsets[%next_y] : view<[%vertical_offsets_count]xi32> -> i32
+      scf.for %channel = [%c0 to %c3 step %c1] unroll {
+        view.store %c0_f32, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+      }
+    }
+
+    scf.for %panel_begin = [%band_begin to %band_end step %c8] {
+      %source_y0 = index.add %panel_begin, %source_lane : index
+      %live_source_y = index.cmp ult, %source_y0, %band_end : index
+      %live_source = scalar.andi %live_x, %live_source_y : i1
+      %red, %green, %blue = scf.if %live_source -> (f32, f32, f32) {
+        %x = index.assume %x0 [lt(%x0, %target_width)] : index
+        %source_y = index.assume %source_y0 [lt(%source_y0, %source_height)] : index
+        %next_x = index.add %x, %c1 : index
+        %start_word = view.load %horizontal_starts[%x] : view<[%target_width]xi32> -> i32
+        %begin_word = view.load %horizontal_offsets[%x] : view<[%horizontal_offsets_count]xi32> -> i32
+        %end_word = view.load %horizontal_offsets[%next_x] : view<[%horizontal_offsets_count]xi32> -> i32
         %start = index.cast %start_word : i32 to index
-        %begin = index.cast %begin_word : i32 to index
-        %end = index.cast %end_word : i32 to index
-        %count = index.sub %end, %begin : index
-        %source_end = index.add %start, %count : index
-        scf.for %panel_row = [%c0 to %c8 step %c1] unroll {
-          %source_y = index.add %panel_begin, %panel_row : index
-          %after_start = index.cmp uge, %source_y, %start : index
-          %before_end = index.cmp ult, %source_y, %source_end : index
-          %has_weight = scalar.andi %after_start, %before_end : i1
-          scf.if %has_weight {
-            %relative = index.sub %source_y, %start : index
-            %weight_index0 = index.add %begin, %relative : index
-            %weight_index = index.assume %weight_index0 [ge(%weight_index0, 0), lt(%weight_index0, %vertical_count)] : index
-            %weight = view.load %vertical_weights[%weight_index] : view<[%vertical_count]xf32> -> f32
-            scf.for %channel = [%c0 to %c3 step %c1] unroll {
-              %value = view.load %panel[%panel_row, %column, %channel] : view<8x32x3xf32> -> f32
-              %prior = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
-              %product = scalar.mulf %value, %weight : f32
-              %next = scalar.addf %prior, %product : f32
-              view.store %next, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+        %begin0 = index.cast %begin_word : i32 to index
+        %end0 = index.cast %end_word : i32 to index
+        %begin = index.assume %begin0 [ge(%begin0, 0), lt(%begin0, %horizontal_count)] : index
+        %end = index.assume %end0 [ge(%end0, 1), le(%end0, %horizontal_count)] : index
+        %red_sum, %green_sum, %blue_sum = scf.for %tap = [%begin to %end step %c1](%r = %c0_f32 : f32, %g = %c0_f32 : f32, %b = %c0_f32 : f32) -> (f32, f32, f32) {
+          %relative = index.sub %tap, %begin : index
+          %source_x = index.add %start, %relative : index
+          %source_x_i32 = index.cast %source_x : index to i32
+          %source_y_i32 = index.cast %source_y : index to i32
+          %column_delta = scalar.muli %source_x_i32, %column_stride : i32
+          %row_delta = scalar.muli %source_y_i32, %row_stride : i32
+          %row_pixel = scalar.addi %pixel_origin, %row_delta : i32
+          %source_pixel = scalar.addi %row_pixel, %column_delta : i32
+          %byte_index = scalar.muli %source_pixel, %channels : i32
+          %red_index0 = index.cast %byte_index : i32 to index
+          %green_index0 = index.add %red_index0, %c1 : index
+          %blue_index0 = index.add %red_index0, %c2 : index
+          %red_index = index.assume %red_index0 [ge(%red_index0, 0), lt(%red_index0, %source_count)] : index
+          %green_index = index.assume %green_index0 [ge(%green_index0, 0), lt(%green_index0, %source_count)] : index
+          %blue_index = index.assume %blue_index0 [ge(%blue_index0, 0), lt(%blue_index0, %source_count)] : index
+          %red_byte = view.load %source[%red_index] : view<[%source_count]xi8> -> i8
+          %green_byte = view.load %source[%green_index] : view<[%source_count]xi8> -> i8
+          %blue_byte = view.load %source[%blue_index] : view<[%source_count]xi8> -> i8
+          %red_wide = scalar.extui %red_byte : i8 to i32
+          %green_wide = scalar.extui %green_byte : i8 to i32
+          %blue_wide = scalar.extui %blue_byte : i8 to i32
+          // Composite straight-alpha samples over white before interpolation.
+          %red_rgb, %green_rgb, %blue_rgb = scf.if %has_alpha -> (i32, i32, i32) {
+            %alpha_index0 = index.add %red_index, %c3 : index
+            %alpha_index = index.assume %alpha_index0 [ge(%alpha_index0, 0), lt(%alpha_index0, %source_count)] : index
+            %alpha_byte = view.load %source[%alpha_index] : view<[%source_count]xi8> -> i8
+            %alpha = scalar.extui %alpha_byte : i8 to i32
+            %white = scalar.constant 255 : i32
+            %red_composite = func.call pure @vision.pixel.composite(%red_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
+            %green_composite = func.call pure @vision.pixel.composite(%green_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
+            %blue_composite = func.call pure @vision.pixel.composite(%blue_wide, %alpha, %white) : (i32, i32, i32) -> (i32)
+            scf.yield %red_composite, %green_composite, %blue_composite : i32, i32, i32
+          } else {
+            scf.yield %red_wide, %green_wide, %blue_wide : i32, i32, i32
+          }
+          %red_float = scalar.uitofp %red_rgb : i32 to f32
+          %green_float = scalar.uitofp %green_rgb : i32 to f32
+          %blue_float = scalar.uitofp %blue_rgb : i32 to f32
+          %weight_index = index.assume %tap [ge(%tap, 0), lt(%tap, %horizontal_count)] : index
+          %weight = view.load %horizontal_weights[%weight_index] : view<[%horizontal_count]xf32> -> f32
+          %red_product = scalar.mulf %red_float, %weight : f32
+          %green_product = scalar.mulf %green_float, %weight : f32
+          %blue_product = scalar.mulf %blue_float, %weight : f32
+          %next_red = scalar.addf %r, %red_product : f32
+          %next_green = scalar.addf %g, %green_product : f32
+          %next_blue = scalar.addf %b, %blue_product : f32
+          scf.yield %next_red, %next_green, %next_blue : f32, f32, f32
+        }
+        scf.yield %red_sum, %green_sum, %blue_sum : f32, f32, f32
+      } else {
+        scf.yield %c0_f32, %c0_f32, %c0_f32 : f32, f32, f32
+      }
+      view.store %red, %panel[%source_lane, %column, 0] : f32, view<8x32x3xf32>
+      view.store %green, %panel[%source_lane, %column, 1] : f32, view<8x32x3xf32>
+      view.store %blue, %panel[%source_lane, %column, 2] : f32, view<8x32x3xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.for %pixel = [%c0 to %c2 step %c1] unroll {
+        %row_offset = index.madd %pixel, %c8, %source_lane : index
+        %y0 = index.add %first_y, %row_offset : index
+        %live_y = index.cmp ult, %y0, %target_height : index
+        %live = scalar.andi %live_x, %live_y : i1
+        scf.if %live {
+          %y = index.assume %y0 [lt(%y0, %target_height)] : index
+          %next_y = index.add %y, %c1 : index
+          %start_word = view.load %vertical_starts[%y] : view<[%target_height]xi32> -> i32
+          %begin_word = view.load %vertical_offsets[%y] : view<[%vertical_offsets_count]xi32> -> i32
+          %end_word = view.load %vertical_offsets[%next_y] : view<[%vertical_offsets_count]xi32> -> i32
+          %start = index.cast %start_word : i32 to index
+          %begin = index.cast %begin_word : i32 to index
+          %end = index.cast %end_word : i32 to index
+          %count = index.sub %end, %begin : index
+          %source_end = index.add %start, %count : index
+          scf.for %panel_row = [%c0 to %c8 step %c1] unroll {
+            %source_y = index.add %panel_begin, %panel_row : index
+            %after_start = index.cmp uge, %source_y, %start : index
+            %before_end = index.cmp ult, %source_y, %source_end : index
+            %has_weight = scalar.andi %after_start, %before_end : i1
+            scf.if %has_weight {
+              %relative = index.sub %source_y, %start : index
+              %weight_index0 = index.add %begin, %relative : index
+              %weight_index = index.assume %weight_index0 [ge(%weight_index0, 0), lt(%weight_index0, %vertical_count)] : index
+              %weight = view.load %vertical_weights[%weight_index] : view<[%vertical_count]xf32> -> f32
+              scf.for %channel = [%c0 to %c3 step %c1] unroll {
+                %value = view.load %panel[%panel_row, %column, %channel] : view<8x32x3xf32> -> f32
+                %prior = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
+                %product = scalar.mulf %value, %weight : f32
+                %next = scalar.addf %prior, %product : f32
+                view.store %next, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+              }
             }
           }
         }
       }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  }
-  scf.for %pixel = [%c0 to %c2 step %c1] unroll {
-    %row_offset = index.madd %pixel, %c8, %source_lane : index
-    %y = index.add %first_y, %row_offset : index
-    %live_y = index.cmp ult, %y, %target_height : index
-    %live = scalar.andi %live_x, %live_y : i1
-    scf.if %live {
-      %destination_pixel = index.madd %y, %target_width, %x0 : index
-      scf.for %channel = [%c0 to %c3 step %c1] unroll {
-        %value = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
-        %rounded = scalar.roundevenf %value : f32
-        %maximum = scalar.constant 255.0 : f32
-        %clamped_low = scalar.maxnumf %rounded, %c0_f32 : f32
-        %clamped = scalar.minnumf %clamped_low, %maximum : f32
-        %integer = scalar.fptoui %clamped : f32 to i32
-        %byte = scalar.trunci %integer : i32 to i8
-        %element0 = index.madd %destination_pixel, %c3, %channel : index
-        %element = index.assume %element0 [lt(%element0, %output_count)] : index
-        view.store %byte, %result[%element] : i8, view<[%output_count]xi8>
+    scf.for %pixel = [%c0 to %c2 step %c1] unroll {
+      %row_offset = index.madd %pixel, %c8, %source_lane : index
+      %y = index.add %first_y, %row_offset : index
+      %live_y = index.cmp ult, %y, %target_height : index
+      %live = scalar.andi %live_x, %live_y : i1
+      scf.if %live {
+        %destination_pixel = index.madd %y, %target_width, %x0 : index
+        scf.for %channel = [%c0 to %c3 step %c1] unroll {
+          %value = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
+          %rounded = scalar.roundevenf %value : f32
+          %maximum = scalar.constant 255.0 : f32
+          %clamped_low = scalar.maxnumf %rounded, %c0_f32 : f32
+          %clamped = scalar.minnumf %clamped_low, %maximum : f32
+          %integer = scalar.fptoui %clamped : f32 to i32
+          %byte = scalar.trunci %integer : i32 to i8
+          %element0 = index.madd %destination_pixel, %c3, %channel : index
+          %element = index.assume %element0 [lt(%element0, %output_count)] : index
+          view.store %byte, %result[%element] : i8, view<[%output_count]xi8>
+        }
       }
     }
   }
