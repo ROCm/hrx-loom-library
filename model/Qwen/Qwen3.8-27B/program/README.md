@@ -110,8 +110,9 @@ including an exact row specialization for the final short cohort. It preserves
 complete inactive cohorts and computes every initialized row of a partially
 live cohort; selection consumes only the live prefix. The shared motif owns
 the accumulator bank and matching launch geometry, while the model owns the
-control record and row partition. Ordinary target projection uses the same
-numerical body through its fixed-row entries.
+control record and row partition. The target uses the same contraction for
+each group of up to 32 rows. A seven-row tail reads the packed vocabulary
+matrix once. Live request counts select which prepared dispatch runs.
 
 DFlash candidates normally score a 98,304-token prefix, all 33 control tokens,
 and up to 991 rare IDs learned from accepted target inputs. Each request retains

@@ -10,3 +10,7 @@ selected stages; shared programs cannot depend back on a model package.
 adapters with explicit host imports and ownership contracts. Their source and
 bytecode providers participate in the same model-card link index as numerical
 providers, so installed tools can use them without a repository build.
+
+[Linear programs](linear/) schedule packed contractions across a matrix.
+Models supply weight bindings and operands while the shared program owns row
+partitioning and physical byte strides.
