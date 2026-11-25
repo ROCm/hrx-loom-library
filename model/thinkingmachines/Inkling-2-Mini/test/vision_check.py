@@ -37,12 +37,12 @@ def check(origin, model, red, blue, green):
         except HTTPError as error:
             raise RuntimeError(f"{method} {path}: {error.code} {error.read().decode()}") from error
 
-    def ask(messages, session, checkpoint=None):
+    def ask(messages, session, checkpoint=None, *, limit=256):
         body = {"model": model, "messages": messages, "temperature": 0, "seed": 17,
-                "reasoning_effort": 0, "max_tokens": 256}
+                "reasoning_effort": 0, "max_tokens": limit}
         reply = request("POST", "/v1/chat/completions", session, body, checkpoint)
         choice = reply["choices"][0]
-        if choice["finish_reason"] != "stop":
+        if choice["finish_reason"] != ("length" if limit == 1 else "stop"):
             raise AssertionError(choice)
         return choice["message"], reply["usage"]["prompt_tokens_details"]["cached_tokens"]
 
@@ -52,6 +52,21 @@ def check(origin, model, red, blue, green):
             raise AssertionError((message["content"], expected))
 
     evidence = {}
+
+    def fork(origin, history, questions):
+        checkpoint = prefix + "-" + origin
+        path = "/v1/checkpoints/" + checkpoint
+        position = request("POST", path, origin)["position"]
+        try:
+            for label, content, expected in questions:
+                reply, reused = ask(history + [{"role": "user", "content": content}], label, checkpoint)
+                colors(reply, [expected])
+                if reused != position or not position:
+                    raise AssertionError((label, reused, position))
+                evidence[label] = {"answer": reply["content"], "cached_tokens": reused}
+        finally:
+            request("DELETE", path)
+
     for label, images, expected in (
         ("forward", [red, blue], ["red", "blue"]),
         ("reverse", [blue, red], ["blue", "red"]),
@@ -61,45 +76,29 @@ def check(origin, model, red, blue, green):
         for number, picture in enumerate(images, 1):
             content.extend([text(f"Picture {number}:"), picture])
         content.append(text("List the solid colors of the pictures in order. Reply only with the color names, separated by commas."))
-        reply, _ = ask([{"role": "user", "content": content}], label)
+        history = [{"role": "user", "content": content}]
+        reply, _ = ask(history, label)
         colors(reply, expected)
         evidence[label] = reply["content"]
+        if label == "forward":
+            # Both branches start after the same ordinary completed turn. Only
+            # the new upload differs, so the prior answer cannot reveal it.
+            question = text("What color fills this new image? Reply with only its color, in one word.")
+            fork(label, history + [reply], [("new_green", [green, question], "green"), ("new_blue", [blue, question], "blue")])
 
-    # The saved assistant transcript contains no color names. Both forks must
-    # recover the visual information from precisely the same retained state.
+    # Save before an assistant can narrate the pictures in private reasoning.
+    # The exact one-token reply is replayed as returned by the chat endpoint.
     history = [{"role": "user", "content": [
-        red, text("Remember this first image."), blue,
-        text("Remember the second one too. For now, answer only this arithmetic question: what is six times seven?"),
+        text("First picture:"), red, text("Second picture:"), blue,
+        text("I will ask about these pictures in my next message."),
     ]}]
-    ack, _ = ask(history, "origin")
-    if not re.fullmatch(r"42[.!]?", ack["content"].strip()) or re.search(
-        r"\b(red|blue)\b", ack.get("reasoning_content") or "", re.IGNORECASE
-    ):
+    ack, _ = ask(history, "origin", limit=1)
+    if re.search(r"red|blue", (ack.get("reasoning_content") or "") + (ack.get("content") or ""), re.I):
         raise AssertionError(ack)
-    checkpoint = prefix + "-images"
-    path = "/v1/checkpoints/" + checkpoint
-    position = request("POST", path, "origin")["position"]
-    try:
-        for ordinal, expected in (("first", "red"), ("second", "blue")):
-            question = f"What color was the {ordinal} image? Reply with the color word only."
-            reply, reused = ask(history + [ack, {"role": "user", "content": question}], ordinal, checkpoint)
-            colors(reply, [expected])
-            if reused != position or not position:
-                raise AssertionError((ordinal, reused, position))
-            evidence[ordinal] = {"answer": reply["content"], "cached_tokens": reused}
-        # A new image follows a retained stop token. Its token span belongs
-        # to the new suffix even though the two earlier images are replayed.
-        for label, picture in (("green", green), ("blue", blue)):
-            followup = {"role": "user", "content": [
-                picture, text("What color fills this new image? Reply with only its color, in one word."),
-            ]}
-            reply, reused = ask(history + [ack, followup], "new-" + label, checkpoint)
-            colors(reply, [label])
-            if reused != position:
-                raise AssertionError((label, reused, position))
-            evidence["new_" + label] = {"answer": reply["content"], "cached_tokens": reused}
-    finally:
-        request("DELETE", path)
+    fork("origin", history + [ack], [
+        (ordinal, f"What color was the {ordinal} image? Reply with the color word only.", expected)
+        for ordinal, expected in (("first", "red"), ("second", "blue"))
+    ])
     return evidence
 
 
