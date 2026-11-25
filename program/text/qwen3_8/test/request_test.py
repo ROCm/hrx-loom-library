@@ -652,17 +652,20 @@ class RequestCheckTest(unittest.TestCase):
         self.assertEqual(actual["media_spans"], [])
 
     def test_ordered_multiple_images_preserve_input_spans(self):
+        # Each ordinary segment crosses the tokenizer's streaming boundary.
+        before = "Compare λ. " * 40 + "First: "
+        between = " Next λ." * 50 + " Second: "
         parts = [
-            {"type": "text", "text": "  Compare first: "},
+            {"type": "text", "text": "  " + before},
             self.image((255, 0, 0)),
-            {"type": "text", "text": " with second: "},
+            {"type": "text", "text": between},
             self.image((0, 0, 255)),
             {"type": "text", "text": " and explain.  "},
         ]
         request = self.request(messages=[{"role": "user", "content": parts}])
         value = self.success(self.execute(request))
         marker = "<|vision_start|>" + "<|image_pad|>" * 64 + "<|vision_end|>"
-        expected = "Compare first: " + marker + " with second: " + marker
+        expected = before + marker + between + marker
         self.assertIn(expected + " and explain.<|im_end|>", value["prompt"])
         spans = value["media_spans"]
         self.assertEqual([span[0] for span in spans], [0, 1])
@@ -672,6 +675,9 @@ class RequestCheckTest(unittest.TestCase):
             self.assertNotEqual(value["tokens"][offset - 1], 131)
             self.assertNotEqual(value["tokens"][offset + count], 131)
         self.assertGreater(spans[1][1], spans[0][1] + 64)
+        measured = self.execute(request, capacity=1, count_only=True)
+        self.assertEqual(measured.returncode, 0, measured.stderr)
+        self.assertEqual(json.loads(measured.stdout)["media_spans"], spans)
 
     def test_images_across_turns_preserve_projection_ordinals(self):
         image = self.image((0, 255, 0))
