@@ -18,6 +18,10 @@ where to round. Inkling rounds the normalized channels to BF16 before rotation,
 while Qwen DFlash2 retains F32. A workgroup holding two channels per lane can
 compute its head's inverse RMS with `normalization.rms_inverse_pair_f32`.
 Both operations work on values already in registers.
+For a checkpoint that defines phase as an F32 angle in radians,
+`attention.rotary_phase_f32` returns its cosine and sine. It reduces the angle
+before native trigonometry so fractional turns survive at long positions. The
+tested range extends to 262,144 radians in magnitude.
 
 For a projection with one partial sum per lane, `tensor_sum_f32_lanes32` returns the F32 sum to every lane in each group of 32. When each lane owns several rows, pass the row count, logical lane, and vector of partial sums to `tensor.sum_rows_f32.lanes32`. Sixteen rows give lanes 0–1 the sum for row 0, lanes 2–3 the sum for row 1, and so on. Each stage halves the row bank while exchanging contributions with a partner lane. The caller chooses which lanes publish to memory.
 

@@ -28,6 +28,13 @@ predictor catch-up. DFlash2 uses a separate parameter scope, five target-layer
 feature taps, and proposal-private K/V. Only accepted features reach its
 retained context. Both strategies remain parts of the text service.
 
+The DFlash2 weight policy builds one 64-entry F32 inverse-frequency table.
+Warm-up and proposal bind it at the start of their shared context parameter
+bank, ahead of the per-layer key and value weights. All five layers reuse
+it for rotary attention. The kernels round position times frequency to F32
+and reduce that angle before taking sine and cosine, including at the last
+position of the 262,144-token context.
+
 DFlash2 supports a `draft_depth` ceiling from one through seven, with seven as
 the default. A single live request uses that ceiling; two through four use at
 most three proposals, and five through eight use one. The packet token budget
