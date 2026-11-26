@@ -1035,9 +1035,16 @@ class RequestCheckTest(unittest.TestCase):
             }
             for index in range(33)
         ]
-        value = self.success(self.execute(self.request(tools=tools), capacity=8192))
+        # Escapes and whitespace inside each object feed the tokenizer verbatim.
+        # The template supplies the separator between objects.
+        spellings = [json.dumps(tool, separators=(",  ", ":  ")) for tool in tools]
+        spellings[0] = spellings[0].replace("tool_0", r"tool_\u0030")
+        request = json.dumps(self.request(tools=[])).replace(
+            '"tools": []', '"tools": [\n' + ",\n    ".join(spellings) + "\n]"
+        )
+        value = self.success(self.execute(request, capacity=8192))
         catalog = value["prompt"].split("<tools>\n", 1)[1].split("\n</tools>", 1)[0]
-        self.assertEqual([json.loads(line) for line in catalog.splitlines()], tools)
+        self.assertEqual(catalog, "\n".join(spellings))
 
     def test_thinking_stream_fragments_and_retained_tool_history(self):
         call = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"
