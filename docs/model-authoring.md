@@ -86,6 +86,33 @@ A `loom_model` target selects a card preset and its compiler composition.
 External weights, tokenizers, and recordings retain their acquisition
 descriptors. Small fixtures and swatches can be declared build inputs.
 
+### Find the kernel a request runs
+
+Start at the card's serving command and follow the conditions on each launch.
+For example, a warmup accepts positive token counts and selects a matrix
+kernel at five or more. Only one to four tokens reach its other branch. If an
+eight-row kernel in that branch requires more than four tokens, it can pass
+every direct kernel test and still serve zero requests.
+
+When the token count is a JIT configuration value, link the actual command
+root for the deployment target with counts on both sides of the crossover.
+The `loom-check` directive `emit command-program @name report-json` shows the
+selected entry points, bindings, and workgroup counts. A request-time decision
+can leave both kernels in that plan. Their launch configurations can give the
+inactive kernel zero workgroups.
+
+Inkling reads the live and scored row counts from the same
+request packet. With 32 live rows, scoring 31 chooses sparse expert
+projections and scoring all 32 chooses matrix projections. With 64 live rows,
+even one scored row selects matrix projections. One command handles all three
+requests. [Serving command](../model/thinkingmachines/Inkling-2-Mini/program/target_advance.loom),
+[schedule predicate](../model/thinkingmachines/Inkling-2-Mini/program/expert_panel.loom).
+
+The device test changes just the scored count from 31 to 32. Both runs must
+produce the same expert assignments. The sparse run must also build a panel
+directory, while the matrix run must leave the directory's sentinel intact.
+[Expert panel test](../model/thinkingmachines/Inkling-2-Mini/test/expert_panels_test.loom).
+
 ### Add a speculative decoder
 
 A drafter proposes tokens. The target model evaluates the anchor and those
