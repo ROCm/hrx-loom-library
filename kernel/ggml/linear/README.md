@@ -13,6 +13,14 @@ Each source documents its layouts, rounding, aliasing, and target requirements.
 A concrete fragment implementation cannot be made portable merely by changing
 its target flag.
 
+The row-scaled F16 matrix entries project a 64-row by 64-channel tile on
+RDNA 3 and RDNA 4. They accept Q4_K, Q5_K, and Q6_K weights. A fourth entry
+fuses Q4_K gate and up projections with SwiGLU. One packed input and its
+per-row inverse scales serve all projections. For a partial batch the caller
+pads the row tile before launch. The tensor matrix template specializes
+the input fragment to 16 F16 values per lane on RDNA 3 and eight on RDNA 4.
+The output tile and buffer ABI are the same on both.
+
 The small Q5_K/F16 entries fix a physical 16- or 32-row F32 input bank.
 Configuration supplies an enabled bit, K/N, and channel interleaving; execution
 supplies K/N, interleaving, and disjoint input/weight/output buffers. Zero
