@@ -12,6 +12,12 @@ where to apply coefficients and rounding. Buffer readers and retained-carrier
 readers share the format interpretation without imposing a contraction schedule
 or an expanded-weight allocation.
 
+Q4_K and Q5_K share an affine header. A consumer with a block's byte
+origin can read its scale and minimum once with
+`ggml_q4_k_load_scale_minimum`, then request either sixteen-code half of
+that group with `ggml_q4_k_load_codes16` or `ggml_q5_k_load_codes16`.
+The existing `load_chunk16` forms return all three values together.
+
 The NVFP4 reader fetches a sixteen-weight chunk from the original 36-byte
 GGML record. A matrix kernel can retain the packed bits while staging its
 activations. A dot-product kernel can decode the signed integer codes and
