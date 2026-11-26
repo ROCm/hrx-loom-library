@@ -1,4 +1,4 @@
-// The five Q8_0 attention projections share their input width, packet format,
+// The five attention projections share their input width, operand format,
 // and live rows. Output channels form a row in Q, K, V, gate, relative order.
 // The subgroup panel selects a weight row per column. A wave32 matrix tile
 // can select once per 16 columns because every segment starts on a tile
@@ -16,6 +16,8 @@ func.decl pure @inkling_projection_groups(%rows: index, %columns: index, %units:
 func.decl pure @inkling_use_wave_projection(%rows: index) -> (i1)
 
 func.decl pure @inkling_use_large_projection(%rows: index, %column_tiles: index, %units: index, %supported: i1) -> (i1)
+
+func.decl @projection_bf16_panel_dot(%width: index, %panel: index, %first: index, %rows: index, %lane: index, %stride: index, %weight_row: index, %input: buffer, %weight: buffer) -> (vector<[%panel]xf32>)
 
 func.decl @ggml_q8_0_bf16_panel_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %lane: index, %stride: index, %scale_origin: offset, %code_origin: offset, %scale_stride: offset, %code_stride: offset, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
@@ -58,6 +60,58 @@ func.def pure inline @inkling_projection_tasks(%rows: index, %panel: index) -> (
   func.return %tasks : index
 }
 
+template.decl @inkling.attention.input_panel(%bf16: i1, %panel: index, %rows: index, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer)
+
+template.def<@inkling.attention.input_panel> device @inkling_input_panel(%bf16: i1, %panel: index, %rows: index, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer) {
+  %channels = index.constant 8576 : index
+  %group = kernel.workgroup.id<x> : index
+  %origin = index.constant 0 : offset
+  %groups = kernel.workgroup.count<x> : index
+  %tasks = func.call pure @inkling_projection_tasks(%rows, %panel) : (index, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %width = index.constant 2304 : index
+  %row_bytes = index.constant 2448 : offset
+  %block_bytes = index.constant 34 : offset
+  %scale_bytes = index.constant 2 : offset
+  %wave_width = target.subgroup.size : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %start = index.madd %group, %waves, %wave : index
+  %stride = index.mul %groups, %waves : index
+  %out = buffer.view %output[%origin] : buffer -> view<[%rows]x8576xbf16>
+  %publishes = index.cmp eq, %lane, %c0 : index
+  scf.for %task = [%start to %tasks step %stride] {
+    %column = index.rem %task, %channels : index
+    %ordinal = index.div %task, %channels : index
+    %first = index.mul %ordinal, %panel : index
+    %input, %weight, %local = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
+    %partial = scf.if %bf16 -> (vector<[%panel]xf32>) {
+      %native = func.call @projection_bf16_panel_dot(%width, %panel, %first, %rows, %lane, %wave_width, %local, %input, %weight) : (index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%panel]xf32>)
+      scf.yield %native : vector<[%panel]xf32>
+    } else {
+      %scale_origin = index.scale %local, %row_bytes : index, offset -> offset
+      %code_origin = index.add %scale_origin, %scale_bytes : offset
+      %q8 = func.call @ggml_q8_0_bf16_panel_dot(%width, %panel, %panel, %first, %rows, %lane, %wave_width, %scale_origin, %code_origin, %block_bytes, %block_bytes, %input, %weight) : (index, index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer) -> (vector<[%panel]xf32>)
+      scf.yield %q8 : vector<[%panel]xf32>
+    }
+    %sums = kernel.subgroup.reduce<addf> %partial : vector<[%panel]xf32>
+    scf.if %publishes {
+      scf.for %i = [%c0 to %panel step %c1] unroll {
+        %row = index.add %first, %i : index
+        %active = index.cmp ult, %row, %rows : index
+        scf.if %active {
+          %sum = vector.extract %sums[%i] : vector<[%panel]xf32> -> f32
+          %bf = scalar.fptrunc %sum : f32 to bf16
+          view.store %bf, %out[%row, %column] : bf16, view<[%rows]x8576xbf16>
+        }
+      }
+    }
+  }
+  template.return
+}
+
 kernel.def @inkling_attention_project(%rows: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -96,44 +150,9 @@ kernel.def @inkling_attention_project(%rows: index) {
     %input, %weight, %local = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
     func.call @ggml_q8_0_project_tile_bf16(%rows, %blocks, %channels, %first, %column, %local, %input, %weight, %output, %scratch) : (index, index, index, index, index, index, buffer, buffer, buffer, view<4x32x8xf32>)
   } else {
-    %groups = kernel.workgroup.count<x> : index
     %panel = config.get @inkling.attention.panel : index
-    %tasks = func.call pure @inkling_projection_tasks(%rows, %panel) : (index, index) -> (index)
-    %c0 = index.constant 0 : index
-    %c1 = index.constant 1 : index
-    %waves = index.constant 4 : index
-    %width = index.constant 2304 : index
-    %row_bytes = index.constant 2448 : offset
-    %block_bytes = index.constant 34 : offset
-    %scale_bytes = index.constant 2 : offset
-    %wave_width = target.subgroup.size : index
-    %wave = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
-    %start = index.madd %group, %waves, %wave : index
-    %stride = index.mul %groups, %waves : index
-    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x8576xbf16>
-    %publishes = index.cmp eq, %lane, %c0 : index
-    scf.for %task = [%start to %tasks step %stride] {
-      %column = index.rem %task, %channels : index
-      %ordinal = index.div %task, %channels : index
-      %first = index.mul %ordinal, %panel : index
-      %input, %weight, %local = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
-      %scale_origin = index.scale %local, %row_bytes : index, offset -> offset
-      %code_origin = index.add %scale_origin, %scale_bytes : offset
-      %partial = func.call @ggml_q8_0_bf16_panel_dot(%width, %panel, %panel, %first, %rows, %lane, %wave_width, %scale_origin, %code_origin, %block_bytes, %block_bytes, %input, %weight) : (index, index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer) -> (vector<[%panel]xf32>)
-      %sums = kernel.subgroup.reduce<addf> %partial : vector<[%panel]xf32>
-      scf.if %publishes {
-        scf.for %i = [%c0 to %panel step %c1] unroll {
-          %row = index.add %first, %i : index
-          %active = index.cmp ult, %row, %rows : index
-          scf.if %active {
-            %sum = vector.extract %sums[%i] : vector<[%panel]xf32> -> f32
-            %bf = scalar.fptrunc %sum : f32 to bf16
-            view.store %bf, %out[%row, %column] : bf16, view<[%rows]x8576xbf16>
-          }
-        }
-      }
-    }
+    %q8 = scalar.constant false : i1
+    template.apply<@inkling.attention.input_panel>(%q8, %panel, %rows, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative, %output) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   kernel.return
 }

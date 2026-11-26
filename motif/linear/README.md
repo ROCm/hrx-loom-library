@@ -5,6 +5,11 @@ loop geometry, accumulation, and reuse of weight packets, while representation
 motifs own packed-byte interpretation. Launchable kernels supply workload facts,
 grid geometry, and the target execution context.
 
+For dense BF16 weights, `projection_bf16_panel_dot` reuses each eight-element
+weight packet across a small group of activation rows. It returns one F32
+partial per row per lane. The caller owns subgroup reduction, output rounding,
+and the decision to use a cooperative matrix tile for larger packets.
+
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
 across all four activation rows. No expanded weight tensor is materialized.

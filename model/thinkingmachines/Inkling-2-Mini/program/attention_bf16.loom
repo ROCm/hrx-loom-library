@@ -1,0 +1,96 @@
+// A narrow packet contracts subgroups of up to four activation rows against
+// one weight row. Larger packets share their weight and activation tiles in
+// workgroup memory on targets with wave32 matrix operations.
+func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
+
+func.decl pure @inkling_projection_groups(%rows: index, %columns: index, %units: index, %wave_width: index) -> (index, index)
+
+func.decl pure @inkling_projection_source(%column: index, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer) -> (buffer, buffer, index)
+
+template.decl @inkling.attention.input_panel(%bf16: i1, %panel: index, %rows: index, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer)
+
+template.decl pure @inkling.matrix.wmma16() -> (i1)
+
+template.decl @projection.linear_bf16_tile(%rows: index, %inputs: index, %outputs: index, %row_origin: index, %output_origin: index, %weight_rows: index, %weight_origin: index, %output_layout: encoding<layout>, %input: buffer, %weight: buffer, %output: buffer)
+
+func.def pure inline @inkling_bf16_input_tiled(%rows: index) -> (i1) {
+  %c4 = index.constant 4 : index
+  %wide = index.cmp ugt, %rows, %c4 : index
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  %tiled = scalar.andi %wide, %supported : i1
+  func.return %tiled : i1
+}
+
+kernel.def @inkling_attention_bf16_rows(%rows: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %channels = index.constant 8576 : index
+  %units = target.execution.unit.count : index
+  %width = target.subgroup.size : index
+  %tiled = func.call pure @inkling_bf16_input_tiled(%rows) : (index) -> (i1)
+  %active = scf.select %tiled, %c0, %rows : index
+  %groups, %threads = func.call pure @inkling_projection_groups(%active, %channels, %units, %width) : (index, index, index, index) -> (index, index)
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %native = scalar.constant true : i1
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %single = index.cmp eq, %rows, %c1 : index
+  scf.if %single {
+    template.apply<@inkling.attention.input_panel>(%native, %c1, %rows, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative, %output) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    template.apply<@inkling.attention.input_panel>(%native, %c4, %rows, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative, %output) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+func.def pure inline @inkling_bf16_row_tiles(%rows: index) -> (index) {
+  %tile = index.constant 64 : index
+  %bias = index.constant 63 : index
+  %rounded = index.add %rows, %bias : index
+  %tiles = index.div %rounded, %tile : index
+  func.return %tiles : index
+}
+
+kernel.def @inkling_attention_bf16_matrix(%rows: index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %per_unit = index.constant 8 : index
+  %columns = index.constant 134 : index
+  %capacity = index.mul %units, %per_unit : index
+  %available = index.div %capacity, %columns : index
+  %workers = index.max %available, %c1 : index
+  %tiles = func.call pure @inkling_bf16_row_tiles(%rows) : (index) -> (index)
+  %resident = index.min %tiles, %workers : index
+  %tiled = func.call pure @inkling_bf16_input_tiled(%rows) : (index) -> (i1)
+  %groups = scf.select %tiled, %resident, %c0 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %columns, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %q_input: buffer, %k_input: buffer, %v_input: buffer, %query: buffer, %key: buffer, %value: buffer, %gate: buffer, %relative: buffer, %output: buffer) {
+  %supported = template.apply<@inkling.matrix.wmma16>() pure : () -> (i1)
+  scf.if %supported {
+    %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+    %tile = index.constant 64 : index
+    %column_tiles = index.constant 134 : index
+    %x = kernel.workgroup.id<x> : index
+    %y = kernel.workgroup.id<y> : index
+    %groups = kernel.workgroup.count<x> : index
+    %tiles = func.call pure @inkling_bf16_row_tiles(%rows) : (index) -> (index)
+    %tile_column = index.assume %y [ge(%y, 0), lt(%y, %column_tiles)] : index
+    %column = index.mul %tile_column, %tile : index
+    %input, %weight, %weight_column = func.call pure @inkling_projection_source(%column, %q_input, %k_input, %v_input, %query, %key, %value, %gate, %relative) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer, buffer, index)
+    // All five segments begin on a 64-column boundary. The widest has 3,072 rows.
+    %local = index.assume %weight_column [range(%weight_column, 0, 3008)] : index
+    %weight_rows = index.add %local, %tile : index
+    %inputs = index.constant 2304 : index
+    %outputs = index.constant 8576 : index
+    %layout = encoding.layout.dense : encoding<layout>
+    scf.for %ordinal = [%x to %tiles step %groups] {
+      %row = index.mul %ordinal, %tile : index
+      template.apply<@projection.linear_bf16_tile>(%rows, %inputs, %outputs, %row, %column, %weight_rows, %local, %layout, %input, %weight, %output) : (index, index, index, index, index, index, index, encoding<layout>, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
