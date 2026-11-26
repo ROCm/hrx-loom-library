@@ -34,6 +34,8 @@ the resulting 24-byte policy into the model's resident row. The sampler
 and chat programs share [JSON string decoding](request_strings.loom), so
 escaped option keys and ordinary UTF-8 keys have the same meaning.
 
+A policy that reads several named fields can enumerate the object once with `json.members_range` and pass its source, row table, count, and decoded key to `text.json.member.find`. The result is the last matching row, or `-1` for an absent field. Literal and escaped spellings of the same key address the same member. Both the key and value ranges in that row still refer to the original source. [JSON member lookup](request_members.loom)
+
 A chat template that includes a probability or effort in its prompt can call `text.format_fraction` with a validated value in [0, 1]. Equivalent request numbers such as `0.4200` and `4.2e-1` produce the same tokenizable text, `0.42`. The formatter returns the shortest decimal that rounds to the input binary64 value, using scientific notation below `0.0001`. [Request numbers](request_number.cxx)
 
 The [resident origins provider](resident_origins.loom) applies the service's

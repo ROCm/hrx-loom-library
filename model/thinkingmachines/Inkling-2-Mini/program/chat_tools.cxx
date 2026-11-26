@@ -41,6 +41,7 @@ struct Members {
                                                           Size begin,
                                                           Size length);
 [[loom::symbol("text.format_fraction")]] Bytes format_fraction(double value);
+[[loom::symbol("text.json.member.find")]] Size find_member(Bytes source, Bytes records, Size count, Bytes key);
 [[loom::symbol("text.json.string")]] Bytes decode_string(Bytes source, Size begin, Size length);
 
 struct Bounds {
@@ -201,19 +202,9 @@ void quote(Writer& out, Bytes text, Slice range) {
 }
 
 static Field lookup(Bytes source, Members entries, Bytes wanted) {
-  Field result = {{0, 0}, {0, 0}, -1};
-  for (Size i = 0; i < entries.count; ++i) {
-    Field member = field(entries, i);
-    if (member.key.length == length(wanted)) {
-      if (compare(source, member.key, wanted, {0, length(wanted)}) == 0) {
-        result = member;
-      }
-    } else if (member.key.length > length(wanted) &&
-               equal(decoded(source, member.key), wanted)) {
-      result = member;
-    }
-  }
-  return result;
+  Size row = find_member(source, entries.records, entries.count, wanted);
+  if (row < 0) return {{0, 0}, {0, 0}, -1};
+  return field(entries, row);
 }
 
 // The work stack stores source ranges and punctuation. Container expansion

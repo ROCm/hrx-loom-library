@@ -154,6 +154,12 @@ class ChatRequestTest(unittest.TestCase):
                     {"role": "tool", "tool_call_id": parsed["id"], "content": "done"}]
         self.assertIn(call("read", '{"text":"a<b"}'), self.run_request(messages, [READ])["prompt"])
 
+    def test_last_decoded_member_supplies_the_call(self):
+        payload = r'{"name":"edit","args":{},"na\u006de":"read","\u0061rgs":{"text":"λ"}}'
+        response = MODEL + "read" + INVOKE + payload + END
+        [parsed] = self.run_request([USER], [READ], response, chunk=1)["tool_calls"]
+        self.assertEqual(parsed["function"], {"name": "read", "arguments": '{"text":"λ"}'})
+
     def test_final_partial_delimiter(self):
         for channel, key, fragment in [(TEXT, "content", "Blue <|con"), (THOUGHT, "reasoning_content", "work<|end_")]:
             with self.subTest(channel=key):
