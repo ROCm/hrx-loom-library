@@ -36,8 +36,6 @@ func.decl @flash_next_cache_origin(%rows: buffer, %row: index, %plane_origin: of
 
 func.decl @flash_next_row_state(%rows: buffer, %row: index, %position: index, %layer_origin: offset) -> (offset, offset)
 
-amdgpu.target<gfx11-generic> @qsa_wave32 {subgroup_size = 32}
-
 func.decl @qsa_rotary_coefficients(%position: index, %pair: index) -> (bf16, bf16)
 
 template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
@@ -233,12 +231,15 @@ kernel.def @qsa_index_matrix(%count: index, %width: index) {
   kernel.return
 }
 
-// One wave retains a complete head in lane-private registers. Each lane owns
-// up to eight channels separated by the wave width; only the first two rotate.
-// The F32 norm accumulation and both BF16 rounding boundaries match the model.
+// Normalize the full head in F32 and rotate its first 64 channels, rounding
+// to BF16 after normalization and again after rotation.
 // Input/output regions are disjoint. A stride of 16 writes packed rows, while
 // 64 writes one member of a four-token cache panel without touching its peers.
-func.def public inline @qsa_normalize_rotate(%width_arg: index, %position: index, %input: buffer, %input_origin: offset, %weight: buffer, %output: buffer, %output_origin: offset, %output_group_stride: index) {
+template.decl @flash_next.qsa_normalize_rotate(%width_arg: index, %position: index, %input: buffer, %input_origin: offset, %weight: buffer, %output: buffer, %output_origin: offset, %output_group_stride: index)
+
+// Lane i owns both members of rotary pair (i, i + 32). Its other channels
+// stay in registers until the subgroup finishes computing the head norm.
+template.def<@flash_next.qsa_normalize_rotate> device requires [#target.subgroup.size<32>] @qsa_normalize_rotate_wave32(%width_arg: index, %position: index, %input: buffer, %input_origin: offset, %weight: buffer, %output: buffer, %output_origin: offset, %output_group_stride: index) {
   %width = index.assume %width_arg [range(%width_arg, 128, 256), multiple_of(%width_arg, 32)] : index
   %lane = kernel.subgroup.lane.id : index
   %stride = index.constant 32 : index
@@ -305,7 +306,7 @@ func.def public inline @qsa_normalize_rotate(%width_arg: index, %position: index
       view.store %packed, %outputs[%group, %component] : bf16, view<[%groups]x16xbf16, %output_layout>
     }
   }
-  func.return
+  template.return
 }
 
 // Indexer and main queries use source coordinates independently of causal
@@ -332,9 +333,24 @@ template.def<@flash_next.qsa_prepare_queries> device @qsa_prepare_queries_body(%
     %input_origin = index.scale %input_element, %element_bytes : index, offset -> offset
     %output_origin = index.scale %output_element, %element_bytes : index, offset -> offset
     %output_group_stride = index.constant 16 : index
-    func.call @qsa_normalize_rotate(%width, %position, %input, %input_origin, %weight, %output, %output_origin, %output_group_stride) : (index, index, buffer, offset, buffer, buffer, offset, index)
+    template.apply<@flash_next.qsa_normalize_rotate>(%width, %position, %input, %input_origin, %weight, %output, %output_origin, %output_group_stride) : (index, index, buffer, offset, buffer, buffer, offset, index)
   }
   template.return
+}
+
+// Each panel covers up to four tokens, one per subgroup. The target bounds
+// the worker count and the workers stride over the packet's live token prefix.
+func.def public pure inline @qsa_block_workers(%heads: index, %lanes: index, %units: index) -> (index, index) {
+  %tokens = config.get @flash_next.token_count : index
+  %maximum_waves = index.constant 4 : index
+  %waves = index.min %tokens, %maximum_waves : index
+  %threads = index.mul %waves, %lanes : index
+  %one = index.constant 1 : index
+  %padding = index.sub %waves, %one : index
+  %rounded = index.add %tokens, %padding : index
+  %panels = index.div %rounded, %waves : index
+  %workers = func.call pure @flash_next_token_workers(%panels, %heads, %units) : (index, index, index) -> (index)
+  func.return %workers, %threads : index, index
 }
 
 // Four wave-private queries share a physical group. The target bounds the
@@ -353,10 +369,12 @@ func.def pure inline @qsa_query_workers(%heads: index, %units: index) -> (index)
   func.return %workers : index
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_queries(%neural_enabled: i1, %heads: index) {
+kernel.def @qsa_prepare_queries(%neural_enabled: i1, %heads: index) {
   %units = target.execution.unit.count : index
   %workers = func.call pure @qsa_query_workers(%heads, %units) : (index, index) -> (index)
-  %threads = index.constant 128 : index
+  %waves = index.constant 4 : index
+  %lanes = target.subgroup.size : index
+  %threads = index.mul %waves, %lanes : index
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
@@ -369,10 +387,12 @@ kernel.def target(@qsa_wave32) @qsa_prepare_queries(%neural_enabled: i1, %heads:
   kernel.return
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_queries_mixed(%neural_enabled: i1, %heads: index) {
+kernel.def @qsa_prepare_queries_mixed(%neural_enabled: i1, %heads: index) {
   %units = target.execution.unit.count : index
   %workers = func.call pure @qsa_query_workers(%heads, %units) : (index, index) -> (index)
-  %threads = index.constant 128 : index
+  %waves = index.constant 4 : index
+  %lanes = target.subgroup.size : index
+  %threads = index.mul %waves, %lanes : index
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
@@ -384,10 +404,12 @@ kernel.def target(@qsa_wave32) @qsa_prepare_queries_mixed(%neural_enabled: i1, %
   kernel.return
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_queries_remapped(%neural_enabled: i1, %heads: index) {
+kernel.def @qsa_prepare_queries_remapped(%neural_enabled: i1, %heads: index) {
   %units = target.execution.unit.count : index
   %workers = func.call pure @qsa_query_workers(%heads, %units) : (index, index) -> (index)
-  %threads = index.constant 128 : index
+  %waves = index.constant 4 : index
+  %lanes = target.subgroup.size : index
+  %threads = index.mul %waves, %lanes : index
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
@@ -404,19 +426,12 @@ kernel.def target(@qsa_wave32) @qsa_prepare_queries_remapped(%neural_enabled: i1
 // Four independent waves own neighboring tokens and stride the live prefix.
 // Only the final member pools a block; inactive and incomplete blocks do not
 // publish, regardless of which physical worker visits them.
-kernel.def target(@qsa_wave32) @qsa_pool_blocks(%neural_enabled: i1) {
-  %tokens = config.get @flash_next.token_count : index
-  %wave_width = index.constant 32 : index
-  %maximum_waves = index.constant 4 : index
-  %waves = index.min %tokens, %maximum_waves : index
-  %threads = index.mul %waves, %wave_width : index
+kernel.def @qsa_pool_blocks(%neural_enabled: i1) {
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
-  %padding = index.sub %waves, %c1 : index
-  %rounded = index.add %tokens, %padding : index
-  %panels = index.div %rounded, %waves : index
+  %lanes = target.subgroup.size : index
   %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %workers, %threads = func.call pure @qsa_block_workers(%c1, %lanes, %units) : (index, index, index) -> (index, index)
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%tail_origin: offset, %epoch_arg: buffer, %mapping_arg: buffer, %rows_arg: buffer, %raw: buffer, %arena: buffer, %pooled: buffer) {
@@ -430,6 +445,9 @@ kernel.def target(@qsa_wave32) @qsa_pool_blocks(%neural_enabled: i1) {
   %workers = kernel.workgroup.count<x> : index
   %wave = kernel.subgroup.id : index
   %waves = kernel.subgroup.count : index
+  %width = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %channels_per_lane = index.div %width, %lanes : index
   %first_token = index.madd %worker, %waves, %wave : index
   %stride = index.mul %workers, %waves : index
   scf.for %token = [%first_token to %end step %stride] {
@@ -446,32 +464,32 @@ kernel.def target(@qsa_wave32) @qsa_pool_blocks(%neural_enabled: i1) {
       %tail = buffer.view %arena[%reader] : buffer -> view<3x128xbf16>
       %outputs = buffer.view %pooled[%origin] : buffer -> view<[%tokens]x128xbf16>
       %lane = kernel.subgroup.lane.id : index
-      %channel = index.mul %lane, %c4 : index
+      %channel = index.mul %lane, %channels_per_lane : index
       %c0 = index.constant 0 : index
       %c1 = index.constant 1 : index
-      %c0v = vector.splatf 0.0 : vector<4xf32>
-      %total = scf.for %slot = [%c0 to %c4 step %c1](%sum = %c0v : vector<4xf32>) -> (vector<4xf32>) {
+      %c0v = vector.splatf 0.0 : vector<[%channels_per_lane]xf32>
+      %total = scf.for %slot = [%c0 to %c4 step %c1](%sum = %c0v : vector<[%channels_per_lane]xf32>) -> (vector<[%channels_per_lane]xf32>) {
         %logical = index.add %block_begin, %slot : index
         %prior = index.cmp ult, %logical, %first : index
-        %packed = scf.if %prior -> (vector<4xbf16>) {
+        %packed = scf.if %prior -> (vector<[%channels_per_lane]xbf16>) {
           %tail_slot = index.assume %slot [range(%slot, 0, 2)] : index
-          %value = vector.load %tail[%tail_slot, %channel] : view<3x128xbf16> -> vector<4xbf16>
-          scf.yield %value : vector<4xbf16>
+          %value = vector.load %tail[%tail_slot, %channel] : view<3x128xbf16> -> vector<[%channels_per_lane]xbf16>
+          scf.yield %value : vector<[%channels_per_lane]xbf16>
         } else {
           %relative = index.sub %logical, %first : index
           %input_token_value = index.add %begin, %relative : index
           %input_token = index.assume %input_token_value [range(%input_token_value, 0, 32767), lt(%input_token_value, %tokens)] : index
-          %value = vector.load %raw_view[%input_token, %channel] : view<[%tokens]x128xbf16> -> vector<4xbf16>
-          scf.yield %value : vector<4xbf16>
+          %value = vector.load %raw_view[%input_token, %channel] : view<[%tokens]x128xbf16> -> vector<[%channels_per_lane]xbf16>
+          scf.yield %value : vector<[%channels_per_lane]xbf16>
         }
-        %value = vector.extf %packed : vector<4xbf16> to vector<4xf32>
-        %next = vector.addf %sum, %value : vector<4xf32>
-        scf.yield %next : vector<4xf32>
+        %value = vector.extf %packed : vector<[%channels_per_lane]xbf16> to vector<[%channels_per_lane]xf32>
+        %next = vector.addf %sum, %value : vector<[%channels_per_lane]xf32>
+        scf.yield %next : vector<[%channels_per_lane]xf32>
       }
-      %quarter = vector.splatf 0.25 : vector<4xf32>
-      %mean = vector.mulf %total, %quarter : vector<4xf32>
-      %packed = vector.fptrunc %mean : vector<4xf32> to vector<4xbf16>
-      vector.store %packed, %outputs[%token, %channel] : vector<4xbf16>, view<[%tokens]x128xbf16>
+      %quarter = vector.splatf 0.25 : vector<[%channels_per_lane]xf32>
+      %mean = vector.mulf %total, %quarter : vector<[%channels_per_lane]xf32>
+      %packed = vector.fptrunc %mean : vector<[%channels_per_lane]xf32> to vector<[%channels_per_lane]xbf16>
+      vector.store %packed, %outputs[%token, %channel] : vector<[%channels_per_lane]xbf16>, view<[%tokens]x128xbf16>
     }
   }
   kernel.return
@@ -520,25 +538,18 @@ template.def<@flash_next.qsa_prepare_blocks> device @qsa_prepare_blocks_body(%mi
       %lane = kernel.subgroup.lane.id : index
       %axis = index.rem %lane, %c3 : index
       %coordinate = func.call @qsa_group_coordinate(%mixed, %remapped, %source_capacity, %origin_capacity, %coordinate_origin, %logical, %first, %source_first, %begin, %row, %axis, %inputs, %origins, %rows, %working) : (index, i1, index, index, offset, index, index, index, index, index, index, buffer, buffer, buffer, buffer) -> (index)
-      func.call @qsa_normalize_rotate(%width, %coordinate, %pooled, %input_origin, %weight, %arena, %output_origin, %output_group_stride) : (index, index, buffer, offset, buffer, buffer, offset, index)
+      template.apply<@flash_next.qsa_normalize_rotate>(%width, %coordinate, %pooled, %input_origin, %weight, %arena, %output_origin, %output_group_stride) : (index, index, buffer, offset, buffer, buffer, offset, index)
     }
   }
   template.return
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_blocks(%neural_enabled: i1) {
-  %tokens = config.get @flash_next.token_count : index
-  %wave_width = index.constant 32 : index
-  %maximum_waves = index.constant 4 : index
-  %waves = index.min %tokens, %maximum_waves : index
-  %threads = index.mul %waves, %wave_width : index
+kernel.def @qsa_prepare_blocks(%neural_enabled: i1) {
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
-  %padding = index.sub %waves, %c1 : index
-  %rounded = index.add %tokens, %padding : index
-  %panels = index.div %rounded, %waves : index
+  %lanes = target.subgroup.size : index
   %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %workers, %threads = func.call pure @qsa_block_workers(%c1, %lanes, %units) : (index, index, index) -> (index, index)
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer) {
@@ -549,19 +560,12 @@ kernel.def target(@qsa_wave32) @qsa_prepare_blocks(%neural_enabled: i1) {
   kernel.return
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_blocks_mixed(%neural_enabled: i1) {
-  %tokens = config.get @flash_next.token_count : index
-  %wave_width = index.constant 32 : index
-  %maximum_waves = index.constant 4 : index
-  %waves = index.min %tokens, %maximum_waves : index
-  %threads = index.mul %waves, %wave_width : index
+kernel.def @qsa_prepare_blocks_mixed(%neural_enabled: i1) {
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
-  %padding = index.sub %waves, %c1 : index
-  %rounded = index.add %tokens, %padding : index
-  %panels = index.div %rounded, %waves : index
+  %lanes = target.subgroup.size : index
   %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %workers, %threads = func.call pure @qsa_block_workers(%c1, %lanes, %units) : (index, index, index) -> (index, index)
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer) {
@@ -571,19 +575,12 @@ kernel.def target(@qsa_wave32) @qsa_prepare_blocks_mixed(%neural_enabled: i1) {
   kernel.return
 }
 
-kernel.def target(@qsa_wave32) @qsa_prepare_blocks_remapped(%neural_enabled: i1) {
-  %tokens = config.get @flash_next.token_count : index
-  %wave_width = index.constant 32 : index
-  %maximum_waves = index.constant 4 : index
-  %waves = index.min %tokens, %maximum_waves : index
-  %threads = index.mul %waves, %wave_width : index
+kernel.def @qsa_prepare_blocks_remapped(%neural_enabled: i1) {
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
-  %padding = index.sub %waves, %c1 : index
-  %rounded = index.add %tokens, %padding : index
-  %panels = index.div %rounded, %waves : index
+  %lanes = target.subgroup.size : index
   %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%panels, %c1, %units) : (index, index, index) -> (index)
+  %workers, %threads = func.call pure @qsa_block_workers(%c1, %lanes, %units) : (index, index, index) -> (index, index)
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%source_capacity: index, %origin_capacity: index, %inputs: buffer, %origins: buffer, %coordinate_origin: offset, %index_origin: offset, %epoch: buffer, %mapping: buffer, %rows: buffer, %pooled: buffer, %weight: buffer, %arena: buffer, %working: buffer) {
