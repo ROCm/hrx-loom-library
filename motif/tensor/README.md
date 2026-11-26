@@ -12,6 +12,10 @@ layouts, or aliasing rules remain explicit even when two operations implement
 the same mathematical formula. Each source documents those contracts beside
 its public declarations.
 
+A workgroup normalizing one row can give each lane’s partial sums of squares to `normalization.biased_mean_square_f32`. It reduces the full row and returns its mean square plus epsilon. Inkling accumulates separate products and sums for its vocabulary embeddings. Qwen Flash-Next uses fused multiply-add for its draft predictor. Each model takes the inverse square root with its own math permissions. [RMS statistics](rms_statistics.loom)
+
+For an embedding that feeds both a residual stream and a weighted, RMS-normalized stream, each lane passes its retained packet and the inverse RMS to `embedding.publish_row_and_rms_f32`. It writes the original F32 channels and their normalized, channel-weighted values in one pass. The caller can decode a vocabulary row or supply a projected image row before publication. [F32 embedding publication](embedding_publication.loom)
+
 For rotary attention with a common phase per channel pair, pass the two F32
 values, cosine, and sine to `attention.rotary_pair_f32`. The caller chooses
 where to round. Inkling rounds the normalized channels to BF16 before rotation,
