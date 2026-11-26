@@ -6,6 +6,7 @@ licenses, execution limits, and a complete fetch-to-request workflow.
 
 | Model | Use |
 | --- | --- |
+| [Inkling 2 Mini](thinkingmachines/Inkling-2-Mini/OVERVIEW.md) | Mixture-of-experts text chat with DSpark speculative decoding and an optional LoRA adapter. |
 | [Moonshine Streaming Tiny](moonshine-ai/moonshine-streaming-tiny/OVERVIEW.md) | English speech recognition. |
 | [Pocket TTS](kyutai/pocket-tts/OVERVIEW.md) | English speech synthesis with stock voices or uploaded voice samples. |
 | [Qwen3.8 27B](Qwen/Qwen3.8-27B/OVERVIEW.md) | Text and image-conditioned chat, with optional speculative drafting. |
