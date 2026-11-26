@@ -13,7 +13,8 @@ bazel test --config=asan --config=amdgpu \
   //model/thinkingmachines/Inkling-2-Mini/test/...
 ```
 
-The unsuffixed targets select BF16 chat. The `_compact` targets specialize the
+The catalog presets use Unsloth’s UD-Q4_K_XL GGUF checkpoint. The unsuffixed
+targets store attention history in BF16. The `_compact` targets specialize the
 same programs with compressed attention history. The `_lora` targets select
 commands with a binding for the adapter. The `model_release` output group writes
 each self-contained card, lock, and program set to a `<target>.release/`
@@ -30,6 +31,12 @@ runs once, the twelve-layer core runs three times, and the six-layer coda
 runs once. Each of the 48 visits owns its own attention and convolution
 history. DSpark shares the target's input embedding and vocabulary
 projection. [Publisher configuration](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/config.json)
+
+The attention output and vocabulary scorer take their weight encoding from the
+checkpoint. The GGUF stores these matrices as Q8_0, and the publisher stores
+them as BF16. Both feed the same residual update and token selection. Attention
+rounds its 2,304 output channels to BF16. Vocabulary scoring keeps 200,058
+logits in FP32 and applies the model’s soft cap of 30 before sampling.
 
 For each token the target supplies four rows to DSpark, taken after visits
 5, 23, and 41 (counting from one) and after final normalization. The draft

@@ -5,14 +5,21 @@ loop geometry, accumulation, and reuse of weight packets, while representation
 motifs own packed-byte interpretation. Launchable kernels supply workload facts,
 grid geometry, and the target execution context.
 
-For dense BF16 weights, `projection_bf16_panel_dot` reuses each eight-element
-weight packet across a small group of activation rows. It returns one F32
-partial per row per lane. The caller owns subgroup reduction, output rounding,
-and the decision to use a cooperative matrix tile for larger packets.
+The shared row-panel traversal assigns output columns to subgroups, reduces
+their FP32 sums, and guards the last partial panel. A caller can publish BF16
+residuals or soft-capped FP32 scores. GGML and dense BF16 projections use the
+same row and column ordering. Both use the same BF16 pair arithmetic when
+their operands are in BF16. A Vulkan composition widens the operands to FP32
+and sums adjacent products. The RDNA composition selects grouped dot products.
 
-Dense BF16 and GGML share the same pair accumulation. The RDNA composition
-uses grouped dot products. Basic Vulkan shaders widen the operands to FP32
-and sum adjacent products.
+For dense BF16 weights, `linear::bf16::project<Width, Columns>` accepts
+activation and weight pointers into row-major matrices. `Width` is a positive
+multiple of 16. Each workgroup has four subgroups. For up to four live rows,
+lanes reuse each eight-element weight packet across the panel. Larger panels
+on wave32 matrix targets divide the reduction across the four waves and reuse
+each weight fragment for up to 64 activation rows. Other targets use the
+subgroup path throughout. The caller can select a larger cooperative tile
+when its output footprint fills the machine.
 
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
