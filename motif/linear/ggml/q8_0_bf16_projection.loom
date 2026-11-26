@@ -8,6 +8,12 @@
 // tile splits its records among four waves and reduces FP32 partials in
 // workgroup memory. Both output forms accumulate each scaled block in F32.
 
+func.decl @projection_panel_range(%rows: index, %columns: index, %panel: index, %waves: index) -> (index, index, index)
+
+func.decl @projection_store_sum(%capped: i1, %cap: f32, %rows: index, %columns: index, %row: index, %column: index, %sum: f32, %output: buffer)
+
+func.decl @projection_store_panel(%panel: index, %capped: i1, %cap: f32, %rows: index, %columns: index, %first: index, %column: index, %partial: vector<[%panel]xf32>, %output: buffer)
+
 func.decl @ggml_q8_0_bf16_panel_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %lane: index, %stride: index, %scale_origin: offset, %code_origin: offset, %scale_stride: offset, %code_stride: offset, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
 template.decl @ggml.q8_0_bf16.wave_dot16_blocks(%blocks: index, %wave: index, %waves: index, %input_origin: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<8xf32>)
@@ -26,22 +32,6 @@ func.def public inline @ggml_q8_0_project_rows_bf16(%rows: index, %blocks: index
   %capped = scalar.constant false : i1
   %unused_cap = scalar.constant 0.0 : f32
   func.call @ggml_q8_0_project_rows(%rows, %blocks, %columns, %matrix, %panel, %capped, %unused_cap, %input, %weight, %output) : (index, index, index, i1, index, i1, f32, buffer, buffer, buffer)
-  func.return
-}
-
-func.def inline @ggml_q8_0_publish_row(%capped: i1, %cap: f32, %rows: index, %columns: index, %row: index, %column: index, %sum: f32, %output: buffer) {
-  %origin = index.constant 0 : offset
-  scf.if %capped {
-    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
-    %normalized = scalar.divf %sum, %cap : f32
-    %tanh = scalar.tanhf<afn> %normalized : f32
-    %value = scalar.mulf %cap, %tanh : f32
-    view.store %value, %out[%row, %column] : f32, view<[%rows]x[%columns]xf32>
-  } else {
-    %out = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
-    %value = scalar.fptrunc %sum : f32 to bf16
-    view.store %value, %out[%row, %column] : bf16, view<[%rows]x[%columns]xbf16>
-  }
   func.return
 }
 
@@ -98,7 +88,7 @@ func.def inline @ggml_q8_0_project_tile(%rows: index, %blocks: index, %columns: 
       %valid = index.cmp ult, %row, %rows : index
       scf.if %valid {
         %v = vector.extract %combined[%e] : vector<8xf32> -> f32
-        func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %v, %output) : (i1, f32, index, index, index, index, f32, buffer)
+        func.call @projection_store_sum(%capped, %cap, %rows, %columns, %row, %column, %v, %output) : (i1, f32, index, index, index, index, f32, buffer)
       }
     }
   }
@@ -137,21 +127,10 @@ func.def inline @ggml_q8_0_project_rows(%rows: index, %blocks: index, %columns: 
     %scale_bytes = index.constant 2 : offset
     %width = index.mul %blocks, %block_width : index
     %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
-    %c1 = index.constant 1 : index
-    %extra = index.sub %panel, %c1 : index
-    %rounded = index.add %rows, %extra : index
-    %panels = index.div %rounded, %panel : index
-    %tasks = index.mul %panels, %columns : index
-    %c0 = index.constant 0 : index
     %waves = index.constant 4 : index
     %wave_width = target.subgroup.size : index
-    %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
-    %group = kernel.workgroup.id<x> : index
-    %groups = kernel.workgroup.count<x> : index
-    %start = index.madd %group, %waves, %wave : index
-    %stride = index.mul %groups, %waves : index
-    %publishes = index.cmp eq, %lane, %c0 : index
+    %start, %tasks, %stride = func.call @projection_panel_range(%rows, %columns, %panel, %waves) : (index, index, index, index) -> (index, index, index)
     scf.for %task = [%start to %tasks step %stride] {
       %column = index.rem %task, %columns : index
       %ordinal = index.div %task, %columns : index
@@ -159,17 +138,7 @@ func.def inline @ggml_q8_0_project_rows(%rows: index, %blocks: index, %columns: 
       %scale_origin = index.scale %column, %row_bytes : index, offset -> offset
       %code_origin = index.add %scale_origin, %scale_bytes : offset
       %partial = func.call @ggml_q8_0_bf16_panel_dot(%width, %panel, %panel, %first, %rows, %lane, %wave_width, %scale_origin, %code_origin, %block_bytes, %block_bytes, %input, %weight) : (index, index, index, index, index, index, index, offset, offset, offset, offset, buffer, buffer) -> (vector<[%panel]xf32>)
-      %sums = kernel.subgroup.reduce<addf> %partial : vector<[%panel]xf32>
-      scf.if %publishes {
-        scf.for %i = [%c0 to %panel step %c1] unroll {
-          %row = index.add %first, %i : index
-          %active = index.cmp ult, %row, %rows : index
-          scf.if %active {
-            %sum = vector.extract %sums[%i] : vector<[%panel]xf32> -> f32
-            func.call @ggml_q8_0_publish_row(%capped, %cap, %rows, %columns, %row, %column, %sum, %output) : (i1, f32, index, index, index, index, f32, buffer)
-          }
-        }
-      }
+      func.call @projection_store_panel(%panel, %capped, %cap, %rows, %columns, %first, %column, %partial, %output) : (index, i1, f32, index, index, index, index, vector<[%panel]xf32>, buffer)
     }
   }
   func.return
