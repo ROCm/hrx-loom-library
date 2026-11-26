@@ -33,6 +33,15 @@ same rule. The portable implementation uses 32-bit significand arithmetic.
 A caller with a correctly rounded division implementation can use it for the
 same result.
 
+A projection can read the same 32-channel block from several token rows
+with `ggml.q8_1_planar.gather_rows32`. Pass the full matrix dimensions
+(up to 8192 rows and 8192 groups per row) and the logical row indices
+in the order the workitem consumes them.
+Consecutive rows can use `vector.iota`. Repeated rows are valid, and
+out-of-range rows or groups yield zero codes, scale, and sum. The Q6_K
+projection reuses the resulting codes and scales across output channels.
+Affine formats can also consume the code sums.
+
 Each source owns its byte layout, alignment, element interpretation, and
 upstream provenance. Consumers declare each format provider whose public
 symbols they use; an aggregate dependency does not re-export its symbols.
