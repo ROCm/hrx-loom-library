@@ -28,6 +28,35 @@ has two F32 metadata words after the code plane, its half-rounded scale and
 the sum of its signed codes. A fused producer with a register-resident
 block can publish these same bytes directly with the [format motif](../../../motif/format/ggml/q8_1_planar.loom).
 
+### Row-scaled F16
+
+Use `//kernel/ggml/quantize:scaled_f16_f32` to prepare a row-major F32 activation
+matrix for the [scaled F16 projections](../linear/). Supply disjoint buffers with
+`rows * width` F32 inputs, `rows * 2` F32 scale words, and `rows * width` F16
+outputs. The channel width is a multiple of 256 from 256 through 65,536.
+The kernel writes the live rows. The matrix consumer owns any additional rows
+needed for its physical tile.
+
+```loom
+kernel.launch @ggml_quantize_scaled_f16_f32[%rows](%rows, %width, %input, %scales, %packed) : [index](index, index, buffer, buffer, buffer)
+```
+
+The direct entry uses one 256-thread workgroup per row. It accepts up to
+8,192 rows within the dispatch budget. If expert routing or another producer
+can make the row count larger, pass the available workgroup count to the
+bounded entry. Both forms disable the launch for zero rows and produce the
+same bytes. The bounded form supports up to 2,097,152 rows with a budget of
+1 through 8,192 workgroups.
+
+```loom
+kernel.launch @ggml_quantize_scaled_f16_f32_bounded[%rows, %budget](%rows, %width, %input, %scales, %packed) : [index, index](index, index, buffer, buffer, buffer)
+```
+
+The first scale word multiplies each input before conversion to F16. Its
+reciprocal in the second word restores the scale after the contraction.
+A zero row has two unit scales. A fused producer can use the same
+[row representation and collective](../../../motif/format/ggml/scaled_f16.loom).
+
 ### Q8_1 x4
 
 The bounded x4 entry adds a caller-owned workgroup budget to the configuration
