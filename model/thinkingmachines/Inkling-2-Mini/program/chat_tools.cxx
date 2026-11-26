@@ -15,6 +15,11 @@ using Bytes = loom::type::buffer<const Byte>;
 using Storage = loom::type::buffer<Byte>;
 using Size = long long;
 using Offset = loom::type::offset;
+using text::json::Field;
+using text::json::Members;
+using text::json::lookup;
+using text::json::members;
+using Slice = text::json::Range;
 
 // Tags of the native json.members_range record.
 constexpr Size kString = 0;
@@ -23,18 +28,6 @@ constexpr Size kObject = 2;
 constexpr Size kArray = 3;
 constexpr Size kNull = 6;
 
-struct Members {
-  // Immediate key/value ranges relative to the original JSON buffer.
-  Bytes records;
-  // Container kind reported by json.members_range.
-  int kind;
-  // Number of five-word records.
-  Size count;
-};
-
-[[loom::import("json", "members_range")]] Members members(Bytes source,
-                                                          Size begin,
-                                                          Size length);
 [[loom::import("json", "unescape")]] Size unescape(Bytes source, Size begin,
                                                    Size length, Storage target,
                                                    Size offset);
@@ -71,28 +64,6 @@ namespace {
 }
 
 #define LITERAL(text) loom::buffer::root(loom::buffer::constant(text))
-
-struct Slice {
-  // Byte position in the source buffer.
-  Size begin;
-  // Number of bytes in this value.
-  Size length;
-};
-
-struct Field {
-  // Object member key, excluding quotes.
-  Slice key;
-  // Raw value, excluding quotes for strings.
-  Slice value;
-  // JSON member type as reported by the runtime.
-  Size type;
-};
-
-[[loom::inline]] static Field field(Members entries, Size index) {
-  auto words = loom::buffer::view<5>(
-      loom::buffer::cast<const Size>(entries.records), at(index * 40), {});
-  return {{words[0], words[1]}, {words[2], words[3]}, words[4]};
-}
 
 [[loom::inline]] static Byte byte(Bytes value, Size index) {
   return loom::buffer::view<1>(value, at(index), {})[0];
@@ -201,13 +172,6 @@ void quote(Writer& out, Bytes text, Slice range) {
   out.put('"');
 }
 
-template <bool Literal>
-static Field lookup(Bytes source, Members entries, text::json::MemberKey<Literal> wanted) {
-  Size row = text::json::find_member(source, entries.records, entries.count, wanted);
-  if (row < 0) return {{0, 0}, {0, 0}, -1};
-  return field(entries, row);
-}
-
 // The work stack stores source ranges and punctuation. Container expansion
 // retains integer records only, so nested schemas need no recursive VM calls.
 void push(Writer& stack, Slice range, Size type) {
@@ -257,7 +221,7 @@ void canonical(Writer& out, Bytes source, Slice initial, Size initial_type,
     for (Size i = 0; i < entries.count; ++i) {
       Size insert = i;
       if (sorted) {
-        Field f = field(entries, i);
+        Field f = entries[i];
         offsets[i] = key_end;
         sizes[i] = unescape(source, f.key.begin, f.key.length, keys, key_end);
         key_end += sizes[i];
@@ -274,7 +238,7 @@ void canonical(Writer& out, Bytes source, Slice initial, Size initial_type,
       order[insert] = i;
     }
     for (Size i = entries.count; i > 0; --i) {
-      Field child = field(entries, order[i - 1]);
+      Field child = entries[order[i - 1]];
       push(stack, child.value, child.type);
       if (object) {
         push(stack, {}, -':');
@@ -296,7 +260,7 @@ static Bytes declare_tools(Bytes schemas) {
   Writer out = writer(length(schemas) + 96);
   out.append(LITERAL("<|message_system|>tool_declare<|content_xml|>["));
   for (Size i = 0; i < tools.count; ++i) {
-    Field element = field(tools, i);
+    Field element = tools[i];
     require(element.type == kObject,
             LITERAL("tool declaration must be an object"));
     Members tool = members(schemas, element.value.begin, element.value.length);
@@ -518,7 +482,7 @@ void text_parts(Writer& out, Bytes source, Field content, Bytes header,
   } else if (content.type == kArray) {
     Members parts = members(source, content.value.begin, content.value.length);
     for (Size i = 0; i < parts.count; ++i) {
-      Field part = field(parts, i);
+      Field part = parts[i];
       if (part.type == kString) {
         envelope(out, header, name, text, decoded(source, part.value));
       } else {
@@ -544,7 +508,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   }
   Members list = members(source, calls.value.begin, calls.value.length);
   for (Size i = 0; i < list.count; ++i) {
-    Field item = field(list, i);
+    Field item = list[i];
     Members record = members(source, item.value.begin, item.value.length);
     Field function_fields = lookup(source, record, LOOM_TEXT_JSON_KEY("function"));
     require(function_fields.type == kObject,
@@ -597,7 +561,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
       members(request, history.value.begin, history.value.length);
   bool effort_written = false;
   for (Size i = 0; i < messages.count; ++i) {
-    Field entry = field(messages, i);
+    Field entry = messages[i];
     Members message_fields =
         members(request, entry.value.begin, entry.value.length);
     Bytes role =

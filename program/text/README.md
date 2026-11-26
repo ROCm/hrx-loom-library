@@ -42,7 +42,15 @@ the resulting 24-byte policy into the model's resident row. The sampler
 and chat programs share [JSON string decoding](request_strings.loom), so
 escaped option keys and ordinary UTF-8 keys have the same meaning.
 
-A policy that reads several named fields can enumerate the object once with `json.members_range` and pass its source, row table, count, and decoded key to `text.json.member.find`. The result is the last matching row, or `-1` for an absent field. Literal and escaped spellings of the same key address the same member. Both the key and value ranges in that row still refer to the original source. A query for a newline and a query for the two characters backslash and `n` select different fields. In C++, `text::json::find_member(source, rows, count, key)` takes a decoded UTF-8 buffer. Passing `LOOM_TEXT_JSON_KEY("name")` lets the importer select the literal comparison ahead of time. [JSON member lookup](request_members.loom) · [C++ interface](request_members.h)
+A policy that reads several named fields can enumerate an object once with `json.members_range`. Its rows preserve source order, duplicate names, and the original byte ranges. `text.json.member.find` returns the last row with the requested decoded name, or `-1` if absent. An escaped spelling such as `"na\u006de"` matches `name`. [JSON member lookup](request_members.loom)
+
+A C++ policy can index the same rows in order or look up a field by name. A field's `value` refers to the original request, so nested objects and arrays can be opened directly. A missing field has type `-1`. A key supplied by the request uses the same lookup as a literal. [C++ interface](request_members.h)
+
+```cpp
+auto fields = text::json::members(request, begin, length);
+auto name = text::json::lookup(request, fields, LOOM_TEXT_JSON_KEY("name"));
+auto selected = text::json::lookup(request, fields, decoded_key);
+```
 
 A model that prints complete tool schemas can pass the rows from `json.members(tools)` to `text.tools.join_schemas(tools, rows, count, opening, separator, closing)`. Each object's original bytes appear once between the model's framing strings, preserving field order, whitespace inside objects, and JSON escapes. A family that projects the inner function or renders XML supplies its own formatting. [Tool schema lists](tool_schemas.loom)
 

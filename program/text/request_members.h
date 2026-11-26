@@ -4,9 +4,47 @@
 #pragma once
 
 #include <loomcxx/buffer.h>
+#include <loomcxx/predicate.h>
+#include <loomcxx/view.h>
 
 namespace text::json {
 using Buffer = loom::type::buffer<const unsigned char>;
+
+struct Range {
+  // First byte in the original JSON source.
+  long long begin;
+  // Number of source bytes, excluding both quotes for strings.
+  long long length;
+};
+
+struct Field {
+  // Raw object key. Array elements have an empty key range.
+  Range key;
+  // Raw member value, including any original escape spellings.
+  Range value;
+  // Native JSON type, or -1 for an absent member.
+  long long type;
+};
+
+struct Members {
+  // Owned five-word rows in source order. Their ranges borrow the input.
+  Buffer records;
+  // Container kind returned by the native reader.
+  int kind;
+  // Number of rows.
+  long long count;
+
+  [[loom::inline]] Field operator[](long long index) const {
+    const auto position = index * static_cast<long long>(5 * sizeof(long long));
+    loom::assume(position >= 0);
+    auto row = loom::buffer::view<5>(loom::buffer::cast<const long long>(records),
+                                     loom::type::offset{static_cast<unsigned long long>(position)}, {});
+    return {{row[0], row[1]}, {row[2], row[3]}, row[4]};
+  }
+};
+
+[[loom::import("json", "members_range")]]
+Members members(Buffer source, long long begin, long long length);
 
 template <bool Literal>
 struct MemberKey {
@@ -33,6 +71,15 @@ template <bool Literal>
 [[loom::inline]] long long find_member(Buffer source, Buffer rows, long long count, MemberKey<Literal> key) {
   if constexpr (Literal) return detail::find_literal(source, rows, count, key.name);
   return find_member(source, rows, count, key.name);
+}
+
+// Several lookups can borrow the same parsed object. Later members override
+// earlier spellings of the same decoded name.
+template <typename Key>
+inline Field lookup(Buffer source, Members entries, Key key) {
+  const auto row = find_member(source, entries.records, entries.count, key);
+  if (row < 0) return {{0, 0}, {0, 0}, -1};
+  return entries[row];
 }
 }  // namespace text::json
 
