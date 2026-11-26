@@ -101,6 +101,20 @@ These are reusable Loom schedules, qualified for correctness through the
 packed-byte semantics, addressing, and numerical results; they do not establish
 a throughput comparison against another implementation.
 
+## Row-scaled F16 matrices with K-quant weights
+
+The [64×64 projection](scaled_f16_matrix64.loom) takes F16 activation
+rows and two F32 values per row, the packing scale and its inverse. Eight
+wave32 subgroups contract each K64 panel in four K16 steps. Q4_K, Q5_K,
+and Q6_K each reconstruct weights in F16 and accumulate in F32. The
+fused Q4_K entry feeds the same activation fragment to its gate and up
+products and writes SiLU(gate) × up. A tile whose packing scales are all
+zero leaves the destination untouched.
+
+The caller supplies whole 64-row and 64-channel tiles and K256 weight
+records. The inverse packing scale restores each output row to its
+original scale before publication or activation.
+
 ## Small Q5_K matrices with F32 storage
 
 `q5_k_f16_small.loom` contracts a complete 16- or 32-row input bank against
