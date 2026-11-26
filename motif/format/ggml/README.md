@@ -18,6 +18,14 @@ origin can read its scale and minimum once with
 that group with `ggml_q4_k_load_codes16` or `ggml_q5_k_load_codes16`.
 The existing `load_chunk16` forms return all three values together.
 
+An embedding reading original Q8_0 rows can use `ggml.q8_0.decode_row_packet`.
+Pass the number of channels per packet, the table, the row's byte offset, and
+the packet ordinal within that row. Widths 1, 2, 4, 8, 16, and 32 divide the
+32-code record. For example, packet 4 at width 8 selects the first eight
+channels of the next record and uses that record's F16 scale. The result is
+an F32 vector. Inkling keeps its four-channel packets for a row reduction,
+and Flash-Next rounds its eight-channel packets directly into BF16 residuals.
+
 The NVFP4 reader fetches a sixteen-weight chunk from the original 36-byte
 GGML record. A matrix kernel can retain the packed bits while staging its
 activations. A dot-product kernel can decode the signed integer codes and
