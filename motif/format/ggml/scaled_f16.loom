@@ -1,0 +1,77 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// A row-scaled F16 activation matrix stores packed row-major values and a
+// separate F32 packing scale and inverse for each live row.
+// For a finite peak with unbiased exponent above 13, packing lowers that
+// exponent to 13 before rounding to F16. The shift saturates at 100. Larger
+// values can still overflow when rounded to F16.
+// Zero rows use unit scales. Storage for inactive rows belongs to the caller.
+
+func.def public pure inline @ggml_scaled_f16_scales(%maximum: f32) -> (f32, f32) {
+  %fraction_bits = scalar.constant 23 : i32
+  %exponent_mask = scalar.constant 255 : i32
+  %bias = scalar.constant 127 : i32
+  %threshold = scalar.constant 140 : i32
+  %c0 = scalar.constant 0 : i32
+  %limit = scalar.constant 100 : i32
+  %bits = scalar.bitcast %maximum : f32 to i32
+  %high = scalar.shrui %bits, %fraction_bits : i32
+  %biased = scalar.andi %high, %exponent_mask : i32
+  %excess = scalar.subi %biased, %threshold : i32
+  %positive = scalar.maxsi %excess, %c0 : i32
+  %shift = scalar.minsi %positive, %limit : i32
+  %scale_exponent = scalar.subi %bias, %shift : i32
+  %inverse_exponent = scalar.addi %bias, %shift : i32
+  %scale_bits = scalar.shli %scale_exponent, %fraction_bits : i32
+  %inverse_bits = scalar.shli %inverse_exponent, %fraction_bits : i32
+  %scale = scalar.bitcast %scale_bits : i32 to f32
+  %inverse = scalar.bitcast %inverse_bits : i32 to f32
+  func.return %scale, %inverse : f32, f32
+}
+
+// All workitems of a one-dimensional group participate in packing one row.
+// Neighboring lanes read and write consecutive packets of four values.
+// A caller reusing a workgroup for more rows synchronizes before it reuses
+// the collective scratch. Input, scale pairs, and packed output are disjoint.
+template.decl @ggml.scaled_f16.publish_row(%live_rows: index, %row_id: index, %row_width: index, %input: buffer, %scales: buffer, %output: buffer)
+
+template.def<@ggml.scaled_f16.publish_row> device @ggml_scaled_f16_publish_row(%live_rows: index, %row_id: index, %row_width: index, %input: buffer, %scales: buffer, %output: buffer) {
+  %rows = index.assume %live_rows [range(%live_rows, 1, 2097152)] : index
+  %width = index.assume %row_width [range(%row_width, 256, 65536), multiple_of(%row_width, 256)] : index
+  %row = index.assume %row_id [lt(%row_id, %rows)] : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %packet = index.constant 4 : index
+  %threads = kernel.workgroup.size<x> : index
+  %packets = index.div %width, %packet : index
+  %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%packets]x4xf32>
+  %dest = buffer.view %output[%origin] : buffer -> view<[%rows]x[%packets]x4xf16>
+  %initial_maximum = scalar.constant 0.0 : f32
+  %local_max = scf.for %column = [%lane to %packets step %threads](%peak = %initial_maximum : f32) -> (f32) {
+    %in_bounds = index.assume %column [lt(%column, %packets)] : index
+    %values = vector.load %source[%row, %in_bounds, %c0] : view<[%rows]x[%packets]x4xf32> -> vector<4xf32>
+    %magnitudes = vector.absf %values : vector<4xf32>
+    %next = vector.reduce<maxnumf> %magnitudes, %peak : vector<4xf32>, f32
+    scf.yield %next : f32
+  }
+  %maximum = kernel.workgroup.reduce<maxnumf> %local_max : f32
+  %scale, %inverse = func.call pure @ggml_scaled_f16_scales(%maximum) : (f32) -> (f32, f32)
+  %factors = vector.splat %scale : vector<4xf32>
+  scf.for %column = [%lane to %packets step %threads] {
+    %in_bounds = index.assume %column [lt(%column, %packets)] : index
+    %values = vector.load %source[%row, %in_bounds, %c0] : view<[%rows]x[%packets]x4xf32> -> vector<4xf32>
+    %scaled = vector.mulf %values, %factors : vector<4xf32>
+    %packed = vector.fptrunc %scaled : vector<4xf32> to vector<4xf16>
+    vector.store %packed, %dest[%row, %in_bounds, %c0] : vector<4xf16>, view<[%rows]x[%packets]x4xf16>
+  }
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.if %leader {
+    %pairs = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+    view.store %scale, %pairs[%row, %c0] : f32, view<[%rows]x2xf32>
+    view.store %inverse, %pairs[%row, %c1] : f32, view<[%rows]x2xf32>
+  }
+  template.return
+}

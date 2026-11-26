@@ -42,6 +42,15 @@ out-of-range rows or groups yield zero codes, scale, and sum. The Q6_K
 projection reuses the resulting codes and scales across output channels.
 Affine formats can also consume the code sums.
 
+The [scaled F16 activation format](scaled_f16.loom) stores contiguous F16
+rows with a separate pair of F32 scale words per row. For finite values,
+`ggml_scaled_f16_scales` computes a packing scale of `2^-e` and inverse
+`2^e`, with `e = clamp(floor(log2(max_abs)) - 13, 0, 100)`. A zero row
+uses unit scales. The cap permits overflow to infinity for very large
+inputs. The workgroup collective `ggml.scaled_f16.publish_row` computes
+the peak and writes a single live row. Each lane reads adjacent groups of
+four values on both passes.
+
 Each source owns its byte layout, alignment, element interpretation, and
 upstream provenance. Consumers declare each format provider whose public
 symbols they use; an aggregate dependency does not re-export its symbols.
