@@ -6,7 +6,8 @@ tokenizer, and optional adapter. Source and relocatable-bytecode releases use
 the same checkpoints and service interfaces.
 
 ```sh
-bazel build //model/thinkingmachines/Inkling-2-Mini:source \
+bazel build --output_groups=model_release \
+  //model/thinkingmachines/Inkling-2-Mini:source \
   //model/thinkingmachines/Inkling-2-Mini:archive
 bazel test --config=asan --config=amdgpu \
   //model/thinkingmachines/Inkling-2-Mini/test/...
@@ -14,8 +15,11 @@ bazel test --config=asan --config=amdgpu \
 
 The unsuffixed targets select BF16 chat. The `_compact` targets specialize the
 same programs with compressed attention history. The `_lora` targets select
-commands with a binding for the adapter. Each build packages the programs and
-the asset descriptions. `loom-fetch` acquires the selected weights.
+commands with a binding for the adapter. The `model_release` output group writes
+each self-contained card, lock, and program set to a `<target>.release/`
+directory. `loom-fetch` takes that directory's `model.json` and acquires the
+selected weights. The catalog's three presets load source directly from the
+library checkout.
 
 The [pixel projector](program/vision_projector.loom) accepts RGB8 and straight-alpha RGBA8 images with all eight EXIF orientations. It uses one visual token per 40 × 40 display cell, rounding each dimension up independently. Its 256-token workspace fits a 640 × 640 square or a 1,280 × 320 panorama. A 641 × 639 image needs 272 tokens after padding and exceeds that budget. Each image in a conversation can have a different shape. The same command runs all 23 encoder layers for landscape, portrait, and square images. Qwen and Inkling share the tiled matrix products and display-pixel addressing. Inkling supplies its trained patch projection, gray checkerboard for transparency, and merge in groups of four patches. Each group produces one 2,304-channel row.
 
