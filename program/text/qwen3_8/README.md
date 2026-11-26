@@ -58,6 +58,8 @@ remain withheld during streaming and are resolved at completion. Returned
 buffers have VM ownership; request-local scalar state remains opaque to the
 service caller.
 
+Dense and Flash use the common [tagged response reader](../output.loom) with an empty separator. This preserves every answer byte preceding `<tool_call>`, including newlines. The Qwen history renderer supplies its own blank line when placing tools after an answer in a later prompt.
+
 Clients compacting a conversation can count its full Qwen prompt even when
 it exceeds the deployment's execution window. The reported positions include
 ChatML framing, tools, and image or video features. A text-only measurement

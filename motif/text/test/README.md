@@ -4,6 +4,8 @@ The marker checks exercise overlapping and unfinished delimiters, embedded NUL,
 and a binary marker that spans a word boundary. The binary case searches from
 each byte alignment and distinguishes a final suffix from one still streaming.
 
+`ascii_test.loom` trims a field between two other fields. It covers all six ASCII whitespace characters, an empty range, and preservation of a UTF-8 nonbreaking space.
+
 `unicode_test.loom` checks every changed uppercase codepoint and every whitespace
 and digit member, their immediate neighbors, and UTF-8 width boundaries. Its
 3,293 rows come independently from CPython 3.12's Unicode 15.0 implementation.
