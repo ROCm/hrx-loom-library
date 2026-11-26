@@ -1,10 +1,11 @@
 # Inkling device programs
 
-The token embedding reads the original GGML Q8_0 vocabulary and the F32
-`token_embd_norm.weight` from the target checkpoint. It writes one normalized
-2304-element BF16 row per input token. The target input and each DSpark anchor
-use the same function. A learned mask and an encoded image already supply
-hidden vectors.
+The target input and each DSpark anchor use the same embedding command.
+The GGUF presets bind Q8_0 vocabulary rows and F32 normalization gains.
+The command also accepts the publisher's BF16 vocabulary and gains directly.
+It specializes both reads when binding the checkpoint, normalizes in F32,
+and writes one 2,304-element BF16 row per token. A learned mask and an
+encoded image already supply hidden vectors. [Token embedding](embedding.loom)
 
 Both the original and LoRA services export `advance` and `propose`. The
 first embeds the incoming tokens, runs the target, and returns its
