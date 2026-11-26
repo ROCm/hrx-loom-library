@@ -54,6 +54,8 @@ auto selected = text::json::lookup(request, fields, decoded_key);
 
 A model that prints complete tool schemas can pass the rows from `json.members(tools)` to `text.tools.join_schemas(tools, rows, count, opening, separator, closing)`. Each object's original bytes appear once between the model's framing strings, preserving field order, whitespace inside objects, and JSON escapes. If a policy selects a different part of each tool, it can pass ordered `(begin, length)` byte ranges to `text.tools.join_ranges` with the same framing. A zero-length range still counts as an entry between separators. [Tool schema lists](tool_schemas.loom)
 
+A model that prints the inner `"function"` from each declaration can instead call `text.tools.join_functions` with the same rows and framing. For `[{"type":"function","function":{"name":"read"}},{"name":"write"}]`, bracket framing and a comma produce `[{"name":"read"},{"name":"write"}]`. The last field named `function` wins, including escaped spellings. A declaration without that field keeps its original range. A policy looking up one field elsewhere in the request can use the same `text.json.lookup_range` reader. [Projected declarations](tool_functions.loom) · [Single field lookup](request_member_range.loom)
+
 A chat template that includes a probability or effort in its prompt can call `text.format_fraction` with a validated value in [0, 1]. Equivalent request numbers such as `0.4200` and `4.2e-1` produce the same tokenizable text, `0.42`. The formatter returns the shortest decimal that rounds to the input binary64 value, using scientific notation below `0.0001`. [Request numbers](request_number.cxx)
 
 The [resident origins provider](resident_origins.loom) applies the service's
