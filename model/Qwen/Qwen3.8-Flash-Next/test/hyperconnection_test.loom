@@ -1,5 +1,7 @@
 kernel.decl @hc_matrix_down_half(%active_rows: index) launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
+kernel.decl @hc_matrix_down_int8(%active_rows: index) launch(%epoch: buffer, %packed: buffer, %weight: buffer, %output: buffer)
+
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
 kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
@@ -191,3 +193,74 @@ check.case public @hyperconnection_publications {
 }
 
 check.benchmark<@hyperconnection_publications> @hyperconnection_publications_benchmark
+
+// Each packed record has two K16 code planes for sixteen tokens followed by
+// sixteen F32 scales. Expand one scalar per thread to give the independent
+// F64 dot reference the same logical input. Powers of two preserve every
+// signed byte exactly when stored as BF16, including zero-scale blocks.
+kernel.def @expand_packed_rows(%requested: index) {
+  %capacity = index.constant 133 : index
+  %rows = index.min %requested, %capacity : index
+  %blocks = index.constant 320 : index
+  %lanes = index.constant 32 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%blocks, %rows, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%packet: buffer, %scales: buffer, %reference: buffer) {
+  %block = kernel.workgroup.id<x> : index
+  %token = kernel.workgroup.id<y> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %tile = index.constant 16 : index
+  %blocks = index.constant 320 : index
+  %record_bytes = index.constant 576 : offset
+  %code_bytes = index.constant 512 : offset
+  %token_tile = index.div %token, %tile : index
+  %token_lane = index.rem %token, %tile : index
+  %half = index.div %lane, %tile : index
+  %column = index.rem %lane, %tile : index
+  %record = index.madd %token_tile, %blocks, %block : index
+  %base = index.scale %record, %record_bytes : index, offset -> offset
+  %codes = buffer.view %packet[%base] : buffer -> view<2x16x16xi8>
+  %scale_view = buffer.view %scales[%origin] : buffer -> view<133x320xf32>
+  %logical = buffer.view %reference[%origin] : buffer -> view<133x320x32xbf16>
+  %code = view.load %codes[%half, %token_lane, %column] : view<2x16x16xi8> -> i8
+  %scale = view.load %scale_view[%token, %block] : view<133x320xf32> -> f32
+  %value = scalar.sitofp %code : i8 to f32
+  %scaled = scalar.mulf %value, %scale : f32
+  %stored = scalar.fptrunc %scaled : f32 to bf16
+  view.store %stored, %logical[%token, %block, %lane] : bf16, view<133x320x32xbf16>
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %tail = index.add %base, %code_bytes : offset
+    %packed_scales = buffer.view %packet[%tail] : buffer -> view<16xf32>
+    view.store %scale, %packed_scales[%token_lane] : f32, view<16xf32>
+  }
+  kernel.return
+}
+
+check.case public @packed_rank_projection {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  %requested = check.literal value(129) : index
+  %rows = func.call pure @fixture_rows(%requested) : (index) -> (index)
+  %width = check.literal value(10240) : index
+  %rank = check.literal value(320) : index
+  %full = check.literal value(false) : i1
+  %seed = check.literal value(1579) : i64
+  %epoch = check.generate.fill value(0) : tensor<3xi32>
+  %packet = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<2880x576xi8>
+  %scales = check.generate.iota offset(0.0) step(0.00390625) period(3) : tensor<133x320xf32>
+  %logical = check.generate.fill value(0.0) : tensor<133x10240xbf16>
+  %weight = check.generate.random.uniform seed(%seed) range(-127 to 127) : tensor<320x320x34xi8>
+  kernel.launch @fixture(%rows, %width, %rank, %epoch, %logical, %weight) : (index, index, index, tensor<3xi32>, tensor<133x10240xbf16>, tensor<320x320x34xi8>)
+  kernel.launch @expand_packed_rows[%rows](%packet, %scales, %logical) : [index](tensor<2880x576xi8>, tensor<133x320xf32>, tensor<133x10240xbf16>)
+  %expected = check.generate.fill value(-17.0) : tensor<133x320xbf16>
+  %gates = check.generate.fill value(-17.0) : tensor<133x4xf32>
+  kernel.launch @down_reference(%full, %rows, %logical, %weight, %expected, %gates) : (i1, index, tensor<133x10240xbf16>, tensor<320x320x34xi8>, tensor<133x320xbf16>, tensor<133x4xf32>)
+  %output = check.generate.fill value(-17.0) : tensor<133x320xbf16>
+  kernel.launch @hc_matrix_down_int8[%rows](%epoch, %packet, %weight, %output) : [index](tensor<3xi32>, tensor<2880x576xi8>, tensor<320x320x34xi8>, tensor<133x320xbf16>)
+  check.expect.approximate actual(%output) expected(%expected) atol(6.103515625e-05) rtol(0.0078125) nan(different) : tensor<133x320xbf16>, tensor<133x320xbf16>
+  check.return
+}
+
+check.benchmark<@packed_rank_projection> @packed_rank_benchmark
