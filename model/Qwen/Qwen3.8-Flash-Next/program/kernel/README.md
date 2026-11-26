@@ -34,6 +34,14 @@ sample, preserving the observation without a separate read per projection.
 | PLE | Checkpoint hash multipliers and primes, packed IQ4_NL n-gram lookup, two prior token IDs, and nine prior BF16 convolution vectors. |
 | MTP and output | Accepted IDs in a registered I32 plane sharing draft KV page ownership, accepted-history vocabulary membership, independent embedding/hidden projection rounding, private draft cache, target-authoritative acceptance, and selected output-row publication. |
 
+The expert projection command takes the GGML format and the route panel width as
+specialization inputs. At width one, each subgroup reads the selected expert ID
+directly from the token's ten slots. At width four, the subgroup decodes a weight
+block once for up to four routes assigned to the same expert. Both schedules use
+four subgroups per workgroup and distribute the reduction over the target's
+subgroup width. Gate/up and down accept the original compressed weights. The
+checkpoint binding selects the arithmetic before dispatch.
+
 The expert matrix schedules use the [wave32 tile layout](../../../../../motif/tensor/matrix_wmma.loom)
 for 64- and 128-route panels. RDNA 3 replicates a K16 operand across
 half-waves. On RDNA 4 each half-wave owns eight K values. Gate/up and down
