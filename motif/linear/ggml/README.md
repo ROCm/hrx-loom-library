@@ -244,7 +244,7 @@ records of the same wave are one wave count apart. The result has eight
 FP32 accumulator elements per lane. This permits a tile to
 span two weight tensors without repacking either one. The row path uses
 `vector.dot2f` by default. A composition can specialize
-`ggml.bf16.grouped_dot` to false to multiply widened operands and sum
+`linear.bf16.grouped_dot` to false to multiply widened operands and sum
 adjacent pairs on profiles with basic FP32 arithmetic.
 
 For dense output, four subgroups share one X grid. A short panel reuses
