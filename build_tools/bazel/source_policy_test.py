@@ -682,25 +682,33 @@ class SourcePolicyTest(unittest.TestCase):
                 ],
             )
 
-    def test_repository_rejects_target_source_without_admission_rule(self):
+    def test_target_binding_module_has_no_executable_code_or_launch_policy(self):
         with TemporaryDirectory() as temporary_directory:
-            repository_root = Path(temporary_directory)
-            for layer in ("target",):
-                source_root = repository_root / layer / "example"
-                source_root.mkdir(parents=True)
-                (repository_root / layer / "README.md").write_text("# Scope\n")
-                (source_root / "README.md").write_text("# Scope\n")
-                (source_root / "program.loom").write_text(
-                    "func.def @program() {\n  func.return\n}\n"
-                )
-
-            self.assertEqual(
-                source_policy.check_repository(repository_root),
-                [
-                    "target/example/program.loom: source-bearing target packages "
-                    "require a repository admission rule",
-                ],
+            root = Path(temporary_directory)
+            package = root / "target"
+            package.mkdir()
+            (package / "README.md").write_text("# Hardware identities\n")
+            (package / "BUILD.bazel").write_text(
+                'load("//build_tools/bazel:defs.bzl", "loom_target_bindings")\n'
+                'loom_target_bindings(name = "matrix", srcs = ["matrix.loom"])\n'
             )
+            source = package / "matrix.loom"
+            identity = "amdgpu.target<gfx11-generic> @matrix_rdna3"
+            source.write_text(f"// RDNA target families.\n{identity}\n")
+            self.assertEqual(source_policy.check_repository(root), [])
+            for body in (
+                identity + " {subgroup_size = 32}",
+                identity + "\nfunc.def @f() { func.return }",
+            ):
+                with self.subTest(body=body):
+                    source.write_text(body)
+                    self.assertEqual(
+                        source_policy.check_repository(root),
+                        [
+                            "target/matrix.loom: target bindings must contain only "
+                            "named <family>.target identities"
+                        ],
+                    )
 
 
 class ImportedModulePolicyTest(unittest.TestCase):
