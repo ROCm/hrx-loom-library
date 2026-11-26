@@ -10,6 +10,7 @@ run from the repository root after [selecting an SDK or source checkout](develop
 | --- | --- |
 | `motif/` | Reusable representations, functions, and templates without a launch ABI. |
 | `kernel/` | Launchable operations and their ABI contracts. |
+| `target/` | Concrete identities shared by composition leaves that bind the same external target symbols. |
 | `program/` | Service policy and executable compositions shared by models. |
 | `model/<publisher>/<model>/` | Model-specific parameter interpretation and composition. |
 
