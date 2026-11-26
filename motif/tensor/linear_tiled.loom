@@ -1,6 +1,4 @@
-// Composition binds the cooperative fragment layout to RDNA3 wave32.
-// Operand conversions and arithmetic intermediates remain finite.
-target.decl @tensor_projection_tiled_rdna3
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 template.decl @projection.linear_tiled_coordinates(%flat: index, %row_tiles: index, %output_tiles: index, %group_size: index) -> (index, index)
 
@@ -44,16 +42,18 @@ template.def<@projection.linear_tiled_coordinates> device @linear_tiled_coordina
   template.return %row, %output : index, index
 }
 
+template.decl @tensor.matrix.store_bf16_wave32_layout(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_layout: encoding<layout>, %output_view: view<[%remaining_rows]x[%outputs]xbf16, %output_layout>)
+
 template.decl @projection.linear_tiled_bf16(%rows: index, %inputs: index, %outputs: index, %row_tile_group_size: index, %output_layout: encoding<layout>, %input: buffer, %weight: buffer, %output: buffer)
 
 // BF16 X W^T, with row-major X, [output,input] weights, and explicit output
 // layout. The caller supplies an injective layout for the logical result.
 // Launch ceil(rows/64) x (outputs/64) workgroups of 256 threads, wave32.
-// Rows are a positive multiple of 16, inputs of 256, and outputs of 64.
-// Dimensions are specialization facts; this helper has no model configuration.
+// The row count may be dynamic. Inputs are a multiple of 256 and outputs
+// a multiple of 64. A partial final wave writes only the live rows.
 // The positive row-tile group size is a caller-selected traversal policy.
 // A group spanning all row tiles retains the original physical coordinates.
-// Input, weight and output storage do not overlap.
+// Input, weight, and output storage do not overlap.
 //
 // Eight waves own a 4x2 grid of 16x32 outputs. Cooperative K64 acquisition
 // shares operands through two padded 64x72 LDS tiles. Ordered publication and
@@ -64,7 +64,7 @@ template.decl @projection.linear_tiled_bf16(%rows: index, %inputs: index, %outpu
 // Four K16 accumulator chains are combined in pairs every K256 before adding
 // to the running total. This preserves the single-wave helper's F32 operation
 // order and final BF16 rounding, without global partials or weight preparation.
-template.def<@projection.linear_tiled_bf16> target(@tensor_projection_tiled_rdna3) requires [#target.subgroup.size<32>] @linear_tiled_bf16(%rows: index, %inputs: index, %outputs: index, %row_tile_group_size: index, %output_layout: encoding<layout>, %input: buffer, %weight: buffer, %output: buffer) {
+template.def<@projection.linear_tiled_bf16> device requires [#target.subgroup.size<32>] @linear_tiled_bf16(%rows: index, %inputs: index, %outputs: index, %row_tile_group_size: index, %output_layout: encoding<layout>, %input: buffer, %weight: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -77,6 +77,7 @@ template.def<@projection.linear_tiled_bf16> target(@tensor_projection_tiled_rdna
   %workgroup_tile = index.constant 64 : index
   %block_size = index.constant 256 : index
   %threads = index.constant 256 : index
+  %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %stage_bytes = index.constant 9216 : offset
   %rounding = index.constant 63 : index
   %padded_rows = index.add %rows, %rounding : index
@@ -100,6 +101,11 @@ template.def<@projection.linear_tiled_bf16> target(@tensor_projection_tiled_rdna
   %subgroup = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
   %lane_row = index.rem %lane, %tile : index
+  %half = index.div %lane, %tile : index
+  // RDNA3 replicates each K16 operand across half-waves. RDNA4 splits
+  // it into two K8 packets, with the second half-wave reading columns 8..15.
+  %half_k_stride = index.sub %tile, %operand_elements : index
+  %weight_k_offset = index.mul %half, %half_k_stride : index
   %wave_row_group = index.div %subgroup, %c2 : index
   %wave_output_group = index.rem %subgroup, %c2 : index
   %wave_row = index.mul %wave_row_group, %tile : index
@@ -148,37 +154,41 @@ template.def<@projection.linear_tiled_bf16> target(@tensor_projection_tiled_rdna
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %fragment_column0 = index.constant 0 : index
-      %lhs0 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column0] shape [%tile, %tile] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values00 = vector.load %weight_stage_view[%weight_row0, %fragment_column0] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values10 = vector.load %weight_stage_view[%weight_row1, %fragment_column0] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs00 = vector.fragment<rhs> %rhs_values00 shape [%tile, %tile] : vector<16xbf16>
-      %rhs10 = vector.fragment<rhs> %rhs_values10 shape [%tile, %tile] : vector<16xbf16>
-      %next00 = vector.mma %lhs0, %rhs00, %acc00 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next10 = vector.mma %lhs0, %rhs10, %acc10 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %rhs_column0 = index.add %fragment_column0, %weight_k_offset : index
+      %lhs0 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column0] shape [%tile, %tile] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values00 = vector.load %weight_stage_view[%weight_row0, %rhs_column0] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values10 = vector.load %weight_stage_view[%weight_row1, %rhs_column0] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs00 = vector.fragment<rhs> %rhs_values00 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %rhs10 = vector.fragment<rhs> %rhs_values10 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %next00 = vector.mma %lhs0, %rhs00, %acc00 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
+      %next10 = vector.mma %lhs0, %rhs10, %acc10 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
       %fragment_column1 = index.constant 16 : index
-      %lhs1 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column1] shape [%tile, %tile] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values01 = vector.load %weight_stage_view[%weight_row0, %fragment_column1] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values11 = vector.load %weight_stage_view[%weight_row1, %fragment_column1] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs01 = vector.fragment<rhs> %rhs_values01 shape [%tile, %tile] : vector<16xbf16>
-      %rhs11 = vector.fragment<rhs> %rhs_values11 shape [%tile, %tile] : vector<16xbf16>
-      %next01 = vector.mma %lhs1, %rhs01, %acc01 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next11 = vector.mma %lhs1, %rhs11, %acc11 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %rhs_column1 = index.add %fragment_column1, %weight_k_offset : index
+      %lhs1 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column1] shape [%tile, %tile] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values01 = vector.load %weight_stage_view[%weight_row0, %rhs_column1] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values11 = vector.load %weight_stage_view[%weight_row1, %rhs_column1] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs01 = vector.fragment<rhs> %rhs_values01 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %rhs11 = vector.fragment<rhs> %rhs_values11 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %next01 = vector.mma %lhs1, %rhs01, %acc01 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
+      %next11 = vector.mma %lhs1, %rhs11, %acc11 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
       %fragment_column2 = index.constant 32 : index
-      %lhs2 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column2] shape [%tile, %tile] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values02 = vector.load %weight_stage_view[%weight_row0, %fragment_column2] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values12 = vector.load %weight_stage_view[%weight_row1, %fragment_column2] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs02 = vector.fragment<rhs> %rhs_values02 shape [%tile, %tile] : vector<16xbf16>
-      %rhs12 = vector.fragment<rhs> %rhs_values12 shape [%tile, %tile] : vector<16xbf16>
-      %next02 = vector.mma %lhs2, %rhs02, %acc02 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next12 = vector.mma %lhs2, %rhs12, %acc12 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %rhs_column2 = index.add %fragment_column2, %weight_k_offset : index
+      %lhs2 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column2] shape [%tile, %tile] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values02 = vector.load %weight_stage_view[%weight_row0, %rhs_column2] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values12 = vector.load %weight_stage_view[%weight_row1, %rhs_column2] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs02 = vector.fragment<rhs> %rhs_values02 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %rhs12 = vector.fragment<rhs> %rhs_values12 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %next02 = vector.mma %lhs2, %rhs02, %acc02 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
+      %next12 = vector.mma %lhs2, %rhs12, %acc12 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
       %fragment_column3 = index.constant 48 : index
-      %lhs3 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column3] shape [%tile, %tile] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values03 = vector.load %weight_stage_view[%weight_row0, %fragment_column3] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs_values13 = vector.load %weight_stage_view[%weight_row1, %fragment_column3] : view<64x72xbf16> -> vector<16xbf16>
-      %rhs03 = vector.fragment<rhs> %rhs_values03 shape [%tile, %tile] : vector<16xbf16>
-      %rhs13 = vector.fragment<rhs> %rhs_values13 shape [%tile, %tile] : vector<16xbf16>
-      %next03 = vector.mma %lhs3, %rhs03, %acc03 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next13 = vector.mma %lhs3, %rhs13, %acc13 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %rhs_column3 = index.add %fragment_column3, %weight_k_offset : index
+      %lhs3 = vector.fragment.load<lhs> %input_stage_view[%wave_row, %fragment_column3] shape [%tile, %tile] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values03 = vector.load %weight_stage_view[%weight_row0, %rhs_column3] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs_values13 = vector.load %weight_stage_view[%weight_row1, %rhs_column3] : view<64x72xbf16> -> vector<[%operand_elements]xbf16>
+      %rhs03 = vector.fragment<rhs> %rhs_values03 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %rhs13 = vector.fragment<rhs> %rhs_values13 shape [%tile, %tile] : vector<[%operand_elements]xbf16>
+      %next03 = vector.mma %lhs3, %rhs03, %acc03 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
+      %next13 = vector.mma %lhs3, %rhs13, %acc13 : vector<[%operand_elements]xbf16>, vector<[%operand_elements]xbf16>, vector<8xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       scf.yield %next00, %next01, %next02, %next03, %next10, %next11, %next12, %next13 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
     }
@@ -192,12 +202,12 @@ template.def<@projection.linear_tiled_bf16> target(@tensor_projection_tiled_rdna
     %next_total1 = vector.addf %total1, %combined1 : vector<8xf32>
     scf.yield %next_total0, %next_total1 : vector<8xf32>, vector<8xf32>
   }
-  // Rows are a multiple of 16, so every wave owns a complete valid fragment
-  // or no output. All waves have already retired their shared-memory reads.
-  %result_valid = index.cmp ult, %result_row, %rows : index
-  scf.if %result_valid {
-    vector.fragment.store<result> %result0, %output_view[%result_row, %result_column0] shape [%tile, %tile] : vector<8xf32>, view<[%rows]x[%outputs]xbf16, %output_layout>
-    vector.fragment.store<result> %result1, %output_view[%result_row, %result_column1] shape [%tile, %tile] : vector<8xf32>, view<[%rows]x[%outputs]xbf16, %output_layout>
+  // Every wave has retired its LDS reads. Only waves with live output rows
+  // publish, including the single partially covered wave row at the edge.
+  %active = index.cmp ult, %result_row, %rows : index
+  scf.if %active {
+    template.apply<@tensor.matrix.store_bf16_wave32_layout>(%rows, %outputs, %result_row, %result_column0, %result0, %output_layout, %output_view) : (index, index, index, index, vector<8xf32>, encoding<layout>, view<[%rows]x[%outputs]xbf16, %output_layout>)
+    template.apply<@tensor.matrix.store_bf16_wave32_layout>(%rows, %outputs, %result_row, %result_column1, %result1, %output_layout, %output_view) : (index, index, index, index, vector<8xf32>, encoding<layout>, view<[%rows]x[%outputs]xbf16, %output_layout>)
   }
   template.return
 }
