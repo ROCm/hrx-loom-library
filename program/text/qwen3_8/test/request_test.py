@@ -1312,6 +1312,31 @@ class RequestCheckTest(unittest.TestCase):
         value = self.success(self.execute(request, capacity=1048576))
         self.assertGreater(len(value["tokens"]), 262144)
 
+    def test_expanding_normalizer_preserves_tokens_and_context_limits(self):
+        tokenizer = json.loads(self.tokenizer.read_text(encoding="utf-8"))
+        replacement = "seventeen letters"
+        tokenizer["normalizer"] = {
+            "type": "Replace",
+            "pattern": {"String": "x"},
+            "content": replacement,
+        }
+        self.tokenizer.write_text(json.dumps(tokenizer), encoding="utf-8")
+        request = self.request(messages=[{"role": "user", "content": "x" * 97}])
+        result = self.execute(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prepared = json.loads(result.stdout)
+        expected = list(prepared["prompt"].replace("x", replacement).encode("ascii"))
+        self.assertEqual(prepared["tokens"], expected)
+        exact = self.execute(request, capacity=len(expected))
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        self.assertEqual(json.loads(exact.stdout)["tokens"], expected)
+        overflow = self.execute(request, capacity=len(expected) - 1)
+        self.assertNotEqual(overflow.returncode, 0)
+        self.assertIn("input exceeds the available context size", overflow.stderr)
+        count = self.execute(request, capacity=1, count_only=True)
+        self.assertEqual(count.returncode, 0, count.stderr)
+        self.assertEqual(json.loads(count.stdout)["input_tokens"], len(expected))
+
     def test_oversized_count_matches_complete_generation_input(self):
         cases = {
             "text": self.request(),
