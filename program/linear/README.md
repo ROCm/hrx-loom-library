@@ -1,5 +1,11 @@
 # Linear programs
 
+The `ggml_bf16` provider selects arithmetic for projections of BF16 activations
+against GGML integer codes. RDNA uses native grouped dots. Vulkan 1.3 widens
+the operands to F32, then sums each adjacent pair. Both apply the stored GGML
+block scale after the contraction. Inkling and Flash-Next link the same
+[arithmetic selection](ggml_bf16.loom).
+
 `ggml_project_q6k_q8_1_x4_rows` projects an activation matrix with `M`
 rows and `K` input features onto `N` output channels. Command preparation
 supplies `M`, the number of 256-feature blocks per weight row, `N`, and a
