@@ -102,6 +102,59 @@ variants, presets, and asset locks remain authored. The
 explains representation selection and publication paths. Other models can
 adopt this declaration incrementally; explicit file mappings remain supported.
 
+## Express repeated layers once
+
+A model command can traverse its checkpoint with an explicitly unrolled
+`scf.for`. Its induction variable can select a named parameter, a layer
+implementation, or a draft feature tap. When the bounds and choices are fixed
+by the checkpoint, preparation resolves them before issuing GPU work. Live
+token and span counts can still drive indirect dispatches within each layer.
+
+The index in a weight name identifies the checkpoint layer. State can have a
+different numbering. In a model with three recurrent layers followed by one
+attention layer, recurrent state slots 0, 1, 2, and 3 belong to checkpoint
+layers 0, 1, 2, and 4. The replay command derives the weight name from the
+state slot.
+
+```loom
+scf.for %slot = [%zero to %state_count step %one] unroll {
+  %preceding_attention = index.div %slot, %recurrent_per_group : index
+  %layer = index.add %slot, %preceding_attention : index
+  %conv = command.parameter %weights, "blk.{}.ssm_conv1d.weight"[%layer] : view<32768xf32>
+  // Replay this slot with its convolution weight.
+}
+```
+
+Mixed-quantization checkpoints introduce another per-layer choice. A variant
+can supply the format from its tensor directory. When some layers use Q4_K
+and others use Q6_K, the command can bind the named byte view once and refine
+it inside the selected projection.
+
+```loom
+%bytes = scf.select %wide_down, %q6_bytes, %q4_bytes : index
+%down = command.parameter %weights, "blk.{}.ffn_down.weight"[%layer] : view<[%bytes]xi8>
+scf.if %wide_down {
+  %q6 = view.refine %down : view<[%bytes]xi8> -> view<19353600xi8>
+  // Use the Q6_K projection.
+} else {
+  %q4 = view.refine %down : view<[%bytes]xi8> -> view<13271040xi8>
+  // Use the Q4_K projection.
+}
+```
+
+The byte counts here come from a particular checkpoint. Two projections in
+the same layer can have different formats. When preserving an existing packed
+parameter layout, keep the named lookups in their original order. Moving a
+lookup to its first dispatch can change its packed offset even if every
+dispatch still selects the same kernel. The prepared command shows the
+parameter names, byte ranges, dispatch operands, and barriers that must agree.
+
+Qwen uses a group index for its alternating layer types. Inkling uses a visit
+index because multiple visits share checkpoint weights. Both keep this policy
+with the model and call the numerical kernels through ordinary program
+dependencies. [Qwen decode](../model/Qwen/Qwen3.8-27B/program/model_decode.loom),
+[Inkling layer traversal](../model/thinkingmachines/Inkling-2-Mini/program/target_layers.loom).
+
 ## Check the change
 
 ```sh
