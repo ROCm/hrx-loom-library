@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,12 +65,12 @@ class ChatRequestTest(unittest.TestCase):
         vocab["λ"] = 128
         self.tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
 
-    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, capacity=None, count_only=False, **options):
+    def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, capacity=None, count_only=False, card=CARD, **options):
         request = self.directory / "request.json"
         request.write_text(json.dumps({"model": "Inkling-2-Mini", "tools": tools, "messages": messages, **options}))
         command = [
             str(CHECKER),
-            f"--model={CARD}",
+            f"--model={card}",
             f"--tokenizer={self.tokenizer}",
             f"--request={request}",
             f"--response_chunk_size={chunk}",
@@ -159,6 +160,26 @@ class ChatRequestTest(unittest.TestCase):
         response = MODEL + "read" + INVOKE + payload + END
         [parsed] = self.run_request([USER], [READ], response, chunk=1)["tool_calls"]
         self.assertEqual(parsed["function"], {"name": "read", "arguments": '{"text":"λ"}'})
+
+    def test_decoded_member_names(self):
+        # Replace only the prompt entry point. The native JSON table, unescape,
+        # request handling, and tokenizer come from the ordinary service.
+        model = json.loads(CARD.read_bytes())
+        program = model["programs"]["bytecode"]
+        program["libraries"] = program["inputs"]
+        program["inputs"] = ["request_member_prompt.loombc"]
+        for name in program["inputs"] + program["libraries"]:
+            shutil.copyfile(CARD.parent / name, self.directory / name)
+        card = self.directory / "model.json"
+        card.write_text(json.dumps(model))
+        for fields, query, expected in (
+            ({"\n": "newline"}, r"\n", "missing"),
+            ({r"\n": "literal", "\n": "newline"}, r"\n", "literal"),
+            ({r"\n": "literal", "\n": "newline"}, "\n", "newline"),
+            ({"λ": "lambda", r"\u03bb": "spelling"}, r"\u03bb", "spelling"),
+        ):
+            with self.subTest(fields=fields, query=query):
+                self.assertEqual(self.run_request([USER], card=card, query=query, **fields)["prompt"], expected)
 
     def test_final_partial_delimiter(self):
         for channel, key, fragment in [(TEXT, "content", "Blue <|con"), (THOUGHT, "reasoning_content", "work<|end_")]:

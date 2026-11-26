@@ -6,6 +6,7 @@
 #include <loomcxx/view.h>
 
 #include "motif/text/marker.h"
+#include "program/text/request_members.h"
 
 namespace inkling {
 
@@ -41,7 +42,6 @@ struct Members {
                                                           Size begin,
                                                           Size length);
 [[loom::symbol("text.format_fraction")]] Bytes format_fraction(double value);
-[[loom::symbol("text.json.member.find")]] Size find_member(Bytes source, Bytes records, Size count, Bytes key);
 [[loom::symbol("text.json.string")]] Bytes decode_string(Bytes source, Size begin, Size length);
 
 struct Bounds {
@@ -201,8 +201,9 @@ void quote(Writer& out, Bytes text, Slice range) {
   out.put('"');
 }
 
-static Field lookup(Bytes source, Members entries, Bytes wanted) {
-  Size row = find_member(source, entries.records, entries.count, wanted);
+template <bool Literal>
+static Field lookup(Bytes source, Members entries, text::json::MemberKey<Literal> wanted) {
+  Size row = text::json::find_member(source, entries.records, entries.count, wanted);
   if (row < 0) return {{0, 0}, {0, 0}, -1};
   return field(entries, row);
 }
@@ -299,17 +300,17 @@ static Bytes declare_tools(Bytes schemas) {
     require(element.type == kObject,
             LITERAL("tool declaration must be an object"));
     Members tool = members(schemas, element.value.begin, element.value.length);
-    Field wrapper = lookup(schemas, tool, LITERAL("function"));
+    Field wrapper = lookup(schemas, tool, LOOM_TEXT_JSON_KEY("function"));
     Members function_fields = tool;
     if (wrapper.type == kObject) {
       function_fields =
           members(schemas, wrapper.value.begin, wrapper.value.length);
     }
-    Field name = lookup(schemas, function_fields, LITERAL("name"));
+    Field name = lookup(schemas, function_fields, LOOM_TEXT_JSON_KEY("name"));
     Field description =
-        lookup(schemas, function_fields, LITERAL("description"));
-    Field parameters = lookup(schemas, function_fields, LITERAL("parameters"));
-    Field type = lookup(schemas, tool, LITERAL("type"));
+        lookup(schemas, function_fields, LOOM_TEXT_JSON_KEY("description"));
+    Field parameters = lookup(schemas, function_fields, LOOM_TEXT_JSON_KEY("parameters"));
+    Field type = lookup(schemas, tool, LOOM_TEXT_JSON_KEY("type"));
     require(name.type == kString && name.value.length,
             LITERAL("tool declaration needs a function name"));
     if (i) {
@@ -442,9 +443,9 @@ Bytes effort_value(Bytes source, Field field) {
 }
 
 Bytes reasoning_effort(Bytes request, Members root) {
-  const Bytes key = LITERAL("reasoning_effort");
+  const auto key = LOOM_TEXT_JSON_KEY("reasoning_effort");
   Bytes effort = effort_value(request, lookup(request, root, key));
-  Field kwargs = lookup(request, root, LITERAL("chat_template_kwargs"));
+  Field kwargs = lookup(request, root, LOOM_TEXT_JSON_KEY("chat_template_kwargs"));
   if (kwargs.type >= 0 && kwargs.type != kNull) {
     require(kwargs.type == kObject, LITERAL("chat_template_kwargs must be an object"));
     Members options = members(request, kwargs.value.begin, kwargs.value.length);
@@ -525,12 +526,12 @@ void text_parts(Writer& out, Bytes source, Field content, Bytes header,
                 LITERAL("Inkling content parts must be text"));
         Members fields = members(source, part.value.begin, part.value.length);
         Bytes kind =
-            string_value(source, lookup(source, fields, LITERAL("type")));
+            string_value(source, lookup(source, fields, LOOM_TEXT_JSON_KEY("type")));
         require(!length(kind) || equal(kind, LITERAL("text")) ||
                     equal(kind, LITERAL("input_text")),
                 LITERAL("This Inkling decoder accepts text input"));
         envelope(out, header, name, text,
-                 string_value(source, lookup(source, fields, LITERAL("text"))));
+                 string_value(source, lookup(source, fields, LOOM_TEXT_JSON_KEY("text"))));
       }
     }
   }
@@ -545,21 +546,21 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   for (Size i = 0; i < list.count; ++i) {
     Field item = field(list, i);
     Members record = members(source, item.value.begin, item.value.length);
-    Field function_fields = lookup(source, record, LITERAL("function"));
+    Field function_fields = lookup(source, record, LOOM_TEXT_JSON_KEY("function"));
     require(function_fields.type == kObject,
             LITERAL("Inkling assistant call requires a function"));
     Members function = members(source, function_fields.value.begin,
                                function_fields.value.length);
-    Field key = lookup(source, function, LITERAL("name"));
+    Field key = lookup(source, function, LOOM_TEXT_JSON_KEY("name"));
     Bytes name = string_value(source, key);
     require(length(name) &&
                 (!length(assistant_name) || equal(name, assistant_name)),
             LITERAL("Invalid Inkling assistant function name"));
-    Field arguments = lookup(source, function, LITERAL("arguments"));
+    Field arguments = lookup(source, function, LOOM_TEXT_JSON_KEY("arguments"));
     require(arguments.type == kString,
             LITERAL("OpenAI function arguments must be a "
                     "JSON object encoded as a string"));
-    remember(names, lookup(source, record, LITERAL("id")), key);
+    remember(names, lookup(source, record, LOOM_TEXT_JSON_KEY("id")), key);
     out.append(render_call(name, decoded(source, arguments.value)));
   }
 }
@@ -570,7 +571,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
 // have the same empty decoded span and part directory at the service boundary.
 [[loom::symbol("inkling.chat.string_content")]] bool string_content(Bytes message) {
   Members fields = members(message, 0, length(message));
-  return lookup(message, fields, LITERAL("content")).type == kString;
+  return lookup(message, fields, LOOM_TEXT_JSON_KEY("content")).type == kString;
 }
 
 // Incremental renderers emit the effort as a single system message. The
@@ -591,7 +592,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   Writer names = writer(0);
   Members root = members(request, 0, length(request));
   Bytes effort = reasoning_effort(request, root);
-  Field history = lookup(request, root, LITERAL("messages"));
+  Field history = lookup(request, root, LOOM_TEXT_JSON_KEY("messages"));
   Members messages =
       members(request, history.value.begin, history.value.length);
   bool effort_written = false;
@@ -600,7 +601,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     Members message_fields =
         members(request, entry.value.begin, entry.value.length);
     Bytes role =
-        string_value(request, lookup(request, message_fields, LITERAL("role")));
+        string_value(request, lookup(request, message_fields, LOOM_TEXT_JSON_KEY("role")));
     bool is_system = equal(role, system) || equal(role, LITERAL("developer"));
     bool is_user = equal(role, user);
     bool is_assistant = equal(role, assistant);
@@ -618,22 +619,22 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     Bytes name = LITERAL("");
     if (is_tool || is_assistant) {
       name = string_value(request,
-                          lookup(request, message_fields, LITERAL("name")));
+                          lookup(request, message_fields, LOOM_TEXT_JSON_KEY("name")));
     }
     if (is_tool && !length(name)) {
       Bytes id = string_value(
-          request, lookup(request, message_fields, LITERAL("tool_call_id")));
+          request, lookup(request, message_fields, LOOM_TEXT_JSON_KEY("tool_call_id")));
       if (length(id)) {
         name = resolve_name(request, names, id);
         require(length(name) != 0, LITERAL("Unknown Inkling tool_call_id"));
       }
     }
-    Field content = lookup(request, message_fields, LITERAL("content"));
+    Field content = lookup(request, message_fields, LOOM_TEXT_JSON_KEY("content"));
     if (is_assistant) {
       Bytes thought = string_value(
           request,
-          lookup(request, message_fields, LITERAL("reasoning_content")));
-      Field calls = lookup(request, message_fields, LITERAL("tool_calls"));
+          lookup(request, message_fields, LOOM_TEXT_JSON_KEY("reasoning_content")));
+      Field calls = lookup(request, message_fields, LOOM_TEXT_JSON_KEY("tool_calls"));
       if (length(thought)) {
         envelope(out, header, name, LITERAL("<|content_thinking|>"), thought);
       }
@@ -703,8 +704,8 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     }
     require(terminated, LITERAL("Inkling tool invocation needs its message terminator"));
     Members call = members(source, body, extent - body);
-    Field key = lookup(source, call, LITERAL("name"));
-    Field args = lookup(source, call, LITERAL("args"));
+    Field key = lookup(source, call, LOOM_TEXT_JSON_KEY("name"));
+    Field args = lookup(source, call, LOOM_TEXT_JSON_KEY("args"));
     require(key.type == kString && args.type == kObject,
             LITERAL("Inkling tool invocation requires a name and args object"));
     Bytes name = decoded(source, key.value);
