@@ -1,5 +1,9 @@
 # Text correctness and benchmark workloads
 
+The marker checks exercise overlapping and unfinished delimiters, embedded NUL,
+and a binary marker that spans a word boundary. The binary case searches from
+each byte alignment and distinguishes a final suffix from one still streaming.
+
 `unicode_test.loom` checks every changed uppercase codepoint and every whitespace
 and digit member, their immediate neighbors, and UTF-8 width boundaries. Its
 3,293 rows come independently from CPython 3.12's Unicode 15.0 implementation.
