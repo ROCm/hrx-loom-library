@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-amdgpu.target<gfx11-generic> @flash_next_route_wave32 {subgroup_size = 32}
+func.decl @flash_next_row_team32() -> (index, index)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
@@ -42,18 +42,35 @@ func.def inline @route_partial(%token0: index, %row0: index, %rows0: index, %lan
   func.return %sum : f32
 }
 
-// Four token waves share a 10 KB original F32 coefficient row. Each wave
+func.def inline @route_publish(%capacity: index, %token: index, %column: index, %is_route: i1, %sum: f32, %logits: buffer, %gate: buffer) {
+  %origin = index.constant 0 : offset
+  scf.if %is_route {
+    %bounded_column = index.assume %column [range(%column, 0, 511)] : index
+    %output = buffer.view %logits[%origin] : buffer -> view<[%capacity]x512xf32>
+    view.store %sum, %output[%token, %bounded_column] : f32, view<[%capacity]x512xf32>
+  } else {
+    %unit = scalar.constant 1.0 : f32
+    %negative = scalar.negf %sum : f32
+    %exponential = scalar.expf<afn> %negative : f32
+    %denominator = scalar.addf %unit, %exponential : f32
+    %sigmoid = scalar.divf %unit, %denominator : f32
+    %output = buffer.view %gate[%origin] : buffer -> view<[%capacity]xf32>
+    view.store %sigmoid, %output[%token] : f32, view<[%capacity]xf32>
+  }
+  func.return
+}
+
+// Four token teams share a 10 KB original F32 coefficient row. Each team
 // keeps its own eight accumulators and reduction order; coefficient reuse
 // requires no extra accumulator state or global parameter representation.
-// Every wave publishes the row before inactive token waves leave.
+// All four teams stage the row before testing whether their token is live.
 func.def inline @route_shared_row(%span: buffer, %input: buffer, %route_weight: buffer, %shared_weight: buffer, %logits: buffer, %gate: buffer) {
   %tokens = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
   %column = kernel.workgroup.id<x> : index
   %cohort = kernel.workgroup.id<y> : index
   %thread = kernel.workitem.id<x> : index
-  %wave = kernel.subgroup.id : index
-  %lane = kernel.subgroup.lane.id : index
+  %team, %lane = func.call @flash_next_row_team32() : () -> (index, index)
   %c0_index = index.constant 0 : index
   %c1_index = index.constant 1 : index
   %c4_index = index.constant 4 : index
@@ -78,37 +95,25 @@ func.def inline @route_shared_row(%span: buffer, %input: buffer, %route_weight: 
       %values = vector.load %weights[%channel] : view<2560xf32> -> vector<8xf32>
       vector.store %values, %tile[%channel] : vector<8xf32>, view<2560xf32>
     }
-    // Inactive token waves also load coefficients consumed by the live waves.
+    // Inactive token teams also load coefficients consumed by the live teams.
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %token = index.add %first, %wave : index
+    %token = index.add %first, %team : index
     %live = index.cmp ult, %token, %end : index
     scf.if %live {
       %partial = func.call @route_partial(%token, %c0_index, %c1_index, %lane, %input, %resident) : (index, index, index, index, buffer, buffer) -> (f32)
-      %sum = kernel.subgroup.reduce<addf> %partial : f32
+      %sum = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
       %leader = index.cmp eq, %lane, %c0_index : index
       scf.if %leader {
-        scf.if %is_route {
-          %bounded_column = index.assume %column [range(%column, 0, 511)] : index
-          %output = buffer.view %logits[%origin] : buffer -> view<[%tokens]x512xf32>
-          view.store %sum, %output[%token, %bounded_column] : f32, view<[%tokens]x512xf32>
-        } else {
-          %unit = scalar.constant 1.0 : f32
-          %negative = scalar.negf %sum : f32
-          %exponential = scalar.expf<afn> %negative : f32
-          %denominator = scalar.addf %unit, %exponential : f32
-          %sigmoid = scalar.divf %unit, %denominator : f32
-          %output = buffer.view %gate[%origin] : buffer -> view<[%tokens]xf32>
-          view.store %sigmoid, %output[%token] : f32, view<[%tokens]xf32>
-        }
+        func.call @route_publish(%tokens, %token, %column, %is_route, %sum, %logits, %gate) : (index, index, index, i1, f32, buffer, buffer)
       }
     }
   }
   func.return
 }
 
-// One wave per output row for a single token. Additional tokens share each
-// coefficient load across four waves in the grouped projection.
-kernel.def target(@flash_next_route_wave32) @route_project_single(%active_rows: index) {
+// One 32-lane team owns an output row for a single token. Additional tokens
+// share each coefficient load across four teams in the grouped projection.
+kernel.def @route_project_single(%active_rows: index) {
   %rows = index.constant 129 : index
   %c1 = index.constant 1 : index
   %threads = index.constant 128 : index
@@ -119,12 +124,11 @@ kernel.def target(@flash_next_route_wave32) @route_project_single(%active_rows: 
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
   %token = kernel.workgroup.id<y> : index
   %group = kernel.workgroup.id<x> : index
-  %wave = kernel.subgroup.id : index
-  %lane = kernel.subgroup.lane.id : index
+  %team, %lane = func.call @flash_next_row_team32() : () -> (index, index)
   %c4 = index.constant 4 : index
   %rows = index.constant 512 : index
   %last = index.constant 513 : index
-  %row = index.madd %group, %c4, %wave : index
+  %row = index.madd %group, %c4, %team : index
   %active_token = index.cmp ult, %token, %end : index
   %valid_row = index.cmp ult, %row, %last : index
   %active = scalar.andi %active_token, %valid_row : i1
@@ -140,29 +144,16 @@ kernel.def target(@flash_next_route_wave32) @route_project_single(%active_rows: 
       %value = func.call @route_partial(%token, %c0_index, %c1_index, %lane, %input, %shared_weight) : (index, index, index, index, buffer, buffer) -> (f32)
       scf.yield %value : f32
     }
-    %sum = kernel.subgroup.reduce<addf> %partial : f32
+    %sum = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
     %leader = index.cmp eq, %lane, %c0_index : index
     scf.if %leader {
-      %origin = index.constant 0 : offset
-      scf.if %is_route {
-        %bounded_row = index.assume %row [range(%row, 0, 511)] : index
-        %output = buffer.view %logits[%origin] : buffer -> view<[%tokens]x512xf32>
-        view.store %sum, %output[%token, %bounded_row] : f32, view<[%tokens]x512xf32>
-      } else {
-        %c1 = scalar.constant 1.0 : f32
-        %negative = scalar.negf %sum : f32
-        %exponential = scalar.expf<afn> %negative : f32
-        %denominator = scalar.addf %c1, %exponential : f32
-        %sigmoid = scalar.divf %c1, %denominator : f32
-        %output = buffer.view %gate[%origin] : buffer -> view<[%tokens]xf32>
-        view.store %sigmoid, %output[%token] : f32, view<[%tokens]xf32>
-      }
+      func.call @route_publish(%tokens, %token, %row, %is_route, %sum, %logits, %gate) : (index, index, index, i1, f32, buffer, buffer)
     }
   }
   kernel.return
 }
 
-kernel.def target(@flash_next_route_wave32) @route_project_shared(%active_rows: index) {
+kernel.def @route_project_shared(%active_rows: index) {
   %rows = index.constant 513 : index
   %tile = index.constant 4 : index
   %tail = index.constant 3 : index
@@ -178,7 +169,7 @@ kernel.def target(@flash_next_route_wave32) @route_project_shared(%active_rows: 
 
 // Selecting logits before normalizing cancels the full softmax denominator.
 // Ties choose the lower expert ID; selected probabilities remain F32.
-kernel.def target(@flash_next_route_wave32) @route_top10(%active_rows: index) {
+kernel.def @route_top10(%active_rows: index) {
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   %units = target.execution.unit.count : index
@@ -227,7 +218,7 @@ kernel.def target(@flash_next_route_wave32) @route_top10(%active_rows: index) {
       %next_second = scf.select %selected_second, %negative_infinity, %other : f32
       scf.yield %next_first, %next_second, %next_score, %next_id : f32, f32, f32, i32
     }
-    %wave_width = index.constant 32 : index
+    %wave_width = target.subgroup.size : index
     %first_wave = index.cmp ult, %thread, %wave_width : index
     scf.if %first_wave {
       %c0_i32 = scalar.constant 0 : i32
