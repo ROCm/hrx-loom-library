@@ -71,6 +71,29 @@ provide workload coverage. Related ABIs can share a source file and helpers.
 The target list above chooses compiled artifact checks for this package;
 execution profiles choose where its test module runs.
 
+## Size work from the lanes that share it
+
+In Flash-Next convolution, one subgroup reads a 128-channel head. Its lane
+count sets the vector width, and four such subgroups form a workgroup. Both
+the launch configuration and the kernel body can query the selected target.
+
+```loom
+%width = index.constant 128 : index
+%lanes = target.subgroup.size : index
+%channels_per_lane = index.div %width, %lanes : index
+%lane = kernel.subgroup.lane.id : index
+%first = index.mul %lane, %channels_per_lane : index
+%values = vector.load %head[%first] : view<128xbf16> -> vector<[%channels_per_lane]xbf16>
+```
+
+On a 32-lane target each lane loads four channels. On a 64-lane target it
+loads two. A schedule with four 32-lane subgroups laid out in shared memory
+can express that requirement on its template with
+`requires [#target.subgroup.size<32>]`. Independent writers covering a fixed
+workgroup can index their elements directly with `kernel.workitem.id<x>`.
+[Convolution and recurrence](../model/Qwen/Qwen3.8-Flash-Next/program/kernel/gdn.loom),
+[shared-memory window](../model/Qwen/Qwen3.8-Flash-Next/program/kernel/gdn_window.loom).
+
 ## Document the owning contract
 
 A directory README explains its purpose, composition boundaries, and rules
