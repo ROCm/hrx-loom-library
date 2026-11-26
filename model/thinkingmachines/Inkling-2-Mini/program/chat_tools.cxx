@@ -5,6 +5,8 @@
 #include <loomcxx/predicate.h>
 #include <loomcxx/view.h>
 
+#include "motif/text/marker.h"
+
 namespace inkling {
 
 using Byte = unsigned char;
@@ -39,6 +41,7 @@ struct Members {
                                                           Size begin,
                                                           Size length);
 [[loom::symbol("text.format_fraction")]] Bytes format_fraction(double value);
+[[loom::symbol("text.json.string")]] Bytes decode_string(Bytes source, Size begin, Size length);
 
 struct Bounds {
   // First non-whitespace byte.
@@ -158,10 +161,8 @@ struct Writer {
   return {storage(capacity), 0, capacity};
 }
 
-Bytes decoded(Bytes source, Slice raw) {
-  Writer result = writer(raw.length);
-  result.used = unescape(source, raw.begin, raw.length, result.output, 0);
-  return result.finish();
+[[loom::inline]] static Bytes decoded(Bytes source, Slice raw) {
+  return decode_string(source, raw.begin, raw.length);
 }
 
 void quote(Writer& out, Bytes text, Slice range) {
@@ -199,8 +200,7 @@ void quote(Writer& out, Bytes text, Slice range) {
   out.put('"');
 }
 
-[[loom::inline]] static Field lookup(Bytes source, Members entries,
-                                     Bytes wanted) {
+static Field lookup(Bytes source, Members entries, Bytes wanted) {
   Field result = {{0, 0}, {0, 0}, -1};
   for (Size i = 0; i < entries.count; ++i) {
     Field member = field(entries, i);
@@ -352,21 +352,8 @@ static Bytes declare_tools(Bytes schemas) {
 
 namespace {
 
-bool matches(Bytes source, Size start, Bytes marker) {
-  Size size = length(marker);
-  return start >= 0 && start + size <= length(source) &&
-         loom::buffer::compare::bytes(source, at(start), marker, at(0),
-                                      at(size)) == 0;
-}
-
-Size find(Bytes source, Size start, Bytes marker) {
-  Size last = length(source) - length(marker);
-  Size i = start;
-  while (i <= last &&
-         !(byte(source, i) == byte(marker, 0) && matches(source, i, marker))) {
-    ++i;
-  }
-  return i <= last ? i : length(source);
+[[loom::inline]] static Size find_marker(Bytes source, Size start, Bytes marker) {
+  return loom::offset::cast<Size>(text::marker::find(source, at(start), marker, false));
 }
 
 bool space(Byte c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
@@ -683,8 +670,9 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   const Bytes end = LITERAL("<|end_message|>");
   const Bytes none = LITERAL("[]");
   Size size = length(source);
-  // Ordinary text turns have no invocation envelope to decode.
-  if (find(source, 0, invoke) == size) {
+  // The output cursor consumes an ordinary reply. Only the remaining suffix
+  // reaches the tool decoder.
+  if (size == 0) {
     return none;
   }
   Writer out = writer(64);
@@ -692,14 +680,14 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   Size count = 0;
   Size position = 0;
   while (position < size) {
-    Size start = find(source, position, model);
+    Size start = find_marker(source, position, model);
     if (start == size) {
       break;
     }
     Size name_start = start + length(model);
-    Size marker = find(source, name_start, LITERAL("<|"));
-    if (!matches(source, marker, invoke)) {
-      Size stop = find(source, marker, end);
+    Size marker = find_marker(source, name_start, LITERAL("<|"));
+    if (!text::marker::matches(source, at(marker), invoke, false)) {
+      Size stop = find_marker(source, marker, end);
       if (stop == size) {
         break;
       }
@@ -718,11 +706,11 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     }
     require(extent >= 0, LITERAL("unterminated Inkling tool invocation"));
     Size stop = skip_space(source, extent);
-    if (!matches(source, stop, end) && truncated) {
+    bool terminated = text::marker::matches(source, at(stop), end, false);
+    if (!terminated && truncated) {
       break;
     }
-    require(matches(source, stop, end),
-            LITERAL("Inkling tool invocation needs its message terminator"));
+    require(terminated, LITERAL("Inkling tool invocation needs its message terminator"));
     Members call = members(source, body, extent - body);
     Field key = lookup(source, call, LITERAL("name"));
     Field args = lookup(source, call, LITERAL("args"));

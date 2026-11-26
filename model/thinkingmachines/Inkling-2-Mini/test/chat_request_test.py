@@ -144,6 +144,16 @@ class ChatRequestTest(unittest.TestCase):
         self.assertEqual(state["content"], literal)
         self.assertEqual(state["tool_calls"], [])
 
+    def test_escaped_call_name_and_replayed_arguments(self):
+        arguments = r'{"text":"a\u003cb"}'
+        payload = r'{"na\u006de":"r\u0065ad","ar\u0067s":' + arguments + "}"
+        response = MODEL + "read" + INVOKE + payload + END
+        [parsed] = self.run_request([USER], [READ], response)["tool_calls"]
+        self.assertEqual(parsed["function"], {"name": "read", "arguments": arguments})
+        messages = [USER, {"role": "assistant", "tool_calls": [parsed]},
+                    {"role": "tool", "tool_call_id": parsed["id"], "content": "done"}]
+        self.assertIn(call("read", '{"text":"a<b"}'), self.run_request(messages, [READ])["prompt"])
+
     def test_final_partial_delimiter(self):
         for channel, key, fragment in [(TEXT, "content", "Blue <|con"), (THOUGHT, "reasoning_content", "work<|end_")]:
             with self.subTest(channel=key):
