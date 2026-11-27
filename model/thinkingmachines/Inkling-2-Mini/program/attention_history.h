@@ -23,6 +23,8 @@ struct HistoryGeometry {
   unsigned window_origin;
   // Positions retained per head, including tentative draft tokens.
   unsigned window_slots;
+  // Full target pages store signed byte keys and E4M3FN values in compact mode.
+  bool compact;
 };
 
 HistoryGeometry inkling_target_kv_geometry();
@@ -38,8 +40,6 @@ constexpr float value_gain = 32.f;
 // A convolution ring position stores projected K/V, attention output, then expert output.
 constexpr unsigned attention_field = 2 * kv_heads * head_channels;
 constexpr unsigned experts_field = attention_field + 2304;
-
-[[loom::config("inkling.attention.history.compact")]] extern const bool compact;
 
 struct CompactPageHead {
   // A matrix row reads sixteen signed key channels from one position.

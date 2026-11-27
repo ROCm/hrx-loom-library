@@ -248,19 +248,19 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
     if (key + page_tokens <= start) {
       for (unsigned i = thread; i < head_channels; i += threads) {
         unsigned packet = i / 16, time = i % 16, at = packet * 16 + (time + packet) % 16;
-        Operand k = attention::page_keys(retained, packet, time);
+        Operand k = attention::page_keys(geometry.compact, retained, packet, time);
         key_low[at] = loom::vector::slice<HalfOperand>(k, 0u);
         key_high[at] = loom::vector::slice<HalfOperand>(k, 8u);
-        auto bits = attention::page_values(retained, i, 1.f);
-        reinterpret_cast<Operand*>(value_columns)[i] = history::compact ? loom::convert<Operand>(__builtin_bit_cast(ValueRow, bits)) : __builtin_bit_cast(Operand, bits);
+        auto bits = attention::page_values(geometry.compact, retained, i, 1.f);
+        reinterpret_cast<Operand*>(value_columns)[i] = geometry.compact ? loom::convert<Operand>(__builtin_bit_cast(ValueRow, bits)) : __builtin_bit_cast(Operand, bits);
       }
     } else {
       for (unsigned i = thread; i < head_channels; i += threads) {
         unsigned time = i / 8, packet = i % 8, visible = minimum(key + time, position + length - 1);
         Operand k{}, v{};
         if (visible < start) {
-          k = attention::page_keys(retained, packet, visible % page_tokens);
-          v = attention::tail_values(retained, packet, visible % page_tokens);
+          k = attention::page_keys(geometry.compact, retained, packet, visible % page_tokens);
+          v = attention::tail_values(geometry.compact, retained, packet, visible % page_tokens);
         } else {
           const BFloat* token = staged + Size(packet_first + (visible - start)) * staged_width + head * head_channels;
           k = reinterpret_cast<const Operand*>(token)[packet];
@@ -377,7 +377,7 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
       unsigned limit = minimum(end, begin + (per_shard + unsigned(part < remainder)) * page_tokens);
       unsigned relative_begin = position + 1 - minimum(position + 1, attention::bias_window);
       if (begin < limit && limit <= minimum(start, relative_begin)) {
-        if (history::compact) distant_pages<CompactDot>(rows, head, first, length, begin, limit, splits, shard, geometry, pages, plane, queries, aux, partials);
+        if (geometry.compact) distant_pages<CompactDot>(rows, head, first, length, begin, limit, splits, shard, geometry, pages, plane, queries, aux, partials);
         else distant_pages<BFloatDot>(rows, head, first, length, begin, limit, splits, shard, geometry, pages, plane, queries, aux, partials);
       } else {
         near_pages(head, first, position, length, start, packet_first, begin, limit, splits, shard, geometry, pages, plane, queries, aux, staged, relative, partials,

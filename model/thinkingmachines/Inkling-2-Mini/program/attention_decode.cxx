@@ -136,9 +136,9 @@ LOOM_INLINE static BFloat decoded_value(loom::type::float8_e4m3fn_t code) {
   return BFloat(float(__builtin_bit_cast(std::float16_t, static_cast<unsigned short>(half))) * (256.f / history::value_gain));
 }
 
-LOOM_INLINE static Packet key_packet(Position position, unsigned first) {
+LOOM_INLINE static Packet key_packet(bool compact, Position position, unsigned first) {
   if (position.value_offset) return reinterpret_cast<const Packet*>(position.base)[first / 4];
-  if (history::compact) {
+  if (compact) {
     using Codes = signed char __attribute__((ext_vector_type(4)));
     const auto& page = *reinterpret_cast<const history::CompactPageHead*>(position.base);
     Codes codes = *reinterpret_cast<const Codes*>(&page.keys[first / 16][position.time][first % 16]);
@@ -148,10 +148,10 @@ LOOM_INLINE static Packet key_packet(Position position, unsigned first) {
   return *reinterpret_cast<const Packet*>(&page.keys[first / 16][position.time][first % 16]);
 }
 
-LOOM_INLINE static Packet value_packet(Position position, unsigned first) {
+LOOM_INLINE static Packet value_packet(bool compact, Position position, unsigned first) {
   if (position.value_offset) return reinterpret_cast<const Packet*>(position.base + position.value_offset)[first / 4];
   Packet values{};
-  if (history::compact) {
+  if (compact) {
     const auto& page = *reinterpret_cast<const history::CompactPageHead*>(position.base);
     [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) values[i] = decoded_value(page.values[first + i][position.time]);
   } else {
@@ -266,11 +266,11 @@ LOOM_INLINE static void score_row(HistoryGeometry geometry, bool full, Row span,
       Position sample = read_position(geometry, span, key, full, origins, staged, cache);
       unsigned first_channel = 4 * lane;
       Four k{}, v{};
-      if (first_channel < channels) k = loom::convert<Four>(key_packet(sample, first_channel));
-      if (stripe + first_channel < channels) v = loom::convert<Four>(value_packet(sample, stripe + first_channel));
+      if (first_channel < channels) k = loom::convert<Four>(key_packet(geometry.compact, sample, first_channel));
+      if (stripe + first_channel < channels) v = loom::convert<Four>(value_packet(geometry.compact, sample, stripe + first_channel));
       float a = dot(q0.key, k), b = dot(q1.key, k), c = dot(q2.key, k);
       for (unsigned column = first_channel + 4 * width; column < channels; column += 4 * width) {
-        Four extra = loom::convert<Four>(key_packet(sample, column));
+        Four extra = loom::convert<Four>(key_packet(geometry.compact, sample, column));
         a += dot(loom::convert<Four>(*reinterpret_cast<const Packet*>(queries + column)), extra);
         b += dot(loom::convert<Four>(*reinterpret_cast<const Packet*>(queries + query_width + column)), extra);
         c += dot(loom::convert<Four>(*reinterpret_cast<const Packet*>(queries + 2 * query_width + column)), extra);
@@ -343,8 +343,8 @@ LOOM_INLINE static void score_neighbors(HistoryGeometry geometry, unsigned visit
             values[entry] = *reinterpret_cast<const Packet*>(source + keys_per_row);
           } else {
             Position page{page_head(geometry, span, position, origins, cache), 0, position % history::page_positions};
-            keys[entry] = key_packet(page, channel);
-            values[entry] = value_packet(page, channel);
+            keys[entry] = key_packet(geometry.compact, page, channel);
+            values[entry] = value_packet(geometry.compact, page, channel);
           }
         }
         synchronize();

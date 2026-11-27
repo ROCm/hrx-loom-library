@@ -79,7 +79,7 @@ LOOM_INLINE static PreparedHead prepare_head(Float4 input, float gain, bool comp
   Size first_row = kernel::workgroup::id.y;
   Size row_stride = kernel::workgroup::count.y;
   unsigned rows = epoch[0];
-  bool compact = full && inkling::history::compact;
+  bool compact = full && inkling_target_kv_geometry().compact;
   if (head < key_heads) {
     auto geometry = inkling_target_convolution_geometry();
     for (Size row = first_row; row < rows; row += row_stride) {

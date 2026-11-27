@@ -29,7 +29,7 @@ LOOM_INLINE static void publish_page(HistoryGeometry geometry, const Word64* ori
   unsigned column = channel % history::head_channels, time = position % history::page_positions;
   Size base = history::page_word(geometry, page) + history::page_head(geometry, visit, head);
   BFloat value = staged[row * kv_width + channel];
-  if (history::compact) {
+  if (geometry.compact) {
     auto* plane = reinterpret_cast<history::CompactPageHead*>(arena + base);
     if (channel < key_width) {
       float scale = float(staged[Size(rows) * kv_width + row * history::kv_heads + head]);

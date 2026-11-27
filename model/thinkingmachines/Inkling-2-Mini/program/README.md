@@ -27,7 +27,9 @@ full-attention visit. By default each head stores 2,048 BF16 keys and
 stores 2,048 signed key bytes, 2,048 E4M3FN value bytes, and sixteen FP16
 key scales per head. The last 64 KiB holds sixteen BF16 draft rows in
 both formats. A full page takes 589,824 bytes in BF16 or 329,728 bytes in
-compact mode. Each writable endpoint carries the 1,024-position
+compact mode. The [page geometry](history.loom) supplies the stride to the
+VM allocator and the matching storage format to every attention kernel at
+specialization time. Each writable endpoint carries the 1,024-position
 sliding windows, space for seven tentative successors, and the convolution
 and draft states. Saving a conversation shares its pages.
 Forking gives the child a writable endpoint so rejected guesses leave the

@@ -20,8 +20,8 @@ using ValuePacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(1
 using ValueHalf = std::float16_t __attribute__((ext_vector_type(8)));
 using ValueHalfPacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(8)));
 
-LOOM_INLINE static Operand page_keys(const BFloat* base, unsigned packet, unsigned time) {
-  if (!history::compact) {
+LOOM_INLINE static Operand page_keys(bool compact, const BFloat* base, unsigned packet, unsigned time) {
+  if (!compact) {
     const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
     return *reinterpret_cast<const Operand*>(page.keys[packet][time]);
   }
@@ -62,8 +62,8 @@ LOOM_INLINE static ValueHalf decode_half_values(ValueHalfPacket codes, float gai
 
 // Shared memory holds the sixteen native 16-bit matrix operands, including
 // their original BF16 exponent range in the BF16 specialization.
-LOOM_INLINE static ValueWords page_values(const BFloat* base, unsigned channel, float gain) {
-  if (!history::compact) {
+LOOM_INLINE static ValueWords page_values(bool compact, const BFloat* base, unsigned channel, float gain) {
+  if (!compact) {
     const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
     return *reinterpret_cast<const ValueWords*>(page.values[channel]);
   }
@@ -74,8 +74,8 @@ LOOM_INLINE static ValueWords page_values(const BFloat* base, unsigned channel, 
 
 // Only the last, partly retained page needs sixteen channels at one time.
 // Complete pages load each transposed value packet in one read.
-LOOM_INLINE static Operand tail_values(const BFloat* base, unsigned packet, unsigned time) {
-  if (!history::compact) {
+LOOM_INLINE static Operand tail_values(bool compact, const BFloat* base, unsigned packet, unsigned time) {
+  if (!compact) {
     const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
     Operand values{};
     [[loom::unroll]] for (unsigned i = 0; i < 16; ++i) values[i] = page.values[packet * 16 + i][time];

@@ -77,20 +77,22 @@ struct Probability {
   ValueWords primary;
   // BF16 remainder of the FP32 probabilities in the two-product form.
   Operand remainder;
+  // Compact pages use an FP16 primary with no BF16 remainder.
+  bool compact;
 };
 
-LOOM_INLINE static Probability probability_operand(Accumulator weights, float compact_gain) {
-  if (history::compact) {
+LOOM_INLINE static Probability probability_operand(bool compact, Accumulator weights, float compact_gain) {
+  if (compact) {
     auto half = loom::convert<ValueHalf>(weights * compact_gain);
-    return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<ValueRow>(half)), {}};
+    return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<ValueRow>(half)), {}, true};
   }
   Half rounded = loom::convert<Half>(weights);
   Half remainder = loom::convert<Half>(weights - loom::convert<Accumulator>(rounded));
-  return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<Operand>(rounded)), matrix::repack_rhs<Operand>(remainder)};
+  return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<Operand>(rounded)), matrix::repack_rhs<Operand>(remainder), false};
 }
 
 LOOM_INLINE static Accumulator accumulate_values(ValueWords bits, Probability probability, Accumulator prior) {
-  if (!history::compact) {
+  if (!probability.compact) {
     Operand values = __builtin_bit_cast(Operand, bits);
     return matrix::multiply(values, probability.remainder, matrix::multiply(values, __builtin_bit_cast(Operand, probability.primary), prior));
   }
@@ -189,10 +191,10 @@ LOOM_INLINE static void synchronize() {
         if (full && key + 16 <= start) {
           if (thread < 128) {
             unsigned packet = thread / 16, time = thread % 16, entry = packet * 16 + (time + packet) % 16;
-            Operand k = page_keys(retained, packet, time);
+            Operand k = page_keys(geometry.compact, retained, packet, time);
             key_low[entry] = loom::vector::slice<Half>(k, 0u);
             key_high[entry] = loom::vector::slice<Half>(k, 8u);
-            reinterpret_cast<ValueWords*>(values)[thread] = page_values(retained, thread, 1.f);
+            reinterpret_cast<ValueWords*>(values)[thread] = page_values(geometry.compact, retained, thread, 1.f);
           }
         } else if (thread < 128) {
           unsigned time = thread % 16, packet = thread / 16, k = minimum(key + time, end - 1);
@@ -202,8 +204,8 @@ LOOM_INLINE static void synchronize() {
           Operand k_values{};
           Operand v{};
           if (full && k < start) {
-            k_values = page_keys(retained, packet, k % page_positions);
-            v = tail_values(retained, packet, k % page_positions);
+            k_values = page_keys(geometry.compact, retained, packet, k % page_positions);
+            v = tail_values(geometry.compact, retained, packet, k % page_positions);
           } else {
             k_values = reinterpret_cast<const Operand*>(memory)[packet];
             v = reinterpret_cast<const Operand*>(memory + (k >= start ? 1024 : channels))[packet];
@@ -212,7 +214,7 @@ LOOM_INLINE static void synchronize() {
           key_low[entry] = loom::vector::slice<Half>(k_values, 0u);
           key_high[entry] = loom::vector::slice<Half>(k_values, 8u);
           [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) {
-            values[(packet * 16 + j) * 16 + time] = history::compact ?
+            values[(packet * 16 + j) * 16 + time] = geometry.compact ?
                 __builtin_bit_cast(unsigned short, std::float16_t(v[j])) : __builtin_bit_cast(unsigned short, v[j]);
           }
         }
@@ -267,7 +269,7 @@ LOOM_INLINE static void synchronize() {
         Accumulator probabilities{};
         [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) probabilities[i] = approx::expf(score[i] - next);
         mass = mass * scale + probabilities;
-        Probability probability = probability_operand(probabilities, 1.f);
+        Probability probability = probability_operand(geometry.compact, probabilities, 1.f);
         const auto* v = reinterpret_cast<const ValueWords*>(values) + column;
         sum0 = accumulate_values(v[0], probability, sum0 * scale); sum1 = accumulate_values(v[16], probability, sum1 * scale);
         sum2 = accumulate_values(v[32], probability, sum2 * scale); sum3 = accumulate_values(v[48], probability, sum3 * scale);
@@ -331,7 +333,7 @@ LOOM_INLINE static Accumulator add_value_halves(HalfWords low, HalfWords high, P
 }
 
 LOOM_INLINE static Accumulator add_value_packet(const HalfWords* low, const HalfWords* high, unsigned index, Probability probability, Accumulator prior) {
-  if (history::compact) return add_value_halves<ValueRow, ValueHalf>(low[index], high[index], probability, prior);
+  if (probability.compact) return add_value_halves<ValueRow, ValueHalf>(low[index], high[index], probability, prior);
   return add_value_halves<Operand, Half>(low[index], high[index], probability, prior);
 }
 
@@ -410,8 +412,8 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
           if (thread < 256) {
             unsigned which = thread / 128, piece = thread % 128, packet = piece / 16, time = piece % 16;
             Size offset = inkling::history::page_word(geometry, pages[key / page_positions + which]);
-            Operand keys = page_keys(head + offset, packet, time);
-            ValueWords values = page_values(head + offset, piece, 1.f / prefix_probability_gain);
+            Operand keys = page_keys(geometry.compact, head + offset, packet, time);
+            ValueWords values = page_values(geometry.compact, head + offset, piece, 1.f / prefix_probability_gain);
             unsigned skew = which * 128 + packet * 16 + (time + packet) % 16;
             key_low[skew] = loom::vector::slice<Half>(keys, 0u);
             key_high[skew] = loom::vector::slice<Half>(keys, 8u);
@@ -439,7 +441,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
               [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) p[i] = approx::expf(scores[i] - next);
               float factor = page == 0 ? scale : 1.f;
               mass = mass * factor + p;
-              Probability probability = probability_operand(p, prefix_probability_gain);
+              Probability probability = probability_operand(geometry.compact, p, prefix_probability_gain);
               unsigned at = page * 128 + column;
               sum0 = add_value_packet(value_low, value_high, at, probability, sum0 * factor);
               sum1 = add_value_packet(value_low, value_high, at + 16, probability, sum1 * factor);
