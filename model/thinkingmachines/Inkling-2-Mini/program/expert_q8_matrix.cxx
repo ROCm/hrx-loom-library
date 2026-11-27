@@ -3,6 +3,9 @@
 
 #include "expert_matrix.h"
 #include "motif/format/ggml/q8_0.h"
+#include "motif/linear/ggml/routed_block_matrix.h"
+
+#include <loomcxx/command.h>
 
 namespace kernel = loom::kernel;
 namespace matrix = tensor::matrix::wave32;
@@ -86,6 +89,7 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, const BFlo
 }
 
 static kernel::configuration gate_grid(bool active) { return {{active ? intermediate / panel : 0, expert::experts, 1}, {256, 1, 1}}; }
+static kernel::configuration wide_grid(bool active) { return {{active ? expert::hidden / 128 : 0, expert::experts, 1}, {256, 1, 1}}; }
 static kernel::configuration down_grid(bool active) { return {{active ? hidden / panel : 0, expert::experts, 1}, {256, 1, 1}}; }
 }  // namespace
 
@@ -101,4 +105,27 @@ static kernel::configuration down_grid(bool active) { return {{active ? hidden /
   LOOM_WORKGROUP alignas(64) BFloat coefficients[panel * stride];
   LOOM_WORKGROUP alignas(64) float scales[panel * 2];
   project<false>(epoch, plan, input, weights, result, activations, coefficients, scales);
+}
+
+// Each expert's compact list ends at its last readable slot. A partial panel
+// borrows precisely the remaining IDs, including at the end of the allocation.
+[[loom::kernel(wide_grid)]] static void inkling_routed_down_q8_wide(const unsigned* epoch, const unsigned* plan, ggml::routed::Input input, Weights weights, ggml::routed::Output output) {
+  unsigned expert_id = kernel::workgroup::id.y;
+  auto routes = expert::assignments(epoch, plan, expert_id);
+  auto scratch = loom::buffer::root(loom::buffer::alloca<loom::memory_space::workgroup, 16>(ggml::routed::workspace(true)));
+  t::index column{unsigned(kernel::workgroup::id.x) * 128};
+  for (unsigned first = 0; first < routes.count; first += 128) {
+    unsigned live = expert::minimum(routes.count - first, 128);
+    auto members = loom::buffer::view<t::dynamic>(routes.slots + first, {live});
+    ggml::routed::down_q8_bf16(t::index{expert::choices * routes.rows}, t::index{expert::intermediate}, t::index{expert::hidden}, t::index{expert_id}, column, t::index{live}, members, input, weights, output, scratch);
+  }
+}
+
+// Compact epochs distribute each expert over more workgroups. Larger epochs
+// reuse each packed tile across up to 128 rows. Exactly one grid has work
+// when the caller selects matrix projection.
+LOOM_COMMAND_PROGRAM void inkling_project_matrix_down_q8(bool matrix, t::index rows, [[loom::launch]] t::buffer<const unsigned> epoch, t::buffer<const unsigned> plan, ggml::routed::Input input, Weights weights, ggml::routed::Output output) {
+  bool wide = rows >= t::index{256};
+  kernel::launch<inkling_routed_down_q8_matrix>(kernel::workload(matrix && !wide), epoch, plan, input, weights, output);
+  kernel::launch<inkling_routed_down_q8_wide>(kernel::workload(matrix && wide), epoch, plan, input, weights, output);
 }

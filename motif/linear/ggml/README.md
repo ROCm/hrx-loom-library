@@ -206,6 +206,30 @@ reads. Buffers need no padding. The public
 sampled-count ABI and worker budget, while a model owns selection between
 this schedule and its other projection implementations.
 
+## Routed down projection
+
+A wave32 workgroup of 256 threads projects 128 output columns for 1 to 128
+assignments to one expert. An expert with no assignments has no tile. The caller passes the expert, the first output
+column, and a view of route IDs. Each ID selects the same row in the input and
+output matrices. A fixed-width record can expose its padding. A compact list
+can end at its last live entry. Both use the original expert-major GGML bank.
+
+The input channel count is a multiple of 64, the output channel count is a
+multiple of 128, and each workgroup owns a disjoint set of output cells.
+Allocate the byte extent from `ggml_routed_down_workspace` once per workgroup
+with 16-byte alignment. Eight waves reuse each packed K64 weight panel across
+the live rows, then reuse the same scratch for coalesced BF16 stores.
+
+| Entry | Stored weights | Accumulation |
+| --- | --- | --- |
+| `ggml_routed_down_f16` | Q5_1 or Q8_0 | Reconstruct each coefficient in F16 and accumulate the matrix products in F32. |
+| `ggml_routed_down_q8_bf16` | Q8_0 | Preserve BF16 activations and exact signed codes, then apply each K32 scale in F32. |
+
+The Q8_0 file specifies the scale and signed codes. Both entries publish BF16,
+and the placement of the scale can change the rounded result during
+cancellation. Models own their route-list producers and the choice of grid.
+The [C++ binding](routed_block_matrix.h) accepts the same bounded view.
+
 ## Q8_0 panels with BF16 storage
 
 `q8_0_bf16_matrix.loom` retains a tile of F32 accumulator fragments for a
