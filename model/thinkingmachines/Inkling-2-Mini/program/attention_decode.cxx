@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "attention_sharing.h"
+#include "motif/tensor/softmax.h"
 
 #include <loomcxx/math.h>
 #include <loomcxx/target.h>
@@ -188,9 +189,8 @@ LOOM_INLINE static float dot(Four query, Four key) {
 
 LOOM_INLINE static State attend(State prior, float key_dot, float relative_dot, Four values) {
   float score = kernel::subgroup::reduce::addf(key_dot * .08838834765f + relative_dot);
-  float peak = loom::scalar::maxnumf(prior.peak, score);
-  float keep = approx::expf(prior.peak - peak), take = approx::expf(score - peak);
-  return {prior.sum * keep + values * take, peak, prior.mass * keep + take};
+  auto scales = softmax::rescale(prior.peak, score);
+  return {prior.sum * scales.prior + values * scales.incoming, scales.peak, prior.mass * scales.prior + scales.incoming};
 }
 
 // A lane owns a contiguous four-channel packet.

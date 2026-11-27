@@ -4,6 +4,7 @@
 #include "draft_block.h"
 #include "motif/sequence/resident.h"
 #include "motif/tensor/matrix_wmma.h"
+#include "motif/tensor/softmax.h"
 
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
@@ -158,13 +159,11 @@ LOOM_INLINE static void attend_subgroups(History history, unsigned begin, unsign
             dot += float(query[(first_query + h) * head_width + column]) * float(tile_key[column]);
           }
           float score = kernel::subgroup::reduce::addf(dot) * 0.08838834764831844f;
-          float peak = loom::scalar::maxnumf(score, peaks[h]);
-          float prior = approximate::expf(peaks[h] - peak);
-          float weight = approximate::expf(score - peak);
-          denominators[h] = denominators[h] * prior + weight;
-          peaks[h] = peak;
+          auto scales = softmax::rescale(peaks[h], score);
+          denominators[h] = denominators[h] * scales.prior + scales.incoming;
+          peaks[h] = scales.peak;
           [[loom::unroll]] for (unsigned i = 0; i < columns_per_lane; ++i) {
-            sums[h][i] = sums[h][i] * prior + weight * values[i];
+            sums[h][i] = sums[h][i] * scales.prior + scales.incoming * values[i];
           }
         }
       }

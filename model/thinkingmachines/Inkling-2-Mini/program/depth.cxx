@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "depth.h"
+#include "motif/tensor/softmax.h"
 
 #include <loomcxx/command.h>
 #include <loomcxx/numeric.h>
@@ -9,7 +10,6 @@
 
 namespace depth = inkling::depth;
 namespace kernel = loom::kernel;
-namespace approximate = loom::scalar::approximate;
 using BFloat16 = std::bfloat16_t;
 template <typename T> using Buffer = loom::type::buffer<T>;
 using Bytes = Buffer<const unsigned char>;
@@ -104,12 +104,10 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
       }
       // Attention over depth uses the square root of the hidden width (48).
       float score = kernel::workgroup::reduce::addf(dot) / 48.f;
-      float next_peak = loom::scalar::maxnumf(peak, score);
-      float retained = approximate::expf(peak - next_peak);
-      float added = approximate::expf(score - next_peak);
-      mass = mass * retained + added;
-      peak = next_peak;
-      [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) sums[k] = sums[k] * retained + values[k] * added;
+      auto scales = softmax::rescale(peak, score);
+      mass = mass * scales.prior + scales.incoming;
+      peak = scales.peak;
+      [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) sums[k] = sums[k] * scales.prior + values[k] * scales.incoming;
     }
     float squares = 0.f;
     [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {

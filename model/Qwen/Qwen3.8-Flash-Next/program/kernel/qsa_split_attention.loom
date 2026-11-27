@@ -18,6 +18,10 @@ func.decl @flash_next_cache_origin(%rows: buffer, %row: index, %plane_origin: of
 
 template.decl pure @attention.dot_bf16(%width: index, %query: vector<[%width]xbf16>, %key: vector<[%width]xbf16>) -> (f32)
 
+func.decl pure @softmax.rescale_f32(%left_peak: f32, %right_peak: f32) -> (f32, f32, f32)
+
+template.decl pure @softmax.merge_f32(%width: index, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
 func.decl pure @qsa_key_layout() -> (encoding<layout>)
 
 // The four members of a physical K panel share a 16-channel group. Most
@@ -197,11 +201,7 @@ kernel.def @qsa_attention_partial(%query_count: index) {
       %partial = template.apply<@attention.dot_bf16>(%channels, %query, %key) pure : (index, vector<[%channels]xbf16>, vector<[%channels]xbf16>) -> (f32)
       %dot = kernel.subgroup.reduce<addf> %partial : f32
       %logit = scalar.mulf %dot, %scale : f32
-      %new_maximum = scalar.maxnumf %logit, %old_maximum : f32
-      %old_delta = scalar.subf %old_maximum, %new_maximum : f32
-      %new_delta = scalar.subf %logit, %new_maximum : f32
-      %rescale = scalar.expf<afn> %old_delta : f32
-      %weight = scalar.expf<afn> %new_delta : f32
+      %new_maximum, %weight, %rescale = func.call pure @softmax.rescale_f32(%logit, %old_maximum) : (f32, f32) -> (f32, f32, f32)
       %new_denominator = scalar.fmaf %old_denominator, %rescale, %weight : f32
       %packed = vector.load %value_view[%physical_block, %kv_head, %physical_member, %channel] : view<[%blocks]x2x4x256xbf16, %value_layout> -> vector<[%channels]xbf16>
       %values = vector.extf %packed : vector<[%channels]xbf16> to vector<[%channels]xf32>
@@ -232,17 +232,7 @@ kernel.def @qsa_attention_partial(%query_count: index) {
         %part_maximum = view.load %statistics[%part, 0] : view<[%partitions]x2xf32> -> f32
         %part_denominator = view.load %statistics[%part, 1] : view<[%partitions]x2xf32> -> f32
         %part_accumulated = vector.load %partials[%part, %channel] : view<[%partitions]x256xf32> -> vector<[%channels]xf32>
-        %next_maximum = scalar.maxnumf %old_maximum, %part_maximum : f32
-        %old_delta = scalar.subf %old_maximum, %next_maximum : f32
-        %part_delta = scalar.subf %part_maximum, %next_maximum : f32
-        %old_scale = scalar.expf<afn> %old_delta : f32
-        %part_scale = scalar.expf<afn> %part_delta : f32
-        %old_weight = scalar.mulf %old_denominator, %old_scale : f32
-        %next_denominator = scalar.fmaf %part_denominator, %part_scale, %old_weight : f32
-        %old_scale_vector = vector.splat %old_scale : vector<[%channels]xf32>
-        %part_scale_vector = vector.splat %part_scale : vector<[%channels]xf32>
-        %previous = vector.mulf %old_accumulated, %old_scale_vector : vector<[%channels]xf32>
-        %next_accumulated = vector.fmaf %part_accumulated, %part_scale_vector, %previous : vector<[%channels]xf32>
+        %next_maximum, %next_denominator, %next_accumulated = template.apply<@softmax.merge_f32>(%channels, %old_maximum, %old_denominator, %old_accumulated, %part_maximum, %part_denominator, %part_accumulated) pure : (index, f32, f32, vector<[%channels]xf32>, f32, f32, vector<[%channels]xf32>) -> (f32, f32, vector<[%channels]xf32>)
         scf.yield %next_maximum, %next_denominator, %next_accumulated : f32, f32, vector<[%channels]xf32>
       }
       vector.store %merged_accumulated, %output_view[%token, %head, %split, %channel] : vector<[%channels]xf32>, view<[%partial_rows]x24x8x258xf32>
@@ -271,9 +261,9 @@ kernel.def @qsa_attention_merge(%query_count: index) {
     %lane = kernel.workitem.id<x> : index
     %c0_index = index.constant 0 : index
     %c1 = index.constant 1 : index
-    %c8 = index.constant 8 : index
+    %channels = index.constant 8 : index
     %width = index.constant 256 : index
-    %channel = index.mul %lane, %c8 : index
+    %channel = index.mul %lane, %channels : index
     %gate_channel = index.add %width, %channel : index
     %splits = index.constant 8 : index
     %origin = index.constant 0 : offset
@@ -282,37 +272,27 @@ kernel.def @qsa_attention_merge(%query_count: index) {
     %output_view = buffer.view %output[%origin] : buffer -> view<[%tokens]x24x256xbf16>
     %c0 = scalar.constant 0.0 : f32
     %initial_maximum = scalar.constant -3.4028234660000002e+38 : f32
-    %c0v = vector.splatf 0.0 : vector<8xf32>
-    %merged_maximum, %merged_denominator, %merged_accumulated = scf.for %part = [%c0_index to %splits step %c1](%old_maximum = %initial_maximum : f32, %old_denominator = %c0 : f32, %old_accumulated = %c0v : vector<8xf32>) -> (f32, f32, vector<8xf32>) {
+    %c0v = vector.splatf 0.0 : vector<[%channels]xf32>
+    %merged_maximum, %merged_denominator, %merged_accumulated = scf.for %part = [%c0_index to %splits step %c1](%old_maximum = %initial_maximum : f32, %old_denominator = %c0 : f32, %old_accumulated = %c0v : vector<[%channels]xf32>) -> (f32, f32, vector<[%channels]xf32>) {
       %part_maximum = view.load %partials[%token, %head, %part, 256] : view<[%partial_rows]x24x8x258xf32> -> f32
       %part_denominator = view.load %partials[%token, %head, %part, 257] : view<[%partial_rows]x24x8x258xf32> -> f32
-      %part_accumulated = vector.load %partials[%token, %head, %part, %channel] : view<[%partial_rows]x24x8x258xf32> -> vector<8xf32>
-      %next_maximum = scalar.maxnumf %old_maximum, %part_maximum : f32
-      %old_delta = scalar.subf %old_maximum, %next_maximum : f32
-      %part_delta = scalar.subf %part_maximum, %next_maximum : f32
-      %old_scale = scalar.expf<afn> %old_delta : f32
-      %part_scale = scalar.expf<afn> %part_delta : f32
-      %old_weight = scalar.mulf %old_denominator, %old_scale : f32
-      %next_denominator = scalar.fmaf %part_denominator, %part_scale, %old_weight : f32
-      %old_scale_vector = vector.splat %old_scale : vector<8xf32>
-      %part_scale_vector = vector.splat %part_scale : vector<8xf32>
-      %previous = vector.mulf %old_accumulated, %old_scale_vector : vector<8xf32>
-      %next_accumulated = vector.fmaf %part_accumulated, %part_scale_vector, %previous : vector<8xf32>
-      scf.yield %next_maximum, %next_denominator, %next_accumulated : f32, f32, vector<8xf32>
+      %part_accumulated = vector.load %partials[%token, %head, %part, %channel] : view<[%partial_rows]x24x8x258xf32> -> vector<[%channels]xf32>
+      %next_maximum, %next_denominator, %next_accumulated = template.apply<@softmax.merge_f32>(%channels, %old_maximum, %old_denominator, %old_accumulated, %part_maximum, %part_denominator, %part_accumulated) pure : (index, f32, f32, vector<[%channels]xf32>, f32, f32, vector<[%channels]xf32>) -> (f32, f32, vector<[%channels]xf32>)
+      scf.yield %next_maximum, %next_denominator, %next_accumulated : f32, f32, vector<[%channels]xf32>
     }
-    %merged_denominators = vector.splat %merged_denominator : vector<8xf32>
-    %weighted = vector.divf %merged_accumulated, %merged_denominators : vector<8xf32>
-    %attention_bf16 = vector.fptrunc %weighted : vector<8xf32> to vector<8xbf16>
-    %attention = vector.extf %attention_bf16 : vector<8xbf16> to vector<8xf32>
-    %gate_packed = vector.load %gate_view[%token, %head, %gate_channel] : view<[%tokens]x24x512xbf16> -> vector<8xbf16>
-    %gate = vector.extf %gate_packed : vector<8xbf16> to vector<8xf32>
-    %negative = vector.negf %gate : vector<8xf32>
-    %exponential = vector.expf<afn> %negative : vector<8xf32>
-    %c1v = vector.splatf 1.0 : vector<8xf32>
-    %gate_denominator = vector.addf %c1v, %exponential : vector<8xf32>
-    %gated = vector.divf %attention, %gate_denominator : vector<8xf32>
-    %output_packed = vector.fptrunc %gated : vector<8xf32> to vector<8xbf16>
-    vector.store %output_packed, %output_view[%token, %head, %channel] : vector<8xbf16>, view<[%tokens]x24x256xbf16>
+    %merged_denominators = vector.splat %merged_denominator : vector<[%channels]xf32>
+    %weighted = vector.divf %merged_accumulated, %merged_denominators : vector<[%channels]xf32>
+    %attention_bf16 = vector.fptrunc %weighted : vector<[%channels]xf32> to vector<[%channels]xbf16>
+    %attention = vector.extf %attention_bf16 : vector<[%channels]xbf16> to vector<[%channels]xf32>
+    %gate_packed = vector.load %gate_view[%token, %head, %gate_channel] : view<[%tokens]x24x512xbf16> -> vector<[%channels]xbf16>
+    %gate = vector.extf %gate_packed : vector<[%channels]xbf16> to vector<[%channels]xf32>
+    %negative = vector.negf %gate : vector<[%channels]xf32>
+    %exponential = vector.expf<afn> %negative : vector<[%channels]xf32>
+    %c1v = vector.splatf 1.0 : vector<[%channels]xf32>
+    %gate_denominator = vector.addf %c1v, %exponential : vector<[%channels]xf32>
+    %gated = vector.divf %attention, %gate_denominator : vector<[%channels]xf32>
+    %output_packed = vector.fptrunc %gated : vector<[%channels]xf32> to vector<[%channels]xbf16>
+    vector.store %output_packed, %output_view[%token, %head, %channel] : vector<[%channels]xbf16>, view<[%tokens]x24x256xbf16>
   }
   kernel.return
 }

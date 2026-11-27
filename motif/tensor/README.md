@@ -27,6 +27,8 @@ For a checkpoint that defines phase as an F32 angle in radians,
 before native trigonometry so fractional turns survive at long positions. The
 tested range extends to 262,144 radians in magnitude.
 
+For streaming softmax, `softmax.rescale_f32` returns the common peak and the two factors that express both inputs relative to it. Inkling uses these factors to update its own weighted sums. Flash-Next uses `softmax.merge_f32` to combine complete F32 partition states in registers. Each lane supplies its chunk of the numerator, the peak, and the mass. The same operation merges partitions read from workgroup memory and partitions read by the final dispatch. [Softmax](softmax.loom)
+
 For a projection with one partial sum per lane, `tensor_sum_f32_lanes32` returns the F32 sum to every lane in each group of 32. When each lane owns several rows, pass the row count, logical lane, and vector of partial sums to `tensor.sum_rows_f32.lanes32`. Sixteen rows give lanes 0–1 the sum for row 0, lanes 2–3 the sum for row 1, and so on. Each stage halves the row bank while exchanging contributions with a partner lane. The caller chooses which lanes publish to memory.
 
 For greedy token selection, each lane can scan its share of a vocabulary row with `selection_argmax_f32_pair`. Pass the lane winners to `selection.argmax_f32.workgroup` to get the maximum score and lowest token ID with that score. The result has the same two fields as the input, so a second workgroup can merge partition winners with the same operation.
