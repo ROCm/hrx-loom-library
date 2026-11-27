@@ -257,6 +257,12 @@ attention uses a separate query row and normalization for each. The
 controller releases its rank and blended-row buffers after publishing a
 BF16 projection input. [Depth input command](target_depth_input.loom)
 
+The publisher stores the learned normalization gains in BF16. GGUF stores
+them in FP32. Both paths multiply the FP32 normalized channel by its gain
+before rounding the result to BF16. Per-layer and final depth queries stay
+in FP32. The publisher numbers attention queries starting at the second
+layer, where the first learned depth mixture occurs. [Depth weights](depth_weights.loom)
+
 DSpark consumes target features from visits 5, 23, 41, and 48. Each committed
 token supplies four 2,304-element BF16 rows. A learned four-way softmax mixes
 those rows for each of the three draft attention layers and the recurrent

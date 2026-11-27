@@ -135,6 +135,6 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
   }
 }
 
-[[loom::kernel(inkling::depth::row_grid<4>)]] void inkling_control_norm(const unsigned* epoch, const float* input, const float* weight, std::bfloat16_t* output) {
+[[loom::kernel(inkling::depth::row_grid<4>)]] void inkling_control_norm(const unsigned* epoch, const float* input, const void* weight, std::bfloat16_t* output) {
   inkling::depth::normalize_weighted<inkling::depth::Mean::quotient>(epoch, input, weight, output);
 }

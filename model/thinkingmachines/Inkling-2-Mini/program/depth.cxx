@@ -68,7 +68,7 @@ LOOM_INLINE static void snapshot(const unsigned* epoch, const Input* hidden, uns
   snapshot(epoch, residual, depth::current_slot, bank);
 }
 
-[[loom::kernel(depth::row_grid<8>)]] void inkling_norm_input(const unsigned* epoch, const BFloat16* hidden, const float* weight, BFloat16* output) {
+[[loom::kernel(depth::row_grid<8>)]] void inkling_norm_input(const unsigned* epoch, const BFloat16* hidden, const void* weight, BFloat16* output) {
   depth::normalize_weighted<depth::Mean::reciprocal_product>(epoch, hidden, weight, output);
 }
 
@@ -76,7 +76,7 @@ LOOM_INLINE static void snapshot(const unsigned* epoch, const Input* hidden, uns
 // three-bit fields, oldest first. Keep each loaded row in registers while
 // reducing its dot product so the weighted sum needs no second bank read.
 template <bool ApplyWeight, typename Output>
-LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, Output* output) {
+LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const void* weight, Output* output) {
   unsigned lane = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
     float sums[depth::columns_per_thread]{};
@@ -109,7 +109,7 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
     float scale = depth::inverse_rms(squares);
     [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
       unsigned channel = k * depth::threads + lane;
-      if constexpr (ApplyWeight) output[row * depth::channels + channel] = BFloat16(sums[k] * scale * weight[channel]);
+      if constexpr (ApplyWeight) output[row * depth::channels + channel] = BFloat16(sums[k] * scale * depth::channel_gain(weight, channel));
       else output[row * depth::mixture_stride + channel] = sums[k];
     }
     if constexpr (!ApplyWeight) {
@@ -119,7 +119,7 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
 }
 
 // Ordinary visits publish BF16 inputs directly to their projection.
-[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const float* weight, BFloat16* output) {
+[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const void* weight, BFloat16* output) {
   mix_depth<true>(epoch, bank, order, count, queries, query_row, weight, output);
 }
 
