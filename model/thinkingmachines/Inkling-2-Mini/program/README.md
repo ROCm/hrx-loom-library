@@ -222,13 +222,7 @@ matrix projections use the same weights and accumulate into F32.
 
 The publisher matrix kernels consume NVFP4 in layers 0–19 and MXFP8 in layers 20–23. A gate row immediately precedes its matching up row in both formats. The packet reader stages the scaled BF16 operands, then the same paired contraction used for GGUF reuses each left fragment across both right tiles. The publisher applies the router gain to the clipped activation before rounding to BF16 and preparing the down input. Moving that gain past the down projection changes the quantized activations. [Publisher matrix kernels](publisher_expert_matrix.cxx) · [Block-scaled packets](../../../../motif/format/block_scaled/)
 
-For sparse packets a subgroup owns one Q8 output column or two adjacent
-NVFP4 columns. It loads each weight packet once, loads one activation packet
-per live row, and updates all of those rows in registers. A singleton skips
-the panel directory. Longer packets share its row assignments between gate/up
-and down. Both formats use the same BF16 pair reduction as the Qwen Q8 row
-projections. Weight scales are applied after each packet dot. Gate and up
-round separately before the clipped activation.
+For sparse packets a subgroup loads each weight packet once and reuses it across up to eight live assignments, with an FP32 accumulator per row. GGUF NVFP4 pairs adjacent output columns. GGUF Q8 and both publisher formats use one column per subgroup. A singleton goes straight from the router to the projection. Larger packets share an expert directory between gate/up and down. All four readers use the same BF16 pair reduction as the Qwen Q8 row projections. The GGUF readers and publisher MXFP8 apply a scale to the FP32 packet dot. Publisher NVFP4 scales the decoded operands and applies the activation peak and expert multiplier to the finished row. [Sparse panel traversal](expert_sparse.h) · [Publisher readers](publisher_expert_sparse.cxx)
 
 The GGUF down projections return to token and choice order. All 2,304 channels of
 a token share its eight F32 router gains. Each lane weights eight BF16 expert

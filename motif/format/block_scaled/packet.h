@@ -21,7 +21,7 @@ struct BlockScale {
 
 // Sixteen consecutive E2M1 values share one E4M3 scale. Adjacent nibbles
 // in the source are adjacent output lanes.
-LOOM_INLINE static BFloat16x16 decode(Nibbles16 payload, unsigned scale) {
+[[loom::inline]] static inline BFloat16x16 decode(Nibbles16 payload, unsigned scale) {
   using Float16x16 = std::float16_t __attribute__((ext_vector_type(16)));
   using Float32x16 = float __attribute__((ext_vector_type(16)));
   constexpr loom::encoding::f4e2m1 packet{
@@ -33,8 +33,15 @@ LOOM_INLINE static BFloat16x16 decode(Nibbles16 payload, unsigned scale) {
 }
 
 // An MXFP8 block supplies this same E8M0 scale to both sixteen-lane halves.
-LOOM_INLINE static BFloat16x16 decode(E4M3x16 payload, unsigned scale) {
+[[loom::inline]] static inline BFloat16x16 decode(E4M3x16 payload, unsigned scale) {
   constexpr loom::encoding::f8e4m3fn packet{.payload_elements = 16, .scale_group_elements = 16};
   return loom::vector::decode<BFloat16x16>(payload, loom::encoding::define<packet>(), BlockScale{ScaleWord{scale}});
+}
+
+// An E8M0 byte is an FP32 biased exponent, with 0 denoting 2^-127 and
+// 255 denoting NaN. A packet dot can apply this scale after its reduction.
+[[loom::inline]] static inline float e8m0_scale(unsigned char code) {
+  unsigned bits = code == 0 ? 0x00400000u : code == 255 ? 0x7fc00000u : unsigned(code) << 23;
+  return __builtin_bit_cast(float, bits);
 }
 }  // namespace block_scaled

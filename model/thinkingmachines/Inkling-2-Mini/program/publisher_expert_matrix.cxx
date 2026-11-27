@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "expert_paired_matrix.h"
-#include "motif/format/block_scaled/packet.h"
+#include "publisher_expert.h"
 
 namespace kernel = loom::kernel;
 namespace expert = inkling::expert;
 namespace matrix = tensor::matrix::wave32;
 namespace paired = inkling::expert::paired;
+namespace publisher = inkling::expert::publisher;
 using BFloat = std::bfloat16_t;
 using Operand = matrix::BFloat16x16;
 using block_scaled::E4M3x16;
@@ -19,44 +20,6 @@ using expert::panel;
 using expert::stride;
 
 namespace {
-// Each NVFP4 activation row keeps its FP32 peak followed by two payload
-// words and one scale word per sixteen channels. MXFP8 activations arrive
-// rounded to the checkpoint grid and stored as contiguous BF16.
-template <unsigned Width>
-LOOM_INLINE Operand input_packet(const unsigned* input, unsigned row, unsigned packet) {
-  unsigned at = row * (1 + 3 * (Width / 16)) + 1 + 3 * packet;
-  return block_scaled::decode(Nibbles16{input[at], input[at + 1]}, input[at + 2]);
-}
-
-template <unsigned Width>
-LOOM_INLINE Operand input_packet(const Operand* input, unsigned row, unsigned packet) {
-  return input[row * (Width / 16) + packet];
-}
-
-template <unsigned Width>
-LOOM_INLINE float input_scale(const unsigned* input, unsigned row) {
-  float peak = __builtin_bit_cast(float, input[row * (1 + 3 * (Width / 16))]);
-  return peak * (1.0f / 1536.0f);
-}
-
-template <unsigned Width>
-LOOM_INLINE float input_scale(const Operand*, unsigned) { return 1.0f; }
-
-LOOM_INLINE Operand weight_packet(const Nibbles16* weights, const unsigned char* scales, unsigned packet) {
-  return block_scaled::decode(weights[packet], scales[packet]);
-}
-
-LOOM_INLINE Operand weight_packet(const E4M3x16* weights, const unsigned char* scales, unsigned packet) {
-  return block_scaled::decode(weights[packet], scales[packet / 2]);
-}
-
-// expm1 preserves the small magnitudes at which a gate may round into a
-// different activation code. Its argument stays nonpositive at either cap.
-LOOM_INLINE float tanh_bounded(float value) {
-  float q = -loom::scalar::approximate::expm1f(-2.0f * loom::scalar::absf(value));
-  return loom::scalar::copysignf(q / (2.0f - q), value);
-}
-
 template <bool Gate, unsigned Width, class Output, class Input>
 LOOM_INLINE void publish(Output output, expert::Assignments routes, unsigned first, unsigned column,
                          expert::Products sums, Input input, const float* gains, float weight_scale) {
@@ -67,15 +30,11 @@ LOOM_INLINE void publish(Output output, expert::Assignments routes, unsigned fir
     unsigned slot = routes.slots[i];
     loom::assume(slot < routes.rows * choices);
     unsigned element = (i - start) / step;
-    float scale = weight_scale * input_scale<Width>(input, Gate ? slot / choices : slot);
+    float scale = weight_scale * publisher::input_scale<Width>(input, Gate ? slot / choices : slot);
     BFloat primary = BFloat(sums.first[element] * scale);
     BFloat secondary = BFloat(sums.second[element] * scale);
     if constexpr (Gate) {
-      float gate = float(primary);
-      float sigmoid = 1.0f / (1.0f + loom::scalar::approximate::expf(-gate));
-      float clipped_gate = 4.0f * tanh_bounded(gate * 0.25f);
-      float clipped_up = 25.0f * tanh_bounded(float(secondary) * 0.04f);
-      output[slot, column] = BFloat(((clipped_gate * sigmoid) * clipped_up) * gains[slot]);
+      output[slot, column] = publisher::activated(primary, secondary, gains[slot]);
     } else {
       output[slot, column] = primary;
       output[slot, column + panel] = secondary;
@@ -113,9 +72,9 @@ LOOM_INLINE void project(const unsigned* epoch, const unsigned* plan, Input inpu
     paired::Accumulators sums{};
     for (unsigned block = 0; block < width / panel; ++block) {
       unsigned packet = 4 * block + part;
-      loom::vector::store(input_packet<width>(input, row, packet), input_tile, {producer, 16 * part});
-      loom::vector::store(weight_packet(weights, scales, primary + packet), weight_tile, {producer, 16 * part});
-      loom::vector::store(weight_packet(weights, scales, secondary + packet), second_tile, {producer, 16 * part});
+      loom::vector::store(publisher::input_packet<width>(input, row, packet), input_tile, {producer, 16 * part});
+      loom::vector::store(publisher::weight_packet(weights, scales, primary + packet), weight_tile, {producer, 16 * part});
+      loom::vector::store(publisher::weight_packet(weights, scales, secondary + packet), second_tile, {producer, 16 * part});
       sums = paired::contract(input_tile, right, second_right, wave_row, wave_column, base, routes.count, sums);
     }
     publish<Gate, width>(output, routes, base, column, sums.first, input, gains, weight_scale);
