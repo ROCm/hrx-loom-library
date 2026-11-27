@@ -65,14 +65,13 @@ LOOM_INLINE static Size page_word(HistoryGeometry geometry, unsigned page) {
   return Size(page) * page_positions * geometry.page_stride;
 }
 
-// The page starts with one equally sized plane per target visit and K/V
-// head. The drafter owns the final sixteen rows of BF16 keys and values.
+// Each head occupies one complete plane. Optional draft rows follow all
+// target planes and affect only the stride between physical pages.
 LOOM_INLINE static Size page_head(HistoryGeometry geometry, unsigned visit, unsigned head) {
-  constexpr unsigned full_visits = 8;
-  constexpr unsigned draft_words_per_position = 2 * kv_heads * head_channels;
-  unsigned target_words = page_positions * (geometry.page_stride - draft_words_per_position);
+  constexpr unsigned compact_words = sizeof(CompactPageHead) / sizeof(std::bfloat16_t);
+  constexpr unsigned bf16_words = sizeof(BFloatPageHead) / sizeof(std::bfloat16_t);
   unsigned plane = visit / 6 * kv_heads + head;
-  return Size(plane) * (target_words / (full_visits * kv_heads));
+  return Size(plane) * (geometry.compact ? compact_words : bf16_words);
 }
 
 // A private endpoint holds one ring per sliding visit and K/V head.

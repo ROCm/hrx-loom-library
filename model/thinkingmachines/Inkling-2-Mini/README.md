@@ -1,8 +1,8 @@
 # Inkling 2 Mini
 
 The [model overview](OVERVIEW.md) covers installation and preset selection. The
-[card](model.json) and [asset lock](model.json.lock) select the target, drafter,
-tokenizer, and optional adapter. Source and relocatable-bytecode releases use
+[card](model.json) and [asset lock](model.json.lock) select the target,
+tokenizer, and any drafter or adapter in the preset. Source and relocatable-bytecode releases use
 the same checkpoints and service interfaces.
 
 ```sh
@@ -14,12 +14,14 @@ bazel test --config=asan --config=amdgpu \
 ```
 
 The catalog presets use Unsloth’s UD-Q4_K_XL GGUF checkpoint. The unsuffixed
-targets store attention history in BF16. The `_compact` targets specialize the
+targets pair BF16 attention history with DSpark speculation. The `_target`
+targets generate one token at a time with the target checkpoint alone.
+The `_compact` targets specialize the
 same programs with compressed attention history. The `_lora` targets select
 commands with a binding for the adapter. The `model_release` output group writes
 each self-contained card, lock, and program set to a `<target>.release/`
 directory. `loom-fetch` takes that directory's `model.json` and acquires the
-selected weights. The catalog's three presets load source directly from the
+selected weights. The catalog presets load source directly from the
 library checkout.
 
 The [pixel projector](program/vision_projector.loom) accepts RGB8 and straight-alpha RGBA8 images with all eight EXIF orientations. It uses one visual token per 40 × 40 display cell, rounding each dimension up independently. Its 256-token workspace fits a 640 × 640 square or a 1,280 × 320 panorama. A 641 × 639 image needs 272 tokens after padding and exceeds that budget. Each image in a conversation can have a different shape. The same command runs all 23 encoder layers for landscape, portrait, and square images. Qwen and Inkling share the tiled matrix products and display-pixel addressing. Inkling supplies its trained patch projection, gray checkerboard for transparency, and merge in groups of four patches. Each group produces one 2,304-channel row.
@@ -41,7 +43,7 @@ The expert router also reads the checkpoint’s stored precision, BF16 in the
 publisher file and FP32 in the GGUF. Both use the same bias, top-eight selection,
 and mixture weighting.
 
-For each token the target supplies four rows to DSpark, taken after visits
+When speculation is enabled, the target supplies four rows to DSpark, taken after visits
 5, 23, and 41 (counting from one) and after final normalization. The draft
 head mixes those rows into three attention inputs and one recurrent state.
 The library's verifier compares its proposed tokens with the target's draws
@@ -74,10 +76,11 @@ out of the visible answer and emits complete calls through the native
 Full-attention history uses BF16 by default. To retain more long conversations
 on the same device, set `"inkling.attention.history.compact": true` in the
 model variant’s service `config` before loading it. Compact history can change
-the generated tokens. Both modes use the same target and DSpark checkpoints.
+the generated tokens. History precision and speculation are independent settings.
 Including the drafter, the shared pages use 36,864 bytes per retained token
 in BF16 and 20,608 in compact mode. For 262,144 independently retained positions,
-that is 9 GiB or 5.03 GiB, respectively. Sessions that share a prefix also share
+that is 9 GiB or 5.03 GiB, respectively. Target-only decoding saves another
+4,096 bytes per retained position, or 1 GiB at 262,144 positions. Sessions that share a prefix also share
 its pages within a model instance.
 
 For long continuations, requests can share attention reads from a saved

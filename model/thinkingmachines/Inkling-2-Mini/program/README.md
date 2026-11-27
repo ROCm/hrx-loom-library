@@ -17,12 +17,13 @@ The draft checkpoint keeps its own direct weight policy. The public GGUF
 presets use the smaller preparation dependency graph.
 [Publisher bindings](publisher_weights.cxx) · [Weight preparation](../../../../program/weights/)
 
-Both the original and LoRA services export `advance` and `propose`. The
-first embeds the incoming tokens, runs the target, and returns its
-decisions for each span. In the same command the four observed target
-activations feed the trained draft history. The next proposal can read
-that history directly. The two registrations select the embedding and
-projection paths appropriate to their weights. [Target advance](target_advance.loom)
+Every text registration embeds the incoming tokens, runs the same 48 target
+visits, and returns a next-token decision for each scored row. With DSpark,
+`advance` captures four target activations and `propose` reads them to
+produce guesses. With draft depth zero, preparation registers only
+`advance_only`. It binds the target checkpoint, reuses the rolling residual
+for the intermediate visits, and writes one selected token per span into the
+deployment workspace. [Command entry points](advance.loom) · [Target advance](target_advance.loom)
 
 The command samples the live row count from the device packet once and
 passes that value to the kernel launch configurations. Loom computes their
@@ -35,13 +36,13 @@ Each 16-token page starts with 64 target K/V head planes, eight for each
 full-attention visit. By default each head stores 2,048 BF16 keys and
 2,048 BF16 values. Setting `inkling.attention.history.compact` to `true`
 stores 2,048 signed key bytes, 2,048 E4M3FN value bytes, and sixteen FP16
-key scales per head. The last 64 KiB holds sixteen BF16 draft rows in
-both formats. A full page takes 589,824 bytes in BF16 or 329,728 bytes in
-compact mode. The [page geometry](history.loom) supplies the stride to the
+key scales per head. Target-only pages take 524,288 bytes in BF16 and
+264,192 bytes in compact mode. With DSpark, sixteen BF16 draft rows follow
+the target planes, adding 64 KiB to either page. The [page geometry](history.loom) supplies the stride to the
 VM allocator and the matching storage format to every attention kernel at
 specialization time. Each writable endpoint carries the 1,024-position
-sliding windows, space for seven tentative successors, and the convolution
-and draft states. Saving a conversation shares its pages.
+sliding windows and three prior convolution rows. Speculation also reserves
+the tentative successors, draft windows, and recurrent anchors. Saving a conversation shares its pages.
 Forking gives the child a writable endpoint so rejected guesses leave the
 parent intact.
 
@@ -56,7 +57,7 @@ preceding convolution taps into the child's endpoint.
 The decoder visits six prelude layers, the same twelve core layers three
 times, and six coda layers. Its command carries the active row buffer
 through all 48 visits. Each core pass restarts at the saved prelude and
-can read the preceding pass's midpoint and endpoint. The fifth, 23rd,
+can read the preceding pass's midpoint and endpoint. With DSpark the fifth, 23rd,
 and 41st visits write directly into the draft model's buffers. The last
 normalization produces its fourth feature. Loom specializes this loop
 when it records the command. [Decoder loop](target_layers.loom)
