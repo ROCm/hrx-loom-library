@@ -5,6 +5,14 @@ shared by model compositions. They expose the producer's layout directly;
 allocation, publication, request scheduling, and completion ownership stay
 with the composition. They contain no launch, target, or configuration choice.
 
+Gated DeltaNet replay reads adjacent QKV, alpha, and beta planes for each
+recurrent layer. Each is a row-major matrix with the producer's physical row
+capacity. With two rows of 16, 4, and 4 bytes, the second layer starts its
+planes at bytes 48, 80, and 88. A producer can bind those ranges as its
+projection outputs and reuse them after a partial acceptance. The
+[plane layout](gated_delta.loom) takes row widths in bytes so BF16 and F32
+projections use the same layout calculation.
+
 The Qwen recurrent kernels use a [tiled span grid](span_grid.loom) to visit
 their state columns with a bounded number of workers. Each worker splits
 its ID and stride once, then advances a pair of span and tile coordinates.
