@@ -48,7 +48,7 @@ struct Codes {
   float scale;
 };
 
-float ggml_bf16_code_dot16(Values coefficients, Values inputs);
+float linear_bf16_dot16(Values coefficients, Values inputs);
 Index inkling_expert_panel_count(Index rows, Words plan);
 ExpertPanel inkling_load_expert_panel(Index rows, Index ordinal, Words routes, Words plan);
 Codes ggml_nvfp4_load_codes16(Weights weights, Offset row_origin, Index packet);
@@ -92,7 +92,7 @@ LOOM_INLINE Weight weight(Weights weights, unsigned origin, unsigned packet) {
 }
 
 LOOM_INLINE float contribution(Weight w, Values x) {
-  return ggml_bf16_code_dot16(w.coefficients, x) * w.scale;
+  return linear_bf16_dot16(w.coefficients, x) * w.scale;
 }
 
 LOOM_INLINE float expert_scale(const float* scales, unsigned expert) { return scales[expert]; }

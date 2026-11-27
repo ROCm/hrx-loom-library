@@ -12,6 +12,11 @@ same row and column ordering. Both use the same BF16 pair arithmetic when
 their operands are in BF16. A Vulkan composition widens the operands to FP32
 and sums adjacent products. The RDNA composition selects grouped dot products.
 
+`linear_bf16_dot` contracts an even-width BF16 packet to one FP32 sum.
+`linear_bf16_dot16` accepts a fixed sixteen-lane packet from a C++ reader.
+Both reduce adjacent pairs first. A quantized reader can apply a block
+scale to that FP32 sum or supply weights already scaled to BF16.
+
 For dense BF16 weights, `linear::bf16::project<Width, Columns>` accepts
 activation and weight pointers into row-major matrices. `Width` is a positive
 multiple of 16. Each workgroup has four subgroups. For up to four live rows,
