@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "controller_weights.h"
 #include "depth.h"
 
 #include <loomcxx/command.h>
@@ -11,6 +12,8 @@ namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
 template <typename T> using Buffer = loom::type::buffer<T>;
 using Index = loom::type::index;
+using inkling::controller::BFloat4;
+using inkling::controller::load;
 using Float4 = float __attribute__((ext_vector_type(4)));
 
 constexpr unsigned rank = 64;
@@ -44,7 +47,7 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
 
 // Each subgroup contracts one output channel, sharing its two weight rows
 // across up to four tokens. Even a single token exposes all 2,304 channels.
-[[loom::kernel(short_grid)]] void inkling_control_up(const unsigned* epoch, const float* current, const float* message, const float* low, const float* gain, const float* forget, float* output) {
+[[loom::kernel(short_grid)]] void inkling_control_up(const unsigned* epoch, const float* current, const float* message, const float* low, const void* gain, const void* forget, float* output) {
   unsigned rows = epoch[0];
   unsigned width = kernel::subgroup::size();
   unsigned lane = kernel::subgroup::lane_id();
@@ -55,8 +58,8 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
     unsigned first_row = (task / channels) * 4;
     Float4 gain_sum{}, forget_sum{};
     for (unsigned k = lane; k < rank; k += width) {
-      float g = gain[column * rank + k];
-      float f = forget[column * rank + k];
+      float g = load<float, std::bfloat16_t>(gain, column * rank + k);
+      float f = load<float, std::bfloat16_t>(forget, column * rank + k);
       [[loom::unroll]] for (unsigned r = 0; r < 4; ++r) {
         if (first_row + r < rows) {
           float x = low[(first_row + r) * rank + k];
@@ -81,7 +84,7 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
 
 // Each lane owns one channel of four tokens. A workgroup loads its two
 // trained weight panels once and retains them across successive token panels.
-[[loom::kernel(panel_grid)]] void inkling_control_up_panel(const unsigned* epoch, const float* current, const float* message, const Float4* low, const Float4* gain, const Float4* forget, float* output) {
+[[loom::kernel(panel_grid)]] void inkling_control_up_panel(const unsigned* epoch, const float* current, const float* message, const Float4* low, const void* gain, const void* forget, float* output) {
   auto* gain_panel = loom::buffer::alloca<Float4, loom::memory_space::workgroup, 16>(rank_packets * weight_pitch);
   auto* forget_panel = loom::buffer::alloca<Float4, loom::memory_space::workgroup, 16>(rank_packets * weight_pitch);
   auto* rank_panel = loom::buffer::alloca<Float4, loom::memory_space::workgroup, 16>(panel_rows * rank_packets);
@@ -99,8 +102,8 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
       unsigned packet = part * 128 + thread;
       unsigned slot = (packet % rank_packets) * weight_pitch + packet / rank_packets;
       unsigned offset = panel * panel_columns * rank_packets + packet;
-      gain_panel[slot] = gain[offset];
-      forget_panel[slot] = forget[offset];
+      gain_panel[slot] = load<Float4, BFloat4>(gain, offset);
+      forget_panel[slot] = load<Float4, BFloat4>(forget, offset);
     }
     for (unsigned row_panel = group / column_panels; row_panel < row_panels; row_panel += shards) {
       [[loom::unroll]] for (unsigned part = 0; part < 2; ++part) {

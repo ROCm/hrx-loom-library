@@ -1,6 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+config.decl @inkling.weights.publisher : i1
+
 func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
 
 command.decl @inkling_target_controller(%rows: index, %units: i32, %bf16_gain: i1) launch(%epoch: buffer, %current: buffer, %message: buffer, %down: buffer, %gain: buffer, %forget: buffer, %gamma: buffer, %output: buffer)
@@ -14,25 +16,73 @@ command.def @apply() launch(%epoch: buffer, %current: buffer, %message: buffer, 
   command.return
 }
 
-// The mixtures have values and inverse-RMS trailers of 1 and 2 respectively.
-// The two coefficients give the first rank coordinate 1*1 - 2*2 = -3.
-func.def @controller_inputs(%trial: index, %epoch: buffer, %down: buffer) {
+// Allocate the exact row length of the trained matrix in each checkpoint.
+func.def @storage_rows() -> (index, index) {
+  %bf16 = config.get @inkling.weights.publisher : i1
+  %bf16_bytes = index.constant 2 : index
+  %f32_bytes = index.constant 4 : index
+  %bytes = scf.select %bf16, %bf16_bytes, %f32_bytes : index
+  %pair = index.constant 4608 : index
+  %rank = index.constant 64 : index
+  %down = index.mul %bytes, %pair : index
+  %up = index.mul %bytes, %rank : index
+  func.return %down, %up : index, index
+}
+
+func.def @store_weight(%bank: buffer, %element: index, %value: f32) {
+  %bf16 = config.get @inkling.weights.publisher : i1
+  scf.if %bf16 {
+    %stride = index.constant 2 : offset
+    %at = index.scale %element, %stride : index, offset -> offset
+    %cell = buffer.view %bank[%at] : buffer -> view<1xbf16>
+    %rounded = scalar.fptrunc %value : f32 to bf16
+    view.store %rounded, %cell[0] : bf16, view<1xbf16>
+  } else {
+    %stride = index.constant 4 : offset
+    %at = index.scale %element, %stride : index, offset -> offset
+    %cell = buffer.view %bank[%at] : buffer -> view<1xf32>
+    view.store %value, %cell[0] : f32, view<1xf32>
+  }
+  func.return
+}
+
+// The trailers normalize the two mixtures to 1 and 4. Only rank coordinate
+// zero survives the down projection, with value 1 - 4 = -3.
+func.def @controller_inputs(%trial: index, %epoch: buffer, %down: buffer, %gain: buffer, %forget: buffer) {
   %counts = vector.constanti [0, 1, 32, 49] : vector<4xi32>
   %rows = vector.extract %counts[%trial] : vector<4xi32> -> i32
   %origin = index.constant 0 : offset
   %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
   view.store %rows, %header[0] : i32, view<1xi32>
-  %matrix = buffer.view %down[%origin] : buffer -> view<64x4608xf32>
-  %current_coefficient = scalar.constant 1.0 : f32
-  %message_coefficient = scalar.constant -1.0 : f32
-  view.store %current_coefficient, %matrix[0, 0] : f32, view<64x4608xf32>
-  view.store %message_coefficient, %matrix[0, 2304] : f32, view<64x4608xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %width = index.constant 2304 : index
+  %rank = index.constant 64 : index
+  %unit = scalar.constant 1.0 : f32
+  %negative_unit = scalar.constant -1.0 : f32
+  func.call @store_weight(%down, %c0, %unit) : (buffer, index, f32)
+  func.call @store_weight(%down, %width, %negative_unit) : (buffer, index, f32)
+  %off = scalar.constant 0.0 : f32
+  %positive = scalar.constant 32.0 : f32
+  %negative = scalar.constant -32.0 : f32
+  scf.for %channel = [%c0 to %width step %c1] {
+    %parity = index.andi %channel, %c1 : index
+    %even = index.cmp eq, %parity, %c0 : index
+    %g = scf.select %even, %negative, %positive : f32
+    %pair = index.andi %channel, %c2 : index
+    %second = index.cmp ne, %pair, %c0 : index
+    %f = scf.select %second, %positive, %off : f32
+    %element = index.mul %channel, %rank : index
+    func.call @store_weight(%gain, %element, %g) : (buffer, index, f32)
+    func.call @store_weight(%forget, %element, %f) : (buffer, index, f32)
+  }
   func.return
 }
 
-// Alternating channels have gain weights of -32 and +32 in rank zero. Their
-// gates saturate at +1 and -1, and the zero forget gate retains the current
-// mixture. The resulting channels alternate 3 and -1, with mean square 5.
+// Saturated gain gates alternate +1 and -1. Every second pair also has a
+// forget gate of -1. The blended channels repeat [3, -1, 4, 0], with mean
+// square 6.5 before normalization.
 func.def @controller_expected(%epoch: buffer, %current: buffer, %message: buffer, %down: buffer, %gain: buffer, %forget: buffer, %gamma: buffer, %output: buffer) {
   %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
   %origin = index.constant 0 : offset
@@ -44,13 +94,19 @@ func.def @controller_expected(%epoch: buffer, %current: buffer, %message: buffer
   %width = index.constant 2304 : index
   %positive = scalar.constant 3.0 : f64
   %negative = scalar.constant -1.0 : f64
-  %variance = scalar.constant 5.0000010000000001 : f64
+  %retained_current = scalar.constant 1.0 : f64
+  %no_extra_current = scalar.constant 0.0 : f64
+  %variance = scalar.constant 6.5000010000000001 : f64
   %rms = scalar.sqrtf %variance : f64
   scf.for %row = [%begin to %rows step %step] {
     scf.for %channel = [%begin to %width step %step] {
       %parity = index.rem %channel, %period : index
       %even = index.cmp eq, %parity, %begin : index
-      %value = scf.select %even, %positive, %negative : f64
+      %gated = scf.select %even, %positive, %negative : f64
+      %pair = index.andi %channel, %period : index
+      %second = index.cmp ne, %pair, %begin : index
+      %residual = scf.select %second, %retained_current, %no_extra_current : f64
+      %value = scalar.addf %gated, %residual : f64
       %unit = scalar.divf %value, %rms : f64
       %stored = view.load %weight[%channel] : view<2304xf32> -> f32
       %scale = scalar.extf %stored : f32 to f64
@@ -68,13 +124,14 @@ check.scenario public @recurrent_controller {
     %epoch = check.generate.fill value(0) : tensor<1xi32>
     %current = check.generate.fill value(1.0) : tensor<50x2308xf32>
     %message = check.generate.fill value(2.0) : tensor<50x2308xf32>
-    %down = check.generate.fill value(0.0) : tensor<64x4608xf32>
-    check.generate<@controller_inputs>(%trial, %epoch, %down) : (index, tensor<1xi32>, tensor<64x4608xf32>) -> ()
-    %gain = check.generate.iota offset(-32.0) step(1.0) period(128) : tensor<2304x64xf32>
-    %forget = check.generate.fill value(0.0) : tensor<2304x64xf32>
+    %down_bytes, %up_bytes = check.generate<@storage_rows>() : () -> (index, index)
+    %down = check.generate.fill value(0) : tensor<64x[%down_bytes]xi8>
+    %gain = check.generate.fill value(0) : tensor<2304x[%up_bytes]xi8>
+    %forget = check.generate.fill value(0) : tensor<2304x[%up_bytes]xi8>
+    check.generate<@controller_inputs>(%trial, %epoch, %down, %gain, %forget) : (index, tensor<1xi32>, tensor<64x[%down_bytes]xi8>, tensor<2304x[%up_bytes]xi8>, tensor<2304x[%up_bytes]xi8>) -> ()
     %gamma = check.generate.iota offset(1.5) step(-0.125) period(19) : tensor<2304xf32>
     %output = check.generate.fill value(-200.0) : tensor<50x2304xbf16>
-    check.compare<@apply, @controller_expected>(%epoch, %current, %message, %down, %gain, %forget, %gamma, %output) : (tensor<1xi32>, tensor<50x2308xf32>, tensor<50x2308xf32>, tensor<64x4608xf32>, tensor<2304x64xf32>, tensor<2304x64xf32>, tensor<2304xf32>, tensor<50x2304xbf16>) -> () {
+    check.compare<@apply, @controller_expected>(%epoch, %current, %message, %down, %gain, %forget, %gamma, %output) : (tensor<1xi32>, tensor<50x2308xf32>, tensor<50x2308xf32>, tensor<64x[%down_bytes]xi8>, tensor<2304x[%up_bytes]xi8>, tensor<2304x[%up_bytes]xi8>, tensor<2304xf32>, tensor<50x2304xbf16>) -> () {
       check.expect.equal actual(%output) expected(%output) : tensor<50x2304xbf16>
     }
   }

@@ -246,7 +246,7 @@ message from the previous pass. Each loop controller projects their
 independently normalized concatenation to 64 values. The two F32 mixture
 buffers store 2,304 channels and an aligned four-float trailer per token.
 The first trailer value holds the inverse RMS. The projection reads the
-original `[64, 4608]` F32 checkpoint tensor. The scalar and matrix entries
+original `[64, 4608]` checkpoint tensor. The scalar and matrix entries
 receive the same live row count. Exactly one runs for a nonempty input.
 The panel projection shares each weight row across up to four tokens. A
 target with native wave32 matrix fragments switches to 16-row tiles for
@@ -254,13 +254,20 @@ packets of at least 48 tokens and shares activations across neighboring
 rank columns. Other targets run the panel projection at every length. Both
 paths retain the separate FP32 reductions and inverse RMS values.
 
-Two `[2304, 64]` F32 matrices turn those 64 values into a gain and a forget
+Two `[2304, 64]` matrices turn those 64 values into a gain and a forget
 gate per channel. The output combines the original mixtures as
 `(1 - tanh(forget)) * current + tanh(gain) * message`. Short packets split
 each dot product across a subgroup. On longer packets a workgroup stages
 both weight panels once and processes successive groups of 16 tokens. Each
 lane computes four complete output elements. Both kernels use the same
 live row count to select their work.
+
+Each of the twelve recurrent layers has separate down, gain, and forget
+matrices for attention, key, value, and feed-forward input. GGUF stores
+these 144 matrices in F32. The publisher stores them in BF16, which the
+same kernels widen as they load each coefficient packet. The cross-pass
+queries are F32 in both checkpoints. One specialization selects the typed
+parameter views and the corresponding loads at registration. [Controller bindings](controller_weights.loom)
 
 The depth input command produces query, key, value, and feed-forward
 inputs. In the first pass it normalizes the current depth mixture directly.

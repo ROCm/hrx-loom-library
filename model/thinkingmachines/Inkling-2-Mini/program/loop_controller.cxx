@@ -1,6 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "controller_weights.h"
 #include "depth.h"
 #include "motif/tensor/matrix_wmma.h"
 
@@ -8,6 +9,8 @@
 
 namespace kernel = loom::kernel;
 using Index = loom::type::index;
+using inkling::controller::BFloat4;
+using inkling::controller::load;
 using Float4 = float __attribute__((ext_vector_type(4)));
 
 // Complete 16-row fragments amortize the matrix schedule for longer packets.
@@ -29,13 +32,13 @@ constexpr unsigned row_stride = inkling::depth::mixture_stride / 4;
 }
 
 template <unsigned Rows>
-LOOM_INLINE void project_rows(unsigned count, unsigned first, unsigned column, const Float4* current, const Float4* message, const Float4* weights, float* result) {
+LOOM_INLINE void project_rows(unsigned count, unsigned first, unsigned column, const Float4* current, const Float4* message, const void* weights, float* result) {
   unsigned lane = kernel::workitem::id.x;
   float current_sums[Rows]{};
   float message_sums[Rows]{};
   for (unsigned packet = lane; packet < packets; packet += threads) {
-    Float4 current_weight = weights[column * (2 * packets) + packet];
-    Float4 message_weight = weights[column * (2 * packets) + packets + packet];
+    Float4 current_weight = load<Float4, BFloat4>(weights, column * (2 * packets) + packet);
+    Float4 message_weight = load<Float4, BFloat4>(weights, column * (2 * packets) + packets + packet);
     [[loom::unroll]] for (unsigned i = 0; i < Rows; ++i) {
       if (Rows == 1 || first + i < count) {
         Float4 x = current[(first + i) * row_stride + packet];
@@ -60,7 +63,7 @@ LOOM_INLINE void project_rows(unsigned count, unsigned first, unsigned column, c
 
 // Each of the 64 outputs contracts a trained weight row against the two
 // normalized 2,304-channel mixtures. Tokens in a panel share that weight row.
-LOOM_DEVICE [[loom::inline]] void inkling_control_down_rows(const unsigned* epoch, const Float4* current, const Float4* message, const Float4* weights, float* result) {
+LOOM_DEVICE [[loom::inline]] void inkling_control_down_rows(const unsigned* epoch, const Float4* current, const Float4* message, const void* weights, float* result) {
   unsigned rows = epoch[0];
   unsigned tasks = ((rows + token_panel - 1) / token_panel) * rank;
   for (unsigned task = kernel::workgroup::id.x; task < tasks; task += unsigned(kernel::workgroup::count.x)) {
@@ -160,7 +163,7 @@ LOOM_INLINE void publish(Sum partial, Sum* values, float* result, unsigned first
 }
 
 template <unsigned Columns>
-LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float4* message, const Float16* weights, Sum* partial, float* result) {
+LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float4* message, const void* weights, Sum* partial, float* result) {
   unsigned lane = kernel::subgroup::lane_id(), part = kernel::subgroup::id();
   unsigned column = kernel::workgroup::id.x * Columns * 16 + lane % 16;
   for (unsigned tile = kernel::workgroup::id.y; tile < (rows + 15) / 16; tile += unsigned(kernel::workgroup::count.y)) {
@@ -169,11 +172,11 @@ LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float
     Sum current_first{}, message_first{}, current_second{}, message_second{};
     for (unsigned k = part; k < matrix_packets; k += reduction_waves) {
       Components x = decompose(load_input(current + input_row * row_stride, k));
-      current_first = dot(x, weights[column * (2 * matrix_packets) + k], current_first);
-      if constexpr (Columns > 1) current_second = dot(x, weights[(column + 16) * (2 * matrix_packets) + k], current_second);
+      current_first = dot(x, load<Float16, Operand>(weights, column * (2 * matrix_packets) + k), current_first);
+      if constexpr (Columns > 1) current_second = dot(x, load<Float16, Operand>(weights, (column + 16) * (2 * matrix_packets) + k), current_second);
       Components m = decompose(load_input(message + input_row * row_stride, k));
-      message_first = dot(m, weights[column * (2 * matrix_packets) + matrix_packets + k], message_first);
-      if constexpr (Columns > 1) message_second = dot(m, weights[(column + 16) * (2 * matrix_packets) + matrix_packets + k], message_second);
+      message_first = dot(m, load<Float16, Operand>(weights, column * (2 * matrix_packets) + matrix_packets + k), message_first);
+      if constexpr (Columns > 1) message_second = dot(m, load<Float16, Operand>(weights, (column + 16) * (2 * matrix_packets) + matrix_packets + k), message_second);
     }
     unsigned slot = part * 32 + lane;
     Sum first_values = normalize(current_first, message_first, current, message, first, lane, rows);
@@ -193,7 +196,7 @@ LOOM_INLINE void project_tiles(unsigned rows, const Float4* current, const Float
 }
 }  // namespace
 
-LOOM_DEVICE [[loom::inline]] void inkling_control_down_tiles(const unsigned* epoch, const Float4* current, const Float4* message, const Float16* weights, float* result) {
+LOOM_DEVICE [[loom::inline]] void inkling_control_down_tiles(const unsigned* epoch, const Float4* current, const Float4* message, const void* weights, float* result) {
   Sum* partial = loom::buffer::alloca<Sum, loom::memory_space::workgroup, alignof(Sum)>(2 * reduction_waves * 32);
   if (kernel::workgroup::count.x == 2) {
     project_tiles<2>(epoch[0], current, message, weights, partial, result);
