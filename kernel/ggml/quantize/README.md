@@ -33,7 +33,7 @@ block can publish these same bytes directly with the [format motif](../../../mot
 Use `//kernel/ggml/quantize:scaled_f16_f32` to prepare a row-major F32 activation
 matrix for the [scaled F16 projections](../linear/). Supply disjoint buffers with
 `rows * width` F32 inputs, `rows * 2` F32 scale words, and `rows * width` F16
-outputs. The channel width is a multiple of 256 from 256 through 65,536.
+outputs. The channel width spans 4 through 65,536 in packets of four values.
 The kernel writes the live rows. The matrix consumer owns any additional rows
 needed for its physical tile.
 
