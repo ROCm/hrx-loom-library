@@ -21,6 +21,8 @@ cannot establish those contracts.
 
 ## Installed service checks
 
+The public text service check counts a history containing two tool calls, compares compact and indented spellings of their arguments, and exercises the literal identifier diagnostic.
+
 The `serve_source_test` and `serve_archive_test` targets
 run the installed service contract with each built representation. The
 `serve_source_lora_test` and `serve_archive_lora_test` targets exercise the

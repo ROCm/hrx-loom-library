@@ -120,6 +120,45 @@ def check_coding_defaults(address, model):
     }
 
 
+def check_tool_history(address, model):
+    """Compare token counts for two serializations of the same tool history."""
+
+    def measure(arguments, expected=200):
+        calls = [
+            {
+                "id": str(i),
+                "type": "function",
+                "function": {"name": "read", "arguments": value},
+            }
+            for i, value in enumerate(arguments)
+        ]
+        history = [
+            {"role": "user", "content": "Read both records."},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+        ]
+        history.extend(
+            {"role": "tool", "tool_call_id": row["id"], "content": "done"}
+            for row in calls
+        )
+        return control(
+            address,
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            expected,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": model, "messages": history}),
+        )
+
+    args = {"path": "a\nb", "fields": {"ids": [1, 2]}}
+    compact = json.dumps(args, separators=(",", ":"))
+    one = measure([compact])["input_tokens"]
+    two = measure([compact, "{}"])["input_tokens"]
+    assert two > one
+    assert measure([json.dumps(args, indent=2), "{}"])["input_tokens"] == two
+    error = measure([r'{"pa\u0074h":1}'], 400)
+    assert "literal ASCII identifiers" in error["error"]["message"], error
+
+
 def run_adapter(address, model):
     """Exercise the coding preset, published weights, and retained adapter state."""
     defaults = check_coding_defaults(address, model)
@@ -206,6 +245,7 @@ def run(address, model, reference):
                 return state
 
     wait_status(address, model=model, phase="idle", active_requests=0)
+    check_tool_history(address, model)
     cases = [
         ("arithmetic", "What is 2+2? Reply with only the number.", "4"),
         ("instruction", "Reply with exactly the word COBALT.", "COBALT"),

@@ -60,6 +60,8 @@ service caller.
 
 Dense and Flash use the common [tagged response reader](../output.loom) with an empty separator. This preserves every answer byte preceding `<tool_call>`, including newlines. The Qwen history renderer supplies its own blank line when placing tools after an answer in a later prompt.
 
+Both cards render prior function calls with a single newline between calls and require literal ASCII identifiers for the function and its parameters. A string parameter is decoded into the prompt. A nested object or array keeps its compact JSON spelling so client whitespace changes preserve the checkpoint prefix. [XML history writer](../tool_xml.loom)
+
 Clients compacting a conversation can count its full Qwen prompt even when
 it exceeds the deployment's execution window. The reported positions include
 ChatML framing, tools, and image or video features. A text-only measurement
