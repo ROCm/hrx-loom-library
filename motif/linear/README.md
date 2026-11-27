@@ -12,6 +12,14 @@ same row and column ordering. Both use the same BF16 pair arithmetic when
 their operands are in BF16. A Vulkan composition widens the operands to FP32
 and sums adjacent products. The RDNA composition selects grouped dot products.
 
+For a projection with its own weight reader or launch grid, call
+`projection_store_panel_bf16` with one FP32 partial per panel row on every
+subgroup lane. The subgroup reduces one output column at a time. Lane zero
+rounds each live sum once and stores it at `output[row * columns + column]`.
+Pass the live row count even when the output reserves a larger capacity. An
+incomplete final panel then leaves the reserved rows untouched. Flash-Next's
+prepared Q8 weights and Inkling's split key/value banks both use this entry.
+
 `linear_bf16_dot` contracts an even-width BF16 packet to one FP32 sum.
 `linear_bf16_dot16` accepts a fixed sixteen-lane packet from a C++ reader.
 Both reduce adjacent pairs first. A quantized reader can apply a block
