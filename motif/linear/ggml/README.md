@@ -148,8 +148,9 @@ grid and groups output panels to retain a useful weight working set. It visits
 only live rows, masks partial tiles, and retires shared readers before reusing
 storage. The concrete [paired kernel](../../../kernel/ggml/linear/q5_k_f16_pair.loom)
 owns the count-buffer ABI, target binding, and capacity/budget calculation.
-The matrix fragments require the RDNA wave32 interpretation; changing the
-target flag does not supply a wave64 implementation.
+The wave32 layout selects a replicated K16 operand on gfx11 or one K8 packet
+per half-wave on gfx12. Both layouts consume the same staged values and
+publish F16 in the original row order.
 
 ## Q6_K matrices with F16 storage
 

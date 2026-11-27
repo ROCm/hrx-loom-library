@@ -29,7 +29,9 @@ func.decl @ggml_q5_k_unpack_codes16(%low: vector<4xi32>, %high: vector<4xi32>, %
 
 func.decl @tensor_matrix_stage_f16_store(%stage: buffer, %part: index, %row: index, %values: vector<16xf16>)
 
-func.decl @tensor_matrix_stage_f16_load(%stage: buffer, %part: index, %row_base: index, %lane: index) -> (vector<16xf16>)
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
+func.decl @tensor_matrix_stage_f16_operand(%stage: buffer, %part: index, %row_base: index, %lane: index, %lane_half: index, %elements: index) -> (vector<[%elements]xf16>)
 
 func.def inline @decode_half(%header: vector<4xi32>, %low: vector<4xi32>, %high: vector<4xi32>, %group: index) -> (vector<16xf16>) {
   %scale, %minimum = func.call @ggml_q4_k_scaled_metadata(%header, %group) : (vector<4xi32>, index) -> (f32, f32)
@@ -72,6 +74,8 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
   %lane = kernel.subgroup.lane.id : index
   %sub_lane = index.rem %lane, %c16 : index
   %lane_half = index.div %lane, %c16 : index
+  %elements, %element_step, %half_step = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %row_half = index.mul %lane_half, %half_step : index
   %wave_channel = index.div %wave, %c2 : index
   %wave_token = index.rem %wave, %c2 : index
   %consumer_row = index.mul %wave_channel, %c32 : index
@@ -123,20 +127,20 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %next_gate, %next_up = scf.for %part = [%c0 to %c4 step %c1](%part_gate = %gate_accumulators : vector<8x8xf32>, %part_up = %up_accumulators : vector<8x8xf32>) -> (vector<8x8xf32>, vector<8x8xf32>) unroll schedule(linear) {
-      %gate_values = func.call @tensor_matrix_stage_f16_load(%weight_stage, %part, %consumer_row, %sub_lane) : (buffer, index, index, index) -> (vector<16xf16>)
-      %up_values = func.call @tensor_matrix_stage_f16_load(%weight_stage, %part, %consumer_up, %sub_lane) : (buffer, index, index, index) -> (vector<16xf16>)
-      %gate_fragment = vector.fragment<rhs> %gate_values shape [%c16, %c16] : vector<16xf16>
-      %up_fragment = vector.fragment<rhs> %up_values shape [%c16, %c16] : vector<16xf16>
+      %gate_values = func.call @tensor_matrix_stage_f16_operand(%weight_stage, %part, %consumer_row, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
+      %up_values = func.call @tensor_matrix_stage_f16_operand(%weight_stage, %part, %consumer_up, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
+      %gate_fragment = vector.fragment<rhs> %gate_values shape [%c16, %c16] : vector<[%elements]xf16>
+      %up_fragment = vector.fragment<rhs> %up_values shape [%c16, %c16] : vector<[%elements]xf16>
       %updated_gate, %updated_up = scf.for %token_fragment = [%c0 to %c8 step %c1](%current_gate = %part_gate : vector<8x8xf32>, %current_up = %part_up : vector<8x8xf32>) -> (vector<8x8xf32>, vector<8x8xf32>) unroll schedule(linear) {
         %token_row = index.madd %token_fragment, %c16, %consumer_token : index
-        %activation_values = func.call @tensor_matrix_stage_f16_load(%input_stage, %part, %token_row, %sub_lane) : (buffer, index, index, index) -> (vector<16xf16>)
-        %activation_fragment = vector.fragment<lhs> %activation_values shape [%c16, %c16] : vector<16xf16>
+        %activation_values = func.call @tensor_matrix_stage_f16_operand(%input_stage, %part, %token_row, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
+        %activation_fragment = vector.fragment<lhs> %activation_values shape [%c16, %c16] : vector<[%elements]xf16>
         %gate_acc = vector.extract %current_gate[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
         %up_acc = vector.extract %current_up[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
         %gate_initial = vector.fragment<init> %gate_acc shape [%c16, %c16] : vector<8xf32>
         %up_initial = vector.fragment<init> %up_acc shape [%c16, %c16] : vector<8xf32>
-        %gate_next = vector.mma %activation_fragment, %gate_fragment, %gate_initial : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %up_next = vector.mma %activation_fragment, %up_fragment, %up_initial : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %gate_next = vector.mma %activation_fragment, %gate_fragment, %gate_initial : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+        %up_next = vector.mma %activation_fragment, %up_fragment, %up_initial : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
         %with_gate = vector.insert %gate_next into %current_gate[%token_fragment] : vector<8xf32>, vector<8x8xf32>
         %with_up = vector.insert %up_next into %current_up[%token_fragment] : vector<8xf32>, vector<8x8xf32>
         scf.yield %with_gate, %with_up : vector<8x8xf32>, vector<8x8xf32>
@@ -158,7 +162,7 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
     %published = vector.fptrunc %combined : vector<8xf32> to vector<8xf16>
     %fragment_token_base = index.madd %token_fragment, %c16, %wave_token_base : index
     scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
-      %token_add = index.madd %element, %c2, %lane_half : index
+      %token_add = index.madd %element, %element_step, %row_half : index
       %token0 = index.add %fragment_token_base, %token_add : index
       %token_live = index.cmp ult, %token0, %rows : index
       %active = scalar.andi %token_live, %output_channel_live : i1
