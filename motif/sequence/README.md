@@ -5,6 +5,16 @@ shared by model compositions. They expose the producer's layout directly;
 allocation, publication, request scheduling, and completion ownership stay
 with the composition. They contain no launch, target, or configuration choice.
 
+Inkling and Qwen publish one five-word directory entry per resident. It holds
+the byte origins of the anchor, writer, and K/V storage, the fork position, and
+the byte offset of the resident's page map from the start of the directory.
+For example, a resident forked at token 80 reads the anchor at position 80,
+writes its successor to the writer, and reads the writer at 81. A resident
+with a single endpoint uses the same origin for both. Kernels receive the
+origins directly and apply their own layer offsets and tokens per page.
+The [Loom accessors](resident.loom) and [C++ interface](resident.h) share the
+directory published by the [text storage program](../../program/text/resident_storage.loom).
+
 [`sequence_publish_verified_prefix`](verification.loom) reads an anchor followed
 by proposed token IDs and the target's draw after each input. It writes into
 the caller's output view. Given proposals `A B C` and draws `A B X`, it

@@ -5,6 +5,7 @@
 
 #include <loomcxx/math.h>
 
+#include "motif/sequence/resident.h"
 #include "motif/tensor/head_pair.h"
 
 using namespace inkling::draft;
@@ -42,7 +43,6 @@ LOOM_INLINE static Phase rotary_phase(unsigned position, unsigned component) {
 }
 
 // The target epoch supplies (slot, logical position, span start, span end).
-// The fifth 64-bit origin for a slot is the byte offset of its u32 page map.
 [[loom::kernel(row_grid<1, half_head>)]] void inkling_draft_positions(const unsigned* epoch, const unsigned* coordinates, const Word64* origins, Phase* phases, unsigned* destinations) {
   unsigned component = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
@@ -50,9 +50,8 @@ LOOM_INLINE static Phase rotary_phase(unsigned position, unsigned component) {
     unsigned position = coordinates[4 * row + 1];
     phases[Size(row) * half_head + component] = rotary_phase(position, component);
     if (component == 0) {
-      const unsigned* pages = reinterpret_cast<const unsigned*>(origins);
-      Size table_start = Size(origins[Size(slot) * 5 + 4]) / sizeof(unsigned);
-      unsigned page = pages[table_start + position / page_tokens];
+      const unsigned* pages = sequence::resident::page_map(origins, slot);
+      unsigned page = pages[position / page_tokens];
       destinations[row] = page * page_tokens + position % page_tokens;
     }
   }
@@ -91,13 +90,13 @@ LOOM_INLINE static void rotate_head(const BFloat* input, const float* gamma, Pha
       destination = paged_key_word(destinations[row], field, stride, head);
     } else {
       const unsigned* coordinate = coordinates + Size(row) * 4;
-      const Word64* origin = origins + Size(coordinate[0]) * 5;
       unsigned position = coordinate[1];
       unsigned end = coordinate[3];
       unsigned first_retained = end > history_slots ? end - history_slots : 0;
-      Size writer = Size(origin[1]) / sizeof(BFloat);
-      if (row == coordinate[2] && Word64(position) == origin[3] && origin[0] != origin[1]) {
-        Size reader = Size(origin[0]) / sizeof(BFloat);
+      auto state = sequence::resident::binding(sequence::resident::row(origins, coordinate[0]), position);
+      Size writer = Size(state.writer) / sizeof(BFloat);
+      if (row == coordinate[2] && state.at_fork && state.anchor != state.writer) {
+        Size reader = Size(state.anchor) / sizeof(BFloat);
         unsigned first_visible = position > sliding_window ? position - sliding_window : 0;
         unsigned begin = first_visible > first_retained ? first_visible : first_retained;
         for (unsigned prior = begin; prior < position; ++prior) {

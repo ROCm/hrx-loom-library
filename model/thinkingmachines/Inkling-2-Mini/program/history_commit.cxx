@@ -98,10 +98,10 @@ LOOM_INLINE static void publish_convolution(ConvolutionGeometry geometry, unsign
     const unsigned* coordinate = coordinates + Size(row) * 4;
     unsigned slot = coordinate[0], position = coordinate[1], first = coordinate[2], end = coordinate[3];
     if (position >= end) continue;
-    const Word64* endpoint = origins + Size(slot) * 5;
-    const BFloat* reader = arena + Size(endpoint[0]) / sizeof(BFloat);
-    BFloat* writer = arena + Size(endpoint[1]) / sizeof(BFloat);
-    bool fork = row == first && position == endpoint[3] && endpoint[0] != endpoint[1];
+    auto state = sequence::resident::binding(sequence::resident::row(origins, slot), position);
+    const BFloat* reader = arena + Size(state.anchor) / sizeof(BFloat);
+    BFloat* writer = arena + Size(state.writer) / sizeof(BFloat);
+    bool fork = row == first && state.at_fork && state.anchor != state.writer;
     if (channel < kv_width) {
       if (visit % 6 == 5) publish_page(geometry, origins, slot, visit, position, channel, key_value, row, epoch[0], arena);
       else publish_window(geometry, visit, position, end, channel, key_value, row, reader, writer, fork);

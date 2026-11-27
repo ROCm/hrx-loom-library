@@ -23,7 +23,8 @@ LOOM_INLINE static Size anchor_word(Size endpoint, unsigned field, unsigned posi
     const auto& coordinate = coordinates[row];
     unsigned position = coordinate.position;
     if (coordinate.end - position > block_rows) continue;
-    Size endpoint = Size(origins[Size(coordinate.resident) * 5 + 1]) / sizeof(BFloat);
+    auto destination = sequence::resident::row(origins, coordinate.resident);
+    Size endpoint = Size(sequence::resident::write_origin(destination)) / sizeof(BFloat);
     BFloat* output = arena + anchor_word(endpoint, anchor_field, position);
     for (unsigned c = lane; c < hidden_width; c += 128) output[c] = source[Size(row) * hidden_width + c];
   }

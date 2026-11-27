@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "motif/sequence/resident.h"
+
 #include <loomcxx/kernel.h>
 #include <loomcxx/numeric.h>
 #include <stdfloat>
@@ -57,9 +59,7 @@ struct BFloatPageHead {
   std::bfloat16_t values[head_channels][page_positions];
 };
 
-LOOM_INLINE static const unsigned* page_map(const unsigned long long* origins, unsigned slot) {
-  return reinterpret_cast<const unsigned*>(reinterpret_cast<const unsigned char*>(origins) + Size(origins[Size(slot) * 5 + 4]));
-}
+using sequence::resident::page_map;
 
 LOOM_INLINE static Size page_word(HistoryGeometry geometry, unsigned page) {
   return Size(page) * page_positions * geometry.page_stride;
@@ -84,8 +84,7 @@ LOOM_INLINE static Size window_head(HistoryGeometry geometry, unsigned visit, un
 // The plan identifies the committed endpoint by its start position. A span
 // continuing a tentative branch reads the other endpoint. Origins are bytes.
 LOOM_INLINE static Size readable_endpoint(const unsigned long long* origins, unsigned slot, unsigned start) {
-  const auto* record = origins + Size(slot) * 5;
-  return Size(record[start != record[3]]) / sizeof(std::bfloat16_t);
+  return Size(sequence::resident::read_origin(sequence::resident::row(origins, slot), start)) / sizeof(std::bfloat16_t);
 }
 
 // The first few tokens of a span may read taps from the committed ring.

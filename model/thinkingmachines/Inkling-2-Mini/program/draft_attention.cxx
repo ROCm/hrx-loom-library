@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "draft_block.h"
+#include "motif/sequence/resident.h"
 #include "motif/tensor/matrix_wmma.h"
 
 #include <loomcxx/math.h>
@@ -299,9 +300,9 @@ LOOM_DEVICE [[loom::inline]] void inkling_draft_attend_body(bool use_matrix, con
     unsigned begin = shard * per_shard + (shard < remainder ? shard : remainder);
     unsigned end = begin + per_shard + unsigned(shard < remainder);
     unsigned resident = lengths[owners + owner];
-    const Word64* origin = origins + Size(resident) * 5;
-    Size source = paged ? Size(origin[4]) / sizeof(unsigned)
-                        : Size(origin[unsigned(Word64(length) != origin[3])]) / sizeof(BFloat);
+    auto entry = sequence::resident::row(origins, resident);
+    Size source = paged ? Size(sequence::resident::map_origin(entry)) / sizeof(unsigned)
+                        : Size(sequence::resident::read_origin(entry, length)) / sizeof(BFloat);
     History range{length - history, history, owner * block_rows, head * head_width, field, stride, source, paged};
     if (use_matrix) attend_matrix(range, begin, end, shard, shards, origins, cache, query, key, block_kv, partial, output, keys, values);
     else attend_subgroups(range, begin, end, shard, shards, origins, cache, query, key, block_kv, partial, output);
