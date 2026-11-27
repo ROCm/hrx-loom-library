@@ -25,6 +25,19 @@ files; serving loads the resulting local card.
 The source programs, numerical checks, and model service tests are available
 in the [library model package](https://github.com/ROCm/hrx-loom-library/tree/main/model/Qwen/Qwen3.8-Flash-Next).
 
+## Text adapter
+
+Select `--preset lora` to fetch the four original text shards and one
+additional 151 MiB GGUF. The preset uses the same text programs, target-only
+decoding, and chat capacities. The package’s `serve.json` registers it as
+`qwen3.8-flash-next-lora`, so clients can select it independently of the base.
+
+The adapter updates all 48 attention outputs and both down projections in
+each mixture-of-experts layer. Only the ten routed experts selected for a
+token contribute. Its published F16 factors run directly against the BF16
+activations with the checkpoint's scale of one. Fetching the preset reuses
+the base shards and acquires the [pinned adapter](https://huggingface.co/nchapman/Qwen3.8-Flash-Next-Heretic-LoRA/tree/e98a40d143b2133c90e6284721867d870f0fe1c9).
+
 ## Ordered checkpoint shards
 
 The `ud-q4-k-xl` variant loads four files from the pinned

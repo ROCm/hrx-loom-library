@@ -22,7 +22,10 @@ cannot establish those contracts.
 ## Installed service checks
 
 The `serve_source_test` and `serve_archive_test` targets
-run the installed service contract with each built representation. The same
+run the installed service contract with each built representation. The
+`serve_source_lora_test` and `serve_archive_lora_test` targets exercise the
+published adapter, including an output that distinguishes it from the base
+weights and a checkpoint fork compared with fresh replay. The same
 checks have `_mtp`, `_mtp_continuation`, `_long_context`, and `_long_context_mtp` forms, for example
 `serve_archive_mtp_test`. These manual targets require a provisioned asset
 installation containing the card-relative parameter and tokenizer paths:

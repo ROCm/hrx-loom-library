@@ -72,6 +72,33 @@ def same_output(actual, expected):
         )
 
 
+def run_adapter(address, model):
+    """Compare a published-weight witness, then reuse the adapter's own prefix."""
+    identity = "adapter-" + uuid.uuid4().hex
+    root = messages("What is 13 plus 29? Answer with only the number.")
+    first = request(address, identity, root, 12, model=model)
+    assert first["text"] == "42" and first["finish_reason"] == "stop", first
+    copy = "Copy exactly this identifier: cobalt_lantern_47"
+    witness = request(address, identity + "-witness", messages(copy), 12, model=model)
+    # Greedy llama.cpp with the published pair starts with a Markdown heading.
+    # The same base shards alone return the bare identifier.
+    assert witness["text"] == "# **cobalt_lantern_47**\n\n", witness
+    assert witness["usage"]["completion_tokens"] == 12, witness
+    path = "/v1/checkpoints/" + identity
+    headers = {"X-Loom-Model": model}
+    receipt = control(address, "POST", path, 201, session=identity, headers=headers)
+    try:
+        assert receipt["position"] > 0, receipt
+        history = append(root, first, copy)
+        fork = request(address, identity + "-fork", history, 12, model=model, checkpoint=identity)
+        fresh = request(address, identity + "-fresh", history, 12, model=model)
+        same_output(fork, fresh)
+        assert cached(fork) == receipt["position"] and cached(fresh) == 0, (fork, fresh)
+        return {"witness": witness["text"], "checkpoint_position": receipt["position"], "fork": fork["text"]}
+    finally:
+        control(address, "DELETE", path, 200, headers=headers)
+
+
 def run(address, model, reference):
     prefix = "flash-check-" + uuid.uuid4().hex
     headers = {"Content-Type": "application/json", "X-Loom-Model": model}
@@ -332,6 +359,11 @@ def main():
         action="store_true",
         help="check image/video answers, retained forks, component eviction, and cold replay",
     )
+    scenarios.add_argument(
+        "--adapter",
+        action="store_true",
+        help="check the published adapter output and checkpoint fork against fresh replay",
+    )
     args = parser.parse_args()
     if args.assets is None:
         parser.error(
@@ -347,7 +379,7 @@ def main():
     card = args.model.absolute()
     model = json.loads(card.read_text())["model"]["id"]
     reference = None
-    if not args.native_context and not args.vision:
+    if not (args.native_context or args.vision or args.adapter):
         reference = json.loads(args.reference.read_text())
         assert reference["model"] == model, (reference["model"], model)
     result = None
@@ -395,6 +427,8 @@ def main():
                             result["cold_replay"] = vision_check.replay(
                                 address, model, result
                             )
+                    elif args.adapter:
+                        result = run_adapter(address, model)
                     elif scenario:
                         result = scenario.run(address, model)
                     else:

@@ -1,0 +1,56 @@
+// The trained adapter covers the 48 target layers. Each update consumes the
+// same activation that produced the base projection, before residual or route
+// mixing. The draft layer has a separate checkpoint and parameter namespace.
+config.def @flash_next.lora.scale = 0.0 : f32
+
+kernel.decl @flash_next_lora_attention(%rows: index, %units: i32) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %scale: f32, %output: buffer)
+
+kernel.decl @flash_next_lora_shared(%rows: index, %units: i32) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %scale: f32, %output: buffer)
+
+kernel.decl @flash_next_lora_routed(%rows: index, %units: i32) launch(%epoch: buffer, %ids: buffer, %input: buffer, %a: buffer, %b: buffer, %scale: f32, %output: buffer)
+
+func.def pure inline @flash_next_adapter_scale(%layer: index) -> (i1, f32) {
+  %layers = index.constant 48 : index
+  %target = index.cmp ult, %layer, %layers : index
+  %scale = config.get @flash_next.lora.scale : f32
+  %zero = scalar.constant 0.0 : f32
+  %nonzero = scalar.cmpf one, %scale, %zero : f32
+  %active = scalar.andi %target, %nonzero : i1
+  func.return %active, %scale : i1, f32
+}
+
+command.def public @flash_next_adapt_attention(%rows: index, %layer: index, %recurrent: i1) launch(%weights: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %active, %scale = func.call pure @flash_next_adapter_scale(%layer) : (index) -> (i1, f32)
+  scf.if %active {
+    %a, %b = scf.if %recurrent -> (view<1x6144xf16>, view<2560x1xf16>) {
+      %a0 = command.parameter %weights, "blk.{}.ssm_out.weight.lora_a"[%layer] : view<1x6144xf16>
+      %b0 = command.parameter %weights, "blk.{}.ssm_out.weight.lora_b"[%layer] : view<2560x1xf16>
+      scf.yield %a0, %b0 : view<1x6144xf16>, view<2560x1xf16>
+    } else {
+      %a1 = command.parameter %weights, "blk.{}.attn_output.weight.lora_a"[%layer] : view<1x6144xf16>
+      %b1 = command.parameter %weights, "blk.{}.attn_output.weight.lora_b"[%layer] : view<2560x1xf16>
+      scf.yield %a1, %b1 : view<1x6144xf16>, view<2560x1xf16>
+    }
+    %units = target.execution.unit.count : index
+    %count = index.cast %units : index to i32
+    kernel.launch @flash_next_lora_attention[%rows, %count](%epoch, %input, %a, %b, %scale, %output) : [index, i32](buffer, buffer, view<1x6144xf16>, view<2560x1xf16>, f32, buffer)
+  }
+  command.return
+}
+
+command.def public @flash_next_adapt_experts(%rows: index, %layer: index) launch(%weights: buffer, %epoch: buffer, %ids: buffer, %hidden: buffer, %down: buffer, %shared_hidden: buffer, %shared: buffer) {
+  %active, %scale = func.call pure @flash_next_adapter_scale(%layer) : (index) -> (i1, f32)
+  scf.if %active {
+    %a = command.parameter %weights, "blk.{}.ffn_down_exps.weight.lora_a"[%layer] : view<512x1x640xf16>
+    %b = command.parameter %weights, "blk.{}.ffn_down_exps.weight.lora_b"[%layer] : view<512x2560x1xf16>
+    %sa = command.parameter %weights, "blk.{}.ffn_down_shexp.weight.lora_a"[%layer] : view<1x640xf16>
+    %sb = command.parameter %weights, "blk.{}.ffn_down_shexp.weight.lora_b"[%layer] : view<2560x1xf16>
+    %units = target.execution.unit.count : index
+    %count = index.cast %units : index to i32
+    command.concurrent {
+      kernel.launch @flash_next_lora_routed[%rows, %count](%epoch, %ids, %hidden, %a, %b, %scale, %down) : [index, i32](buffer, buffer, buffer, view<512x1x640xf16>, view<512x2560x1xf16>, f32, buffer)
+      kernel.launch @flash_next_lora_shared[%rows, %count](%epoch, %shared_hidden, %sa, %sb, %scale, %shared) : [index, i32](buffer, buffer, view<1x640xf16>, view<2560x1xf16>, f32, buffer)
+    }
+  }
+  command.return
+}

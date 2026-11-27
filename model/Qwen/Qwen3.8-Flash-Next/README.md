@@ -21,6 +21,7 @@ The resident target bank occupies approximately 76.86 GiB before request state, 
 | Preset | Parameter variant | Execution |
 | --- | --- | --- |
 | `chat` | `ud-q4-k-xl` | Four execution rows and 16,384-position contexts. |
+| `lora` | `ud-q4-k-xl-lora` | Chat capacities with the published rank-one text adapter at strength one. |
 | `mtp` | `ud-q4-k-xl-mtp` | The same capacities with a seven-proposal ceiling and adaptive text cohorts. |
 | `mtp-continuation` | `ud-q4-k-xl-mtp` | Up to fifteen proposals from accepted history, seven neural steps, and a device-fed second epoch. |
 | `long-context` | `ud-q4-k-xl` | Eight rows and 262,144-position contexts. |
@@ -47,7 +48,7 @@ bazel test --config=asan --config=amdgpu \
   //model/Qwen/Qwen3.8-Flash-Next/test/...
 ```
 
-Each representation also has `_mtp`, `_mtp_continuation`, `_long_context`, and `_long_context_mtp` targets. For example, `:archive_mtp` builds the compiled provider package selected by the `mtp` preset. Bazel builds program artifacts and records the card and asset lock as regression inputs; checkpoint bytes stay outside its graph. Editing programs or shared providers requires no lock update. An immutable publication can additionally seal its built program bytes with `loom-fetch --update-lock --lock-scope=all`; that generated lock stays with the published artifacts.
+Each representation also has `_lora`, `_mtp`, `_mtp_continuation`, `_long_context`, and `_long_context_mtp` targets. For example, `:archive_mtp` builds the compiled provider package selected by the `mtp` preset. Bazel builds program artifacts and records the card and asset lock as regression inputs; checkpoint bytes stay outside its graph. Editing programs or shared providers requires no lock update. An immutable publication can additionally seal its built program bytes with `loom-fetch --update-lock --lock-scope=all`; that generated lock stays with the published artifacts.
 
 Image compositions use `_vision` and `_vision_mtp` targets, such as `:archive_vision_mtp`. They add the shared image service and model-specific projector to the same text provider closure. The service checks exercise both representations, including video recall through a retained partial sparse-attention pool and replay after a server restart.
 
