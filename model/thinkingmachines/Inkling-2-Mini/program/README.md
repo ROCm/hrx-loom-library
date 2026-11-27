@@ -7,6 +7,16 @@ It specializes both reads when binding the checkpoint, normalizes in F32,
 and writes one 2,304-element BF16 row per token. A learned mask and an
 encoded image already supply hidden vectors. [Token embedding](embedding.loom)
 
+Attention and residual commands refer to one set of coefficient names, such as
+`blk.5.attn_k_conv.weight`. The GGUF checkpoint supplies the F32 table
+directly. The `prepare_publisher` provider resolves that name to
+`model.llm.layers.5.attn.k_sconv.static_w` and widens its BF16 values at
+activation. On full-attention layers this also transposes the table and
+reverses its four time taps. Both paths bind the same 1,024-by-4 F32 view.
+The draft checkpoint keeps its own direct weight policy. The public GGUF
+presets use the smaller preparation dependency graph.
+[Publisher bindings](publisher_weights.cxx) · [Weight preparation](../../../../program/weights/)
+
 Both the original and LoRA services export `advance` and `propose`. The
 first embeds the incoming tokens, runs the target, and returns its
 decisions for each span. In the same command the four observed target

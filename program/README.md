@@ -14,3 +14,5 @@ providers, so installed tools can use them without a repository build.
 [Linear programs](linear/) schedule packed contractions across a matrix.
 Models supply weight bindings and operands while the shared program owns row
 partitioning and physical byte strides.
+
+[Weight preparation](weights/) maps physical checkpoint tensors into the layouts consumed by command programs when a model loads.
