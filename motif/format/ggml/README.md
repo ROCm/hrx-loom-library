@@ -26,6 +26,12 @@ channels of the next record and uses that record's F16 scale. The result is
 an F32 vector. Inkling keeps its four-channel packets for a row reduction,
 and Flash-Next rounds its eight-channel packets directly into BF16 residuals.
 
+An IQ4_NL lookup passes the byte offset of an 18-byte block to
+`ggml_iq4_nl_decode_f32` and gets its 32 scaled channels in register order.
+Flash-Next uses the same reader for checkpoint and cached rows and rounds
+the result to BF16 when publishing activations. A consumer accumulating
+integer products can use `ggml_iq4_nl_block` to apply the scale later.
+
 The NVFP4 reader fetches a sixteen-weight chunk from the original 36-byte
 GGML record. A matrix kernel can retain the packed bits while staging its
 activations. A dot-product kernel can decode the signed integer codes and
