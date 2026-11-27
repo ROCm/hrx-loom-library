@@ -48,3 +48,18 @@ Given `R` assignments, `E` experts, and panel width `W`, let
 Each additional panel takes `W` more assignments. The maximum is
 `first + (R - first) / W`, using integer division. Zero assignments need
 just the count word.
+
+## Rank-one projection updates
+
+A rank-one LoRA adds `strength * B * (A · x)` to a projection. The
+[workgroup implementation](lora.h) accepts the input and output widths,
+choices per token, and the checkpoint's factor type. It accumulates in F32
+and writes the updated BF16 projection in place. One workgroup computes the
+coordinate once and shares it across output channels.
+
+A dense projection passes `nullptr` for expert IDs and uses factor row zero. A routed
+projection uses the selected expert ID for *both* factors. The activations
+and outputs keep their token/choice ordering through the update, so routing
+weights can be applied afterward. The caller supplies the active token
+extent, the recorded launch bound, and the scale including alpha divided by
+rank. The factor bank stays in its published dense or expert-major layout.
