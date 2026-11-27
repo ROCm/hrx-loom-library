@@ -1282,6 +1282,39 @@ class RequestCheckTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
 
+    def test_sampler_requires_neutral_values_for_unimplemented_modifiers(self):
+        neutral = {
+            "min_p": 0,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
+            "repetition_penalty": 1,
+        }
+        expected = self.success(self.execute(self.request()))
+        for options in (neutral, dict.fromkeys(neutral)):
+            self.assertEqual(
+                self.success(self.execute(self.request(**options))), expected
+            )
+        self.assertEqual(
+            self.success(self.execute(self.request(), defaults={"sampling": neutral})),
+            expected,
+        )
+        for field, value in (
+            ("min_p", 0.03),
+            ("presence_penalty", 1.5),
+            ("frequency_penalty", -0.5),
+            ("repetition_penalty", 1.1),
+            ("presence_penalty", "0"),
+        ):
+            with self.subTest(field=field, value=value):
+                result = self.execute(self.request(**{field: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("this sampler supports only", result.stderr)
+        result = self.execute(
+            self.request(), defaults={"sampling": {"presence_penalty": 1.5}}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("presence_penalty=0", result.stderr)
+
     def test_nullable_sampling_controls_still_reject_duplicates(self):
         request = json.dumps(self.request(temperature=None))
         request = request.replace(
