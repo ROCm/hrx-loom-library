@@ -148,6 +148,10 @@ grid and groups output panels to retain a useful weight working set. It visits
 only live rows, masks partial tiles, and retires shared readers before reusing
 storage. The concrete [paired kernel](../../../kernel/ggml/linear/q5_k_f16_pair.loom)
 owns the count-buffer ABI, target binding, and capacity/budget calculation.
+Each wave computes four row fragments when the tile has at most 128 live
+rows, and eight for a larger tile. Capacities up to 128 specialize to the
+smaller tile. A wider grid reads the live count and uses the same compact
+path for a short final tile.
 The wave32 layout selects a replicated K16 operand on gfx11 or one K8 packet
 per half-wave on gfx12. Both layouts consume the same staged values and
 publish F16 in the original row order.

@@ -74,11 +74,12 @@ tail masking, and arithmetic remain in the shared motifs. Native command
 selection preserves the other targets' matrix and cohort providers.
 
 Wide RDNA gate/up prefill calls the shared paired Q5_K/F16 kernel directly.
-Its 256-token/128-channel tile retains K64 activations and both projections in
-64 KiB of workgroup memory, then publishes SwiGLU without intermediate global
-gate/up matrices. The model supplies prepared channel-eight weights and its
-live-prefix contract. Numerical and tile-boundary checks belong to the shared
-kernel; the model checks in-place preparation followed by consumption.
+Each tile covers 128 channels and up to 256 live tokens. It stages K64
+operands in 64 KiB of workgroup memory and writes the fused SwiGLU result
+directly to the down projection. The model supplies weights in groups of
+eight channels and the live token count. The shared kernel checks numerical
+accuracy and tile boundaries. The model checks its in-place preparation
+followed by consumption.
 
 Attention separates preparation, cache publication, history partitions, and
 merge. Four subgroups share each 16-query by 64-cache-row panel. Their actual

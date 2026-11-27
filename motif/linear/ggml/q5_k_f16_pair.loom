@@ -1,6 +1,6 @@
 // Paired Q5_K projections with F16 operands and a fused F16 SwiGLU result.
 //
-// A 512-thread wave32 workgroup contracts 256 input rows against 128 channels
+// A 512-thread wave32 workgroup contracts up to 256 rows and 128 channels
 // from each of two projections. Its two 32 KiB workgroup panels retain K64
 // activations and interleaved gate/up coefficients. Compact encoded packets
 // are read ahead, decoded at publication, and reused by all 16 waves. Each
@@ -45,7 +45,7 @@ func.def inline @decode_half(%header: vector<4xi32>, %low: vector<4xi32>, %high:
   func.return %halves : vector<16xf16>
 }
 
-func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: index, %outputs0: index, %weight_channels0: index, %token_base0: index, %channel_base0: index, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer) {
+func.def inline @project_tile(%fragments: index, %rows0: index, %inputs0: index, %outputs0: index, %weight_channels0: index, %token_base0: index, %channel_base0: index, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer, %weight_stage: buffer, %input_stage: buffer) {
   %rows = index.assume %rows0 [range(%rows0, 1, 16384)] : index
   %inputs = index.assume %inputs0 [range(%inputs0, 256, 32768), multiple_of(%inputs0, 256)] : index
   %weight_channels = index.assume %weight_channels0 [range(%weight_channels0, 1, 8)] : index
@@ -54,7 +54,6 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
   %channel_base = index.assume %channel_base0 [ge(%channel_base0, 0), lt(%channel_base0, %outputs), multiple_of(%channel_base0, 128)] : index
   %input, %gate, %up, %output = buffer.assume.noalias %input_arg, %gate_arg, %up_arg, %output_arg : buffer, buffer, buffer, buffer
   %origin = index.constant 0 : offset
-  %stage_bytes = index.constant 32768 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -64,7 +63,7 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
-  %rows_per_wave = index.constant 128 : index
+  %rows_per_wave = index.mul %fragments, %c16 : index
   %block_values = index.constant 256 : index
   %blocks = index.div %inputs, %block_values : index
   %quarters = index.div %inputs, %c64 : index
@@ -101,10 +100,8 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
   %weight_view = buffer.view %weight[%origin] : buffer -> view<[%weight_groups]x[%blocks]x[%weight_channels]x44xi32>
   %input_view = buffer.view %input[%origin] : buffer -> view<[%rows]x[%blocks]x256xf16>
   %output_view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%outputs]xf16>
-  %weight_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
-  %input_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
-  %empty = vector.splatf 0.0 : vector<8x8xf32>
-  %gate_result, %up_result = scf.for %quarter_index = [%c0 to %quarters step %c1](%gate_accumulators = %empty : vector<8x8xf32>, %up_accumulators = %empty : vector<8x8xf32>) -> (vector<8x8xf32>, vector<8x8xf32>) pipeline(%c2) {
+  %empty = vector.splatf 0.0 : vector<[%fragments]x8xf32>
+  %gate_result, %up_result = scf.for %quarter_index = [%c0 to %quarters step %c1](%gate_accumulators = %empty : vector<[%fragments]x8xf32>, %up_accumulators = %empty : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) pipeline(%c2) {
     %block0 = index.div %quarter_index, %c4 : index
     %block = index.assume %block0 [ge(%block0, 0), lt(%block0, %blocks)] : index
     %quarter = index.rem %quarter_index, %c4 : index
@@ -126,37 +123,37 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
       func.call @tensor_matrix_stage_f16_store(%input_stage, %producer_part, %producer_row, %activation) : (buffer, index, index, vector<16xf16>)
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %next_gate, %next_up = scf.for %part = [%c0 to %c4 step %c1](%part_gate = %gate_accumulators : vector<8x8xf32>, %part_up = %up_accumulators : vector<8x8xf32>) -> (vector<8x8xf32>, vector<8x8xf32>) unroll schedule(linear) {
+    %next_gate, %next_up = scf.for %part = [%c0 to %c4 step %c1](%part_gate = %gate_accumulators : vector<[%fragments]x8xf32>, %part_up = %up_accumulators : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) unroll schedule(linear) {
       %gate_values = func.call @tensor_matrix_stage_f16_operand(%weight_stage, %part, %consumer_row, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
       %up_values = func.call @tensor_matrix_stage_f16_operand(%weight_stage, %part, %consumer_up, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
       %gate_fragment = vector.fragment<rhs> %gate_values shape [%c16, %c16] : vector<[%elements]xf16>
       %up_fragment = vector.fragment<rhs> %up_values shape [%c16, %c16] : vector<[%elements]xf16>
-      %updated_gate, %updated_up = scf.for %token_fragment = [%c0 to %c8 step %c1](%current_gate = %part_gate : vector<8x8xf32>, %current_up = %part_up : vector<8x8xf32>) -> (vector<8x8xf32>, vector<8x8xf32>) unroll schedule(linear) {
+      %updated_gate, %updated_up = scf.for %token_fragment = [%c0 to %fragments step %c1](%current_gate = %part_gate : vector<[%fragments]x8xf32>, %current_up = %part_up : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) unroll schedule(linear) {
         %token_row = index.madd %token_fragment, %c16, %consumer_token : index
         %activation_values = func.call @tensor_matrix_stage_f16_operand(%input_stage, %part, %token_row, %sub_lane, %lane_half, %elements) : (buffer, index, index, index, index, index) -> (vector<[%elements]xf16>)
         %activation_fragment = vector.fragment<lhs> %activation_values shape [%c16, %c16] : vector<[%elements]xf16>
-        %gate_acc = vector.extract %current_gate[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
-        %up_acc = vector.extract %current_up[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
+        %gate_acc = vector.extract %current_gate[%token_fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+        %up_acc = vector.extract %current_up[%token_fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
         %gate_initial = vector.fragment<init> %gate_acc shape [%c16, %c16] : vector<8xf32>
         %up_initial = vector.fragment<init> %up_acc shape [%c16, %c16] : vector<8xf32>
         %gate_next = vector.mma %activation_fragment, %gate_fragment, %gate_initial : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
         %up_next = vector.mma %activation_fragment, %up_fragment, %up_initial : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
-        %with_gate = vector.insert %gate_next into %current_gate[%token_fragment] : vector<8xf32>, vector<8x8xf32>
-        %with_up = vector.insert %up_next into %current_up[%token_fragment] : vector<8xf32>, vector<8x8xf32>
-        scf.yield %with_gate, %with_up : vector<8x8xf32>, vector<8x8xf32>
+        %with_gate = vector.insert %gate_next into %current_gate[%token_fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
+        %with_up = vector.insert %up_next into %current_up[%token_fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
+        scf.yield %with_gate, %with_up : vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>
       }
-      scf.yield %updated_gate, %updated_up : vector<8x8xf32>, vector<8x8xf32>
+      scf.yield %updated_gate, %updated_up : vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %next_gate, %next_up : vector<8x8xf32>, vector<8x8xf32>
+    scf.yield %next_gate, %next_up : vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>
   }
   %wave_channel_base = index.madd %wave_channel, %c16, %channel_base : index
   %output_channel = index.add %wave_channel_base, %sub_lane : index
   %output_channel_live = index.cmp ult, %output_channel, %outputs : index
   %wave_token_base = index.madd %wave_token, %rows_per_wave, %token_base : index
-  scf.for %token_fragment = [%c0 to %c8 step %c1] unroll schedule(linear) {
-    %gate_values = vector.extract %gate_result[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
-    %up_values = vector.extract %up_result[%token_fragment] : vector<8x8xf32> -> vector<8xf32>
+  scf.for %token_fragment = [%c0 to %fragments step %c1] unroll schedule(linear) {
+    %gate_values = vector.extract %gate_result[%token_fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+    %up_values = vector.extract %up_result[%token_fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
     %activated = vector.siluf<afn> %gate_values : vector<8xf32>
     %combined = vector.mulf %activated, %up_values : vector<8xf32>
     %published = vector.fptrunc %combined : vector<8xf32> to vector<8xf16>
@@ -173,6 +170,16 @@ func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: i
       }
     }
   }
+  func.return
+}
+
+// Project up to 256 rows by 128 columns from an aligned tile origin.
+func.def public inline @ggml_linear_q5k_f16_pair_tile(%rows0: index, %inputs0: index, %outputs0: index, %weight_channels0: index, %token_base0: index, %channel_base0: index, %input_arg: buffer, %gate_arg: buffer, %up_arg: buffer, %output_arg: buffer) {
+  %stage_bytes = index.constant 32768 : offset
+  %weight_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %input_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %fragments = index.constant 8 : index
+  func.call @project_tile(%fragments, %rows0, %inputs0, %outputs0, %weight_channels0, %token_base0, %channel_base0, %input_arg, %gate_arg, %up_arg, %output_arg, %weight_stage, %input_stage) : (index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   func.return
 }
 
@@ -194,8 +201,10 @@ func.def public pure inline @ggml_linear_q5k_f16_pair_grid(%capacity0: index, %o
 }
 
 // The final short channel group uses its actual width, preserving the
-// permutation when N is not a whole group of 32 channel tiles.
-func.def inline @run_tile(%tile0: index, %tiles: index, %row_tiles: index, %channel_tiles: index, %rows: index, %inputs: index, %outputs: index, %weight_channels: index, %input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+// permutation when N is not a whole group of 32 channel tiles. A short
+// capacity selects four fragments at specialization time. Larger capacities
+// read the live count, so a tail of 128 rows or fewer uses the same tile.
+func.def inline @run_tile(%short_capacity: i1, %tile0: index, %tiles: index, %row_tiles: index, %channel_tiles: index, %rows: index, %inputs: index, %outputs: index, %weight_channels: index, %input: buffer, %gate: buffer, %up: buffer, %output: buffer, %weight_stage: buffer, %input_stage: buffer) {
   %rows_per_tile = index.constant 256 : index
   %channels_per_tile = index.constant 128 : index
   %group_channels = index.constant 32 : index
@@ -213,7 +222,17 @@ func.def inline @run_tile(%tile0: index, %tiles: index, %row_tiles: index, %chan
   %row_tile = index.div %ordinal, %group_size : index
   %row_origin = index.mul %row_tile, %rows_per_tile : index
   %channel_origin = index.mul %channel_tile, %channels_per_tile : index
-  func.call @ggml_linear_q5k_f16_pair_tile(%rows, %inputs, %outputs, %weight_channels, %row_origin, %channel_origin, %input, %gate, %up, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  %short_rows = index.constant 128 : index
+  %remaining_rows = index.sub %rows, %row_origin : index
+  %short_tail = index.cmp ule, %remaining_rows, %short_rows : index
+  %compact = scalar.ori %short_capacity, %short_tail : i1
+  scf.if %compact {
+    %fragments = index.constant 4 : index
+    func.call @project_tile(%fragments, %rows, %inputs, %outputs, %weight_channels, %row_origin, %channel_origin, %input, %gate, %up, %output, %weight_stage, %input_stage) : (index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %fragments = index.constant 8 : index
+    func.call @project_tile(%fragments, %rows, %inputs, %outputs, %weight_channels, %row_origin, %channel_origin, %input, %gate, %up, %output, %weight_stage, %input_stage) : (index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   func.return
 }
 
@@ -221,7 +240,12 @@ func.def inline @run_tile(%tile0: index, %tiles: index, %row_tiles: index, %chan
 // The grid must be produced by the grid function with this capacity/budget;
 // rows is a live prefix of capacity. Empty prefixes perform no numerical work.
 func.def public inline @ggml_linear_q5k_f16_pair_panels(%capacity0: index, %budget0: index, %rows0: index, %inputs: index, %outputs0: index, %weight_channels: index, %input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %stage_bytes = index.constant 32768 : offset
+  %weight_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %input_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
   %capacity = index.assume %capacity0 [range(%capacity0, 0, 16384)] : index
+  %half_tile = index.constant 128 : index
+  %short_capacity = index.cmp ule, %capacity, %half_tile : index
   %budget = index.assume %budget0 [range(%budget0, 1, 10000)] : index
   %rows = index.assume %rows0 [range(%rows0, 0, 16384), le(%rows0, %capacity)] : index
   %outputs = index.assume %outputs0 [range(%outputs0, 1, 32768)] : index
@@ -243,11 +267,11 @@ func.def public inline @ggml_linear_q5k_f16_pair_panels(%capacity0: index, %budg
   scf.if %single_tile {
     %live = index.cmp ult, %worker, %tiles : index
     scf.if %live {
-      func.call @run_tile(%worker, %tiles, %row_tiles, %channel_tiles, %rows, %inputs, %outputs, %weight_channels, %input, %gate, %up, %output) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @run_tile(%short_capacity, %worker, %tiles, %row_tiles, %channel_tiles, %rows, %inputs, %outputs, %weight_channels, %input, %gate, %up, %output, %weight_stage, %input_stage) : (i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
     }
   } else {
     scf.for %tile = [%worker to %tiles step %workers] {
-      func.call @run_tile(%tile, %tiles, %row_tiles, %channel_tiles, %rows, %inputs, %outputs, %weight_channels, %input, %gate, %up, %output) : (index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @run_tile(%short_capacity, %tile, %tiles, %row_tiles, %channel_tiles, %rows, %inputs, %outputs, %weight_channels, %input, %gate, %up, %output, %weight_stage, %input_stage) : (i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
     }
   }
   func.return

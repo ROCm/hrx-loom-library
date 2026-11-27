@@ -78,8 +78,8 @@ controls enablement separately. Alpha and residual consumers keep their padded
 storage contracts; this changes neither allocations nor the count producer.
 
 Wide prefill composes the shared paired-Q5 gate/up kernel and Q6 residual
-projection. Their matrix tiles reuse decoded weights across 256 token rows;
-the Q5 pair publishes the fused SiLU product directly as F16, which the Q6
+projection. Each tile reuses decoded weights across as many as 256 token rows.
+The Q5 pair publishes the fused SiLU product directly as F16, which the Q6
 down projection consumes before adding its F32 result to the residual. The
 Gated DeltaNet output projection also consumes producer-rounded F16 values.
 These shared kernels own format decoding, panel tails, and bounded workers;
