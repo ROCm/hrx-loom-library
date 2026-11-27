@@ -4,6 +4,8 @@ The embedding scenario replays one device command at five live row counts.
 Synthetic GGML blocks give a closed-form reference for every channel and
 make an out-of-range write visible in the inactive rows.
 
+The publisher activation scenario checks complete packed rows and the untouched buffer tail for both expert widths. It exercises both NVFP4 scale choices, MXFP8 midpoint ties, signed zero, and BF16 subnormal values. The routed case forces one workgroup to process several assignments. [Activation checks](publisher_activation_test.loom)
+
 The target attention checks walk all 48 visits against the three passes
 through the checkpoint's twelve-layer core. They also enumerate the live
 packet sizes that fit each tested token and span capacity to find the largest

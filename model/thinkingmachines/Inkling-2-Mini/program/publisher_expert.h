@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "expert.h"
 #include "motif/format/block_scaled/packet.h"
 #include <loomcxx/math.h>
 
@@ -16,7 +17,7 @@ using block_scaled::Nibbles16;
 // rounded to the checkpoint grid and stored as contiguous BF16.
 template <unsigned Width>
 LOOM_INLINE static Operand input_packet(const unsigned* input, unsigned row, unsigned packet) {
-  unsigned at = row * (1 + 3 * (Width / 16)) + 1 + 3 * packet;
+  unsigned at = row * packed_row_words(Width) + 1 + 3 * packet;
   return block_scaled::decode(Nibbles16{input[at], input[at + 1]}, input[at + 2]);
 }
 
@@ -27,8 +28,8 @@ LOOM_INLINE static Operand input_packet(const Operand* input, unsigned row, unsi
 
 template <unsigned Width>
 LOOM_INLINE static float input_scale(const unsigned* input, unsigned row) {
-  float peak = __builtin_bit_cast(float, input[row * (1 + 3 * (Width / 16))]);
-  return peak * (1.0f / 1536.0f);
+  float peak = __builtin_bit_cast(float, input[row * packed_row_words(Width)]);
+  return peak * (1.0f / activation_range);
 }
 
 template <unsigned Width>
