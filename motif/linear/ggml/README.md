@@ -168,8 +168,10 @@ schedules retain their distinct arithmetic and storage contracts.
 The tile owns numerical work and the traversal groups eight channel tiles to
 bound the active weight set. Explicit capacity and worker-budget facts retain
 single-tile specialization while larger assignments reuse worker storage.
-The concrete wave32 kernel owns count-buffer sampling and target selection;
-empty prefixes and both tile tails require no padded global operands.
+The same permuted panel supplies a full K16 operand per lane on gfx11 and a K8
+operand per half-wave on gfx12. The accumulator layout determines which output
+rows each lane publishes. The kernel samples the live count, and both tile tails
+fit the original unpadded buffers.
 
 ## Small-row register panels with F32 storage
 
