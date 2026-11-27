@@ -76,6 +76,10 @@ At registration and when growing the resident pool, a model computes the sizes o
 
 A model creates its private range table with `text.resident.views.create` and supplies one row to `text.resident.views.store` for each resident. The four byte ranges cover control, attention, input tokens, and progress. An empty attention range retains the byte origin chosen by the model. A caller replacing a single range can pass its row and slot to `text.resident.view.store`.
 
+A model allocates an eight-byte-aligned buffer of the extent returned by `text.storage.geometry.size`. Its argument counts cache regions. A private cache supplies zero. Selecting between the extents for target-only and speculative execution lets each size fold at compile time. `text.storage.geometry.header.store` records the page size, page-map origin, carry stride, and feedback split. `text.storage.geometry.slots.store` describes the location, stride, byte length, and count of the recurrent slots.
+
+A pooled cache adds one `text.storage.region.store` per group of planes sharing an allocation, plane stride, and byte count per page. For example, Flash-Next places K/V tiles and their index in separate regions, and its draft also retains a plane of accepted token IDs. The host uses these records to find the byte ranges for the pages in a checkpoint. [Flash-Next storage](../../model/Qwen/Qwen3.8-Flash-Next/program/prepare.loom)
+
 A resident directory tracks the read and write origins for recurrent state, the KV origin, the fork position, and the page-map origin. `text.resident.origins.create` returns a zeroed directory. Inkling and Qwen 27B use `text.resident.cache.bind` for rows that initially carry only cache origins. Qwen 27B initializes complete target rows with `text.resident.initialize`. Flash-Next starts from two zeroed directories and binds its target and draft to distinct recurrent state and the same page map. Later ownership events update the recurrent origins and fork position while preserving cache placement. [Resident storage](resident_storage.loom)
 
 [`publication.h`](publication.h) is the C++ source interface to completed-epoch
