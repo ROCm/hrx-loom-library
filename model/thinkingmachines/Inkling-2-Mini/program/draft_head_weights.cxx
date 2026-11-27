@@ -15,6 +15,8 @@ using Size = __SIZE_TYPE__;
 constexpr unsigned hidden_channels = 2304;
 constexpr unsigned markov_rank = 256;
 constexpr unsigned threads = 128;
+constexpr unsigned q8_block_channels = 32;
+constexpr unsigned q8_block_bytes = 34;
 
 static kernel::configuration transpose_grid(unsigned compute_units) {
   return {{8 * compute_units, 1, 1}, {threads, 1, 1}};
@@ -39,27 +41,41 @@ static kernel::configuration bias_grid(Index words, unsigned compute_units) {
   return {{groups < budget ? groups : budget, 1, 1}, {4 * loom::target::subgroup::size(), 1, 1}};
 }
 
-// One subgroup contracts a Q8_0 word row with the trained FP32 bias. Only
-// tokenizer-addressable words receive entries in the derived BF16 table.
-[[loom::kernel(bias_grid)]] void inkling_draft_fold_bias(unsigned words, const unsigned char* head, const float* bias, BFloat* result) {
-  constexpr unsigned block_channels = 32;
-  constexpr unsigned block_bytes = 34;
-  constexpr unsigned row_bytes = hidden_channels / block_channels * block_bytes;
+LOOM_INLINE static float coefficient(const BFloat* row, unsigned channel) {
+  return float(row[channel]);
+}
+
+LOOM_INLINE static float coefficient(const unsigned char* row, unsigned channel) {
+  const unsigned char* block = row + channel / q8_block_channels * q8_block_bytes;
+  float scale = float(*reinterpret_cast<const _Float16*>(block));
+  float code = float(reinterpret_cast<const signed char*>(block + 2)[channel % q8_block_channels]);
+  return code * scale;
+}
+
+// Each subgroup contracts one tokenizer-addressable word with the trained
+// FP32 bias. The checkpoint format supplies its row stride and coefficient.
+template <class Element>
+LOOM_INLINE static void fold_bias(unsigned words, const Element* head, unsigned stride, const float* bias, BFloat* result) {
   unsigned lane = kernel::subgroup::lane_id();
   unsigned width = kernel::subgroup::size();
   unsigned first = 4 * unsigned(kernel::workgroup::id.x) + unsigned(kernel::subgroup::id());
   for (unsigned word = first; word < words; word += 4 * unsigned(kernel::workgroup::count.x)) {
-    const unsigned char* row = head + Size(word) * row_bytes;
+    const Element* row = head + Size(word) * stride;
     float sum = 0.f;
     for (unsigned channel = lane; channel < hidden_channels; channel += width) {
-      const unsigned char* block = row + channel / block_channels * block_bytes;
-      float scale = float(*reinterpret_cast<const _Float16*>(block));
-      float code = float(reinterpret_cast<const signed char*>(block + 2)[channel % block_channels]);
-      sum += code * scale * bias[channel];
+      sum += coefficient(row, channel) * bias[channel];
     }
     float projected = kernel::subgroup::reduce::addf(sum);
     if (!lane) result[word] = BFloat(projected);
   }
+}
+
+[[loom::kernel(bias_grid)]] void inkling_draft_fold_bias(unsigned words, const unsigned char* head, const float* bias, BFloat* result) {
+  fold_bias(words, head, hidden_channels / q8_block_channels * q8_block_bytes, bias, result);
+}
+
+[[loom::kernel(bias_grid)]] void inkling_bf16_fold_bias(unsigned words, const BFloat* head, const float* bias, BFloat* result) {
+  fold_bias(words, head, hidden_channels, bias, result);
 }
 
 // The first plane holds the learned biases. The second holds upper bounds

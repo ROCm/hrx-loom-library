@@ -348,15 +348,16 @@ the same three trained blocks and recurrent scorer. Each epoch supplies the live
 their maximum proposal depth, and the number of spans that need sampling.
 The seven recorded steps use those counts to skip work and reuse scratch.
 
-The trained recurrent head adds a 256-coordinate correction to the draft
-vocabulary scores. At model preparation the target's original Q8 vocabulary
-matrix projects the learned hidden-output weights and bias once. The two BF16
-tables contain one contiguous rank row and one bias per tokenizer entry.
-The service stage `@inkling_prepare_draft_head` binds the trained projection
-and bias from the draft checkpoint and the shared Q8 head from the target.
-This fold covers the 200,058 tokenizer entries. Each proposal reads the
-256-coefficient row for the correction. The shared projection across live
-draft positions supplies its base scores.
+The target and DSpark share one vocabulary matrix. The checkpoint binding
+selects the GGUF Q8_0 rows or the publisher's BF16 rows, together with their
+matching projection. Target sampling uses soft-capped FP32 logits. A proposal
+starts from uncapped BF16 scores and adds a trained 256-coordinate correction.
+
+During preparation, the target matrix projects the drafter's learned
+hidden-output weights and FP32 bias once. Each of the 200,058 tokenizer IDs
+gets a contiguous BF16 rank row and a BF16 bias. The 966 padding rows in the
+checkpoint have no token IDs. Repeated proposals reuse these tables and the
+original target weights. [Vocabulary weight binding](vocabulary_weights.loom)
 
 The recurrent step conditions each proposal on the preceding token. The
 joint projection reads the committed target feature once per output
