@@ -86,6 +86,7 @@ class RequestCheckTest(unittest.TestCase):
         defaults=None,
         truncated=False,
         count_only=False,
+        preset="fixture",
     ):
         request_path = self.directory / "request.json"
         request_path.write_text(
@@ -99,6 +100,7 @@ class RequestCheckTest(unittest.TestCase):
         command = [
             str(CHECKER),
             f"--model={MODEL_CARD}",
+            f"--preset={preset}",
             f"--tokenizer={self.tokenizer}",
             f"--request={request_path}",
             f"--capacity={capacity}",
@@ -353,6 +355,68 @@ class RequestCheckTest(unittest.TestCase):
                     self.assertEqual(
                         self.success(self.execute(request))["prompt"], expected
                     )
+
+    def test_coding_preset_resolves_prompt_count_sampling_and_history(self):
+        request = self.request(tools=TOOLS, messages=self.history())
+        del request["enable_thinking"]
+        for fields, effort in (
+            ({}, "xhigh"),
+            ({"enable_thinking": True}, "xhigh"),
+            ({"reasoning_effort": None}, "xhigh"),
+            ({"enable_thinking": False}, "none"),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "none"),
+            ({"reasoning_effort": "none"}, "none"),
+            ({"reasoning_effort": "low"}, "low"),
+            ({"chat_template_kwargs": {"reasoning_effort": "medium"}}, "medium"),
+        ):
+            with self.subTest(fields=fields):
+                body = {**request, **fields}
+                result = self.success(self.execute(body, preset="coding"))
+                reference = self.success(
+                    self.execute({**request, "reasoning_effort": effort})
+                )
+                self.assertEqual(result["tokens"], reference["tokens"])
+                self.assertEqual(result["prompt"], reference["prompt"])
+                self.assertIn("Old thought λ.", result["prompt"])
+                count = self.execute(body, count_only=True, preset="coding")
+                self.assertEqual(count.returncode, 0, count.stderr)
+                self.assertEqual(
+                    json.loads(count.stdout)["input_tokens"], len(result["tokens"])
+                )
+                sampling = (0.7, 0.8, 20) if effort == "none" else (1.0, 0.95, 20)
+                self.assertEqual(
+                    bytes(result["request_options"]),
+                    struct.pack("<ffiiq", *sampling, 0, 1),
+                )
+        trimmed = self.success(
+            self.execute({**request, "preserve_thinking": False}, preset="coding")
+        )
+        self.assertNotIn("Old thought λ.", trimmed["prompt"])
+        self.assertIn("Current thought λ.", trimmed["prompt"])
+        conflict = {**request, "enable_thinking": False, "reasoning_effort": "xhigh"}
+        self.assertNotEqual(self.execute(conflict, preset="coding").returncode, 0)
+
+    def test_coding_sampler_overlays_each_explicit_field(self):
+        defaults = {"sampling": {"top_p": 0.5, "seed": 73}}
+        for fields in ({"reasoning_effort": "xhigh"}, {"enable_thinking": False}):
+            request = self.request(**fields)
+            if "reasoning_effort" in fields:
+                del request["enable_thinking"]
+            expected_t = 1.0 if "reasoning_effort" in fields else 0.7
+            for override, t, p, k in (
+                ({"top_p": None}, expected_t, 0.5, 20),
+                ({"temperature": 0, "top_k": 0}, 0, 0.5, 0),
+                ({"top_p": 0.25}, expected_t, 0.25, 20),
+            ):
+                result = self.success(
+                    self.execute(
+                        {**request, **override}, defaults=defaults, preset="coding"
+                    )
+                )
+                self.assertEqual(
+                    bytes(result["request_options"]),
+                    struct.pack("<ffiiq", t, p, k, 1, 73),
+                )
 
     def test_reasoning_aliases_preserve_tools_and_instruction_order(self):
         for alias, canonical in (
