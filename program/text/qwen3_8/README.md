@@ -8,7 +8,7 @@ contains no checkpoint paths.
 
 ## Service ownership
 
-The host service updates [resident origins](../resident_origins.loom) on ownership changes
+The host service updates [resident origins](../resident_storage.loom) on ownership changes
 and calls three providers around each queued epoch.
 Their boundary is storage ownership and completion, independent of the model's
 proposal algorithm or numerical stages.
@@ -152,10 +152,7 @@ speculation catalog past the enlarged policy directory, preserves existing
 policies, and leaves newly admitted policies empty. A zero-byte payload keeps
 the ordinary layout. This adds no device allocation or runtime-side model schema.
 
-Shared storage writers describe allocations and row views in caller-owned
-tables. Model preparation computes extents, and the native materializer owns
-the actual allocations. Each source documents its record layout and update
-contract; descriptor-only tests cover large extents without creating payloads.
+Qwen preparation describes device allocations in its allocation table. It passes the byte ranges for control, attention, input tokens, and progress to the shared resident storage writer. The native materializer creates the device allocations and views. [Resident storage](../resident_storage.loom)
 
 Runner imports enqueue target, proposal, verification, catch-up, and feedback
 work. Completion edges determine when mutable work has retired and when

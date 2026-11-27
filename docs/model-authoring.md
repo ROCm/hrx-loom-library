@@ -152,9 +152,10 @@ and [Qwen Loom caller](../kernel/sequence/qwen3_8/accept.loom).
 Request sampling can also come from the library. Both families use
 `//program/text:sampling` to resolve defaults, overrides, and the request seed.
 Each model binds the resulting options to its own resident session. Inkling
-resets its estimate of useful draft length when it reuses a resident. When a
-conversation forks, models with the five-word history layout can also use
-`//program/text:resident_origins` to update the fork position and the two
+resets its estimate of useful draft length when it reuses a resident.
+`//program/text:resident_storage` writes the four private arena ranges that
+the service materializes for each resident. Models with the five-word history
+layout also use this provider to update the fork position and the two
 recurrent-state origins. [Text service providers](../program/text/README.md)
 
 The drafter also decides how many tokens to offer. Flash-Next's MTP head
@@ -281,7 +282,7 @@ inputs = [
 ],
 libraries = [
     "//model/Qwen/Qwen3.8-27B/program:commands",
-    "//program/text:resident_origins",
+    "//program/text:resident_storage",
     "//program/text/qwen3_8:encode",
     "//program/text/qwen3_8:epoch",
     "//program/text/qwen3_8:epoch_dispatch",
