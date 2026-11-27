@@ -28,9 +28,19 @@ in the [library model package](https://github.com/ROCm/hrx-loom-library/tree/mai
 ## Text adapter
 
 Select `--preset lora` to fetch the four original text shards and one
-additional 151 MiB GGUF. The preset uses the same text programs, target-only
-decoding, and chat capacities. The package’s `serve.json` registers it as
-`qwen3.8-flash-next-lora`, so clients can select it independently of the base.
+additional 151 MiB GGUF. The package's `serve.json` registers
+`qwen3.8-flash-next-lora` for target-only decoding. Each request shares a
+131,072-token budget between input and output, with a default output limit of
+32,768. Four execution rows process prompts in chunks of up to 2,048 tokens.
+
+Omitting reasoning controls selects `xhigh` and preserves prior reasoning in
+the supplied history. Clients can set `reasoning_effort` to `none`, `low`,
+`medium`, or `xhigh`, and can use `preserve_thinking: false` to trim older
+reasoning. Thinking requests use temperature 1, top-p 0.95, and top-k 20.
+Instruct requests (`none`) use 0.7, 0.8, and 20. An explicit sampling field
+overrides just that field. The sampler uses zero presence penalty in both
+modes and rejects requests for a nonzero value. The publisher recommends 1.5
+for instruct mode. [Publisher's generation settings](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/README.md)
 
 The adapter updates all 48 attention outputs and both down projections in
 each mixture-of-experts layer. Only the ten routed experts selected for a

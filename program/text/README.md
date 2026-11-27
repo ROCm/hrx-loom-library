@@ -50,6 +50,12 @@ the resulting 24-byte policy into the model's resident row. The sampler
 and chat programs share [JSON string decoding](request_strings.loom), so
 escaped option keys and ordinary UTF-8 keys have the same meaning.
 
+A model with mode-dependent sampling can specialize `text.sampling.profile`.
+It receives the request and its indexed JSON members and returns temperature,
+top-p, and top-k. Explicit deployment defaults and then explicit request
+fields override the profile one field at a time. Qwen uses the same reasoning
+selection for this profile and for chat framing.
+
 A policy that reads several named fields can enumerate an object once with `json.members_range`. Its rows preserve source order, duplicate names, and the original byte ranges. `text.json.member.find` returns the last row with the requested decoded name, or `-1` if absent. An escaped spelling such as `"na\u006de"` matches `name`. [JSON member lookup](request_members.loom)
 
 A C++ policy can index the same rows in order or look up a field by name. A field's `value` refers to the original request, so nested objects and arrays can be opened directly. A missing field has type `-1`. A key supplied by the request uses the same lookup as a literal. [C++ interface](request_members.h)

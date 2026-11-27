@@ -21,7 +21,7 @@ The resident target bank occupies approximately 76.86 GiB before request state, 
 | Preset | Parameter variant | Execution |
 | --- | --- | --- |
 | `chat` | `ud-q4-k-xl` | Four execution rows and 16,384-position contexts. |
-| `lora` | `ud-q4-k-xl-lora` | Chat capacities with the published rank-one text adapter at strength one. |
+| `lora` | `ud-q4-k-xl-lora` | Four rows, 131,072 positions, and up to 32,768 output tokens by default. The rank-one coding adapter runs at strength one with `xhigh` reasoning. |
 | `mtp` | `ud-q4-k-xl-mtp` | The same capacities with a seven-proposal ceiling and adaptive text cohorts. |
 | `mtp-continuation` | `ud-q4-k-xl-mtp` | Up to fifteen proposals from accepted history, seven neural steps, and a device-fed second epoch. |
 | `long-context` | `ud-q4-k-xl` | Eight rows and 262,144-position contexts. |

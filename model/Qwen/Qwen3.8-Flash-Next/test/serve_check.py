@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import context_check
 import vision_check
-from loom_serve_testing.chat import request
+from loom_serve_testing.chat import request, request_body
 from loom_serve_testing.http_harness import control, running_server, wait_status
 from loom_serve_testing.model_staging import stage_model
 
@@ -72,8 +72,57 @@ def same_output(actual, expected):
         )
 
 
+def check_coding_defaults(address, model):
+    capabilities = next(
+        item
+        for item in control(address, "GET", "/v1/models", 200)["data"]
+        if item["id"] == model
+    )
+    assert capabilities["context_length"] == 131072, capabilities
+    assert capabilities["limits"]["default_output_tokens"] == 32768, capabilities
+    assert capabilities["default_reasoning_level"] == "xhigh", capabilities
+    assert set(capabilities["supported_reasoning_levels"]) == {
+        "none",
+        "low",
+        "medium",
+        "xhigh",
+    }, capabilities
+
+    body = {
+        "model": model,
+        "messages": messages("What is the sum of 13 and 29?"),
+        "max_tokens": 12,
+        "seed": 47,
+    }
+    counts = {}
+    for effort in (None, "xhigh", "none"):
+        fields = {} if effort is None else {"reasoning_effort": effort}
+        counts[effort] = control(
+            address,
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            200,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({**body, **fields}),
+        )["input_tokens"]
+    assert counts[None] == counts["xhigh"] > counts["none"], counts
+    stream = {**body, "stream": True, "stream_options": {"include_usage": True}}
+    default = request_body(address, stream)
+    explicit = request_body(address, {**stream, "reasoning_effort": "xhigh"})
+    same_output(default, explicit)
+    assert (
+        default["reasoning_content"]
+        and default["usage"]["prompt_tokens"] == counts[None]
+    ), default
+    return {
+        "xhigh_prompt_tokens": counts[None],
+        "instruct_prompt_tokens": counts["none"],
+    }
+
+
 def run_adapter(address, model):
-    """Compare a published-weight witness, then reuse the adapter's own prefix."""
+    """Exercise the coding preset, published weights, and retained adapter state."""
+    defaults = check_coding_defaults(address, model)
     identity = "adapter-" + uuid.uuid4().hex
     root = messages("What is 13 plus 29? Answer with only the number.")
     first = request(address, identity, root, 12, model=model)
@@ -94,7 +143,7 @@ def run_adapter(address, model):
         fresh = request(address, identity + "-fresh", history, 12, model=model)
         same_output(fork, fresh)
         assert cached(fork) == receipt["position"] and cached(fresh) == 0, (fork, fresh)
-        return {"witness": witness["text"], "checkpoint_position": receipt["position"], "fork": fork["text"]}
+        return {"defaults": defaults, "witness": witness["text"], "checkpoint_position": receipt["position"], "fork": fork["text"]}
     finally:
         control(address, "DELETE", path, 200, headers=headers)
 
