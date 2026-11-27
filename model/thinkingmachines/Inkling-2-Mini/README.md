@@ -13,12 +13,13 @@ bazel test --config=asan --config=amdgpu \
   //model/thinkingmachines/Inkling-2-Mini/test/...
 ```
 
-The catalog presets use Unsloth’s UD-Q4_K_XL GGUF checkpoint. The unsuffixed
-targets pair BF16 attention history with DSpark speculation. The `_target`
-targets generate one token at a time with the target checkpoint alone.
-The `_compact` targets specialize the
-same programs with compressed attention history. The `_lora` targets select
-commands with a binding for the adapter. The `model_release` output group writes
+The unsuffixed targets pair Unsloth’s UD-Q4_K_XL GGUF with DSpark and BF16
+attention history. The `_compact` targets compress the shared pages and the
+`_lora` targets bind the adapter. For a checkpoint comparison, `_target`
+and `_original` each generate with a single checkpoint and BF16 history.
+The former binds the GGUF and the latter binds the publisher's original
+safetensors. Their source and archive forms share the decoder, routing,
+and sampler. The `model_release` output group writes
 each self-contained card, lock, and program set to a `<target>.release/`
 directory. `loom-fetch` takes that directory's `model.json` and acquires the
 selected weights. The catalog presets load source directly from the
