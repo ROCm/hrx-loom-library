@@ -3,11 +3,13 @@
 
 #include "depth.h"
 
+#include <loomcxx/command.h>
 #include <loomcxx/target.h>
 #include <stdfloat>
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
+template <typename T> using Buffer = loom::type::buffer<T>;
 using Index = loom::type::index;
 using Float4 = float __attribute__((ext_vector_type(4)));
 
@@ -135,6 +137,13 @@ LOOM_INLINE static float blend(float current, float message, float gain, float f
   }
 }
 
-[[loom::kernel(inkling::depth::row_grid<4>)]] void inkling_control_norm(const unsigned* epoch, const float* input, const void* weight, std::bfloat16_t* output) {
-  inkling::depth::normalize_weighted<inkling::depth::Mean::quotient>(epoch, input, weight, output);
+template <typename Gain>
+[[loom::kernel(inkling::depth::row_grid<4>)]] static void inkling_control_norm_rows(const unsigned* epoch, const float* input, const Gain* gain, std::bfloat16_t* output) {
+  inkling::depth::normalize_weighted<inkling::depth::Mean::quotient>(epoch, input, gain, output);
+}
+
+LOOM_COMMAND_PROGRAM void inkling_control_norm(unsigned rows, unsigned units, bool bf16_gain, [[loom::launch]] Buffer<const unsigned> epoch, Buffer<const float> input, Buffer<const unsigned char> gain, Buffer<std::bfloat16_t> output) {
+  using loom::buffer::cast;
+  if (bf16_gain) kernel::launch<inkling_control_norm_rows<std::bfloat16_t>>(kernel::workload(rows, units), epoch, input, cast<const std::bfloat16_t>(gain), output);
+  else kernel::launch<inkling_control_norm_rows<float>>(kernel::workload(rows, units), epoch, input, cast<const float>(gain), output);
 }

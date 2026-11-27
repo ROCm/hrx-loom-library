@@ -3,6 +3,7 @@
 
 #include "depth.h"
 
+#include <loomcxx/command.h>
 #include <loomcxx/numeric.h>
 #include <stdfloat>
 
@@ -10,6 +11,8 @@ namespace depth = inkling::depth;
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
 using BFloat16 = std::bfloat16_t;
+template <typename T> using Buffer = loom::type::buffer<T>;
+using Bytes = Buffer<const unsigned char>;
 
 namespace {
 enum Slot : unsigned { embedding, prelude, midpoint, coda, second_midpoint, first_end, second_end };
@@ -68,15 +71,22 @@ LOOM_INLINE static void snapshot(const unsigned* epoch, const Input* hidden, uns
   snapshot(epoch, residual, depth::current_slot, bank);
 }
 
-[[loom::kernel(depth::row_grid<8>)]] void inkling_norm_input(const unsigned* epoch, const BFloat16* hidden, const void* weight, BFloat16* output) {
-  depth::normalize_weighted<depth::Mean::reciprocal_product>(epoch, hidden, weight, output);
+template <typename Gain>
+[[loom::kernel(depth::row_grid<8>)]] static void inkling_norm_input_rows(const unsigned* epoch, const BFloat16* input, const Gain* gain, BFloat16* output) {
+  depth::normalize_weighted<depth::Mean::reciprocal_product>(epoch, input, gain, output);
+}
+
+LOOM_COMMAND_PROGRAM void inkling_norm_input(unsigned rows, unsigned units, bool bf16_gain, [[loom::launch]] Buffer<const unsigned> epoch, Buffer<const BFloat16> input, Bytes gain, Buffer<BFloat16> output) {
+  using loom::buffer::cast;
+  if (bf16_gain) kernel::launch<inkling_norm_input_rows<BFloat16>>(kernel::workload(rows, units), epoch, input, cast<const BFloat16>(gain), output);
+  else kernel::launch<inkling_norm_input_rows<float>>(kernel::workload(rows, units), epoch, input, cast<const float>(gain), output);
 }
 
 // One workgroup owns a token. The visit packs its contributing slots in
 // three-bit fields, oldest first. Keep each loaded row in registers while
 // reducing its dot product so the weighted sum needs no second bank read.
-template <bool ApplyWeight, typename Output>
-LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const void* weight, Output* output) {
+template <bool ApplyWeight, typename Gain, typename Output>
+LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const Gain* weight, Output* output) {
   unsigned lane = kernel::workitem::id.x;
   for (unsigned row = kernel::workgroup::id.x; row < epoch[0]; row += unsigned(kernel::workgroup::count.x)) {
     float sums[depth::columns_per_thread]{};
@@ -109,7 +119,7 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
     float scale = depth::inverse_rms(squares);
     [[loom::unroll]] for (unsigned k = 0; k < depth::columns_per_thread; ++k) {
       unsigned channel = k * depth::threads + lane;
-      if constexpr (ApplyWeight) output[row * depth::channels + channel] = BFloat16(sums[k] * scale * depth::channel_gain(weight, channel));
+      if constexpr (ApplyWeight) output[row * depth::channels + channel] = BFloat16(sums[k] * scale * float(weight[channel]));
       else output[row * depth::mixture_stride + channel] = sums[k];
     }
     if constexpr (!ApplyWeight) {
@@ -119,11 +129,18 @@ LOOM_INLINE static void mix_depth(const unsigned* epoch, const float* bank, unsi
 }
 
 // Ordinary visits publish BF16 inputs directly to their projection.
-[[loom::kernel(depth::row_grid<4>)]] void inkling_depth_input(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const void* weight, BFloat16* output) {
-  mix_depth<true>(epoch, bank, order, count, queries, query_row, weight, output);
+template <typename Gain>
+[[loom::kernel(depth::row_grid<4>)]] static void inkling_mix_weighted(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, const Gain* gain, BFloat16* output) {
+  mix_depth<true>(epoch, bank, order, count, queries, query_row, gain, output);
+}
+
+LOOM_COMMAND_PROGRAM void inkling_depth_input(unsigned rows, unsigned units, bool bf16_gain, unsigned order, unsigned count, unsigned query_row, [[loom::launch]] Buffer<const unsigned> epoch, Buffer<const float> bank, Buffer<const float> queries, Bytes gain, Buffer<BFloat16> output) {
+  using loom::buffer::cast;
+  if (bf16_gain) kernel::launch<inkling_mix_weighted<BFloat16>>(kernel::workload(rows, units), epoch, bank, order, count, queries, query_row, cast<const BFloat16>(gain), output);
+  else kernel::launch<inkling_mix_weighted<float>>(kernel::workload(rows, units), epoch, bank, order, count, queries, query_row, cast<const float>(gain), output);
 }
 
 // Recurrent visits pass two FP32 mixtures and their scales to the controller.
 [[loom::kernel(depth::row_grid<4>)]] void inkling_depth_raw(const unsigned* epoch, const float* bank, unsigned order, unsigned count, const float* queries, unsigned query_row, float* output) {
-  mix_depth<false>(epoch, bank, order, count, queries, query_row, nullptr, output);
+  mix_depth<false, float>(epoch, bank, order, count, queries, query_row, nullptr, output);
 }

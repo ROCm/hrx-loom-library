@@ -56,19 +56,10 @@ LOOM_INLINE static float inverse_rms(float lane_squares) {
   return loom::scalar::approximate::rsqrtf(mean + 1.e-6f);
 }
 
-// The trained gains are BF16 in the publisher checkpoint and F32 in GGUF.
-// Widen the stored coefficient before multiplying the normalized channel.
-[[loom::config("inkling.weights.publisher")]] extern const bool publisher_weights;
-
-LOOM_INLINE static float channel_gain(const void* weights, unsigned channel) {
-  if (publisher_weights) return float(static_cast<const std::bfloat16_t*>(weights)[channel]);
-  return static_cast<const float*>(weights)[channel];
-}
-
 // Each lane retains its columns across the reduction. Embedding and
 // controller rows both round once, after applying the learned channel weight.
-template <Mean Method, typename Input>
-LOOM_INLINE static void normalize_weighted(const unsigned* epoch, const Input* input, const void* weight, std::bfloat16_t* output) {
+template <Mean Method, typename Input, typename Gain>
+LOOM_INLINE static void normalize_weighted(const unsigned* epoch, const Input* input, const Gain* weight, std::bfloat16_t* output) {
   unsigned lane = loom::kernel::workitem::id.x;
   for (unsigned row = loom::kernel::workgroup::id.x; row < epoch[0]; row += unsigned(loom::kernel::workgroup::count.x)) {
     float values[columns_per_thread];
@@ -81,7 +72,7 @@ LOOM_INLINE static void normalize_weighted(const unsigned* epoch, const Input* i
     float inverse = inverse_rms<Method>(squares);
     [[loom::unroll]] for (unsigned k = 0; k < columns_per_thread; ++k) {
       unsigned column = k * threads + lane;
-      output[row * channels + column] = std::bfloat16_t(values[k] * inverse * channel_gain(weight, column));
+      output[row * channels + column] = std::bfloat16_t(values[k] * inverse * float(weight[column]));
     }
   }
 }

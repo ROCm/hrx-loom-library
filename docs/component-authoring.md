@@ -172,6 +172,16 @@ lookup to its first dispatch can change its packed offset even if every
 dispatch still selects the same kernel. The prepared command shows the
 parameter names, byte ranges, dispatch operands, and barriers that must agree.
 
+A bound view also carries the logical extent of a tensor. For example, a
+2,304-channel gain occupies 4,608 bytes in BF16 or 9,216 bytes in FP32.
+Inkling’s model command binds the matching view and selects the typed
+normalization kernel when recording the command. The kernel takes a
+`const Gain*` and multiplies in FP32 for either storage type. A helper
+that needs the original extent can take the view directly.
+`command.parameter.base` returns the suffix from the start of the named
+parameter to the end of its binding, even when called on a subview. Two
+views of that binding can overlap.
+
 Qwen uses a group index for its alternating layer types. Inkling uses a visit
 index because multiple visits share checkpoint weights. Both keep this policy
 with the model and call the numerical kernels through ordinary program
