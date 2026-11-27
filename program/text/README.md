@@ -12,6 +12,14 @@ Qwen can add a user role prefix. Inkling consumes the spelling of a stop token
 already held by the decoder. The provider locates each image in the resulting
 token stream and checks its placeholder IDs before returning its span.
 
+When the service hands a model an epoch plan, `text.plan.span` reads the
+reserved length, causal and source positions, resident row, known input
+range, flags, and output limit from its borrowed view. A reservation can
+cover eight tokens even when the host supplies only one known token ID.
+Inkling and Qwen use `text.plan.reservation` to apply their own speculation
+policies. A continuation uses `text.plan.first_span` to recover its owner
+in the first plan. [Epoch plan reader](plan.loom)
+
 A text-only policy can pass its rendered UTF-8 and available positions directly
 to `text.input.encode`. An exact fit returns all IDs. An overflowing request
 returns the first count that exceeds capacity and an empty ID buffer. Short
