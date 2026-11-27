@@ -60,7 +60,9 @@ A rank-one LoRA adds `strength * B * (A · x)` to a projection. The
 [workgroup implementation](lora.h) accepts the input and output widths,
 choices per token, and the checkpoint's factor type. It accumulates in F32
 and writes the updated BF16 projection in place. One workgroup computes the
-coordinate once and shares it across output channels.
+coordinate once and shares it across output channels. Each lane visits its
+columns in groups of four, keeping the loop body bounded as projection widths
+grow. A partial final stripe uses only the lanes that own a column.
 
 A dense projection passes `nullptr` for expert IDs and uses factor row zero. A routed
 projection uses the selected expert ID for *both* factors. The activations
