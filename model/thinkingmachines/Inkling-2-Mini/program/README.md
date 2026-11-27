@@ -180,12 +180,14 @@ The decoder queries its queue's compute unit count once and passes it to
 every attention and expert visit. It calls `@inkling_target_experts` with
 the visit ordinal, live row count, matrix choice, and adapter setting.
 Attention and experts use the same ordinal to select checkpoint weights.
-The GGUF uses NVFP4 experts in layers 0 through 19 and Q8_0 in layers
-20 through 23.
-The command binds the selected layer's parameters,
-routes the input once, and returns the mixed feed-forward row. An adapted
-registration applies its down-projection update at the original token/choice
-slots before the mix. The base registration uses only base checkpoint weights.
+The command routes each input once and builds one assignment directory for both projections. The model package supplies `@inkling_project_experts`, which binds the selected layer's tensors and writes the gated activations and down projections to the caller's workspaces. The common command can then apply a down-projection adapter at the original token and choice slots before combining the eight outputs. [Routing and adapter placement](target_experts.loom)
+
+| Checkpoint | Layers 0–19 | Layers 20–23 | Router gain |
+| --- | --- | --- | --- |
+| GGUF | Packed NVFP4 weights, BF16 activations | Q8_0 weights, BF16 activations | Weight each down result in the final sum. |
+| Publisher | NVFP4 weights and activations | MXFP8 weights and activations | Weight the gated activation before rounding it for the down projection. |
+
+Each command package links one projection implementation. The GGUF base and adapter share the same decoder. The publisher decoder binds the original weight, scale, and normalization tensors as typed views into the checkpoint. All three use the same routing, live sparse or matrix selection, and output row order. [GGUF bindings](gguf_expert_projection.loom) · [Publisher bindings](publisher_expert_projection.loom)
 
 The router ranks each token's 128 sigmoid scores with a learned per-expert
 bias and selects eight experts, breaking ties by lower expert ID. It scales
@@ -222,15 +224,11 @@ matrix projections use the same weights and accumulate into F32.
 
 The publisher matrix kernels consume NVFP4 in layers 0–19 and MXFP8 in layers 20–23. A gate row immediately precedes its matching up row in both formats. The packet reader stages the scaled BF16 operands, then the same paired contraction used for GGUF reuses each left fragment across both right tiles. The publisher applies the router gain to the clipped activation before rounding to BF16 and preparing the down input. Moving that gain past the down projection changes the quantized activations. [Publisher matrix kernels](publisher_expert_matrix.cxx) · [Block-scaled packets](../../../../motif/format/block_scaled/)
 
-The publisher prepares one hidden row per token and eight intermediate rows, one per routed choice. An NVFP4 row stores its original peak followed by two packed words and a scale word for each sixteen channels. Each workgroup handles a whole row, then strides to the next row assigned to it. MXFP8 keeps BF16 storage and rounds four independent 32-channel blocks at once. Both launches cap the grid at eight workgroups per compute unit as the prompt grows. [Activation preparation](publisher_expert_activation.cxx)
+The publisher prepares one hidden row per token and eight intermediate rows, one per routed choice. An NVFP4 row stores its original peak followed by two packed words and a scale word for each sixteen channels. Each workgroup handles a whole row, then strides to the next row assigned to it. MXFP8 keeps BF16 storage and rounds four independent 32-channel blocks at once. Both launches cap the grid at eight workgroups per compute unit as the prompt grows. Gate and down share a preparation buffer sized for the eight routed rows. The gate finishes reading the hidden row before the middle-row pack writes that buffer. [Activation preparation](publisher_expert_activation.cxx)
 
 For sparse packets a subgroup loads each weight packet once and reuses it across up to eight live assignments, with an FP32 accumulator per row. GGUF NVFP4 pairs adjacent output columns. GGUF Q8 and both publisher formats use one column per subgroup. A singleton goes straight from the router to the projection. Larger packets share an expert directory between gate/up and down. All four readers use the same BF16 pair reduction as the Qwen Q8 row projections. The GGUF readers and publisher MXFP8 apply a scale to the FP32 packet dot. Publisher NVFP4 scales the decoded operands and applies the activation peak and expert multiplier to the finished row. [Sparse panel traversal](expert_sparse.h) · [Publisher readers](publisher_expert_sparse.cxx)
 
-The GGUF down projections return to token and choice order. All 2,304 channels of
-a token share its eight F32 router gains. Each lane weights eight BF16 expert
-values for one channel and rounds the sum once to BF16. A workgroup owns 64
-consecutive channels, so a single token provides 36 independent workgroups.
-Larger packets reuse the resident grid.
+Down projections return to token and choice order. Each lane accumulates eight BF16 results in FP32 and rounds the sum once. The GGUF specialization loads the eight router gains. The publisher specialization sums values that already include those gains. A workgroup owns 64 consecutive channels, giving a single token 36 independent workgroups. Larger packets reuse the resident grid. [Output reduction](expert_mix.cxx)
 
 For `n` live rows, the plan holds 128 temporary counts and 128 lists of up to
 `n` packed row/choice indices. The public work list starts at word
