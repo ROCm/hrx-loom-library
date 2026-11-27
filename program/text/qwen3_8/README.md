@@ -79,19 +79,18 @@ role `system` or `developer`; both render the same Qwen system tokens. A second
 instruction message or one after user/assistant history is rejected, since the
 checkpoint template has no corresponding role or priority boundary.
 
-`reasoning_effort` selects the checkpoint's trained prompt policy: `none` closes
-the thinking prefix, `low` requests brief reasoning, `medium` opens thinking
-without an extra instruction, and `xhigh` requests careful reasoning. The common
-client values `minimal`, `high`, and `max` alias `low`, `xhigh`, and `xhigh`,
-respectively; they do not introduce additional token budgets. Omitting both
-thinking controls keeps reasoning off. `enable_thinking=true` alone retains the
-checkpoint's xhigh policy. Explicit effort and enable/disable controls must
-agree. The sampling packet and device execution are independent of this prompt
-selection.
+`reasoning_effort` selects the checkpoint's trained prompt policy. `none`
+closes the thinking prefix, `low` requests brief reasoning, `medium` opens
+thinking without an extra instruction, and `xhigh` requests careful reasoning.
+The client aliases `minimal`, `high`, and `max` select `low`, `xhigh`, and
+`xhigh`, respectively. With only `enable_thinking` set, true selects `xhigh`
+and false selects `none`. Explicit effort and enable/disable controls must agree.
 
-The cold `text_chat_reasoning_v2` declaration advertises `none`, `low`, `medium`,
-and `xhigh` for model discovery, with `none` as the omission default. Accepted
-aliases do not appear as distinct trained policies in the client selector.
+When the request omits both controls, ordinary Qwen chat selects `none`.
+The Flash-Next coding preset sets `qwen38.chat.publisher_defaults` and selects
+`xhigh`. The `text_chat_reasoning_v2` export advertises the four trained
+levels and the selected preset's default for model discovery. Prompt
+rendering and input-token counting use that same selection.
 
 `preserve_thinking` defaults to true and skips the history scan. Setting it to
 false removes thinking envelopes from completed exchanges while keeping them
@@ -116,17 +115,18 @@ Nullable request controls inherit the omission defaults. This includes
 top-level or nested value. A null `model_options` leaves the image budget at its
 default.
 
-Sampling consumes `temperature`, `top_p`, `top_k`, and `seed`. Request nulls
-preserve the deployment's sampling defaults, including an explicit default
-seed; otherwise the normal request nonce supplies the seed. Deployment sampling
-configuration remains strict. Invalid numeric values and duplicate sampling
-members are rejected before admission.
+Sampling consumes `temperature`, `top_p`, `top_k`, and `seed`. Ordinary chat
+defaults to greedy decoding. With `qwen38.chat.publisher_defaults` enabled,
+thinking uses temperature 1.0, top-p 0.95, and top-k 20. Instruct mode uses
+0.7, 0.8, and 20. A deployment default overrides the corresponding profile
+field, and an explicit request value overrides both. A null request field
+inherits. The request nonce supplies the seed when both levels omit it.
+Duplicate sampling fields and out-of-range values fail at admission.
 
-Other client fields pass through without adding generation behavior. In
-particular, this policy does not implement `stop`, presence/frequency penalties,
-or `response_format` constraints. The server's
-[HTTP profile](https://rocm.github.io/hrx-system/loom/serving/http-profiles/#request-compatibility)
-documents native controls, nullable defaults, and accepted compatibility fields.
+The sampler accepts the neutral values for `min_p` (0), `presence_penalty` (0),
+`frequency_penalty` (0), and `repetition_penalty` (1). Other values receive a
+diagnostic before generation. The Qwen policy ignores the `stop` and
+`response_format` compatibility fields. [HTTP request compatibility](https://rocm.github.io/hrx-system/loom/serving/http-profiles/#request-compatibility)
 
 Tool declarations are prompt data, not an execution allowlist. The string
 `tool_choice: "none"` suppresses the tool token through the model's sampling
