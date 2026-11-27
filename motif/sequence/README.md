@@ -5,6 +5,14 @@ shared by model compositions. They expose the producer's layout directly;
 allocation, publication, request scheduling, and completion ownership stay
 with the composition. They contain no launch, target, or configuration choice.
 
+The Qwen recurrent kernels use a [tiled span grid](span_grid.loom) to visit
+their state columns with a bounded number of workers. Each worker splits
+its ID and stride once, then advances a pair of span and tile coordinates.
+With 192 tiles per span and 256 workers, worker 191 visits `(0, 191)`,
+`(2, 63)`, and `(3, 127)`. Each coordinate fits a native index even when
+the total tile count exceeds its range. The caller supplies the tile shape
+and worker budget.
+
 Inkling and Qwen publish one five-word directory entry per resident. It holds
 the byte origins of the anchor, writer, and K/V storage, the fork position, and
 the byte offset of the resident's page map from the start of the directory.
