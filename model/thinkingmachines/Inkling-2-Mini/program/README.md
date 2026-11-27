@@ -220,6 +220,8 @@ mapping to publish their results. NVFP4 also binds one
 FP32 scale per expert for gate/up and another for down. The sparse and
 matrix projections use the same weights and accumulate into F32.
 
+The publisher matrix kernels consume NVFP4 in layers 0–19 and MXFP8 in layers 20–23. A gate row immediately precedes its matching up row in both formats. The packet reader stages the scaled BF16 operands, then the same paired contraction used for GGUF reuses each left fragment across both right tiles. The publisher applies the router gain to the clipped activation before rounding to BF16 and preparing the down input. Moving that gain past the down projection changes the quantized activations. [Publisher matrix kernels](publisher_expert_matrix.cxx) · [Block-scaled packets](../../../../motif/format/block_scaled/)
+
 For sparse packets a subgroup owns one Q8 output column or two adjacent
 NVFP4 columns. It loads each weight packet once, loads one activation packet
 per live row, and updates all of those rows in registers. A singleton skips
@@ -228,7 +230,7 @@ and down. Both formats use the same BF16 pair reduction as the Qwen Q8 row
 projections. Weight scales are applied after each packet dot. Gate and up
 round separately before the clipped activation.
 
-The down projections return to token and choice order. All 2,304 channels of
+The GGUF down projections return to token and choice order. All 2,304 channels of
 a token share its eight F32 router gains. Each lane weights eight BF16 expert
 values for one channel and rounds the sum once to BF16. A workgroup owns 64
 consecutive channels, so a single token provides 36 independent workgroups.
