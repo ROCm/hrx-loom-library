@@ -76,14 +76,7 @@ At registration and when growing the resident pool, a model computes the sizes o
 
 A model creates its private range table with `text.resident.views.create` and supplies one row to `text.resident.views.store` for each resident. The four byte ranges cover control, attention, input tokens, and progress. An empty attention range retains the byte origin chosen by the model. A caller replacing a single range can pass its row and slot to `text.resident.view.store`.
 
-A fresh resident reads and writes the same recurrent state at position zero.
-Inkling and Qwen 27B pass their recurrent, KV, and page-map byte origins to
-`text.resident.initialize`. Flash-Next clears its two directories together,
-calls `text.resident.bind` for the target and draft state, and gives both rows
-the same page map. Later ownership events can fork or resume any resident.
-Each event updates the read and write origins and fork position while
-preserving the KV and page-map origins.
-[Resident storage](resident_storage.loom)
+A resident directory tracks the read and write origins for recurrent state, the KV origin, the fork position, and the page-map origin. `text.resident.origins.create` returns a zeroed directory. Inkling and Qwen 27B use `text.resident.cache.bind` for rows that initially carry only cache origins. Qwen 27B initializes complete target rows with `text.resident.initialize`. Flash-Next starts from two zeroed directories and binds its target and draft to distinct recurrent state and the same page map. Later ownership events update the recurrent origins and fork position while preserving cache placement. [Resident storage](resident_storage.loom)
 
 [`publication.h`](publication.h) is the C++ source interface to completed-epoch
 publication. Its nested records group borrowed inputs, completed results, and
