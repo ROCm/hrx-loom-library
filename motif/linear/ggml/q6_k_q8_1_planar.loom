@@ -1,29 +1,14 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// A workgroup contracts a cohort of planar Q8_1 rows against raw GGML Q6_K.
-// One lane owns 32 input coefficients. Its activation bank spans tile_rows
-// tokens; each decoded weight group serves every token in the bank.
-//
-// The geometry helper returns (token groups, output groups, workitems).
-// Width is fixed at kernel preparation, divisible by 256, and at most 32768.
-// Tile rows specialize to a power of two through 32; tile outputs to 1..32.
-// Planar Q8_1 accepts up to 8192 live rows. Rows and outputs may vary per
-// dispatch. The workgroup budget is in [0, 10000]. Zero disables the launch.
-// A physical subgroup must contain complete 32-lane groups. Multiple groups
-// share 4 * ceil(width/1024) * tile_rows * tile_outputs bytes of workgroup
-// memory. Select a tile within the target's workgroup memory capacity.
-//
-// Input codes precede the complete matrix of (scale, sum) pairs. Weights
-// have 210 bytes per K256 block, channel major. Scores are row-major F32.
-// A nonzero accumulate operand adds to the existing score. All three
-// matrix ranges are disjoint.
+// Q6_K (GGUF type 14) scales the two 16-code halves independently.
+// The low product rounds before the high product is fused into it.
 
-template.decl @ggml.q8_1_planar.gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+template.decl @ggml.q8_1_planar.weight_group(%format: index, %weight: buffer, %width: index, %channel: index, %group: index) -> (vector<32xi8>, f32, f32)
 
-func.decl @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<32xi8>, vector<2xi8>, f32)
+template.decl @ggml.q8_1_planar.group_dot(%format: index, %weights: vector<32xi8>, %first_coefficient: f32, %second_coefficient: f32, %codes: vector<32xi8>, %scale: f32, %code_sum: f32) -> (f32)
 
-template.decl @tensor.sum_rows_f32.lanes32(%rows: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
+func.decl @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, vector<2xi8>, f32)
 
 func.decl pure @ggml_q6_k_q8_1_half_dots(%weight_codes: vector<32xi8>, %input_codes: vector<32xi8>) -> (i32, i32)
 
@@ -34,8 +19,27 @@ template.def<@ggml.q6k.q8_1_planar.widen_product> pure @native_product() -> (i1)
   template.return %no : i1
 }
 
-func.def pure inline @fused_group(%weights: vector<32xi8>, %low_scale: f32, %high_scale: f32, %codes: vector<32xi8>, %activation_scale: f32) -> (f32) {
-  %low_integer, %high_integer = func.call pure @ggml_q6_k_q8_1_half_dots(%weights, %codes) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)
+template.def<@ggml.q8_1_planar.weight_group> device @q6_k_weight_group(%format: index, %weight: buffer, %width: index, %channel: index, %group: index) -> (vector<32xi8>, f32, f32) where [eq(%format, 14), multiple_of(%width, 256)] {
+  %block_width = index.constant 256 : index
+  %record_bytes = index.constant 210 : offset
+  %blocks = index.div %width, %block_width : index
+  %row_bytes = index.scale %blocks, %record_bytes : index, offset -> offset
+  %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
+  %groups_per_block = index.constant 8 : index
+  %block = index.div %group, %groups_per_block : index
+  %within = index.rem %group, %groups_per_block : index
+  %codes, %scales, %factor = func.call @ggml_q6_k_load_group32(%weight, %row_origin, %block, %within) : (buffer, offset, index, index) -> (vector<32xi8>, vector<2xi8>, f32)
+  %low = vector.extract %scales[0] : vector<2xi8> -> i8
+  %high = vector.extract %scales[1] : vector<2xi8> -> i8
+  %low_f32 = scalar.sitofp %low : i8 to f32
+  %high_f32 = scalar.sitofp %high : i8 to f32
+  %low_scale = scalar.mulf %low_f32, %factor : f32
+  %high_scale = scalar.mulf %high_f32, %factor : f32
+  template.return %codes, %low_scale, %high_scale : vector<32xi8>, f32, f32
+}
+
+template.def<@ggml.q8_1_planar.group_dot> device @q6_k_group_dot(%format: index, %weights: vector<32xi8>, %low_scale: f32, %high_scale: f32, %activation_codes: vector<32xi8>, %activation_scale: f32, %unused_sum: f32) -> (f32) where [eq(%format, 14)] {
+  %low_integer, %high_integer = func.call pure @ggml_q6_k_q8_1_half_dots(%weights, %activation_codes) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)
   %low_dot = scalar.sitofp %low_integer : i32 to f32
   %high_dot = scalar.sitofp %high_integer : i32 to f32
   %first = scalar.mulf %low_dot, %low_scale : f32
@@ -45,9 +49,9 @@ func.def pure inline @fused_group(%weights: vector<32xi8>, %low_scale: f32, %hig
     // integer dot, signed scale, and F16 significand use at most 17, 8,
     // and 11 bits. Adding the rounded low product is exact in F64.
     %dot = scalar.extf %high_dot : f32 to f64
-    %scale = scalar.extf %high_scale : f32 to f64
+    %scale_f64 = scalar.extf %high_scale : f32 to f64
     %low = scalar.extf %first : f32 to f64
-    %product = scalar.mulf %dot, %scale : f64
+    %product = scalar.mulf %dot, %scale_f64 : f64
     %both = scalar.addf %product, %low : f64
     %rounded = scalar.fptrunc %both : f64 to f32
     scf.yield %rounded : f32
@@ -56,173 +60,5 @@ func.def pure inline @fused_group(%weights: vector<32xi8>, %low_scale: f32, %hig
     scf.yield %fused : f32
   }
   %value = scalar.mulf %sum, %activation_scale : f32
-  func.return %value : f32
-}
-
-func.def inline @store_value(%output: buffer, %rows: index, %outputs: index, %token_value: index, %channel_value: index, %contribution: f32, %accumulate: i32) {
-  %origin = index.constant 0 : offset
-  %c0_i32 = scalar.constant 0 : i32
-  %token, %channel = index.assume %token_value, %channel_value [lt(%token_value, %rows), lt(%channel_value, %outputs)] : index, index
-  %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%outputs]xf32>
-  %add = scalar.cmpi ne, %accumulate, %c0_i32 : i32
-  %value = scf.if %add -> (f32) {
-    %previous = view.load %view[%token, %channel] : view<[%rows]x[%outputs]xf32> -> f32
-    %sum = scalar.addf %previous, %contribution : f32
-    scf.yield %sum : f32
-  } else {
-    scf.yield %contribution : f32
-  }
-  view.store %value, %view[%token, %channel] : f32, view<[%rows]x[%outputs]xf32>
-  func.return
-}
-
-func.def inline @project_tile(%width: index, %tile_rows: index, %tile_outputs: index, %rows: index, %outputs: index, %first_token: index, %first_output: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer, %partial_buffer: buffer) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %groups_per_block = index.constant 8 : index
-  %lanes = index.constant 32 : index
-  %record_bytes = index.constant 210 : offset
-  %origin = index.constant 0 : offset
-  %c0_f32 = scalar.constant 0.0 : f32
-  %zero_codes = vector.splati 0 : vector<32xi8>
-  %groups = index.div %width, %lanes : index
-  %blocks = index.div %groups, %groups_per_block : index
-  %row_bytes = index.scale %blocks, %record_bytes : index, offset -> offset
-  %items = kernel.workgroup.size<x> : index
-  %waves = index.div %items, %lanes : index
-  %workitem = kernel.workitem.id<x> : index
-  %wave = index.div %workitem, %lanes : index
-  %lane = index.rem %workitem, %lanes : index
-  %live_group = index.cmp ult, %workitem, %groups : index
-  %block = index.div %workitem, %groups_per_block : index
-  %subblock = index.rem %workitem, %groups_per_block : index
-  %empty_rows = vector.splatf 0.0 : vector<[%tile_rows]xf32>
-  %row_indices = vector.iota %first_token step %c1 : vector<[%tile_rows]xindex>
-  %activation, %scales, %unused_sums = template.apply<@ggml.q8_1_planar.gather_rows32>(%tile_rows, %rows, %row_indices, %groups, %workitem, %input) : (index, index, vector<[%tile_rows]xindex>, index, index, buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
-  %lanes_per_token = index.div %lanes, %tile_rows : index
-  %in_token = index.rem %lane, %lanes_per_token : index
-  %publishes = index.cmp eq, %in_token, %c0 : index
-  %local_token = index.div %lane, %lanes_per_token : index
-  %single_wave = index.cmp eq, %waves, %c1 : index
-  %remaining = index.sub %outputs, %first_output : index
-  %live_outputs = index.min %tile_outputs, %remaining : index
-  %published_token = index.add %first_token, %local_token : index
-  %publishes_token = index.cmp ult, %published_token, %rows : index
-  %partials = buffer.view %partial_buffer[%origin] : buffer -> view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
-  scf.for %r = [%c0 to %live_outputs step %c1] {
-    %channel = index.add %first_output, %r : index
-    %row_base = index.scale %channel, %row_bytes : index, offset -> offset
-    %weight_codes, %low_scale, %high_scale = scf.if %live_group -> (vector<32xi8>, f32, f32) {
-      %codes, %signed_scales, %factor = func.call @ggml_q6_k_load_group32(%weight, %row_base, %block, %subblock) : (buffer, offset, index, index) -> (vector<32xi8>, vector<2xi8>, f32)
-      %low_integer_scale = vector.extract %signed_scales[0] : vector<2xi8> -> i8
-      %high_integer_scale = vector.extract %signed_scales[1] : vector<2xi8> -> i8
-      %low_scale_f32 = scalar.sitofp %low_integer_scale : i8 to f32
-      %high_scale_f32 = scalar.sitofp %high_integer_scale : i8 to f32
-      %low_coefficient = scalar.mulf %low_scale_f32, %factor : f32
-      %high_coefficient = scalar.mulf %high_scale_f32, %factor : f32
-      scf.yield %codes, %low_coefficient, %high_coefficient : vector<32xi8>, f32, f32
-    } else {
-      scf.yield %zero_codes, %c0_f32, %c0_f32 : vector<32xi8>, f32, f32
-    }
-    %values = scf.for %t = [%c0 to %tile_rows step %c1](%a = %empty_rows : vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]xf32>) unroll {
-      %q = vector.extract %activation[%t] : vector<[%tile_rows]x32xi8> -> vector<32xi8>
-      %d = vector.extract %scales[%t] : vector<[%tile_rows]xf32> -> f32
-      %product = func.call pure @fused_group(%weight_codes, %low_scale, %high_scale, %q, %d) : (vector<32xi8>, f32, f32, vector<32xi8>, f32) -> (f32)
-      %next = vector.insert %product into %a[%t] : f32, vector<[%tile_rows]xf32>
-      scf.yield %next : vector<[%tile_rows]xf32>
-    }
-    %sum = template.apply<@tensor.sum_rows_f32.lanes32>(%tile_rows, %lane, %values) : (index, index, vector<[%tile_rows]xf32>) -> (f32)
-    scf.if %publishes {
-      scf.if %single_wave {
-        scf.if %publishes_token {
-          // Preserve the first addition in the ordered inter-wave sum.
-          %result = scalar.addf %c0_f32, %sum : f32
-          func.call @store_value(%output, %rows, %outputs, %published_token, %channel, %result, %accumulate) : (buffer, index, index, index, index, f32, i32)
-        }
-      } else {
-        %wave_index, %output_index, %token_index = index.assume %wave, %r, %local_token [lt(%wave, %waves), lt(%r, %tile_outputs), lt(%local_token, %tile_rows)] : index, index, index
-        view.store %sum, %partials[%wave_index, %output_index, %token_index] : f32, view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
-      }
-    }
-  }
-  %several_waves = index.cmp ugt, %waves, %c1 : index
-  scf.if %several_waves {
-    %live_slots = index.mul %live_outputs, %tile_rows : index
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.for %slot = [%workitem to %live_slots step %items] {
-      %r = index.div %slot, %tile_rows : index
-      %t = index.rem %slot, %tile_rows : index
-      %token = index.add %first_token, %t : index
-      %live = index.cmp ult, %token, %rows : index
-      scf.if %live {
-        %output_index, %row_index = index.assume %r, %t [lt(%r, %tile_outputs), lt(%t, %tile_rows)] : index, index
-        %sum = scf.for %w = [%c0 to %waves step %c1](%acc = %c0_f32 : f32) -> (f32) {
-          %part = view.load %partials[%w, %output_index, %row_index] : view<[%waves]x[%tile_outputs]x[%tile_rows]xf32> -> f32
-          %next = scalar.addf %acc, %part : f32
-          scf.yield %next : f32
-        }
-        %channel = index.add %first_output, %r : index
-        func.call @store_value(%output, %rows, %outputs, %token, %channel, %sum, %accumulate) : (buffer, index, index, index, index, f32, i32)
-      }
-    }
-  }
-  func.return
-}
-
-func.def pure inline @ceil_tiles(%count: index, %tile: index) -> (index) {
-  %c1 = index.constant 1 : index
-  %padding = index.sub %tile, %c1 : index
-  %padded = index.add %count, %padding : index
-  %result = index.div %padded, %tile : index
-  func.return %result : index
-}
-
-func.def public pure inline @ggml_q6k_q8_1_planar_geometry(%width: index, %tokens: index, %outputs: index, %tile_tokens: index, %tile_outputs: index, %budget: index) -> (index, index, index) {
-  %c1 = index.constant 1 : index
-  %token_count = func.call pure @ceil_tiles(%tokens, %tile_tokens) : (index, index) -> (index)
-  %output_count = func.call pure @ceil_tiles(%outputs, %tile_outputs) : (index, index) -> (index)
-  %columns = index.min %token_count, %budget : index
-  %divisor = index.max %columns, %c1 : index
-  %available_rows = index.div %budget, %divisor : index
-  %rows = index.min %output_count, %available_rows : index
-  %values_per_wave = index.constant 1024 : index
-  %lanes = index.constant 32 : index
-  %waves = func.call pure @ceil_tiles(%width, %values_per_wave) : (index, index) -> (index)
-  %workitems = index.mul %waves, %lanes : index
-  func.return %columns, %rows, %workitems : index, index, index
-}
-
-template.decl @ggml.q6k.q8_1_planar.panels(%width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer)
-
-template.def<@ggml.q6k.q8_1_planar.panels> device @project_panels(%width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer) where [range(%width, 256, 32768), multiple_of(%width, 256), range(%tile_rows, 1, 32), power_of_two(%tile_rows), range(%tile_outputs, 1, 32)] {
-  %values_per_wave = index.constant 1024 : index
-  %multiple_waves = index.cmp ugt, %width, %values_per_wave : index
-  %column = kernel.workgroup.id<x> : index
-  %row = kernel.workgroup.id<y> : index
-  %column_workers = kernel.workgroup.count<x> : index
-  %row_workers = kernel.workgroup.count<y> : index
-  %column_count = func.call pure @ceil_tiles(%rows, %tile_rows) : (index, index) -> (index)
-  %row_count = func.call pure @ceil_tiles(%outputs, %tile_outputs) : (index, index) -> (index)
-  %f32_bytes = index.constant 4 : offset
-  %wave_count = func.call pure @ceil_tiles(%width, %values_per_wave) : (index, index) -> (index)
-  %tile_slots = index.mul %tile_rows, %tile_outputs : index
-  %partial_slots = index.mul %tile_slots, %wave_count : index
-  %allocation_bytes = index.scale %partial_slots, %f32_bytes : index, offset -> offset
-  %partial_buffer = buffer.alloca<workgroup> align(16) %allocation_bytes : buffer
-  scf.for %i = [%column to %column_count step %column_workers] {
-    %first_token = index.mul %i, %tile_rows : index
-    %later_column = index.cmp ne, %i, %column : index
-    scf.for %j = [%row to %row_count step %row_workers] {
-      %later_row = index.cmp ne, %j, %row : index
-      %reuses = scalar.ori %later_column, %later_row : i1
-      %fence = scalar.andi %multiple_waves, %reuses : i1
-      // Finish reading the preceding tile before any wave reuses its slots.
-      scf.if %fence {
-        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      }
-      %first_output = index.mul %j, %tile_outputs : index
-      func.call @project_tile(%width, %tile_rows, %tile_outputs, %rows, %outputs, %first_token, %first_output, %accumulate, %input, %weight, %output, %partial_buffer) : (index, index, index, index, index, index, index, i32, buffer, buffer, buffer, buffer)
-    }
-  }
-  template.return
+  template.return %value : f32
 }

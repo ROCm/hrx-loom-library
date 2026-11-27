@@ -13,25 +13,31 @@ reuse its weight coefficients across tokens and choose when to round each
 product. The Qwen3.5 attention value projection rounds both products before
 adding them.
 
-The [planar Q6_K projection](q6_k_q8_1_planar.loom) keeps each token's
-32 activation codes in registers while visiting an output panel. One decoded
-weight group serves every token in the tile. Its F32 contraction rounds the
-low product, fuses the high product into it, and applies the activation scale.
-The reduction uses descending XOR distances within each 32-lane group, then
-adds the group results in order. A single group publishes directly.
-Profiles with F64 arithmetic can specialize `ggml.q6k.q8_1_planar.widen_product`
-to true when fused F32 is unavailable. The two integer dot products share a
-single F16 block scale, so the widened sum is exact before rounding to F32.
+The [planar Q8_1 projection](q8_1_planar_panels.loom) serves four weight
+formats. The kernel fixes the input width, token and channel tile sizes, and
+GGUF tensor type at preparation. Its launch configuration calls
+`ggml_q8_1_planar_projection_geometry` with the live row and output counts and
+a worker budget. Workers stride over the remaining tiles. A zero budget
+disables the launch. The kernel body applies `ggml.q8_1_planar.panels` with the
+same dimensions, the tensor type, and an overwrite or accumulate argument.
 
-A kernel supplies its matrix width and tile dimensions at preparation. Its
-launch configuration calls `ggml_q6k_q8_1_planar_geometry` for the two
-workgroup counts and the physical workgroup size. The same kernel applies
-`ggml.q6k.q8_1_planar.panels` to the live row and channel counts. An admitted
-worker budget bounds the grid. Workers stride across any additional tiles,
-including partial rows and channels. A zero budget disables the projection.
-The [execution example](../../../kernel/ggml/linear/test/q6_planar_test.loom)
-passes both counts as launch workload and kernel arguments. Its score checks
-exercise cancellation and accumulation with the native and widened forms.
+Each worker gathers its token tile once and retains the activations across
+its output panels. One 32-code weight group then serves every token in the
+tile. The format chooses the reader and arithmetic together.
+
+| GGUF tensor type | Weight contribution for one 32-value group |
+| --- | --- |
+| Q4_K (12), Q5_K (13) | Subtract the minimum times the stored activation-code sum from the weight-scaled integer dot, then apply the activation scale. |
+| Q6_K (14) | Round the low 16-code product, fuse the high product into it, then apply the activation scale. |
+| Q8_0 (8) | Multiply the two scales, then apply their product to the signed integer dot. |
+
+A K-quant row contains whole 256-value records. Q8_0 accepts any whole
+32-value record. All four support partial token and channel tiles. The
+reduction uses descending XOR distances within each logical 32-lane group
+and adds the group results in order. Profiles with F64 arithmetic can
+specialize `ggml.q6k.q8_1_planar.widen_product` when fused F32 is unavailable.
+The [execution example](../../../kernel/ggml/linear/test/planar_test.loom)
+shows the launch and checks its scores against closed-form references.
 
 Sixteen lanes own one 256-value weight block. A 32-lane subgroup visits two
 blocks per iteration, and a 64-lane subgroup visits four. Two lanes split each
