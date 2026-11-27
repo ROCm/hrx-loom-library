@@ -72,6 +72,8 @@ A model that prints the inner `"function"` from each declaration can instead cal
 
 A chat template that includes a probability or effort in its prompt can call `text.format_fraction` with a validated value in [0, 1]. Equivalent request numbers such as `0.4200` and `4.2e-1` produce the same tokenizable text, `0.42`. The formatter returns the shortest decimal that rounds to the input binary64 value, using scientific notation below `0.0001`. [Request numbers](request_number.cxx)
 
+At registration and when growing the resident pool, a model computes the sizes of its workspace, private arena, and other device buffers. It passes three vectors to `text.storage.allocations`, one each for the byte length, required alignment, and leading bytes to clear. Each vector uses the eleven service roles in binding order. An unused role has zero length and a valid alignment. The returned host table lets the runtime allocate the buffers and clear just the requested prefixes. [Storage provider](resident_storage.loom)
+
 A model creates its private range table with `text.resident.views.create` and supplies one row to `text.resident.views.store` for each resident. The four byte ranges cover control, attention, input tokens, and progress. An empty attention range retains the byte origin chosen by the model. A caller replacing a single range can pass its row and slot to `text.resident.view.store`.
 
 A fresh resident reads and writes the same recurrent state at position zero.
