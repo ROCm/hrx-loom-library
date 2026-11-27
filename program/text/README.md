@@ -66,11 +66,14 @@ A model that prints the inner `"function"` from each declaration can instead cal
 
 A chat template that includes a probability or effort in its prompt can call `text.format_fraction` with a validated value in [0, 1]. Equivalent request numbers such as `0.4200` and `4.2e-1` produce the same tokenizable text, `0.42`. The formatter returns the shortest decimal that rounds to the input binary64 value, using scientific notation below `0.0001`. [Request numbers](request_number.cxx)
 
-The [resident origins provider](resident_origins.loom) applies the service's
-ownership events to a five-word row containing read, write, KV, fork-position,
-and page-map fields. The service can change a few residents in any order when
-forking or resuming conversations. Each event updates the two recurrent byte
-origins and the fork position. Qwen and Inkling use this layout.
+A fresh resident reads and writes the same recurrent state at position zero.
+Inkling and Qwen 27B pass their recurrent, KV, and page-map byte origins to
+`text.resident.initialize`. Flash-Next clears its two directories together,
+calls `text.resident.bind` for the target and draft state, and gives both rows
+the same page map. Later ownership events can fork or resume any resident.
+Each event updates the read and write origins and fork position while
+preserving the KV and page-map origins.
+[Resident origins](resident_origins.loom)
 
 [`publication.h`](publication.h) is the C++ source interface to completed-epoch
 publication. Its nested records group borrowed inputs, completed results, and
