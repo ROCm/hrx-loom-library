@@ -78,6 +78,8 @@ handles a partial final group of tokens.
 
 Each attention visit also projects its query into 24 learned attention sinks.
 Full-attention visits project the key and value into 32 convolution taps each.
+The projection command selects the checkpoint's tensor names at registration.
+Both files supply the same row-major BF16 matrices directly to the kernel.
 Below 64 live tokens, a workgroup shares each weight read across up to four
 tokens. Larger packets use 16×16 matrix tiles for the same projection.
 
