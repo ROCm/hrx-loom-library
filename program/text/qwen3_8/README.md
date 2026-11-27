@@ -93,13 +93,17 @@ The cold `text_chat_reasoning_v2` declaration advertises `none`, `low`, `medium`
 and `xhigh` for model discovery, with `none` as the omission default. Accepted
 aliases do not appear as distinct trained policies in the client selector.
 
-`preserve_thinking` defaults to true. False removes thinking envelopes from
-completed exchanges while keeping them in the current tool cycle, independently
-of whether the next response enables reasoning. User-form `<tool_response>`
-wrappers continue the current cycle; an ordinary user message starts a new one.
-Both plain and ordered multimodal content use this boundary. The optional
-history scan follows ranges in the original request without copying history or
-image payloads, and normal preserving requests skip that scan.
+`preserve_thinking` defaults to true and skips the history scan. Setting it to
+false removes thinking envelopes from completed exchanges while keeping them
+in the current tool cycle, even when reasoning is off for the next response.
+An ordinary user message starts a new cycle. A user message enclosed in
+`<tool_response>…</tool_response>` continues the current cycle.
+
+The scan reads ordinary strings and literal wrapper boundaries directly from
+the request. A JSON escape can spell any delimiter character or surrounding
+whitespace, so ambiguous boundaries are checked after decoding. Ordered
+content parts can split a delimiter. The scan joins their visible text and
+media markers while leaving image payloads in the original request.
 
 `chat_template_kwargs` consumes the same three controls. Top-level, nested,
 and repeated values must agree after effort alias resolution; member order

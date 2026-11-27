@@ -654,6 +654,33 @@ class RequestCheckTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
 
+    def test_history_boundary_uses_decoded_delimiters(self):
+        messages = self.history()
+        messages[-1] = {"role": "user", "content": "WIRE_CONTENT"}
+        request = self.request(tools=TOOLS, messages=messages, preserve_thinking=False)
+        wire = json.dumps(request)
+        for spelling, is_tool in (
+            (r'"<tool_response>A \"quote\" and \u03bb.</tool_response>"', True),
+            (r'"\t\u003ctool\u005fresponse>A<\/tool_response\u003e\r"', True),
+            (r'"\\u003ctool_response>A</tool_response>"', False),
+            (r'"<tool_response>A</tool_respons\u0058>"', False),
+        ):
+            with self.subTest(spelling=spelling):
+                received = self.success(
+                    self.execute(wire.replace('"WIRE_CONTENT"', spelling))
+                )
+                messages[-1]["content"] = json.loads(spelling)
+                canonical = self.success(self.execute(request))
+                self.assertEqual(received, canonical)
+                self.assertNotIn("Old thought λ.", received["prompt"])
+                self.assertEqual("Current thought λ." in received["prompt"], is_tool)
+
+        for spelling in (r'"A\ud800."', r'"<tool_response>\ud800</tool_response>"'):
+            with self.subTest(spelling=spelling):
+                rejected = self.execute(wire.replace('"WIRE_CONTENT"', spelling))
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("surrogate", rejected.stderr)
+
     def test_real_user_parts_end_previous_reasoning_cycle_without_losing_images(self):
         for content in (
             "",
