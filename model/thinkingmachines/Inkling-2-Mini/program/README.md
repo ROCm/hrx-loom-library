@@ -153,18 +153,21 @@ uses its own pair to update its BF16 output before the router mixes them.
 All factors are F32. The base and adapted embedding kernels specialize one
 template. A base registration supplies only the original embedding parameters.
 
-The router projects each 2,304-channel BF16 activation onto 128 FP32
-expert weight rows. Short packets share a weight row across four tokens.
-From 64 live tokens, a wave computes scores for 32 tokens and 16 experts.
-It reads the original FP32 coefficients and uses extra BF16 terms when a
-tile contains weights with more precision. Each K16 partial is added to
-an FP32 sum.
+The router projects each 2,304-channel BF16 activation onto 128 experts.
+It reads BF16 weight rows directly from the publisher checkpoint and FP32
+rows from the GGUF. Short packets reuse each weight read across four tokens.
+From 64 live tokens, a wave32 matrix target computes scores for 32 tokens
+and 16 experts per wave. Each K16 partial joins an FP32 sum. For FP32
+weights, tiles with low coefficient bits also contract the residual terms.
+Other targets distribute the same expert columns across their subgroups.
+[Checkpoint bindings and selection](expert_route.loom)
 
 The decoder queries its queue's compute unit count once and passes it to
 every attention and expert visit. It calls `@inkling_target_experts` with
 the visit ordinal, live row count, matrix choice, and adapter setting.
 Attention and experts use the same ordinal to select checkpoint weights.
-Layers 0 through 19 use NVFP4 experts and layers 20 through 23 use Q8_0.
+The GGUF uses NVFP4 experts in layers 0 through 19 and Q8_0 in layers
+20 through 23.
 The command binds the selected layer's parameters,
 routes the input once, and returns the mixed feed-forward row. An adapted
 registration applies its down-projection update at the original token/choice

@@ -37,6 +37,9 @@ checkpoint. The GGUF stores these matrices as Q8_0, and the publisher stores
 them as BF16. Both feed the same residual update and token selection. Attention
 rounds its 2,304 output channels to BF16. Vocabulary scoring keeps 200,058
 logits in FP32 and applies the model’s soft cap of 30 before sampling.
+The expert router also reads the checkpoint’s stored precision, BF16 in the
+publisher file and FP32 in the GGUF. Both use the same bias, top-eight selection,
+and mixture weighting.
 
 For each token the target supplies four rows to DSpark, taken after visits
 5, 23, and 41 (counting from one) and after final normalization. The draft
