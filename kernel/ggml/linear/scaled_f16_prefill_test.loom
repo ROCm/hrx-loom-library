@@ -1,0 +1,163 @@
+// Two K64 panels give different dot products. The second row tile is
+// inactive, and live rows alternate their inverse packing scale. The
+// independent answer exercises both row and column ownership in each wave.
+
+config.decl @prefill_test.tile_rows : %rows: index where [range(%rows, 128, 256), power_of_two(%rows)]
+
+config.decl @prefill_test.fused : i1
+
+template.decl @ggml.linear.scaled_f16.store(%tile: index, %format: index, %contract: i1, %rows: index, %inputs: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
+template.decl @ggml.linear.scaled_f16.swiglu(%tile: index, %format: index, %contract: i1, %rows: index, %inputs: index, %outputs: index, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+func.def pure @prompt_rows() -> (index) {
+  %tile = config.get @prefill_test.tile_rows : index
+  %tiles = index.constant 3 : index
+  %rows = index.mul %tiles, %tile : index
+  func.return %rows : index
+}
+
+kernel.def @project_prompt() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %row_tiles = index.constant 3 : index
+  %threads = index.constant 256 : index
+  %fused = config.get @prefill_test.fused : i1
+  %channel_tiles = scf.select %fused, %c2, %c1 : index
+  kernel.launch.config workgroups(%channel_tiles, %row_tiles, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %tile = config.get @prefill_test.tile_rows : index
+  %fused = config.get @prefill_test.fused : i1
+  %rows = func.call pure @prompt_rows() : () -> (index)
+  %inputs = index.constant 128 : index
+  %outputs = index.constant 128 : index
+  %format = index.constant 8 : index
+  %contract = scalar.constant true : i1
+  scf.if %fused {
+    template.apply<@ggml.linear.scaled_f16.swiglu>(%tile, %format, %contract, %rows, %inputs, %outputs, %input, %scales, %gate, %up, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    template.apply<@ggml.linear.scaled_f16.store>(%tile, %format, %contract, %rows, %inputs, %outputs, %input, %scales, %gate, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+// The four Q8_0 records in each gate row contain +1, +1, +2, and -6
+// respectively, with reversed signs on odd channels. All up codes are +4.
+// A scale of 1/32 cancels each record's 32 unit activations.
+func.def @pack_prompt_weights(%gate: buffer, %up: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %records = index.constant 4 : index
+  %channels = index.constant 128 : index
+  %record_bytes = index.constant 34 : offset
+  %header = index.constant 2 : offset
+  %factor = scalar.constant 0.03125 : f16
+  %unit_code = scalar.constant 1 : i8
+  %double_code = scalar.constant 2 : i8
+  %last_code = scalar.constant -6 : i8
+  %zero_code = scalar.constant 0 : i8
+  %up_codes = vector.splati 4 : vector<32xi8>
+  scf.for %channel = [%c0 to %channels step %c1] {
+    %parity = index.rem %channel, %c2 : index
+    %odd = index.cmp ne, %parity, %c0 : index
+    scf.for %block = [%c0 to %records step %c1] {
+      %early = index.cmp ult, %block, %c2 : index
+      %last = index.cmp eq, %block, %c3 : index
+      %late_code = scf.select %last, %last_code, %double_code : i8
+      %base = scf.select %early, %unit_code, %late_code : i8
+      %negated = scalar.subi %zero_code, %base : i8
+      %value = scf.select %odd, %negated, %base : i8
+      %gate_codes = vector.splat %value : vector<32xi8>
+      %record = index.madd %channel, %records, %block : index
+      %origin = index.scale %record, %record_bytes : index, offset -> offset
+      %payload = index.add %origin, %header : offset
+      %gate_scale = buffer.view %gate[%origin] : buffer -> view<1xf16>
+      %up_scale = buffer.view %up[%origin] : buffer -> view<1xf16>
+      %gate_values = buffer.view %gate[%payload] : buffer -> view<32xi8>
+      %up_values = buffer.view %up[%payload] : buffer -> view<32xi8>
+      view.store %factor, %gate_scale[0] : f16, view<1xf16>
+      view.store %factor, %up_scale[0] : f16, view<1xf16>
+      vector.store %gate_codes, %gate_values[0] : vector<32xi8>, view<32xi8>
+      vector.store %up_codes, %up_values[0] : vector<32xi8>, view<32xi8>
+    }
+  }
+  func.return
+}
+
+func.def @set_prompt_scales(%rows: index, %scales: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %origin = index.constant 0 : offset
+  %tile = config.get @prefill_test.tile_rows : index
+  %unit = scalar.constant 1.0 : f32
+  %inactive = scalar.constant 0.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %scale_view = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %group = index.div %row, %tile : index
+    %live = index.cmp ne, %group, %c1 : index
+    %scale = scf.select %live, %unit, %inactive : f32
+    %row_parity = index.rem %row, %c2 : index
+    %odd_row = index.cmp ne, %row_parity, %c0 : index
+    %inverse = scf.select %odd_row, %half, %unit : f32
+    view.store %scale, %scale_view[%row, 0] : f32, view<[%rows]x2xf32>
+    view.store %inverse, %scale_view[%row, 1] : f32, view<[%rows]x2xf32>
+  }
+  func.return
+}
+
+func.def @reference_prompt(%input: buffer, %scales: buffer, %gate_weights: buffer, %up_weights: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %origin = index.constant 0 : offset
+  %channels = index.constant 128 : index
+  %rows = func.call pure @prompt_rows() : () -> (index)
+  %fused = config.get @prefill_test.fused : i1
+  %inactive = scalar.constant 0.0 : f32
+  %even_dot = scalar.constant -2.0 : f32
+  %odd_dot = scalar.constant 2.0 : f32
+  %up_dot = scalar.constant 16.0 : f32
+  %scale_view = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  %result = buffer.view %output[%origin] : buffer -> view<[%rows]x128xf32>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %scale = view.load %scale_view[%row, 0] : view<[%rows]x2xf32> -> f32
+    %inverse = view.load %scale_view[%row, 1] : view<[%rows]x2xf32> -> f32
+    %live = scalar.cmpf one, %scale, %inactive : f32
+    scf.if %live {
+      scf.for %channel = [%c0 to %channels step %c1] {
+        %parity = index.rem %channel, %c2 : index
+        %odd = index.cmp ne, %parity, %c0 : index
+        %dot = scf.select %odd, %odd_dot, %even_dot : f32
+        %gate = scalar.mulf %dot, %inverse : f32
+        %up = scalar.mulf %up_dot, %inverse : f32
+        %silu = scalar.siluf %gate : f32
+        %product = scalar.mulf %silu, %up : f32
+        %value = scf.select %fused, %product, %gate : f32
+        view.store %value, %result[%row, %channel] : f32, view<[%rows]x128xf32>
+      }
+    }
+  }
+  func.return
+}
+
+check.scenario public @wide_quantized_prefill {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %rows = check.generate<@prompt_rows>() : () -> (index)
+    %input = check.generate.fill value(1.0) : tensor<[%rows]x128xf16>
+    %scales = check.generate.fill value(0.0) : tensor<[%rows]x2xf32>
+    %gate = check.generate.fill value(0) : tensor<17408xi8>
+    %up = check.generate.fill value(0) : tensor<17408xi8>
+    check.generate<@pack_prompt_weights>(%gate, %up) : (tensor<17408xi8>, tensor<17408xi8>) -> ()
+    check.generate<@set_prompt_scales>(%rows, %scales) : (index, tensor<[%rows]x2xf32>) -> ()
+    %output = check.generate.fill value(-99.0) : tensor<[%rows]x128xf32>
+    check.compare<@project_prompt, @reference_prompt>(%input, %scales, %gate, %up, %output) : (tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>, tensor<17408xi8>, tensor<17408xi8>, tensor<[%rows]x128xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(5.0000000000000002e-05) rtol(0.0) nan(different) : tensor<[%rows]x128xf32>, tensor<[%rows]x128xf32>
+    }
+  }
+  check.return
+}

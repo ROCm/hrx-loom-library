@@ -160,6 +160,36 @@ scale/minimum header. Q6_K preserves its signed group scale and halfword
 alignment at odd 210-byte records. Q8_0 uses the signed bytes and shared
 F16 scale from either half of its 34-byte record.
 
+### Prompt projections
+
+A model selects the tile height, its GGML weight format, and its F16
+rounding contract. The projection derives the row stride from the format.
+For example, a plain 256-row Q6_K projection needs these three constants
+in its launch body:
+
+```mlir
+%tile = index.constant 256 : index
+%format = index.constant 14 : index
+%contract = scalar.constant true : i1
+template.apply<@ggml.linear.scaled_f16.store>(%tile, %format, %contract, %rows, %k, %channels, %input, %scales, %weights, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer)
+```
+
+Link the [store](scaled_f16_prefill_store.loom) or
+[SwiGLU](scaled_f16_prefill_swiglu.loom) entry and the weight provider for
+the selected format. SwiGLU takes the up weights immediately after the gate
+weights. All entries use 256 workitems in eight wave32 subgroups. Workgroup
+x selects output channels and workgroup y selects rows. A 64-row tile
+produces 64 channels. The [128- and 256-row tiles](scaled_f16_wide.loom)
+produce 128 plain channels or 64 fused channels.
+
+Both wide heights advance by 64 input values. Each lane holds the next
+compressed weight packet in registers while the workgroup contracts the
+current panel. Each native activation fragment feeds four matrix products.
+After the last panel the workgroup reuses its activation storage for the
+per-row inverse scales. Whole tiles with zero packing scales retain their
+previous output. The launch supplies whole row and channel tiles and a K
+extent divisible by both 64 and the weight record length.
+
 ## Small Q5_K matrices with F32 storage
 
 `q5_k_f16_small.loom` contracts a complete 16- or 32-row input bank against
