@@ -15,9 +15,11 @@ adding them.
 
 The [planar Q8_1 projection](q8_1_planar_panels.loom) serves five weight
 formats. The kernel fixes the input width, token and channel tile sizes, and
-GGUF tensor type at preparation. Its launch configuration calls
-`ggml_q8_1_planar_projection_geometry` with the live row and output counts and
-a worker budget. Workers stride over the remaining tiles. A zero budget
+GGUF tensor type at preparation. The width alone sets the workgroup size
+through `ggml_q8_1_planar_projection_workgroup_size`. Each launch supplies its
+live row and output counts to `ggml_q8_1_planar_projection_grid`. For example,
+a 1,280-channel input uses 64 workitems whether one token or eight arrive.
+Workers stride over tiles beyond their budget. A zero budget
 disables the launch. The kernel body applies `ggml.q8_1_planar.panels` with the
 same dimensions, the tensor type, and an overwrite or accumulate argument.
 
