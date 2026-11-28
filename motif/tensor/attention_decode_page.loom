@@ -1,0 +1,131 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Update online softmax for one 16-position page of F16 keys and values.
+// The 32 lanes of a subgroup own one scaled query head. Lane L supplies
+// channels [L * width, (L + 1) * width) and gets their F32 numerators back.
+// Peak and mass are replicated across all lanes. The caller maps the logical
+// page to the two physical cache planes and chooses its KV head.
+//
+// Only positions in [begin, end) contribute. Storage for the entire page is
+// readable, and excluded slots may contain arbitrary bits. An empty interval
+// preserves the previous state, including an initial peak of negative infinity.
+
+template.decl @attention.decode_page_f16(%heads: index, %width: index, %keys: view<16x[%heads]x32x[%width]xf16>, %values: view<16x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %page_position: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.decl @tensor.sum_rows_f32.lanes32(%rows: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
+
+template.decl @attention.decode_page_f16.accumulate(%complete: i1, %width: index, %page_position: index, %begin: index, %end: index, %weights_by_position: vector<16xf32>, %retained: vector<16x[%width]xf32>, %scaled_mass: f32, %scaled_sum: vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+
+template.def<@attention.decode_page_f16> device requires [#target.subgroup.size<32>] @decode_page_f16(%heads: index, %width: index, %keys: view<16x[%heads]x32x[%width]xf16>, %values: view<16x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %page_position: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %pair_size = index.constant 2 : index
+  %positions = index.constant 16 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty_scores = vector.splatf 0.0 : vector<16xf32>
+  %empty_wide = vector.splatf 0.0 : vector<16x[%width]xf32>
+  // Fetch each pair of packets once. Keep V in registers while reducing Q·K.
+  %key_bank, %retained = scf.for %i = [%c0 to %positions step %c1](%kb = %empty_wide : vector<16x[%width]xf32>, %vb = %empty_wide : vector<16x[%width]xf32>) -> (vector<16x[%width]xf32>, vector<16x[%width]xf32>) unroll {
+    %key = vector.load %keys[%i, %head, %lane, %c0] : view<16x[%heads]x32x[%width]xf16> -> vector<[%width]xf16>
+    %value = vector.load %values[%i, %head, %lane, %c0] : view<16x[%heads]x32x[%width]xf16> -> vector<[%width]xf16>
+    %kf = vector.extf %key : vector<[%width]xf16> to vector<[%width]xf32>
+    %vf = vector.extf %value : vector<[%width]xf16> to vector<[%width]xf32>
+    %new_k = vector.insert %kf into %kb[%i] : vector<[%width]xf32>, vector<16x[%width]xf32>
+    %new_v = vector.insert %vf into %vb[%i] : vector<[%width]xf32>, vector<16x[%width]xf32>
+    scf.yield %new_k, %new_v : vector<16x[%width]xf32>, vector<16x[%width]xf32>
+  }
+  %partials = scf.for %i = [%c0 to %positions step %c1](%dots = %empty_scores : vector<16xf32>) -> (vector<16xf32>) unroll {
+    %extended = vector.extract %key_bank[%i] : vector<16x[%width]xf32> -> vector<[%width]xf32>
+    %products = vector.mulf %query, %extended : vector<[%width]xf32>
+    %dot = vector.reduce<addf> %products, %c0_f32 : vector<[%width]xf32>, f32
+    %next_dots = vector.insert %dot into %dots[%i] : f32, vector<16xf32>
+    scf.yield %next_dots : vector<16xf32>
+  }
+  %owned = template.apply<@tensor.sum_rows_f32.lanes32>(%positions, %lane, %partials) : (index, index, vector<16xf32>) -> (f32)
+  // Neighboring lane pairs own the same score. Compute its exponential
+  // once there before distributing the sixteen weights across the head.
+  %owner_position = index.div %lane, %pair_size : index
+  %absolute = index.add %page_position, %owner_position : index
+  %valid_length = index.sub %end, %begin : index
+  %owner_delta = index.sub %absolute, %begin : index
+  %owner_visible = index.cmp ult, %owner_delta, %valid_length : index
+  %selected = scf.select %owner_visible, %owned, %prior_peak : f32
+  %page_peak = kernel.subgroup.reduce<maxnumf> %selected {cluster_size = 32} : f32
+  %peak = scalar.maxnumf %prior_peak, %page_peak : f32
+  %own_delta = scalar.subf %owned, %peak : f32
+  %own_exp = scalar.expf<afn> %own_delta : f32
+  %own_weight = scf.select %owner_visible, %own_exp, %c0_f32 : f32
+  // Expand the adjacent lane pairs by one power of two at each step.
+  %shuffle_stages = index.constant 4 : index
+  %wave = scalar.constant 32 : i32
+  %seed = vector.splat %own_weight : vector<16xf32>
+  %weights_by_position = scf.for %stage = [%c0 to %shuffle_stages step %c1](%current = %seed : vector<16xf32>) -> (vector<16xf32>) unroll {
+    %rows = index.shli %c1, %stage : index
+    %distance = index.mul %pair_size, %rows : index
+    %dist = index.cast %distance : index to i32
+    %side = index.div %lane, %distance : index
+    %odd = index.rem %side, %pair_size : index
+    %high = index.cmp ne, %odd, %c0 : index
+    %updated_bank = scf.for %j = [%c0 to %rows step %c1](%next = %current : vector<16xf32>) -> (vector<16xf32>) unroll {
+      %local = vector.extract %current[%j] : vector<16xf32> -> f32
+      %partner, %shuffle_valid = kernel.subgroup.shuffle<xor> %local, %dist, %wave : f32, i32, i32
+      %lo = scf.select %high, %partner, %local : f32
+      %hi = scf.select %high, %local, %partner : f32
+      %upper_row = index.add %rows, %j : index
+      %with_lo = vector.insert %lo into %next[%j] : f32, vector<16xf32>
+      %with_hi = vector.insert %hi into %with_lo[%upper_row] : f32, vector<16xf32>
+      scf.yield %with_hi : vector<16xf32>
+    }
+    scf.yield %updated_bank : vector<16xf32>
+  }
+  %shift = scalar.subf %prior_peak, %peak : f32
+  %shift_scale = scalar.expf<afn> %shift : f32
+  %same_peak = scalar.cmpf oeq, %prior_peak, %peak : f32
+  %unit_scale = scalar.constant 1.0 : f32
+  %scale = scf.select %same_peak, %unit_scale, %shift_scale : f32
+  %scaled_mass = scalar.mulf %prior_mass, %scale : f32
+  %scales = vector.splat %scale : vector<[%width]xf32>
+  %scaled_sum = vector.mulf %prior_sum, %scales : vector<[%width]xf32>
+  // Specialize the full page once so its sixteen updates need no predicates.
+  %page_end = index.add %page_position, %positions : index
+  %begun = index.cmp uge, %page_position, %begin : index
+  %within = index.cmp ule, %page_end, %end : index
+  %full = scalar.andi %begun, %within : i1
+  %mass, %sum = scf.if %full -> (f32, vector<[%width]xf32>) {
+    %true_flag = scalar.constant true : i1
+    %out_mass_true, %out_sum_true = template.apply<@attention.decode_page_f16.accumulate>(%true_flag, %width, %page_position, %begin, %end, %weights_by_position, %retained, %scaled_mass, %scaled_sum) : (i1, index, index, index, index, vector<16xf32>, vector<16x[%width]xf32>, f32, vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+    scf.yield %out_mass_true, %out_sum_true : f32, vector<[%width]xf32>
+  } else {
+    %false_flag = scalar.constant false : i1
+    %out_mass_false, %out_sum_false = template.apply<@attention.decode_page_f16.accumulate>(%false_flag, %width, %page_position, %begin, %end, %weights_by_position, %retained, %scaled_mass, %scaled_sum) : (i1, index, index, index, index, vector<16xf32>, vector<16x[%width]xf32>, f32, vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+    scf.yield %out_mass_false, %out_sum_false : f32, vector<[%width]xf32>
+  }
+  template.return %peak, %mass, %sum : f32, f32, vector<[%width]xf32>
+}
+
+template.def<@attention.decode_page_f16.accumulate> device @accumulate_value_page(%complete: i1, %width: index, %page_position: index, %begin: index, %end: index, %weights_by_position: vector<16xf32>, %retained: vector<16x[%width]xf32>, %scaled_mass: f32, %scaled_sum: vector<[%width]xf32>) -> (f32, vector<[%width]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %positions = index.constant 16 : index
+  %mass, %sum = scf.for %i = [%c0 to %positions step %c1](%total = %scaled_mass : f32, %numerator = %scaled_sum : vector<[%width]xf32>) -> (f32, vector<[%width]xf32>) unroll {
+    %position = index.add %page_position, %i : index
+    %valid_length = index.sub %end, %begin : index
+    %position_delta = index.sub %position, %begin : index
+    %visible = index.cmp ult, %position_delta, %valid_length : index
+    %weight = vector.extract %weights_by_position[%i] : vector<16xf32> -> f32
+    %next_mass = scalar.addf %total, %weight : f32
+    %weights = vector.splat %weight : vector<[%width]xf32>
+    // Zero weight still propagates an excluded NaN or infinity through FMA.
+    %use_value = scalar.ori %complete, %visible : i1
+    %next_sum = scf.if %use_value -> (vector<[%width]xf32>) {
+      %value_f32 = vector.extract %retained[%i] : vector<16x[%width]xf32> -> vector<[%width]xf32>
+      %updated = vector.fmaf %weights, %value_f32, %numerator : vector<[%width]xf32>
+      scf.yield %updated : vector<[%width]xf32>
+    } else {
+      scf.yield %numerator : vector<[%width]xf32>
+    }
+    scf.yield %next_mass, %next_sum : f32, vector<[%width]xf32>
+  }
+  template.return %mass, %sum : f32, vector<[%width]xf32>
+}
