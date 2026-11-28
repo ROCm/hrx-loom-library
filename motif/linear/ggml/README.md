@@ -43,6 +43,21 @@ specialize `ggml.q6k.q8_1_planar.widen_product` when fused F32 is unavailable.
 The [execution example](../../../kernel/ggml/linear/test/planar_test.loom)
 shows the launch and checks its scores against closed-form references.
 
+The [vocabulary projection](vocabulary.loom) uses the same activation and
+weight providers to score the last token of several requests together. The
+caller supplies the selected input rows, the first destination span, and the
+vocabulary chunk. A row equal to the input row count leaves that destination
+untouched. Chunk and stripe widths specialize at preparation. Each workgroup
+has one 32-lane group per 1,024 input elements, rounded up, and stages each
+selected activation group once for the whole chunk.
+
+The two output views can start anywhere in their buffers. Each active span
+gets its scores and one pair per vocabulary chunk containing the best score's
+F32 bits and the lowest token ID attaining it. The score row can end partway
+through the final chunk. Columns between the vocabulary and the physical row
+end receive −3e38 and never win. The [execution example](../../../kernel/ggml/linear/test/vocabulary_test.loom)
+projects nonconsecutive, shared, and inactive input rows into both views.
+
 Sixteen lanes own one 256-value weight block. A 32-lane subgroup visits two
 blocks per iteration, and a 64-lane subgroup visits four. Two lanes split each
 32-value affine group, each applying half its minimum correction. Incomplete
