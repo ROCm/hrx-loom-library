@@ -72,6 +72,15 @@ own the complete format. Keep the card's schema and service versions explicit.
 The [service-program guide](https://rocm.github.io/hrx-system/loom/serving/model-programs/)
 defines the callbacks the programs implement.
 
+A service's kind and version give each callback its export name. For a text
+service at version 2, the host looks up `text_model_name_v2` directly. Dense
+Qwen puts that name on the function that returns its identity and uses the
+shared chat program for other roles. Its image component independently declares
+version 1 and exports `text_image_prepare_v1`. The vision preset uses all three.
+[Model identity](../model/Qwen/Qwen3.8-27B/program/identity.loom),
+[chat policy](../program/text/qwen3_8/chat.loom), and
+[image preparation](../program/text/qwen3_8/vision_prepare.loom).
+
 ## Reuse and check the implementation
 
 Keep architecture-specific parameter interpretation and orchestration in the
