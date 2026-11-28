@@ -97,6 +97,16 @@ descriptors. Small fixtures and swatches can be declared build inputs.
 
 ### Find the kernel a request runs
 
+Each preset's preparation program can name device entries at runtime.
+`prepare.stage` takes the name of a command, and `prepare.dispatch` takes the
+name of a kernel. For example, dense Qwen reads the bytes for
+`qwen38_dflash_propose` from a global when it prepares its speculative
+decoder. That command has a caller even though the host source contains no
+`command.launch @qwen38_dflash_propose`. When shrinking a package, include
+the roots from its image and draft presets as well as ordinary text decode.
+[Qwen preparation](../model/Qwen/Qwen3.8-27B/program/prepare.loom),
+[proposal command](../model/Qwen/Qwen3.8-27B/program/dflash_proposal.loom).
+
 Start at the card's serving command and follow the conditions on each launch.
 For example, a warmup accepts positive token counts and selects a matrix
 kernel at five or more. Only one to four tokens reach its other branch. If an
