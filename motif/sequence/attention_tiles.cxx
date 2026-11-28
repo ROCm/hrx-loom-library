@@ -1,0 +1,118 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include "attention_tiles.h"
+#include <loomcxx/kernel.h>
+#include <loomcxx/predicate.h>
+#include <loomcxx/scalar.h>
+#include <loomcxx/view.h>
+
+namespace sequence::attention {
+namespace kernel = loom::kernel;
+namespace scalar = loom::scalar;
+namespace type = loom::type;
+namespace view = loom::view;
+
+using List = type::view<type::shape<type::dynamic>, unsigned>;
+using Counts = unsigned __attribute__((ext_vector_type(3)));
+
+constexpr unsigned tile_rows = 16;
+constexpr unsigned short_run = 8;
+constexpr auto exclusive = kernel::scan_mode::exclusive;
+
+[[loom::inline]] static type::index list_index(unsigned row, type::index extent) {
+  auto index = loom::index::cast(row);
+  loom::assume(loom::predicate::ge(index, 0));
+  loom::assume(loom::predicate::lt(index, extent));
+  return index;
+}
+
+// Bits are ordered by physical row. The prefix sum reserves consecutive output slots.
+[[loom::inline]] static void write_ids(unsigned bits, unsigned first_row, unsigned slot, type::index extent, List output) {
+  while (bits) {
+    view::store(first_row + scalar::cttzi(bits), output, list_index(slot, extent));
+    bits &= bits - 1;
+    ++slot;
+  }
+}
+
+// One workgroup of 256 classifies up to 8,192 four-word token records. The first
+// three words are resident ID, absolute position, and an active flag. Adjacent
+// records belong to the same run when both are active, on the same resident,
+// and their positions are consecutive. A scheduler span may end inside a run.
+[[loom::inline]] void classify_tiles(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+  loom::assume(loom::predicate::range(physical_rows, 16, 8192));
+  unsigned size = loom::index::cast<unsigned>(physical_rows);
+  unsigned limit = loom::index::cast<unsigned>(emitted_rows);
+  unsigned worker = kernel::workitem::id.x;
+  unsigned width = (size + workers - 1) / workers;
+  unsigned first_row = worker * width;
+  unsigned remaining = first_row < size ? size - first_row : 0;
+  unsigned count = remaining < width ? remaining : width;
+  auto input = loom::buffer::view<type::dynamic, 4>(records, {physical_rows});
+  auto tile_ids = loom::buffer::view<type::dynamic>(tiles, {physical_rows});
+  auto fallback_ids = loom::buffer::view<type::dynamic>(fallback, {physical_rows});
+
+  unsigned boundaries = 0, active = 0, aligned = 0;
+  unsigned previous_resident = 0, previous_position = 0, previous_active = 0;
+  if (count && first_row) {
+    auto previous = list_index(first_row - 1, physical_rows);
+    previous_resident = view::load(input, previous, type::index{0});
+    previous_position = view::load(input, previous, type::index{1});
+    previous_active = view::load(input, previous, type::index{2});
+  }
+  for (unsigned i = 0; i < count; ++i) {
+    auto index = list_index(first_row + i, physical_rows);
+    unsigned resident = view::load(input, index, type::index{0});
+    unsigned position = view::load(input, index, type::index{1});
+    unsigned live = view::load(input, index, type::index{2});
+    unsigned bit = 1u << i;
+    if (!live || !previous_active || resident != previous_resident || position != previous_position + 1) boundaries |= bit;
+    if (live) active |= bit;
+    if (position % tile_rows == 0) aligned |= bit;
+    previous_resident = resident;
+    previous_position = position;
+    previous_active = live;
+  }
+
+  // A run can span many workers. Carry its closest boundaries in both directions.
+  unsigned first_boundary = boundaries ? first_row + scalar::cttzi(boundaries) : size;
+  unsigned last_boundary = boundaries ? first_row + 31 - scalar::ctlzi(boundaries) : 0;
+  unsigned preceding = kernel::workgroup::scan::maxui<exclusive>(last_boundary);
+  unsigned following = kernel::workgroup::scan::minui<exclusive, kernel::scan_direction::reverse>(first_boundary);
+  unsigned limit_boundary = following < size ? following : size;
+  unsigned full = 0, partial = 0, individual = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    unsigned row = first_row + i, bit = 1u << i;
+    unsigned through = bit | (bit - 1);
+    unsigned left = boundaries & through, right = boundaries & ~through;
+    unsigned begin = left ? first_row + 31 - scalar::ctlzi(left) : preceding;
+    unsigned end = right ? first_row + scalar::cttzi(right) : limit_boundary;
+    if (!(active & bit) || end - begin <= short_run) {
+      if (row < limit) individual |= bit;
+    } else if ((aligned & bit) && end - row >= tile_rows) {
+      full |= bit;
+    } else if (row < limit && ((aligned & bit) || begin == row)) {
+      partial |= bit;
+    }
+  }
+
+  // Tile storage has a count and packed IDs in each half. Consumers can read
+  // every potential full-tile slot, including zero-padded entries past its count.
+  Counts counts = {scalar::ctpopi(full), scalar::ctpopi(partial), scalar::ctpopi(individual)};
+  Counts slots = kernel::workgroup::scan::addi<exclusive>(counts);
+  unsigned full_count = kernel::workgroup::reduce::addi(counts[0]);
+  write_ids(full, first_row, 1 + slots[0], physical_rows, tile_ids);
+  write_ids(partial, first_row, size / 2 + 1 + slots[1], physical_rows, tile_ids);
+  write_ids(individual, first_row, slots[2], physical_rows, fallback_ids);
+  for (unsigned i = full_count + worker; i < size / tile_rows; i += workers)
+    view::store(0u, tile_ids, list_index(1 + i, physical_rows));
+  if (worker == workers - 1) {
+    view::store(full_count, tile_ids, type::index{0});
+    view::store(slots[1] + counts[1], tile_ids, list_index(size / 2, physical_rows));
+    auto output_count = loom::buffer::view<1>(fallback_count, {});
+    view::store(slots[2] + counts[2], output_count, type::index{0});
+  }
+}
+
+}  // namespace sequence::attention

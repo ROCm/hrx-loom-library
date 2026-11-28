@@ -5,6 +5,17 @@ shared by model compositions. They expose the producer's layout directly;
 allocation, publication, request scheduling, and completion ownership stay
 with the composition. They contain no launch, target, or configuration choice.
 
+The [attention tile classifier](attention_tiles.h) reads the packed token
+records selected by its caller. Two adjacent rows belong to a run when they
+are active, name the same resident, and carry consecutive absolute positions.
+This can join two spans, or split one span after a caller filters its rows.
+For example, a run covering positions 11 through 34 has a partial tile at
+11, a full tile at 16, and another partial tile at 32. A run of eight rows
+goes to individual attention instead. A single workgroup reads the records
+and compacts the three lists in row order. The caller can include inactive
+rows in the individual list to clear their outputs, or stop emission at the
+live batch length when the physical buffer has padding.
+
 Gated DeltaNet replay reads adjacent QKV, alpha, and beta planes for each
 recurrent layer. Each is a row-major matrix with the producer's physical row
 capacity. With two rows of 16, 4, and 4 bytes, the second layer starts its
