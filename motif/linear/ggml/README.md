@@ -73,6 +73,17 @@ through the final chunk. Columns between the vocabulary and the physical row
 end receive −3e38 and never win. The [execution example](../../../kernel/ggml/linear/test/vocabulary_test.loom)
 projects nonconsecutive, shared, and inactive input rows into both views.
 
+When a model reads request descriptors to select those rows, the order of
+the reads matters. A kernel that already has a vector of row indices can
+use `ggml.q8_1_planar.gather_rows32`. Repeated indices are valid and an
+out-of-range index supplies zeros. When each lane selects rows in its own
+order, read one descriptor, check that the row and group are in range,
+and call `ggml_q8_1_planar_load_block32` inside the same unrolled loop.
+That keeps each address next to its load and the activation packets live
+across the vocabulary chunk. All selected rows can then use the same
+decoded weight packet with `ggml.q8_1_planar.group_dot`. A lane publishing
+scores looks up just the span it owns. [Planar Q8_1 accessors](../../format/ggml/q8_1_planar.loom)
+
 Sixteen lanes own one 256-value weight block. A 32-lane subgroup visits two
 blocks per iteration, and a 64-lane subgroup visits four. Two lanes split each
 32-value affine group, each applying half its minimum correction. Incomplete
