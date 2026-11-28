@@ -6,6 +6,8 @@ template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index
 
 template.decl pure @attention.windowed_value_f16(%elements: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %values: vector<[%elements]xf16>, %probabilities: vector<[%elements]xf16>, %initial: vector<8xf32>) -> (vector<8xf32>)
 
+template.decl @attention.value_panel_f16(%steps: index, %elements: index, %rows: index, %pitch: index, %values: view<[%rows]x[%pitch]xf16>, %channel: index, %key: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %exceptional: i1, %probabilities: vector<[%elements]xf16>, %prior: vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+
 kernel.def @window() {
   %c1 = index.constant 1 : index
   %wave = index.constant 32 : index
@@ -36,28 +38,30 @@ kernel.def @window() {
   kernel.return
 }
 
-func.def @reference(%first: i32, %last: i32, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+func.def @reference_rows(%row_count: index, %storage_rows: index, %pitch: index, %row_origin: index, %key_origin: index, %first: i32, %last: i32, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %tile = index.constant 16 : index
-  %input = buffer.view %initial[%origin] : buffer -> view<16x16xf32>
-  %v = buffer.view %values[%origin] : buffer -> view<16x16xf16>
+  %input = buffer.view %initial[%origin] : buffer -> view<[%row_count]x16xf32>
+  %v = buffer.view %values[%origin] : buffer -> view<[%storage_rows]x[%pitch]xf16>
   %p = buffer.view %weights[%origin] : buffer -> view<16x16xf16>
-  %out = buffer.view %output[%origin] : buffer -> view<16x16xf32>
-  scf.for %row = [%c0 to %tile step %c1] {
+  %out = buffer.view %output[%origin] : buffer -> view<[%row_count]x16xf32>
+  scf.for %row = [%c0 to %row_count step %c1] {
+    %value_row = index.add %row, %row_origin : index
     scf.for %query = [%c0 to %tile step %c1] {
       %q = index.cast %query : index to i32
       %begin = scalar.addi %first, %q : i32
       %end = scalar.addi %last, %q : i32
-      %prior = view.load %input[%row, %query] : view<16x16xf32> -> f32
+      %prior = view.load %input[%row, %query] : view<[%row_count]x16xf32> -> f32
       %sum = scf.for %key = [%c0 to %tile step %c1](%acc = %prior : f32) -> (f32) {
         %k = index.cast %key : index to i32
         %after = scalar.cmpi sge, %k, %begin : i32
         %before = scalar.cmpi sle, %k, %end : i32
         %visible = scalar.andi %after, %before : i1
         %next = scf.if %visible -> (f32) {
-          %value = view.load %v[%row, %key] : view<16x16xf16> -> f16
+          %value_key = index.add %key, %key_origin : index
+          %value = view.load %v[%value_row, %value_key] : view<[%storage_rows]x[%pitch]xf16> -> f16
           %weight = view.load %p[%key, %query] : view<16x16xf16> -> f16
           %wide_value = scalar.extf %value : f16 to f32
           %wide_weight = scalar.extf %weight : f16 to f32
@@ -68,10 +72,25 @@ func.def @reference(%first: i32, %last: i32, %values: buffer, %weights: buffer, 
         }
         scf.yield %next : f32
       }
-      view.store %sum, %out[%row, %query] : f32, view<16x16xf32>
+      view.store %sum, %out[%row, %query] : f32, view<[%row_count]x16xf32>
     }
   }
   func.return
+}
+
+func.def @reference(%first: i32, %last: i32, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %tile = index.constant 16 : index
+  func.call @reference_rows(%tile, %tile, %tile, %zero, %zero, %first, %last, %values, %weights, %initial, %output) : (index, index, index, index, index, i32, i32, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @bounds(%trial: index) -> (i32, i32) {
+  %lower = vector.constanti [-16, -16, -2, 16, -16, -2, -8, 1, -16, 0] : vector<10xi32>
+  %upper = vector.constanti [15, 0, 0, 16, 0, 0, -1, 1, 15, 2] : vector<10xi32>
+  %first = vector.extract %lower[%trial] : vector<10xi32> -> i32
+  %last = vector.extract %upper[%trial] : vector<10xi32> -> i32
+  func.return %first, %last : i32, i32
 }
 
 func.def @prepare(%trial: index, %values: buffer) -> (i32, i32) {
@@ -88,10 +107,7 @@ func.def @prepare(%trial: index, %values: buffer) -> (i32, i32) {
     view.store %positive, %v[10, 14] : f16, view<16x16xf16>
     view.store %negative, %v[12, 0] : f16, view<16x16xf16>
   }
-  %lower = vector.constanti [-16, -16, -2, 16, -16, -2, -8, 1] : vector<8xi32>
-  %upper = vector.constanti [15, 0, 0, 16, 0, 0, -1, 1] : vector<8xi32>
-  %first = vector.extract %lower[%trial] : vector<8xi32> -> i32
-  %last = vector.extract %upper[%trial] : vector<8xi32> -> i32
+  %first, %last = func.call @bounds(%trial) : (index) -> (i32, i32)
   func.return %first, %last : i32, i32
 }
 
@@ -111,3 +127,105 @@ check.scenario public @value_windows {
 }
 
 check.benchmark<@value_windows> @value_window_benchmark
+
+// Two channel tiles in a padded cache view share one probability fragment.
+// The weights passed to the motif are zeroed by the producer's score mask.
+// The scalar reference reads the original weights at visible keys only.
+kernel.def @value_bank() {
+  %one = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%first: i32, %last: i32, %exceptional: i1, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %tile = index.constant 16 : index
+  %rows = index.constant 48 : index
+  %pitch = index.constant 40 : index
+  %step = scalar.constant 1 : i32
+  %elements, %row_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %lane = kernel.subgroup.lane.id : index
+  %lane_column = index.rem %lane, %tile : index
+  %column = index.cast %lane_column : index to i32
+  %half = index.div %lane, %tile : index
+  %base = index.mul %half, %elements : index
+  %key_index = index.rem %base, %tile : index
+  %key = index.cast %key_index : index to i32
+  %keys = vector.iota %key step %step : vector<[%elements]xi32>
+  %weight_view = buffer.view %weights[%origin] : buffer -> view<16x16xf16>
+  %probability = vector.fragment.load<rhs> %weight_view[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%elements]xf16>
+  %first_valid = scalar.addi %first, %column : i32
+  %last_valid = scalar.addi %last, %column : i32
+  %lower = vector.splat %first_valid : vector<[%elements]xi32>
+  %upper = vector.splat %last_valid : vector<[%elements]xi32>
+  %above = vector.cmpi sge, %keys, %lower : vector<[%elements]xi32> -> vector<[%elements]xi1>
+  %below = vector.cmpi sle, %keys, %upper : vector<[%elements]xi32> -> vector<[%elements]xi1>
+  %visible = vector.andi %above, %below : vector<[%elements]xi1>
+  %empty = vector.splatf 0.0 : vector<[%elements]xf16>
+  %masked = vector.select %visible, %probability, %empty : vector<[%elements]xf16>
+  %table = buffer.view %values[%origin] : buffer -> view<[%rows]x[%pitch]xf16>
+  %in = buffer.view %initial[%origin] : buffer -> view<32x16xf32>
+  %out = buffer.view %output[%origin] : buffer -> view<32x16xf32>
+  %seed = vector.splatf 0.0 : vector<[%two]x8xf32>
+  %prior = scf.for %group = [%zero to %two step %one](%bank = %seed : vector<[%two]x8xf32>) -> (vector<[%two]x8xf32>) unroll {
+    %row = index.mul %group, %tile : index
+    %acc = vector.fragment.load<result> %in[%row, 0] shape [%tile, %tile] : view<32x16xf32> -> vector<8xf32>
+    %next = vector.insert %acc into %bank[%group] : vector<8xf32>, vector<[%two]x8xf32>
+    scf.yield %next : vector<[%two]x8xf32>
+  }
+  %result = template.apply<@attention.value_panel_f16>(%two, %elements, %rows, %pitch, %table, %tile, %tile, %keys, %column, %first, %last, %exceptional, %masked, %prior) : (index, index, index, index, view<[%rows]x[%pitch]xf16>, index, index, vector<[%elements]xi32>, i32, i32, i32, i1, vector<[%elements]xf16>, vector<[%two]x8xf32>) -> (vector<[%two]x8xf32>)
+  scf.for %group = [%zero to %two step %one] unroll {
+    %row = index.mul %group, %tile : index
+    %acc = vector.extract %result[%group] : vector<[%two]x8xf32> -> vector<8xf32>
+    %fragment = vector.fragment<result> %acc shape [%tile, %tile] : vector<8xf32>
+    vector.fragment.store<result> %fragment, %out[%row, 0] shape [%tile, %tile] : vector<8xf32>, view<32x16xf32>
+  }
+  kernel.return
+}
+
+func.def @bank_reference(%first: i32, %last: i32, %exceptional: i1, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+  %count = index.constant 32 : index
+  %rows = index.constant 48 : index
+  %pitch = index.constant 40 : index
+  %tile = index.constant 16 : index
+  func.call @reference_rows(%count, %rows, %pitch, %tile, %tile, %first, %last, %values, %weights, %initial, %output) : (index, index, index, index, index, i32, i32, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @prepare_bank(%trial: index, %values: buffer) -> (i32, i32, i1) {
+  %origin = index.constant 0 : offset
+  %four = index.constant 4 : index
+  %nine = index.constant 9 : index
+  %exceptional = index.cmp uge, %trial, %four : index
+  %before_conservative = index.cmp ult, %trial, %nine : index
+  %inject = scalar.andi %exceptional, %before_conservative : i1
+  scf.if %inject {
+    %v = buffer.view %values[%origin] : buffer -> view<48x40xf16>
+    %nan = scalar.constant nan : f16
+    %positive = scalar.constant inf : f16
+    %negative = scalar.constant -inf : f16
+    view.store %nan, %v[20, 23] : f16, view<48x40xf16>
+    view.store %positive, %v[42, 30] : f16, view<48x40xf16>
+    view.store %negative, %v[28, 16] : f16, view<48x40xf16>
+  }
+  %first, %last = func.call @bounds(%trial) : (index) -> (i32, i32)
+  func.return %first, %last, %exceptional : i32, i32, i1
+}
+
+check.scenario public @padded_value_panel {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[10](%trial: index, %entropy: check.entropy) {
+    %values = check.generate.iota offset(-6.0) step(1.0) period(13) : tensor<48x40xf16>
+    %weights = check.generate.iota offset(1.0) step(1.0) period(3) : tensor<16x16xf16>
+    %first, %last, %exceptional = check.generate<@prepare_bank>(%trial, %values) : (index, tensor<48x40xf16>) -> (i32, i32, i1)
+    %initial = check.generate.iota offset(-3.0) step(1.0) period(11) : tensor<32x16xf32>
+    %output = check.generate.fill value(-99.0) : tensor<32x16xf32>
+    check.compare<@value_bank, @bank_reference>(%first, %last, %exceptional, %values, %weights, %initial, %output) : (i32, i32, i1, tensor<48x40xf16>, tensor<16x16xf16>, tensor<32x16xf32>, tensor<32x16xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(2.0000000000000002e-05) rtol(9.9999999999999995e-07) nan(same) : tensor<32x16xf32>, tensor<32x16xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@padded_value_panel> @value_panel_benchmark
