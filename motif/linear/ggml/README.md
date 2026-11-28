@@ -152,6 +152,14 @@ rounding supplies a constant true for `contract_weights`. Both choices
 specialize before kernel execution. The output view takes its alignment
 from the caller.
 
+A projection can also prefetch a packet before decoding it. The packet
+contains the packed code words and their coefficients, so a K loop can
+start the next weight read while the workgroup uses the current panel.
+The same decoder serves immediate reads. Q4_K and Q5_K share their
+scale/minimum header. Q6_K preserves its signed group scale and halfword
+alignment at odd 210-byte records. Q8_0 uses the signed bytes and shared
+F16 scale from either half of its 34-byte record.
+
 ## Small Q5_K matrices with F32 storage
 
 `q5_k_f16_small.loom` contracts a complete 16- or 32-row input bank against
