@@ -5,6 +5,8 @@
 
 template.decl @ggml.q8_1_planar.gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
 
+template.decl @ggml.q8_1_planar.load_rows32(%tile_rows: index, %row_count: index, %first_row: index, %row_xor: index, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+
 func.decl @ggml_q8_1_planar_publish_block32(%row_count: index, %row: index, %block_count: index, %block: index, %values: vector<32xf32>, %output: buffer)
 
 func.decl @ggml_q8_1_planar_publish_packet8_cluster4(%row_count: index, %row: index, %block_count: index, %block: index, %lane_in_block: index, %values: vector<8xf32>, %output: buffer)
@@ -286,7 +288,7 @@ kernel.def @gather_planar() {
   %groups_and_guard = index.constant 9 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%groups_and_guard, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
-} launch(%shape_case: index, %input: buffer, %indices: buffer, %output: buffer) {
+} launch(%shape_case: index, %tile: i1, %input: buffer, %indices: buffer, %output: buffer) {
   %width = index.constant 6 : index
   %c2 = index.constant 2 : index
   %groups = index.constant 8 : index
@@ -298,10 +300,17 @@ kernel.def @gather_planar() {
   %empty_groups = index.cmp eq, %shape_case, %c2 : index
   %row_count = scf.select %empty_rows, %c0, %c2 : index
   %group_count = scf.select %empty_groups, %c0, %groups : index
-  %coordinates = buffer.view %indices[%origin] : buffer -> view<[%width]xi32>
-  %row_words = vector.load %coordinates[%c0] : view<[%width]xi32> -> vector<[%width]xi32>
-  %rows = vector.index_cast %row_words : vector<[%width]xi32> to vector<[%width]xindex>
-  %codes, %scales, %sums = template.apply<@ggml.q8_1_planar.gather_rows32>(%width, %row_count, %rows, %group_count, %group, %input) : (index, index, vector<[%width]xindex>, index, index, buffer) -> (vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>)
+  %codes, %scales, %sums = scf.if %tile -> (vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>) {
+    %mask = index.constant 3 : index
+    %values, %factors, %totals = template.apply<@ggml.q8_1_planar.load_rows32>(%width, %row_count, %c1, %mask, %group_count, %group, %input) : (index, index, index, index, index, index, buffer) -> (vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>)
+    scf.yield %values, %factors, %totals : vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>
+  } else {
+    %coordinates = buffer.view %indices[%origin] : buffer -> view<[%width]xi32>
+    %row_words = vector.load %coordinates[%c0] : view<[%width]xi32> -> vector<[%width]xi32>
+    %rows = vector.index_cast %row_words : vector<[%width]xi32> to vector<[%width]xindex>
+    %values, %factors, %totals = template.apply<@ggml.q8_1_planar.gather_rows32>(%width, %row_count, %rows, %group_count, %group, %input) : (index, index, vector<[%width]xindex>, index, index, buffer) -> (vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>)
+    scf.yield %values, %factors, %totals : vector<[%width]x32xi8>, vector<[%width]xf32>, vector<[%width]xf32>
+  }
   %records = buffer.view %output[%origin] : buffer -> view<7x9x10xi32>
   scf.for %slot = [%c0 to %width step %c1] unroll {
     %bytes = vector.extract %codes[%slot] : vector<[%width]x32xi8> -> vector<32xi8>
@@ -317,7 +326,7 @@ kernel.def @gather_planar() {
   kernel.return
 }
 
-func.def @gather_planar_reference(%shape_case: index, %input: buffer, %indices: buffer, %output: buffer) {
+func.def @gather_planar_reference(%shape_case: index, %tile: i1, %input: buffer, %indices: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %metadata_origin = index.constant 512 : offset
   %c0 = index.constant 0 : index
@@ -371,9 +380,28 @@ check.scenario public @gather_rows configure[3](%shape_case: index, %configurati
     %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<160xi32>
     check.generate<@initialize_load_metadata>(%input) : (tensor<160xi32>) -> ()
     // The sequence 2, 1, 0, -1, 2, 1 visits both valid rows and repeats row 1.
+    %tile = check.literal value(false) : i1
     %indices = check.generate.iota offset(2) step(-1) period(4) : tensor<6xi32>
     %output = check.generate.fill value(-99) : tensor<7x9x10xi32>
-    check.compare<@gather_planar, @gather_planar_reference>(%shape_case, %input, %indices, %output) : (index, tensor<160xi32>, tensor<6xi32>, tensor<7x9x10xi32>) -> () {
+    check.compare<@gather_planar, @gather_planar_reference>(%shape_case, %tile, %input, %indices, %output) : (index, i1, tensor<160xi32>, tensor<6xi32>, tensor<7x9x10xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<7x9x10xi32>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<160xi32>
+    }
+  }
+  check.return
+}
+
+check.scenario public @permuted_tile configure[3](%shape_case: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[0] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-2147483648 to 2147483647) : tensor<160xi32>
+    check.generate<@initialize_load_metadata>(%input) : (tensor<160xi32>) -> ()
+    // Starting at row 1 with mask 3 gives 4, 3, 2, 1, 8, 7.
+    // Only slot 3 is in bounds for this two-row input.
+    %tile = check.literal value(true) : i1
+    %indices = check.generate.iota offset(4) step(-1) period(4) : tensor<6xi32>
+    %output = check.generate.fill value(-99) : tensor<7x9x10xi32>
+    check.compare<@gather_planar, @gather_planar_reference>(%shape_case, %tile, %input, %indices, %output) : (index, i1, tensor<160xi32>, tensor<6xi32>, tensor<7x9x10xi32>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<7x9x10xi32>
       check.expect.bitwise actual(%input) expected(%input) : tensor<160xi32>
     }

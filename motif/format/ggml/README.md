@@ -62,10 +62,14 @@ A projection can read the same 32-channel block from several token rows
 with `ggml.q8_1_planar.gather_rows32`. Pass the full matrix dimensions
 (up to 8192 rows and 8192 groups per row) and the logical row indices
 in the order the workitem consumes them.
-Consecutive rows can use `vector.iota`. Repeated rows are valid, and
-out-of-range rows or groups yield zero codes, scale, and sum. The Q6_K
-projection reuses the resulting codes and scales across output channels.
-Affine formats can also consume the code sums.
+Repeated rows are valid. For a tile described by its first row and a lane mask,
+`ggml.q8_1_planar.load_rows32` reads slot `i` from `first_row + (i ^ mask)`.
+A zero mask reads consecutive rows. For example, a four-row tile starting
+at 8 with mask 1 visits rows 9, 8, 11, and 10. Computing each coordinate
+alongside its load keeps a separate vector of row addresses out of the kernel.
+Both readers return zero codes, scale, and sum for absent rows or groups.
+The Q6_K projection reuses codes and scales across output channels. Affine
+formats also consume the code sums.
 
 The [scaled F16 activation format](scaled_f16.loom) stores contiguous F16
 rows with a separate pair of F32 scale words per row. For finite values,
