@@ -2,13 +2,17 @@
 // inactive, and live rows alternate their inverse packing scale. The
 // independent answer exercises both row and column ownership in each wave.
 
-config.decl @prefill_test.tile_rows : %rows: index where [range(%rows, 128, 256), power_of_two(%rows)]
+config.decl @prefill_test.tile_rows : %rows: index where [range(%rows, 64, 256), power_of_two(%rows)]
 
 config.decl @prefill_test.fused : i1
 
-template.decl @ggml.linear.scaled_f16.store(%tile: index, %format: index, %contract: i1, %rows: index, %inputs: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+command.decl @ggml_project_scaled_f16_store(%tile_rows: index, %format: index, %contract_weights: i1, %inputs: index, %outputs: index, %rows: index) launch(%input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
 
-template.decl @ggml.linear.scaled_f16.swiglu(%tile: index, %format: index, %contract: i1, %rows: index, %inputs: index, %outputs: index, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
+command.decl @ggml_project_scaled_f16_store_indirect(%tile_rows: index, %format: index, %contract_weights: i1, %inputs: index, %outputs: index) launch(%grid_rows: view<1xi32>, %live_rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
+command.decl @ggml_project_scaled_f16_swiglu(%tile_rows: index, %format: index, %contract_weights: i1, %inputs: index, %outputs: index, %rows: index) launch(%input: buffer, %scales: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+command.decl @ggml_project_scaled_f16_swiglu_indirect(%tile_rows: index, %format: index, %contract_weights: i1, %inputs: index, %outputs: index) launch(%grid_rows: view<1xi32>, %live_rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %up: buffer, %output: buffer)
 
 func.def pure @prompt_rows() -> (index) {
   %tile = config.get @prefill_test.tile_rows : index
@@ -17,15 +21,27 @@ func.def pure @prompt_rows() -> (index) {
   func.return %rows : index
 }
 
-kernel.def @project_prompt() {
+// Count fields at different offsets distinguish dispatch coverage from the
+// input extent. The last indirect tile retains its initial output contents.
+func.def @set_prompt_counts(%mode: index, %rows: index, %record: buffer) {
+  %tile = config.get @prefill_test.tile_rows : index
+  %none = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %row_tiles = index.constant 3 : index
-  %threads = index.constant 256 : index
-  %fused = config.get @prefill_test.fused : i1
-  %channel_tiles = scf.select %fused, %c2, %c1 : index
-  kernel.launch.config workgroups(%channel_tiles, %row_tiles, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %partial = index.sub %rows, %tile : index
+  %direct = index.cmp eq, %mode, %none : index
+  %two_tiles = index.cmp eq, %mode, %c1 : index
+  %indirect_rows = scf.select %two_tiles, %partial, %none : index
+  %launched = scf.select %direct, %rows, %indirect_rows : index
+  %count = index.cast %launched : index to i32
+  %extent = index.cast %rows : index to i32
+  %c0 = index.constant 0 : offset
+  %words = buffer.view %record[%c0] : buffer -> view<4xi32>
+  view.store %count, %words[1] : i32, view<4xi32>
+  view.store %extent, %words[3] : i32, view<4xi32>
+  func.return
+}
+
+command.def @project_prompt(%mode: index) launch(%record: buffer, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
   %tile = config.get @prefill_test.tile_rows : index
   %fused = config.get @prefill_test.fused : i1
   %rows = func.call pure @prompt_rows() : () -> (index)
@@ -33,12 +49,26 @@ kernel.def @project_prompt() {
   %outputs = index.constant 128 : index
   %format = index.constant 8 : index
   %contract = scalar.constant true : i1
-  scf.if %fused {
-    template.apply<@ggml.linear.scaled_f16.swiglu>(%tile, %format, %contract, %rows, %inputs, %outputs, %input, %scales, %gate, %up, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  %c0 = index.constant 0 : index
+  %indirect = index.cmp ne, %mode, %c0 : index
+  scf.if %indirect {
+    %grid_offset = index.constant 4 : offset
+    %live_offset = index.constant 12 : offset
+    %grid = buffer.view %record[%grid_offset] : buffer -> view<1xi32>
+    %live = buffer.view %record[%live_offset] : buffer -> view<1xi32>
+    scf.if %fused {
+      command.launch @ggml_project_scaled_f16_swiglu_indirect[%tile, %format, %contract, %inputs, %outputs](%grid, %live, %input, %scales, %gate, %up, %output) : [index, index, i1, index, index](view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      command.launch @ggml_project_scaled_f16_store_indirect[%tile, %format, %contract, %inputs, %outputs](%grid, %live, %input, %scales, %gate, %output) : [index, index, i1, index, index](view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer)
+    }
   } else {
-    template.apply<@ggml.linear.scaled_f16.store>(%tile, %format, %contract, %rows, %inputs, %outputs, %input, %scales, %gate, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer)
+    scf.if %fused {
+      command.launch @ggml_project_scaled_f16_swiglu[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %up, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer, buffer)
+    } else {
+      command.launch @ggml_project_scaled_f16_store[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
+    }
   }
-  kernel.return
+  command.return
 }
 
 // The four Q8_0 records in each gate row contain +1, +1, +2, and -6
@@ -109,7 +139,7 @@ func.def @set_prompt_scales(%rows: index, %scales: buffer) {
   func.return
 }
 
-func.def @reference_prompt(%input: buffer, %scales: buffer, %gate_weights: buffer, %up_weights: buffer, %output: buffer) {
+func.def @reference_prompt(%record: buffer, %input: buffer, %scales: buffer, %gate_weights: buffer, %up_weights: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -123,11 +153,16 @@ func.def @reference_prompt(%input: buffer, %scales: buffer, %gate_weights: buffe
   %up_dot = scalar.constant 16.0 : f32
   %scale_view = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
   %result = buffer.view %output[%origin] : buffer -> view<[%rows]x128xf32>
+  %counts = buffer.view %record[%origin] : buffer -> view<4xi32>
+  %count = view.load %counts[1] : view<4xi32> -> i32
+  %covered = index.cast %count : i32 to index
   scf.for %row = [%c0 to %rows step %c1] {
     %scale = view.load %scale_view[%row, 0] : view<[%rows]x2xf32> -> f32
     %inverse = view.load %scale_view[%row, 1] : view<[%rows]x2xf32> -> f32
     %live = scalar.cmpf one, %scale, %inactive : f32
-    scf.if %live {
+    %in_grid = index.cmp ult, %row, %covered : index
+    %write = scalar.andi %live, %in_grid : i1
+    scf.if %write {
       scf.for %channel = [%c0 to %channels step %c1] {
         %parity = index.rem %channel, %c2 : index
         %odd = index.cmp ne, %parity, %c0 : index
@@ -144,10 +179,12 @@ func.def @reference_prompt(%input: buffer, %scales: buffer, %gate_weights: buffe
   func.return
 }
 
-check.scenario public @wide_quantized_prefill {
+check.scenario public @wide_quantized_prefill configure[3](%configuration: index, %configuration_entropy: check.entropy) {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %rows = check.generate<@prompt_rows>() : () -> (index)
+    %record = check.generate.fill value(0) : tensor<4xi32>
+    check.generate<@set_prompt_counts>(%configuration, %rows, %record) : (index, index, tensor<4xi32>) -> ()
     %input = check.generate.fill value(1.0) : tensor<[%rows]x128xf16>
     %scales = check.generate.fill value(0.0) : tensor<[%rows]x2xf32>
     %gate = check.generate.fill value(0) : tensor<17408xi8>
@@ -155,9 +192,11 @@ check.scenario public @wide_quantized_prefill {
     check.generate<@pack_prompt_weights>(%gate, %up) : (tensor<17408xi8>, tensor<17408xi8>) -> ()
     check.generate<@set_prompt_scales>(%rows, %scales) : (index, tensor<[%rows]x2xf32>) -> ()
     %output = check.generate.fill value(-99.0) : tensor<[%rows]x128xf32>
-    check.compare<@project_prompt, @reference_prompt>(%input, %scales, %gate, %up, %output) : (tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>, tensor<17408xi8>, tensor<17408xi8>, tensor<[%rows]x128xf32>) -> () {
+    check.compare<@project_prompt, @reference_prompt>[%configuration](%record, %input, %scales, %gate, %up, %output) : [index](tensor<4xi32>, tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>, tensor<17408xi8>, tensor<17408xi8>, tensor<[%rows]x128xf32>) -> () {
       check.expect.approximate actual(%output) expected(%output) atol(5.0000000000000002e-05) rtol(0.0) nan(different) : tensor<[%rows]x128xf32>, tensor<[%rows]x128xf32>
     }
   }
   check.return
 }
+
+check.benchmark<@wide_quantized_prefill> @scaled_f16_prefill_benchmark
