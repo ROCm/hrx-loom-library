@@ -12,6 +12,11 @@ where to apply coefficients and rounding. Buffer readers and retained-carrier
 readers share the format interpretation without imposing a contraction schedule
 or an expanded-weight allocation.
 
+The [Q4_0 block reader](q4_0.loom) returns one scale and 32 signed codes.
+Every 18-byte record holds sixteen low nibbles, followed in channel order
+by the high nibbles of the same bytes. Code 8 represents zero. A vocabulary
+projection can reuse the decoded block across several draft tokens.
+
 Q4_K and Q5_K share an affine header. A consumer with a block's byte
 origin can read its scale and minimum once with
 `ggml_q4_k_load_scale_minimum`, then request either sixteen-code half of

@@ -13,7 +13,7 @@ reuse its weight coefficients across tokens and choose when to round each
 product. The Qwen3.5 attention value projection rounds both products before
 adding them.
 
-The [planar Q8_1 projection](q8_1_planar_panels.loom) serves four weight
+The [planar Q8_1 projection](q8_1_planar_panels.loom) serves five weight
 formats. The kernel fixes the input width, token and channel tile sizes, and
 GGUF tensor type at preparation. Its launch configuration calls
 `ggml_q8_1_planar_projection_geometry` with the live row and output counts and
@@ -33,10 +33,10 @@ weight providers used by the kernel.
 | --- | --- |
 | Q4_K (12), Q5_K (13) | Subtract the minimum times the stored activation-code sum from the weight-scaled integer dot, then apply the activation scale. |
 | Q6_K (14) | Round the low 16-code product, fuse the high product into it, then apply the activation scale. |
-| Q8_0 (8) | Multiply the two scales, then apply their product to the signed integer dot. |
+| Q4_0 (2), Q8_0 (8) | Multiply the two scales, then apply their product to the signed integer dot. Q4_0 centers its packed nibbles once for all selected rows. |
 
-A K-quant row contains whole 256-value records. Q8_0 accepts any whole
-32-value record. All four support partial token and channel tiles. The
+A K-quant row contains whole 256-value records. Q4_0 and Q8_0 accept any
+whole 32-value record. All five support partial token and channel tiles. The
 reduction uses descending XOR distances within each logical 32-lane group
 and adds the group results in order. Profiles with F64 arithmetic can
 specialize `ggml.q6k.q8_1_planar.widen_product` when fused F32 is unavailable.
