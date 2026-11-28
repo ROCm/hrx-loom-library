@@ -44,6 +44,12 @@ the contributions from 32 lanes. The projection owns the destinations and
 the sum across groups. Link the projection schedule together with the
 weight providers used by the kernel.
 
+A fused gate and up projection can call `ggml.q8_1_planar.dot_rows32` twice
+on the same activation codes, scales, and sums. Each call takes one decoded
+weight group and returns one F32 contribution per input row, in the supplied
+row order. The caller can therefore reduce and store the gate partials before
+loading the up weights. It owns the final activation, such as SiLU or tanh-GELU.
+
 | GGUF tensor type | Weight contribution for one 32-value group |
 | --- | --- |
 | Q4_K (12), Q5_K (13) | Subtract the minimum times the stored activation-code sum from the weight-scaled integer dot, then apply the activation scale. |
