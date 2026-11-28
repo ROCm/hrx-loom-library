@@ -6,6 +6,19 @@ and the stored activation-sum correction. The format accessors remain in
 [`motif/format/ggml`](../../format/ggml/); this package owns how their packets
 participate in a complete projection.
 
+When a projection has already unpacked 32 signed weight and activation
+codes, `ggml_dot_i8x32` returns their exact I32 dot product. A fused gate
+and up projection can reuse one activation packet for both weight banks.
+
+```loom
+%gate_dot = func.call pure @ggml_dot_i8x32(%gate_codes, %input_codes) : (vector<32xi8>, vector<32xi8>) -> (i32)
+%up_dot = func.call pure @ggml_dot_i8x32(%up_codes, %input_codes) : (vector<32xi8>, vector<32xi8>) -> (i32)
+```
+
+The caller applies the scales and any minimum correction, sums each bank's
+contributions, and applies the checkpoint's activation to the gate. Link
+[`//motif/linear/ggml:affine_dot`](affine_dot.loom) for the integer operation.
+
 Planar Q8_1 stores signed activation codes separately from their F32 scales.
 Q6_K uses two signed weight scales per 32 codes. `ggml_q6_k_q8_1_half_dots`
 returns the exact I32 contraction for each 16-code half. A projection can
