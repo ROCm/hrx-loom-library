@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "expert.h"
-#include "motif/tensor/topk.h"
+#include "motif/tensor/argmax.h"
 
 #include <loomcxx/kernel.h>
 

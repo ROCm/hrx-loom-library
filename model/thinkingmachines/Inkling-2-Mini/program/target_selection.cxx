@@ -4,7 +4,7 @@
 #include <loomcxx/kernel.h>
 #include <loomcxx/math.h>
 #include <stdfloat>
-#include "motif/tensor/topk.h"
+#include "motif/tensor/argmax.h"
 #include "epoch.h"
 #include "vocabulary.h"
 

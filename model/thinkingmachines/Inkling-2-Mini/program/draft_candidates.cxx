@@ -3,7 +3,7 @@
 
 #include <loomcxx/kernel.h>
 #include <stdfloat>
-#include "motif/tensor/topk.h"
+#include "motif/tensor/argmax.h"
 
 namespace kernel = loom::kernel;
 using BFloat = std::bfloat16_t;

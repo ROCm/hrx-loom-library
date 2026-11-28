@@ -8,7 +8,7 @@
 namespace selection {
 
 struct Winner {
-  // Highest finite candidate score.
+  // Highest score among eligible candidates.
   float score;
   // Lowest nonnegative ID attaining that score.
   unsigned id;

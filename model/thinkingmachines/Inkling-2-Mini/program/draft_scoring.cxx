@@ -6,7 +6,7 @@
 #include <loomcxx/target.h>
 #include <loomcxx/vector.h>
 #include <stdfloat>
-#include "motif/tensor/topk.h"
+#include "motif/tensor/argmax.h"
 #include "epoch.h"
 #include "vocabulary.h"
 
