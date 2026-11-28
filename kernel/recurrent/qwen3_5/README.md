@@ -14,9 +14,11 @@ value rather than another kernel.
 
 The launch consumes the family's trusted one-token work record and forkable
 row-origin table. State consists of the value-head recurrence matrices followed
-by three time-major F32 history rows for each layer. Fresh rows read zeros;
-continued rows read their selected source slot; aliased and forked publication
-write the same shifted history transition. Multi-token spans retain their
+by three time-major F32 history rows for each layer. Fresh rows read zeros.
+Continued rows read their selected source slot. On a committing span the kernel
+writes the shifted history into the destination, which can alias the source.
+Read-only verification (bit 2 of the span flags) emits activations and inverse
+norms while preserving both state slots. Multi-token spans retain their
 separate span-aware path in the calling program.
 
 The adjacent test uses an independent sequential oracle and covers every
