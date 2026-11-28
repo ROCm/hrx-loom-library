@@ -53,6 +53,8 @@ or model-wide configuration.
 
 For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
 
+For example, paged attention loads a query in groups of 16 channels. A lane loads `operand_elements` channels starting at `(lane / 16) * (16 - operand_elements)` within the group. Lanes 16–31 read from channel 0 on RDNA 3 and channel 8 on RDNA 4. When a partial tile publishes only its live queries, `element * element_stride + (lane / 16) * half_stride` locates each result channel within its group. The same attention kernel can use both layouts. [Wave32 fragment layout](matrix_wmma.loom)
+
 A projection can stage activations and output-major F16 weights in two shared panels. In this example each panel has 64 rows and a physical pitch of 72 half elements. Once the workgroup has published the panels, the weight reader supplies the right operand for a 16×16×16 tile at the requested K and output-column origins. The caller can reuse it across several activation tiles. [Transposed weight panels](matrix_transposed_rhs.loom)
 
 ```loom
