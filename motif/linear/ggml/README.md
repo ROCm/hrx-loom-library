@@ -23,7 +23,11 @@ same dimensions, the tensor type, and an overwrite or accumulate argument.
 
 Each worker gathers its token tile once and retains the activations across
 its output panels. One 32-code weight group then serves every token in the
-tile. The format chooses the reader and arithmetic together.
+tile. The [row contraction](q8_1_planar_rows.loom) reads the weight group,
+applies its format's dot product across the activation rows, and reduces
+the contributions from 32 lanes. The projection owns the destinations and
+the sum across groups. Link the projection schedule together with the
+weight providers used by the kernel.
 
 | GGUF tensor type | Weight contribution for one 32-value group |
 | --- | --- |
