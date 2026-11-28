@@ -270,9 +270,10 @@ qwen38_vision(
     name = "vision",
     attention = "//program/text/qwen3_8:vision_attention_parallel.loom",
     checkpoint = ":vision_checkpoint",
-    config = ":config",
 )
 ```
+
+A decoder with a compatible image checkpoint can use this projector independently of its text architecture. For example, an F16 matrix checkpoint with F16 patch weights and 2,048 language features returns `false, false, 2048` from `qwen38_vision_checkpoint`. The projector supplies its matrix target bindings and a default 256 × 256 still-image stage. The image service supplies the actual height, width, group count, and plane count for each request.
 
 The Inkling end-to-end check puts two distinguishable pictures of different sizes in one message, saves a checkpoint before the assistant names either picture, and forks two questions about the same history. Changing only the referenced picture should change the answer. The projector should run twice for the initial message, zero times for either question about a retained picture, and once for a single new upload. A separate device check that shortens a preceding speculative request exercises the row movement that single-request chat tests miss. [Inkling image checks](../model/thinkingmachines/Inkling-2-Mini/test/README.md#image-conditioned-conversations)
 

@@ -5,7 +5,7 @@
 
 load("//build_tools/bazel:defs.bzl", "loom_library")
 
-def qwen38_vision(name, checkpoint, config, attention):
+def qwen38_vision(name, checkpoint, attention):
     """Declare <name>_prepare and <name>_commands with the same checkpoint."""
     loom_library(
         name = name + "_prepare",
@@ -26,7 +26,6 @@ def qwen38_vision(name, checkpoint, config, attention):
         ],
         deps = [
             checkpoint,
-            config,
             "//motif/vision/qwen3_8:attention",
             "//motif/vision/qwen3_8:ffn",
             "//motif/vision/qwen3_8:key_value",
@@ -35,5 +34,6 @@ def qwen38_vision(name, checkpoint, config, attention):
             "//motif/vision/qwen3_8:patch",
             "//motif/vision/qwen3_8:resize",
             "//motif/vision/qwen3_8:workspace",
+            "//target:matrix",
         ],
     )
