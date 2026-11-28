@@ -140,6 +140,16 @@ The caller supplies whole 64-row and 64-channel tiles and K256 weight
 records. The inverse packing scale restores each output row to its
 original scale before publication or activation.
 
+The [plain projection](scaled_f16_matrix64_store.loom) and the
+[fused SwiGLU projection](scaled_f16_matrix64_swiglu.loom) both
+request sixteen consecutive F16 weights by format, row byte origin, and
+channel. A format provider owns the record layout and returns the values
+in channel order. The Q4_K, Q5_K, and Q6_K entries round the product to F16
+before adding the affine bias. A model whose decoder uses a single F16
+rounding supplies a constant true for `contract_weights`. Both choices
+specialize before kernel execution. The output view takes its alignment
+from the caller.
+
 ## Small Q5_K matrices with F32 storage
 
 `q5_k_f16_small.loom` contracts a complete 16- or 32-row input bank against
