@@ -43,14 +43,14 @@ or model-wide configuration.
 
 For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout` supplies the number of input elements per lane and the two strides mapping an accumulator register to its logical row. Bind `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` to the processor families in the composition. Both use 32 lanes and eight F32 results per lane. RDNA 3 alternates result rows between half-waves; RDNA 4 assigns eight consecutive rows to each half. A full fragment store handles this directly. The bounded BF16 store uses the same layout for partial tiles.
 
-The operand width can appear directly in a Loom vector type. For example, a projection stages activations and output-major weights in two 64×72 panels. A transposed view of the weight panel exposes K as its first dimension. The same two fragment loads then express the dot product on both layouts. Here `%tile` is 16 and `%prior` is the accumulator fragment.
+A projection can stage activations and output-major F16 weights in two shared panels. In this example each panel has 64 rows and a physical pitch of 72 half elements. Once the workgroup has published the panels, the weight reader supplies the right operand for a 16×16×16 tile at the requested K and output-column origins. The caller can reuse it across several activation tiles. [Transposed weight panels](matrix_transposed_rhs.loom)
 
 ```loom
-%elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
-%transposed = encoding.layout.strided [1, 72] : encoding<layout>
-%weights = buffer.view %weight_panel[%origin] : buffer -> view<72x64xf16, %transposed>
+%elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+%columns = index.constant 64 : index
+%pitch = index.constant 72 : index
 %lhs = vector.fragment.load<lhs> %activations[%row, %k] shape [%tile, %tile] : view<64x72xf16> -> vector<[%elements]xf16>
-%rhs = vector.fragment.load<rhs> %weights[%k, %column] shape [%tile, %tile] : view<72x64xf16, %transposed> -> vector<[%elements]xf16>
+%rhs = template.apply<@tensor.matrix.f16_16x16x16.load_transposed_rhs>(%elements, %columns, %pitch, %weight_panel, %k, %column) : (index, index, index, buffer, index, index) -> (vector<[%elements]xf16>)
 %sum = vector.mma %lhs, %rhs, %prior : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
 ```
 
