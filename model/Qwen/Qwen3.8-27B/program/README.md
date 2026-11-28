@@ -19,6 +19,9 @@ When the submitted rows fit in one 32-row projection panel, the target can
 read each weight tile once for those rows. Wider prompts use the matrix
 schedule. The single-owner decode path keeps its dot-product kernel. These
 choices use the same packet layout for every live token and owner count.
+Both layer kinds finish with the same feed-forward command. The caller supplies
+the useful cohort and live row count. The command owns the checkpoint weight
+bindings, projection schedule, temporary activations, and residual addition.
 Only selected output rows need a vocabulary projection. A solitary row uses
 the one-row contraction and empty windows submit zero workgroups.
 
