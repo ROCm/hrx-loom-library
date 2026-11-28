@@ -1,0 +1,113 @@
+// Compare a native matrix tile to a scalar sum over the visible keys for
+// each output column. Nonzero probabilities outside the window exercise
+// both boundaries. A masked NaN or infinity must leave a finite sum intact.
+// Allow native F32 dot-product rounding on the sixteen small products.
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
+template.decl pure @attention.windowed_value_f16(%elements: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %values: vector<[%elements]xf16>, %probabilities: vector<[%elements]xf16>, %initial: vector<8xf32>) -> (vector<8xf32>)
+
+kernel.def @window() {
+  %c1 = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%wave, %c1, %c1) : index
+} launch(%first: i32, %last: i32, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %tile = index.constant 16 : index
+  %c1 = scalar.constant 1 : i32
+  %elements, %row_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %lane = kernel.subgroup.lane.id : index
+  %column_index = index.rem %lane, %tile : index
+  %column = index.cast %column_index : index to i32
+  %half = index.div %lane, %tile : index
+  %key_base = index.mul %half, %elements : index
+  %first_element = index.rem %key_base, %tile : index
+  %first_word = index.cast %first_element : index to i32
+  %keys = vector.iota %first_word step %c1 : vector<[%elements]xi32>
+  %value_table = buffer.view %values[%origin] : buffer -> view<16x16xf16>
+  %weight_table = buffer.view %weights[%origin] : buffer -> view<16x16xf16>
+  %destination = buffer.view %output[%origin] : buffer -> view<16x16xf32>
+  %v = vector.fragment.load<lhs> %value_table[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%elements]xf16>
+  %p = vector.fragment.load<rhs> %weight_table[0, 0] shape [%tile, %tile] : view<16x16xf16> -> vector<[%elements]xf16>
+  %input = buffer.view %initial[%origin] : buffer -> view<16x16xf32>
+  %prior = vector.fragment.load<result> %input[0, 0] shape [%tile, %tile] : view<16x16xf32> -> vector<8xf32>
+  %result = template.apply<@attention.windowed_value_f16>(%elements, %keys, %column, %first, %last, %v, %p, %prior) pure : (index, vector<[%elements]xi32>, i32, i32, i32, vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>) -> (vector<8xf32>)
+  %fragment = vector.fragment<result> %result shape [%tile, %tile] : vector<8xf32>
+  vector.fragment.store<result> %fragment, %destination[0, 0] shape [%tile, %tile] : vector<8xf32>, view<16x16xf32>
+  kernel.return
+}
+
+func.def @reference(%first: i32, %last: i32, %values: buffer, %weights: buffer, %initial: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %input = buffer.view %initial[%origin] : buffer -> view<16x16xf32>
+  %v = buffer.view %values[%origin] : buffer -> view<16x16xf16>
+  %p = buffer.view %weights[%origin] : buffer -> view<16x16xf16>
+  %out = buffer.view %output[%origin] : buffer -> view<16x16xf32>
+  scf.for %row = [%c0 to %tile step %c1] {
+    scf.for %query = [%c0 to %tile step %c1] {
+      %q = index.cast %query : index to i32
+      %begin = scalar.addi %first, %q : i32
+      %end = scalar.addi %last, %q : i32
+      %prior = view.load %input[%row, %query] : view<16x16xf32> -> f32
+      %sum = scf.for %key = [%c0 to %tile step %c1](%acc = %prior : f32) -> (f32) {
+        %k = index.cast %key : index to i32
+        %after = scalar.cmpi sge, %k, %begin : i32
+        %before = scalar.cmpi sle, %k, %end : i32
+        %visible = scalar.andi %after, %before : i1
+        %next = scf.if %visible -> (f32) {
+          %value = view.load %v[%row, %key] : view<16x16xf16> -> f16
+          %weight = view.load %p[%key, %query] : view<16x16xf16> -> f16
+          %wide_value = scalar.extf %value : f16 to f32
+          %wide_weight = scalar.extf %weight : f16 to f32
+          %total = scalar.fmaf %wide_value, %wide_weight, %acc : f32
+          scf.yield %total : f32
+        } else {
+          scf.yield %acc : f32
+        }
+        scf.yield %next : f32
+      }
+      view.store %sum, %out[%row, %query] : f32, view<16x16xf32>
+    }
+  }
+  func.return
+}
+
+func.def @prepare(%trial: index, %values: buffer) -> (i32, i32) {
+  %origin = index.constant 0 : offset
+  %middle = index.constant 4 : index
+  %poison = index.cmp uge, %trial, %middle : index
+  scf.if %poison {
+    %v = buffer.view %values[%origin] : buffer -> view<16x16xf16>
+    %nan_bits = scalar.constant 32256 : i16
+    %nan = scalar.bitcast %nan_bits : i16 to f16
+    %positive = scalar.constant inf : f16
+    %negative = scalar.constant -inf : f16
+    view.store %nan, %v[4, 7] : f16, view<16x16xf16>
+    view.store %positive, %v[10, 14] : f16, view<16x16xf16>
+    view.store %negative, %v[12, 0] : f16, view<16x16xf16>
+  }
+  %lower = vector.constanti [-16, -16, -2, 16, -16, -2, -8, 1] : vector<8xi32>
+  %upper = vector.constanti [15, 0, 0, 16, 0, 0, -1, 1] : vector<8xi32>
+  %first = vector.extract %lower[%trial] : vector<8xi32> -> i32
+  %last = vector.extract %upper[%trial] : vector<8xi32> -> i32
+  func.return %first, %last : i32, i32
+}
+
+check.scenario public @value_windows {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[8](%trial: index, %entropy: check.entropy) {
+    %values = check.generate.iota offset(-2.0) step(1.0) period(5) : tensor<16x16xf16>
+    %weights = check.generate.iota offset(1.0) step(1.0) period(3) : tensor<16x16xf16>
+    %first, %last = check.generate<@prepare>(%trial, %values) : (index, tensor<16x16xf16>) -> (i32, i32)
+    %initial = check.generate.iota offset(-3.0) step(1.0) period(11) : tensor<16x16xf32>
+    %out = check.generate.fill value(-99.0) : tensor<16x16xf32>
+    check.compare<@window, @reference>(%first, %last, %values, %weights, %initial, %out) : (i32, i32, tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf32>, tensor<16x16xf32>) -> () {
+      check.expect.approximate actual(%out) expected(%out) atol(2.0000000000000002e-05) rtol(9.9999999999999995e-07) nan(same) : tensor<16x16xf32>, tensor<16x16xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@value_windows> @value_window_benchmark
