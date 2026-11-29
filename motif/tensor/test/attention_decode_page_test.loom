@@ -1,6 +1,5 @@
-// Head 1 has a unit score at positions 40 and 60. All its other live scores are
-// zero. The second head and the distinct values in each channel make both
-// cache addressing and the assignment of subgroup reductions observable.
+// Head 1 has two keys in different lanes and pages. Distinct values in each
+// channel make both cache addressing and the subgroup reductions observable.
 template.decl @attention.decode_page_f16(%heads: index, %width: index, %keys: view<16x[%heads]x32x[%width]xf16>, %values: view<16x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %page_position: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
 
 template.decl @attention.load_decode_f16(%rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %position: index, %begin: index, %end: index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
@@ -59,12 +58,26 @@ func.def @prepare(%trial: index, %keys: buffer, %values: buffer) -> (index, inde
   %k = buffer.view %keys[%origin] : buffer -> view<32x2x32x2xf16>
   %v = buffer.view %values[%origin] : buffer -> view<32x2x32x2xf16>
   %unit_score = scalar.constant 1.0 : f16
-  view.store %unit_score, %k[8, 1, 0, 0] : f16, view<32x2x32x2xf16>
-  view.store %unit_score, %k[28, 1, 31, 1] : f16, view<32x2x32x2xf16>
-  %begins = vector.constanti [32, 33, 40, 47, 48, 48, 39, 32, 46, 52] : vector<10xi32>
-  %ends = vector.constanti [48, 35, 41, 48, 48, 48, 42, 64, 53, 63] : vector<10xi32>
-  %lo = vector.extract %begins[%trial] : vector<10xi32> -> i32
-  %hi = vector.extract %ends[%trial] : vector<10xi32> -> i32
+  // Two large scores keep both pages relevant while exp(score) overflows F32.
+  // The final trial has a single live score whose raw exponential rounds to zero.
+  %extreme_start = index.constant 10 : index
+  %extreme = index.cmp uge, %trial, %extreme_start : index
+  %first_score, %last_score = scf.if %extreme -> (f16, f16) {
+    %case = index.sub %trial, %extreme_start : index
+    %first_scores = vector.constantf [96.0, 98.0, -104.0] : vector<3xf16>
+    %last_scores = vector.constantf [98.0, 96.0, 1.0] : vector<3xf16>
+    %first = vector.extract %first_scores[%case] : vector<3xf16> -> f16
+    %last = vector.extract %last_scores[%case] : vector<3xf16> -> f16
+    scf.yield %first, %last : f16, f16
+  } else {
+    scf.yield %unit_score, %unit_score : f16, f16
+  }
+  view.store %first_score, %k[8, 1, 0, 0] : f16, view<32x2x32x2xf16>
+  view.store %last_score, %k[28, 1, 31, 1] : f16, view<32x2x32x2xf16>
+  %begins = vector.constanti [32, 33, 40, 47, 48, 48, 39, 32, 46, 52, 35, 35, 40] : vector<13xi32>
+  %ends = vector.constanti [48, 35, 41, 48, 48, 48, 42, 64, 53, 63, 63, 63, 41] : vector<13xi32>
+  %lo = vector.extract %begins[%trial] : vector<13xi32> -> i32
+  %hi = vector.extract %ends[%trial] : vector<13xi32> -> i32
   %begin = index.cast %lo : i32 to index
   %end = index.cast %hi : i32 to index
   %page = index.constant 32 : index
@@ -108,21 +121,28 @@ func.def @reference(%begin: index, %end: index, %prior_peak: f32, %prior_mass: f
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %page = index.constant 32 : index
-  %special = index.constant 40 : index
-  %last_special = index.constant 60 : index
+  %k = buffer.view %keys[%origin] : buffer -> view<32x2x32x2xf16>
   %v = buffer.view %values[%origin] : buffer -> view<32x2x32x2xf16>
   %dst = buffer.view %out[%origin] : buffer -> view<32x4xf32>
   %prior_peak_wide = scalar.extf %prior_peak : f32 to f64
   %prior_mass_wide = scalar.extf %prior_mass : f32 to f64
   %c0_f64 = scalar.constant 0.0 : f64
   %c1_f64 = scalar.constant 1.0 : f64
-  %peak = scf.for %position = [%begin to %end step %c1](%prior = %prior_peak_wide : f64) -> (f64) {
-    %first_hit = index.cmp eq, %position, %special : index
-    %last_hit = index.cmp eq, %position, %last_special : index
-    %unit = scalar.ori %first_hit, %last_hit : i1
-    %score = scf.select %unit, %c1_f64, %c0_f64 : f64
+  %empty_scores = vector.splatf 0.0 : vector<32xf64>
+  %peak, %scores = scf.for %position = [%begin to %end step %c1](%prior = %prior_peak_wide : f64, %dots = %empty_scores : vector<32xf64>) -> (f64, vector<32xf64>) {
+    %row = index.sub %position, %page : index
+    %local = index.assume %row [range(%row, 0, 31)] : index
+    // The query is all ones. Sum the visible key's channels in F64 before
+    // computing any exponential, independently of the device tile size.
+    %score = scf.for %lane = [%c0 to %page step %c1](%partial = %c0_f64 : f64) -> (f64) {
+      %pair = vector.load %k[%local, 1, %lane, 0] : view<32x2x32x2xf16> -> vector<2xf16>
+      %wide = vector.extf %pair : vector<2xf16> to vector<2xf64>
+      %sum = vector.reduce<addf> %wide, %partial : vector<2xf64>, f64
+      scf.yield %sum : f64
+    }
+    %next_scores = vector.insert %score into %dots[%local] : f64, vector<32xf64>
     %max = scalar.maxnumf %prior, %score : f64
-    scf.yield %max : f64
+    scf.yield %max, %next_scores : f64, vector<32xf64>
   }
   %delta = scalar.subf %prior_peak_wide, %peak : f64
   %scale = scalar.expf %delta : f64
@@ -136,10 +156,7 @@ func.def @reference(%begin: index, %end: index, %prior_peak: f32, %prior_mass: f
         %local = index.assume %row [range(%row, 0, 31)] : index
         %half = view.load %v[%local, 1, %lane, %channel] : view<32x2x32x2xf16> -> f16
         %value = scalar.extf %half : f16 to f64
-        %first_hit = index.cmp eq, %position, %special : index
-        %last_hit = index.cmp eq, %position, %last_special : index
-        %unit = scalar.ori %first_hit, %last_hit : i1
-        %score = scf.select %unit, %c1_f64, %c0_f64 : f64
+        %score = vector.extract %scores[%local] : vector<32xf64> -> f64
         %shifted = scalar.subf %score, %peak : f64
         %weight = scalar.expf %shifted : f64
         %weighted = scalar.fmaf %weight, %value, %s : f64
@@ -160,7 +177,7 @@ func.def @reference(%begin: index, %end: index, %prior_peak: f32, %prior_mass: f
 
 check.scenario public @decode_page {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
-  check.trial[10](%trial: index, %entropy: check.entropy) {
+  check.trial[13](%trial: index, %entropy: check.entropy) {
     %keys = check.generate.fill value(0.0) : tensor<32x2x32x2xf16>
     %values = check.generate.iota offset(-2.0) step(0.25) period(97) : tensor<32x2x32x2xf16>
     %begin, %end, %peak, %mass = check.generate<@prepare>(%trial, %keys, %values) : (index, tensor<32x2x32x2xf16>, tensor<32x2x32x2xf16>) -> (index, index, f32, f32)
