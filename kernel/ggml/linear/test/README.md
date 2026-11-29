@@ -18,12 +18,18 @@ last output channel all require a second visit by the first workitems.
 
 The optional
 `//kernel/ggml/linear/test:planar_projection_stress` target checks the same
-projection at 2,560 × 8,192 and 4,096 × 2,560 (input × output channels).
-Its four- and five-token workloads cross the four-row tile boundary. For
-timing, run the linked module’s `@planar_projection_scores` benchmark with
-the two budgets at the same shape. The 512- and 10,000-workgroup budgets
-change how many output panels a worker visits while keeping the packed
-weights, activation scales, and analytical oracle identical.
+projection at full layer widths. Q5_K and Q8_0 both cover 4,096 × 2,560
+(input × output channels). Q5_K also covers 2,560 × 8,192. Q8_0 covers
+both 4,096 × 6,656 and its transpose. Four and five live tokens exercise
+one and two token tiles respectively.
+
+For timing, run the linked module’s `@planar_projection_scores` benchmark
+with both workgroup budgets at the same shape and encoding. For example,
+at four tokens and 6,656 Q8_0 output channels, a 640-group budget makes
+each group reuse its activation tile across ten or eleven weight columns.
+A 10,000-group budget assigns one group per column. The signed weights,
+row scales, complete output, and untouched guard row are checked in both
+configurations.
 
 Source overviews explain oracle independence and numerical acceptance;
 scenarios own workload fanout. The [development guide](../../../../docs/development.md#build-and-check)
