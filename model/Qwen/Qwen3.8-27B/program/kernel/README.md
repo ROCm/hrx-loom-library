@@ -81,6 +81,14 @@ eight channels and the live token count. The shared kernel checks numerical
 accuracy and tile boundaries. The model checks its in-place preparation
 followed by consumption.
 
+Query and key preparation share a 256-channel head transform in decode and
+prefill. The workgroup reduces the full head's sum of squares, then each lane
+applies the shared weighted RMS to its own channel. The first 64 lanes exchange
+partners 32 channels apart for rotary position encoding. The other 192 carry
+their normalized values straight to the output. The caller supplies each
+pair's text or media position independently of where the key is cached.
+[Query and key preparation](attention_common.loom)
+
 Attention separates preparation, cache publication, history partitions, and
 merge. Four subgroups share each 16-query by 64-cache-row panel. Their actual
 width determines the staging stride, fragment carriers, score packets, and
