@@ -41,6 +41,8 @@ When softmax has already zeroed the excluded probabilities, `attention.value_pan
 
 For a projection with one partial sum per lane, `tensor_sum_f32_lanes32` returns the F32 sum to every lane in each group of 32. When each lane owns several rows, pass the row count, logical lane, and vector of partial sums to `tensor.sum_rows_f32.lanes32`. Sixteen rows give lanes 0–1 the sum for row 0, lanes 2–3 the sum for row 1, and so on. Each stage halves the row bank while exchanging contributions with a partner lane. The caller chooses which lanes publish to memory.
 
+When each lane needs all row scores, pass its own score to `tensor.gather_rows_f32.lanes32`. For eight rows, lane 7 receives the values from lanes 3, 7, 11, 15, 19, 23, 27, and 31, in order. Decode attention can compute a weight on its owning lanes, then distribute the weights for each lane’s private value channels. [Row gather](row_gather.loom)
+
 A fused gate and up projection can gather token rows once in lane-dependent order and reuse them for both weights. For four rows, lane 8 owns row 1 and gathers rows `[1, 0, 3, 2]`. In general, slot `s` holds row `s ^ owner`. Pass those partial sums to `tensor.sum_rows_f32.xor_ordered`. Each lane gets the sum for its own row using the same addition order, and the reduction needs no lane-dependent selects. [Row sums](row_sum.loom)
 
 For [greedy token selection](argmax.loom), each lane can scan its share of a vocabulary row with `selection_argmax_f32_pair`. Pass the lane winners to `selection.argmax_f32.workgroup` to get the maximum score and lowest token ID with that score. The result has the same two fields as the input, so a second workgroup can merge partition winners with the same operation.
