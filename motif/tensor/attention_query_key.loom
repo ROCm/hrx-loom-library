@@ -1,3 +1,15 @@
+// Accumulate one 16-channel slice. The query operand is in native lane order.
+template.decl @attention.query_key_step_f16(%elements: index, %rows: index, %pitch: index, %keys: view<[%rows]x[%pitch]xf16>, %first_key: index, %channel: index, %query: vector<[%elements]xf16>, %prior: vector<8xf32>) -> (vector<8xf32>)
+
+template.def<@attention.query_key_step_f16> device @attention_query_key_step_f16(%elements: index, %rows: index, %pitch: index, %keys: view<[%rows]x[%pitch]xf16>, %first_key: index, %channel: index, %query: vector<[%elements]xf16>, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %tile = index.constant 16 : index
+  %key = vector.fragment.load<lhs> %keys[%first_key, %channel] shape [%tile, %tile] : view<[%rows]x[%pitch]xf16> -> vector<[%elements]xf16>
+  %right = vector.fragment<rhs> %query shape [%tile, %tile] : vector<[%elements]xf16>
+  %acc = vector.fragment<init> %prior shape [%tile, %tile] : vector<8xf32>
+  %next = vector.mma %key, %right, %acc : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+  template.return %next : vector<8xf32>
+}
+
 // Score 16 keys against 16 queries. Keys are [key, channel] in a published
 // panel. Each retained query fragment is [16 channels, 16 query positions].
 // The bank advances through K in units of 16 with F32 accumulation. Callers
@@ -12,11 +24,34 @@ template.def<@attention.query_key_f16> device @attention_query_key_f16(%steps: i
   %initial = vector.fragment<init> %empty shape [%tile, %tile] : vector<8xf32>
   %score = scf.for %step = [%c0 to %steps step %c1](%prior = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
     %channel = index.madd %step, %tile, %first_channel : index
-    %key = vector.fragment.load<lhs> %keys[%first_key, %channel] shape [%tile, %tile] : view<[%key_rows]x[%pitch]xf16> -> vector<[%elements]xf16>
     %values = vector.extract %query[%step] : vector<[%steps]x[%elements]xf16> -> vector<[%elements]xf16>
-    %right = vector.fragment<rhs> %values shape [%tile, %tile] : vector<[%elements]xf16>
-    %acc = vector.fragment<init> %prior shape [%tile, %tile] : vector<8xf32>
-    %next = vector.mma %key, %right, %acc : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+    %next = template.apply<@attention.query_key_step_f16>(%elements, %key_rows, %pitch, %keys, %first_key, %channel, %values, %prior) : (index, index, index, view<[%key_rows]x[%pitch]xf16>, index, index, vector<[%elements]xf16>, vector<8xf32>) -> (vector<8xf32>)
+    scf.yield %next : vector<8xf32>
+  }
+  template.return %score : vector<8xf32>
+}
+
+// The two half-waves use the same 16 query rows. Each lane supplies a view of
+// its row with at least 16 * steps contiguous channels. Both halves read all
+// 16 channels on replicated operands, or eight consecutive channels each on
+// split operands. first_channel selects the origin in the key panel.
+template.decl @attention.query_key_row_f32(%steps: index, %elements: index, %key_rows: index, %pitch: index, %keys: view<[%key_rows]x[%pitch]xf16>, %first_key: index, %first_channel: index, %width: index, %query: view<[%width]xf32>) -> (vector<8xf32>)
+
+template.def<@attention.query_key_row_f32> device requires [#target.subgroup.size<32>] @attention_query_key_row_f32(%steps: index, %elements: index, %key_rows: index, %pitch: index, %keys: view<[%key_rows]x[%pitch]xf16>, %first_key: index, %first_channel: index, %width: index, %query: view<[%width]xf32>) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %lane = kernel.subgroup.lane.id : index
+  %half = index.div %lane, %tile : index
+  %half_stride = index.sub %tile, %elements : index
+  %first = index.mul %half, %half_stride : index
+  %initial = vector.splatf 0.0 : vector<8xf32>
+  %score = scf.for %step = [%c0 to %steps step %c1](%prior = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %query_channel = index.madd %step, %tile, %first : index
+    %raw = vector.load %query[%query_channel] : view<[%width]xf32> -> vector<[%elements]xf32>
+    %values = vector.fptrunc %raw : vector<[%elements]xf32> to vector<[%elements]xf16>
+    %key_channel = index.madd %step, %tile, %first_channel : index
+    %next = template.apply<@attention.query_key_step_f16>(%elements, %key_rows, %pitch, %keys, %first_key, %key_channel, %values, %prior) : (index, index, index, view<[%key_rows]x[%pitch]xf16>, index, index, vector<[%elements]xf16>, vector<8xf32>) -> (vector<8xf32>)
     scf.yield %next : vector<8xf32>
   }
   template.return %score : vector<8xf32>
