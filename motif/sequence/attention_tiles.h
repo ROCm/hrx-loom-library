@@ -20,4 +20,23 @@ constexpr unsigned workers = 256;
     loom::type::index physical_rows, loom::type::index emitted_rows,
     Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count);
 
+struct TileRun {
+  // First physical row of this complete 16-row tile.
+  unsigned row;
+  // Number of complete 16-row tiles immediately preceding this tile in its run.
+  unsigned preceding;
+  // Number of complete 16-row tiles immediately following this tile in its run.
+  unsigned following;
+};
+
+[[loom::symbol("sequence_attention_tile_run")]] TileRun tile_run(unsigned entry);
+
+// Full-tile entries pack the first row in bits 0..12 and the number of
+// consecutive full tiles on either side in bits 13..21 and 22..30. Each
+// such tile belongs to the same resident and continues its absolute positions.
+// Partial tiles and individual rows retain their ordinary row IDs.
+[[loom::symbol("sequence_attention_classify_tile_runs")]] void classify_tile_runs(
+    loom::type::index physical_rows, loom::type::index emitted_rows,
+    Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count);
+
 }  // namespace sequence::attention

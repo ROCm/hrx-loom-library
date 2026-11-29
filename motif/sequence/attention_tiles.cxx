@@ -20,6 +20,16 @@ constexpr unsigned tile_rows = 16;
 constexpr unsigned short_run = 8;
 constexpr auto exclusive = kernel::scan_mode::exclusive;
 
+// At most 8,192 rows form 512 full tiles. A tile has at most 511 neighbors on either side.
+constexpr unsigned row_bits = 13;
+constexpr unsigned neighbor_bits = 9;
+constexpr unsigned row_mask = (1u << row_bits) - 1;
+constexpr unsigned neighbor_mask = (1u << neighbor_bits) - 1;
+
+[[loom::inline]] TileRun tile_run(unsigned entry) {
+  return {entry & row_mask, (entry >> row_bits) & neighbor_mask, entry >> (row_bits + neighbor_bits)};
+}
+
 [[loom::inline]] static type::index list_index(unsigned row, type::index extent) {
   auto index = loom::index::cast(row);
   loom::assume(loom::predicate::ge(index, 0));
@@ -40,7 +50,8 @@ constexpr auto exclusive = kernel::scan_mode::exclusive;
 // three words are resident ID, absolute position, and an active flag. Adjacent
 // records belong to the same run when both are active, on the same resident,
 // and their positions are consecutive. A scheduler span may end inside a run.
-[[loom::inline]] void classify_tiles(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+template <bool record_runs>
+[[loom::inline]] static void partition_tiles(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
   loom::assume(loom::predicate::range(physical_rows, 16, 8192));
   unsigned size = loom::index::cast<unsigned>(physical_rows);
   unsigned limit = loom::index::cast<unsigned>(emitted_rows);
@@ -81,6 +92,7 @@ constexpr auto exclusive = kernel::scan_mode::exclusive;
   unsigned preceding = kernel::workgroup::scan::maxui<exclusive>(last_boundary);
   unsigned following = kernel::workgroup::scan::minui<exclusive, kernel::scan_direction::reverse>(first_boundary);
   unsigned limit_boundary = following < size ? following : size;
+  unsigned first_tile = 0, second_tile = 0;
   unsigned full = 0, partial = 0, individual = 0;
   for (unsigned i = 0; i < count; ++i) {
     unsigned row = first_row + i, bit = 1u << i;
@@ -91,6 +103,13 @@ constexpr auto exclusive = kernel::scan_mode::exclusive;
     if (!(active & bit) || end - begin <= short_run) {
       if (row < limit) individual |= bit;
     } else if ((aligned & bit) && end - row >= tile_rows) {
+      if constexpr (record_runs) {
+        unsigned before = (row - begin) / tile_rows;
+        unsigned after = (end - row) / tile_rows - 1;
+        unsigned entry = row | (before << row_bits) | (after << (row_bits + neighbor_bits));
+        if (full) second_tile = entry;
+        else first_tile = entry;
+      }
       full |= bit;
     } else if (row < limit && ((aligned & bit) || begin == row)) {
       partial |= bit;
@@ -102,7 +121,13 @@ constexpr auto exclusive = kernel::scan_mode::exclusive;
   Counts counts = {scalar::ctpopi(full), scalar::ctpopi(partial), scalar::ctpopi(individual)};
   Counts slots = kernel::workgroup::scan::addi<exclusive>(counts);
   unsigned full_count = kernel::workgroup::reduce::addi(counts[0]);
-  write_ids(full, first_row, 1 + slots[0], physical_rows, tile_ids);
+  if constexpr (record_runs) {
+    // Each worker covers at most 32 rows. Consecutive full tiles use 16 disjoint rows.
+    if (full) view::store(first_tile, tile_ids, list_index(1 + slots[0], physical_rows));
+    if (counts[0] == 2) view::store(second_tile, tile_ids, list_index(2 + slots[0], physical_rows));
+  } else {
+    write_ids(full, first_row, 1 + slots[0], physical_rows, tile_ids);
+  }
   write_ids(partial, first_row, size / 2 + 1 + slots[1], physical_rows, tile_ids);
   write_ids(individual, first_row, slots[2], physical_rows, fallback_ids);
   for (unsigned i = full_count + worker; i < size / tile_rows; i += workers)
@@ -113,6 +138,14 @@ constexpr auto exclusive = kernel::scan_mode::exclusive;
     auto output_count = loom::buffer::view<1>(fallback_count, {});
     view::store(slots[2] + counts[2], output_count, type::index{0});
   }
+}
+
+[[loom::inline]] void classify_tiles(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+  partition_tiles<false>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
+}
+
+[[loom::inline]] void classify_tile_runs(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+  partition_tiles<true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
 }
 
 }  // namespace sequence::attention

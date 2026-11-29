@@ -82,3 +82,61 @@ LOOM_CHECK_SCENARIO(attention_tile_lists) {
 }
 
 LOOM_CHECK_BENCHMARK(classify_attention_rows, attention_tile_lists);
+
+constexpr unsigned packet_rows = 8192;
+constexpr unsigned full_tiles = packet_rows / 16;
+
+// The uninterrupted packet fills both nine-bit neighbor counts to their maximum.
+// Splitting between residents keeps the same positions and physical tile IDs.
+static unsigned prepare_run(check::ordinal trial, Buffer storage) {
+  auto records = loom::buffer::view<packet_rows, 4>(storage, {});
+  for (unsigned i = 0; i < packet_rows; ++i) {
+    view::store(unsigned(trial) && i >= packet_rows / 2 ? 1u : 0u, records, i, 0);
+    view::store(i, records, i, 1);
+    view::store(1u, records, i, 2);
+  }
+  return packet_rows;
+}
+
+[[loom::kernel(configure)]] void classify_runs(unsigned size, Buffer records, Buffer tiles, Buffer fallback, Buffer count) {
+  auto extent = loom::index::cast(size);
+  attention::classify_tile_runs(extent, extent, records, tiles, fallback, count);
+}
+
+static void reference_runs(unsigned, Buffer records, Buffer tiles, Buffer, Buffer count) {
+  auto input = loom::buffer::view<packet_rows, 4>(records, {});
+  auto output = loom::buffer::view<packet_rows>(tiles, {});
+  unsigned run_tiles = view::load(input, packet_rows - 1, 0) ? full_tiles / 2 : full_tiles;
+  view::store(full_tiles, output, 0);
+  view::store(0u, output, packet_rows / 2);
+  for (unsigned i = 0; i < full_tiles; ++i) {
+    unsigned preceding = i % run_tiles, following = run_tiles - preceding - 1;
+    view::store(16 * i | (preceding << 13) | (following << 22), output, 1 + i);
+  }
+  view::store(0u, loom::buffer::view<1>(count, {}), 0);
+}
+
+LOOM_CHECK_SCENARIO(attention_tile_runs) {
+  check::trial<2>([](check::ordinal trial, check::entropy) {
+    const auto records = check::fill<4 * packet_rows, unsigned>(0);
+    const auto size = check::generate<prepare_run>(trial, records);
+    const auto tiles = check::fill<packet_rows, unsigned>(~0u);
+    const auto fallback = check::fill<packet_rows, unsigned>(~0u);
+    const auto count = check::fill<1, unsigned>(~0u);
+    check::compare<classify_runs, reference_runs>(kernel::workload(1u), size, records, tiles, fallback, count, [&] {
+      check::expect_bitwise(tiles, tiles);
+      check::expect_bitwise(fallback, fallback);
+      check::expect_bitwise(count, count);
+    });
+  });
+}
+
+static bool decodes_penultimate_tile() {
+  auto run = attention::tile_run(8160u | (510u << 13) | (1u << 22));
+  return run.row == 8160 && run.preceding == 510 && run.following == 1;
+}
+
+LOOM_CHECK_CASE(full_tile_run_entry) {
+  const bool decoded = decodes_penultimate_tile();
+  check::expect_equal(decoded, true);
+}

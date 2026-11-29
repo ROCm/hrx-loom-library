@@ -16,6 +16,14 @@ and compacts the three lists in row order. The caller can include inactive
 rows in the individual list to clear their outputs, or stop emission at the
 live batch length when the physical buffer has padding.
 
+A prefill kernel can process several full tiles from one resident together.
+`classify_tile_runs` records the complete tiles on either side of each full
+tile in its four-byte entry. For example, a run covering absolute positions
+9 through 64 has full tiles at 16, 32, and 48. Calling `tile_run(entry)` on
+the middle one returns its physical row and one neighbor in each direction.
+A layer can choose its tile width directly from the list, even when a
+scheduler span ends inside the run.
+
 Gated DeltaNet replay reads adjacent QKV, alpha, and beta planes for each
 recurrent layer. Each is a row-major matrix with the producer's physical row
 capacity. With two rows of 16, 4, and 4 bytes, the second layer starts its
