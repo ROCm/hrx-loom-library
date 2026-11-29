@@ -19,6 +19,19 @@ The caller applies the scales and any minimum correction, sums each bank's
 contributions, and applies the checkpoint's activation to the gate. Link
 [`//motif/linear/ggml:affine_dot`](affine_dot.loom) for the integer operation.
 
+For a complete Q4_K or Q5_K group against planar Q8_1, the same library
+also supplies the affine contraction. A kernel can keep its own weight
+reader, lane reduction, and launch geometry.
+
+```loom
+%partial = template.apply<@ggml.qk.affine_q8_1_planar_dot>(%weights, %weight_scale, %weight_minimum, %activations, %activation_scale, %code_sum) : (vector<32xi8>, f32, f32, vector<32xi8>, f32, f32) -> (f32)
+```
+
+`%code_sum` is the sum of the 32 signed activation codes before scaling.
+The motif multiplies the integer dot by the weight scale, subtracts
+`weight_minimum * code_sum`, then multiplies by the activation scale.
+This order preserves small differences between the first two products.
+
 Planar Q8_1 stores signed activation codes separately from their F32 scales.
 Q6_K uses two signed weight scales per 32 codes. `ggml_q6_k_q8_1_half_dots`
 returns the exact I32 contraction for each 16-code half. A projection can
