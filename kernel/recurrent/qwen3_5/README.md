@@ -64,3 +64,36 @@ packed channels and scale pairs against a closed-form reference when scenario
 correctness is enabled. Build `:gdn_gate_scaled_f16_stress_benchmark_module`
 in this package and select that benchmark on the desired device. See the
 [benchmark workflow](../../../docs/development.md#check-a-kernel-and-inspect-its-cost).
+
+## Publishing planar Q8 projection input
+
+Use `@qwen35_gdn_gate_q8_1` when the next projection consumes GGML planar
+Q8_1 activations. It takes the same raw values, weights, gate logits, and
+token records as the scaled F16 entry. Both the launch configuration and
+kernel body receive the trained head count and the number of token rows.
+
+```loom
+kernel.launch @qwen35_gdn_gate_q8_1[%value_heads, %tokens](%value_heads, %tokens, %info, %raw, %weights, %logits, %packed) : [index, index](index, index, buffer, buffer, view<128xf32>, buffer, buffer)
+```
+
+Allocate a disjoint output buffer with 160 bytes per head per token. The
+first plane holds four blocks of 32 signed codes per head. The second holds
+a pair of F32 values per block, the scale rounded through F16 and the signed
+sum of the codes. An inactive token clears both planes for its row. A
+zero-token launch preserves the entire output.
+
+Normalization spans all 128 channels of a head. Quantization uses a separate
+scale for each group of 32 channels. On subgroups with at least 16 lanes,
+four adjacent lanes already hold each complete quantization block after
+gating. They write it directly from registers. Shorter subgroups assign
+a full head to each lane and use the same GGML format. Up to 64 rows run
+in parallel per group of heads. Larger batches reuse the channel weights
+across rows and need no device compute-unit count. The caller chooses the
+projection format. Its batch threshold stays in the model program.
+
+The checked `@gated_q8_shapes` benchmark in `gdn_gate_q8_1_stress` covers
+all four head counts at 1, 4, 16, 17, 63, 64, and 129 tokens, including a
+partial final trip through the row loop. The ordinary
+`gdn_gate_q8_1_checks` suite compares every output byte with a scalar
+reference, including signed rounding boundaries, masked rows, and the
+scale and sum read by the projection.
