@@ -5,9 +5,15 @@
 //
 // The caller supplies whole tiles of rows and output channels, the encoded
 // weight stride in bytes, and an integral number of K64 steps. A plain tile
-// produces 128 output channels. A SwiGLU tile produces 64 from two matrices.
+// produces 128 output channels. A gated tile produces 64 from two matrices.
 // Each input row is already scaled to F16. Scale word 0 marks live tiles,
 // and word 1 restores the F32 output before the optional activation.
+
+func.decl @ggml.scaled_f16.publish_scale(%scaled_output: i1, %output_group: index, %in_tile: i1, %rows: index, %row: index, %packing_scale: f32, %output_scales: buffer)
+
+func.decl pure @ggml.scaled_f16.gated_product(%gelu: i1, %gate: vector<8xf32>, %up: vector<8xf32>) -> (vector<8xf32>)
+
+func.decl @ggml.scaled_f16.store_fragment(%half: i1, %first: index, %tile_rows: index, %tile_columns: index, %stride: index, %output: buffer, %row: index, %column: index, %fragment: vector<8xf32>)
 
 template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
 
@@ -17,9 +23,9 @@ template.decl @ggml.scaled_f16.prefetch16(%format: index, %words: index, %weight
 
 template.decl @ggml.scaled_f16.decode16(%format: index, %contract_weights: i1, %words: index, %column: index, %packet: vector<[%words]xi32>, %scale_code: i8, %factor: f16) -> (vector<16xf16>)
 
-template.decl @ggml.linear.scaled_f16_wide(%tile_rows: index, %fused: i1, %logical_rhs: i1, %contract_weights: i1, %format: index, %packet_words: index, %weight_stride: offset, %rows: index, %k: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
+template.decl @ggml.linear.scaled_f16_wide(%tile_rows: index, %fused: i1, %logical_rhs: i1, %contract_weights: i1, %format: index, %packet_words: index, %weight_stride: offset, %rows: index, %k: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %up_weight: buffer, %output: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer)
 
-template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.size<32>] @scaled_f16_wide(%tile_rows: index, %fused: i1, %logical_rhs: i1, %contract_weights: i1, %format: index, %packet_words: index, %weight_stride: offset, %rows: index, %k: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) where [range(%tile_rows, 128, 256), power_of_two(%tile_rows)] {
+template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.size<32>] @scaled_f16_wide(%tile_rows: index, %fused: i1, %logical_rhs: i1, %contract_weights: i1, %format: index, %packet_words: index, %weight_stride: offset, %rows: index, %k: index, %outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %up_weight: buffer, %output: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer) where [range(%tile_rows, 128, 256), power_of_two(%tile_rows)] {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -68,6 +74,7 @@ template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.siz
   %maximum = kernel.workgroup.reduce<maxnumf> %magnitude : f32
   %zero_float = scalar.constant 0.0 : f32
   %live = scalar.cmpf one, %maximum, %zero_float : f32
+  func.call @ggml.scaled_f16.publish_scale(%scaled_output, %output_group, %in_tile, %rows, %inspect_row, %packing_scale, %output_scales) : (i1, index, i1, index, index, f32, buffer)
   scf.if %live {
     %activation_elements = index.mul %tile_rows, %pitch : index
     %activation_bytes = index.scale %activation_elements, %half_bytes : index, offset -> offset
@@ -216,9 +223,19 @@ template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.siz
       scf.yield %panel_result, %next_a, %next_a_scale, %next_a_factor, %next_b, %next_b_scale, %next_b_factor, %next_x : vector<[%cells]x8xf32>, vector<[%packet_words]xi32>, i8, f16, vector<[%packet_words]xi32>, i8, f16, vector<[%activation_packets]x32xf16>
     }
 
-    // The last K64 barrier retired the activation tile. Reuse its storage
-    // to broadcast each row's inverse scale in the native accumulator layout.
-    %inverses = buffer.view %activation_storage[%origin] : buffer -> view<[%tile_rows]x16xf32>
+    // The 128-row GeGLU schedule keeps a separate row-scale panel. Reusing
+    // the activation panel saves 8 KiB per workgroup and can change residency.
+    // SwiGLU and the taller tiles use that smaller footprint.
+    %dedicated_scales = scalar.andi %separate_planes, %gelu : i1
+    %scale_storage = scf.if %dedicated_scales -> (buffer) {
+      %elements = index.mul %tile_rows, %fragment_size : index
+      %bytes = index.scale %elements, %float_bytes : index, offset -> offset
+      %panel = buffer.alloca<workgroup> align(16) %bytes : buffer
+      scf.yield %panel : buffer
+    } else {
+      scf.yield %activation_storage : buffer
+    }
+    %inverses = buffer.view %scale_storage[%origin] : buffer -> view<[%tile_rows]x16xf32>
     scf.if %in_tile {
       %row_index = index.add %row_base, %thread : index
       %row = index.assume %row_index [lt(%row_index, %rows)] : index
@@ -227,10 +244,7 @@ template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.siz
       vector.store %replicated, %inverses[%thread, 0] : vector<16xf32>, view<[%tile_rows]x16xf32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %layout = encoding.layout.strided [%outputs, %c1] : encoding<layout>
     %first_element = index.madd %row_base, %outputs, %output_base : index
-    %byte_offset = index.scale %first_element, %float_bytes : index, offset -> offset
-    %out = buffer.view %output[%byte_offset] : buffer -> view<[%tile_rows]x[%output_columns]xf32, %layout>
     scf.for %r = [%c0 to %row_fragments step %c1] unroll {
       %row = index.madd %r, %fragment_size, %wave_row : index
       %inverse = vector.fragment.load<result> %inverses[%row, 0] shape [%fragment_size, %fragment_size] : view<[%tile_rows]x16xf32> -> vector<8xf32>
@@ -242,8 +256,7 @@ template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.siz
           %other = index.add %cell, %fragments_per_plane : index
           %up = vector.extract %result[%other] : vector<[%cells]x8xf32> -> vector<8xf32>
           %scaled_up = vector.mulf %up, %inverse : vector<8xf32>
-          %gate = vector.siluf<afn> %scaled : vector<8xf32>
-          %gated = vector.mulf %gate, %scaled_up : vector<8xf32>
+          %gated = func.call pure @ggml.scaled_f16.gated_product(%gelu, %scaled, %scaled_up) : (i1, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
           scf.yield %gated : vector<8xf32>
         } else {
           %addend = vector.splatf 0.0 : vector<8xf32>
@@ -251,8 +264,7 @@ template.def<@ggml.linear.scaled_f16_wide> device requires [#target.subgroup.siz
           scf.yield %stored : vector<8xf32>
         }
         %column = index.madd %c, %fragment_size, %wave_column : index
-        %fragment = vector.fragment<result> %value shape [%fragment_size, %fragment_size] : vector<8xf32>
-        vector.fragment.store<result> %fragment, %out[%row, %column] shape [%fragment_size, %fragment_size] : vector<8xf32>, view<[%tile_rows]x[%output_columns]xf32, %layout>
+        func.call @ggml.scaled_f16.store_fragment(%scaled_output, %first_element, %tile_rows, %output_columns, %outputs, %output, %row, %column, %value) : (i1, index, index, index, index, buffer, index, index, vector<8xf32>)
       }
     }
   }

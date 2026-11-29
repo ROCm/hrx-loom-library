@@ -173,7 +173,7 @@ records. The inverse packing scale restores each output row to its
 original scale before publication or activation.
 
 The [plain projection](scaled_f16_matrix64_store.loom) and the
-[fused SwiGLU projection](scaled_f16_matrix64_swiglu.loom) both
+[fused gate and up projection](scaled_f16_matrix64_gated.loom) both
 request sixteen consecutive F16 weights by format, row byte origin, and
 channel. A format provider owns the record layout and returns the values
 in channel order. The Q4_K, Q5_K, and Q6_K entries round the product to F16
@@ -204,10 +204,13 @@ in its launch body:
 template.apply<@ggml.linear.scaled_f16.store>(%tile, %format, %contract, %rows, %k, %channels, %input, %scales, %weights, %output) : (index, index, i1, index, index, index, buffer, buffer, buffer, buffer)
 ```
 
-Link the [store](scaled_f16_prefill_store.loom) or
-[SwiGLU](scaled_f16_prefill_swiglu.loom) entry and the weight provider for
-the selected format. SwiGLU takes the up weights immediately after the gate
-weights. All entries use 256 workitems in eight wave32 subgroups. Workgroup
+Link the [plain projection](scaled_f16_prefill_store.loom),
+[SwiGLU](scaled_f16_prefill_swiglu.loom), or
+[GeGLU](scaled_f16_prefill_geglu.loom) with the provider for the selected
+weight format. Both gated projections take the up weights immediately after
+the gate weights. The same activation fragment feeds both dot products. The
+caller selects the gate specified by its checkpoint. All entries use 256
+workitems in eight wave32 subgroups. Workgroup
 x selects output channels and workgroup y selects rows. A 64-row tile
 produces 64 channels. The [128- and 256-row tiles](scaled_f16_wide.loom)
 produce 128 plain channels or 64 fused channels.
@@ -215,10 +218,17 @@ produce 128 plain channels or 64 fused channels.
 Both wide heights advance by 64 input values. Each lane holds the next
 compressed weight packet in registers while the workgroup contracts the
 current panel. Each native activation fragment feeds four matrix products.
-After the last panel the workgroup reuses its activation storage for the
-per-row inverse scales. Whole tiles with zero packing scales retain their
-previous output. The launch supplies whole row and channel tiles and a K
-extent divisible by both 64 and the weight record length.
+The launch supplies whole row and channel tiles and a K extent divisible
+by both 64 and the weight record length. Whole tiles with zero packing
+scales retain their previous output.
+
+`ggml.linear.scaled_f16.geglu` stores the F32 product of tanh-GELU of the
+gate and the up projection. `ggml.linear.scaled_f16.geglu_f16` rounds that
+product to F16 at the fragment store. Its final buffer argument holds two
+F32 values per row for the next projection. The first workgroup across
+channels writes a unit scale and inverse for each live row, and zeros for
+each padding row, including an entirely inactive tile. Both forms consume
+the same packed weights and activations.
 
 ## Small Q5_K matrices with F32 storage
 
