@@ -56,3 +56,11 @@ unit. The public head counts 16, 32, 48, and 64 and any token count share
 one entry. The checked benchmark covers every head count, signed gates, an
 outlier in the final head that rescales the entire row, and both inactive and
 live zero rows.
+
+The opt-in `gdn_gate_scaled_f16_stress` target exercises all four head
+counts at 1, 33, 128, and 1,024 live tokens. Its `@gated_scaled_f16_shapes`
+benchmark measures one dispatch through completion. Each sample checks all
+packed channels and scale pairs against a closed-form reference when scenario
+correctness is enabled. Build `:gdn_gate_scaled_f16_stress_benchmark_module`
+in this package and select that benchmark on the desired device. See the
+[benchmark workflow](../../../docs/development.md#check-a-kernel-and-inspect-its-cost).
