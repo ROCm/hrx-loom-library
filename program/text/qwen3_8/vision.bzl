@@ -26,6 +26,7 @@ def qwen38_vision(name, checkpoint, attention):
         ],
         deps = [
             checkpoint,
+            "//motif/schedule:workgroup_budget",
             "//motif/vision/qwen3_8:attention",
             "//motif/vision/qwen3_8:ffn",
             "//motif/vision/qwen3_8:key_value",

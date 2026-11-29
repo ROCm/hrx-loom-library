@@ -12,6 +12,7 @@ and specialize them with the value facts available at their composition roots.
 | [`cache/`](cache/) | Immutable payload reservation and publication across ordered cohorts. |
 | [`format/`](format/) | Physical tensor representations and their reusable operations. |
 | [`linear/`](linear/) | Packed-weight contractions and reusable row schedules. |
+| [`schedule/`](schedule/) | Workgroup budgets for reported and unreported device partitions. |
 | [`text/`](text/) | Unicode properties, full uppercase, UTF-8 traversal, and trimming. |
 | [`tensor/`](tensor/) | Sampling, ordered selection, normalization, matrix tiles, convolution, BF16 activations, and diffusion updates. |
 | [`sequence/`](sequence/) | Model-family sequence records and retained-state coordinates. |

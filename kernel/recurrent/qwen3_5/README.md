@@ -51,9 +51,10 @@ disjoint storage, separate from the read-only inputs.
 
 Keeping the gated values in registers through the row maximum removes one
 F32 write and two F32 reads per live channel. Each workgroup handles whole
-rows in a grid-stride loop that uses at most four workgroups per execution
-unit. The public head counts 16, 32, 48, and 64 and any token count share
-one entry. The checked benchmark covers every head count, signed gates, an
+rows in a grid-stride loop. It budgets four workgroups per reported execution
+unit, or up to 512 workgroups when the deployment omits that count. One entry
+covers the public head counts 16, 32, 48, and 64 with any token count.
+The checked benchmark covers every head count, signed gates, an
 outlier in the final head that rescales the entire row, and both inactive and
 live zero rows.
 
