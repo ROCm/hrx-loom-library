@@ -1,3 +1,27 @@
+// A panel needs per-query masking when it crosses either shared window bound.
+func.def pure inline @attention_prefill_panel_clipped(%base: i32, %earliest: i32, %first_visible: i32) -> (i1) {
+  %distance = scalar.constant 31 : i32
+  %last = scalar.addi %base, %distance : i32
+  %left = scalar.cmpi slt, %base, %earliest : i32
+  %right = scalar.cmpi sgt, %last, %first_visible : i32
+  %clipped = scalar.ori %left, %right : i1
+  func.return %clipped : i1
+}
+
+// A linear packet belongs to one of 32 rows and one channel segment.
+// The segment bit marks nonfinite values for the boundary softmax update.
+func.def pure inline @attention_prefill_packet_coordinates(%worker: index, %segments: index, %packet: index) -> (index, index, i32) {
+  %rows = index.constant 32 : index
+  %low_bit = scalar.constant 1 : i32
+  %row_value = index.div %worker, %segments : index
+  %row = index.assume %row_value [lt(%row_value, %rows)] : index
+  %segment = index.rem %worker, %segments : index
+  %channel = index.mul %segment, %packet : index
+  %shift = index.cast %segment : index to i32
+  %bit = scalar.shli %low_bit, %shift : i32
+  func.return %row, %channel, %bit : index, index, i32
+}
+
 template.decl @attention.query_key_f16(%steps: index, %elements: index, %key_rows: index, %pitch: index, %keys: view<[%key_rows]x[%pitch]xf16>, %first_key: index, %first_channel: index, %query: vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
 
 template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
@@ -11,9 +35,11 @@ template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements
 // maximum distance a query can look back. The group agrees on these bounds,
 // history, head, begin, and end. Padded positions fit in a signed i32.
 //
-// width = 16 * steps. The workgroup has 32 * (width / packet) threads,
-// with one to 32 waves. packet divides width and counts adjacent channels
-// per thread. steps, elements, and packet specialize at compile time.
+// width = 16 * steps. packet divides width and counts adjacent channels
+// loaded by one lane. The width has 1 to 32 such channel segments.
+// One X-dimensional workgroup contains whole 32-lane query waves. Each wave
+// participates in scoring, independently of the number of waves needed to
+// stage the KV panel. steps, elements, and packet specialize at compile time.
 // The result is the F32 softmax mass and unnormalized channel numerators.
 // The caller decides where to store complete and partial query tiles.
 template.decl @attention.prefill.paged_f16(%steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
@@ -28,7 +54,6 @@ template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.siz
   %origin = index.constant 0 : offset
   %half_bytes = index.constant 2 : offset
   %c0_i32 = scalar.constant 0 : i32
-  %c1_i32 = scalar.constant 1 : i32
   %c0_f32 = scalar.constant 0.0 : f32
   %true = scalar.constant true : i1
   %empty_peak = scalar.constant -3.0000000000000001e+38 : f32
@@ -50,19 +75,26 @@ template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.siz
   %flag_buffer = buffer.alloca<workgroup> align(16) %flag_bytes : buffer
   %flags = buffer.view %flag_buffer[%origin] : buffer -> view<[%workers_per_key]xi32>
   %wave_id = kernel.subgroup.id : index
-  %wave = index.assume %wave_id [lt(%wave_id, %workers_per_key)] : index
-  %row_value = index.div %worker, %workers_per_key : index
-  %row = index.assume %row_value [lt(%row_value, %panel)] : index
-  %segment = index.rem %worker, %workers_per_key : index
-  %channel = index.mul %segment, %packet : index
-  %segment_i = index.cast %segment : index to i32
-  %segment_bit = scalar.shli %c1_i32, %segment_i : i32
+  // Each logical strip fills 32 consecutive packets. The first address is
+  // invariant across all history panels. Park surplus waves at a valid
+  // address for this calculation. Only owning waves access the tile.
+  %group_size = kernel.workgroup.size<x> : index
+  %waves = index.div %group_size, %panel : index
+  %padding = index.sub %waves, %c1 : index
+  %rounded = index.add %workers_per_key, %padding : index
+  %rounds = index.div %rounded, %waves : index
+  %all_load = index.cmp ule, %waves, %workers_per_key : index
+  %first_in_tile = index.cmp ult, %wave_id, %workers_per_key : index
+  %first_load = scalar.ori %all_load, %first_in_tile : i1
+  %first_worker = scf.select %first_load, %worker, %c0 : index
+  %first_wave = scf.select %first_load, %wave_id, %c0 : index
+  %wave = index.assume %first_wave [lt(%first_wave, %workers_per_key)] : index
+  %row, %channel, %segment_bit = func.call pure @attention_prefill_packet_coordinates(%first_worker, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
   %lane = kernel.subgroup.lane.id : index
   %leader = index.cmp eq, %lane, %c0 : index
   %end_i = index.cast %end : index to i32
   %first_visible_query = scalar.minsi %first_query, %end_i : i32
   %earliest = scalar.subi %last_query, %history : i32
-  %panel_last = scalar.constant 31 : i32
   %zero_packet = vector.splatf 0.0 : vector<[%packet]xf16>
   %zero_bank = vector.splatf 0.0 : vector<[%steps]x8xf32>
   %last_page = index.sub %page_count, %c1 : index
@@ -73,48 +105,62 @@ template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.siz
   %count = index.add %last, %c1 : index
   %peak, %mass, %channels = scf.for %i = [%c0 to %count step %c1](%prior_peak = %empty_peak : f32, %prior_mass = %c0_f32 : f32, %prior = %zero_bank : vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
     %start = index.madd %i, %panel, %begin : index
-    %position = index.add %start, %row : index
-    %present = index.cmp ule, %position, %end : index
-    %k, %v = scf.if %present -> (vector<[%packet]xf16>, vector<[%packet]xf16>) {
-      %live_position = index.assume %position [range(%position, 0, 2147483647)] : index
-      %page_value = index.div %live_position, %tile : index
-      %page = index.assume %page_value [range(%page_value, 0, %last_page), lt(%page_value, %page_count)] : index
-      %page_i = view.load %pages[%page] : view<[%page_count]xi32> -> i32
-      %physical_i = scalar.assume %page_i [range(%page_i, 0, 134217727)] : i32
-      %physical = index.cast %physical_i : i32 to index
-      %within = index.rem %live_position, %tile : index
-      %slot_value = index.madd %physical, %tile, %within : index
-      %slot = index.assume %slot_value [range(%slot_value, 0, %last_slot), lt(%slot_value, %slots)] : index
-      %key = vector.load %keys[%slot, %head, %channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
-      %value = vector.load %values[%slot, %head, %channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
-      scf.yield %key, %value : vector<[%packet]xf16>, vector<[%packet]xf16>
-    } else {
-      scf.yield %zero_packet, %zero_packet : vector<[%packet]xf16>, vector<[%packet]xf16>
-    }
-    vector.store %k, %key_tile[%row, %channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
-    scf.for %j = [%c0 to %packet step %c1] unroll {
-      %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
-      %column_j = index.add %channel, %j : index
-      view.store %value_j, %value_tile[%column_j, %row] : f16, view<[%width]x[%value_pitch]xf16>
-    }
-    // Finite values multiplied by a masked zero contribute exactly zero.
-    // Vote while the value packet is still in registers. The existing LDS
-    // barrier publishes one packet bit mask per wave. Fully visible panels
-    // need neither the vote nor the boundary masks.
-    %base0 = index.cast %start : index to i32
-    %tile_end = scalar.addi %base0, %panel_last : i32
-    %clips_left = scalar.cmpi slt, %base0, %earliest : i32
-    %clips_right = scalar.cmpi sgt, %tile_end, %first_visible_query : i32
-    %clips = scalar.ori %clips_left, %clips_right : i1
-    scf.if %clips {
-      %finite = vector.isfinitef %v : vector<[%packet]xf16> -> vector<[%packet]xi1>
-      %lane_finite = vector.reduce<andi> %finite, %true : vector<[%packet]xi1>, i1
-      %bad_lanes = scf.select %lane_finite, %c0_i32, %segment_bit : i32
-      %bad = kernel.subgroup.reduce<ori> %bad_lanes {cluster_size = 32} : i32
-      scf.if %leader {
-        view.store %bad, %flags[%wave] : i32, view<[%workers_per_key]xi32>
+    // Fewer query waves cover the remaining strips at workgroup stride.
+    // One vote per active strip marks exceptional value packets before the
+    // shared barrier. Fully visible panels can skip the vote.
+    scf.for %round = [%c0 to %rounds step %c1] unroll {
+      %first = index.cmp eq, %round, %c0 : index
+      %strip = index.madd %round, %waves, %wave_id : index
+      %in_tile = index.cmp ult, %strip, %workers_per_key : index
+      %loads = scf.select %first, %first_load, %in_tile : i1
+      scf.if %loads {
+        %load_row, %load_channel, %slot_id, %bit = scf.if %first -> (index, index, index, i32) {
+          scf.yield %row, %channel, %wave, %segment_bit : index, index, index, i32
+        } else {
+          %logical = index.madd %round, %group_size, %worker : index
+          %next_row, %next_channel, %next_bit = func.call pure @attention_prefill_packet_coordinates(%logical, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
+          %next_wave = index.assume %strip [lt(%strip, %workers_per_key)] : index
+          scf.yield %next_row, %next_channel, %next_wave, %next_bit : index, index, index, i32
+        }
+        %position = index.add %start, %load_row : index
+        %present = index.cmp ule, %position, %end : index
+        %k, %v = scf.if %present -> (vector<[%packet]xf16>, vector<[%packet]xf16>) {
+          %live_position = index.assume %position [range(%position, 0, 2147483647)] : index
+          %page_value = index.div %live_position, %tile : index
+          %page = index.assume %page_value [range(%page_value, 0, %last_page), lt(%page_value, %page_count)] : index
+          %page_i = view.load %pages[%page] : view<[%page_count]xi32> -> i32
+          %physical_i = scalar.assume %page_i [range(%page_i, 0, 134217727)] : i32
+          %physical = index.cast %physical_i : i32 to index
+          %within = index.rem %live_position, %tile : index
+          %slot_value = index.madd %physical, %tile, %within : index
+          %slot = index.assume %slot_value [range(%slot_value, 0, %last_slot), lt(%slot_value, %slots)] : index
+          %key = vector.load %keys[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
+          %value = vector.load %values[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
+          scf.yield %key, %value : vector<[%packet]xf16>, vector<[%packet]xf16>
+        } else {
+          scf.yield %zero_packet, %zero_packet : vector<[%packet]xf16>, vector<[%packet]xf16>
+        }
+        vector.store %k, %key_tile[%load_row, %load_channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
+        scf.for %j = [%c0 to %packet step %c1] unroll {
+          %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
+          %column_j = index.add %load_channel, %j : index
+          view.store %value_j, %value_tile[%column_j, %load_row] : f16, view<[%width]x[%value_pitch]xf16>
+        }
+        %vote_origin = index.cast %start : index to i32
+        %needs_vote = func.call pure @attention_prefill_panel_clipped(%vote_origin, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
+        scf.if %needs_vote {
+          %finite = vector.isfinitef %v : vector<[%packet]xf16> -> vector<[%packet]xi1>
+          %lane_finite = vector.reduce<andi> %finite, %true : vector<[%packet]xi1>, i1
+          %bad_lanes = scf.select %lane_finite, %c0_i32, %bit : i32
+          %bad = kernel.subgroup.reduce<ori> %bad_lanes {cluster_size = 32} : i32
+          scf.if %leader {
+            view.store %bad, %flags[%slot_id] : i32, view<[%workers_per_key]xi32>
+          }
+        }
       }
     }
+    %base0 = index.cast %start : index to i32
+    %clips = func.call pure @attention_prefill_panel_clipped(%base0, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     %bad_segments = scf.if %clips -> (i32) {
       %bad_by_wave = vector.load %flags[0] : view<[%workers_per_key]xi32> -> vector<[%workers_per_key]xi32>

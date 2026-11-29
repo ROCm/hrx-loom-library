@@ -1,6 +1,21 @@
-// Four query waves share a KV head. Eight-channel loads put two staging
-// packets in each 16-channel matrix tile. Reversed pages change the physical
-// order, and zero queries give each visible key exactly unit weight.
+// Wave-sized strips fill a 32-position KV panel. Vary the number of
+// query waves independently. Reversed pages and exceptional values expose
+// missed strips and values leaking across a causal or sliding-window edge.
+// One key per head has logit ln(2). When visible, it gets unit weight and
+// every other key gets one half. Without it every visible key gets one.
+config.def @test.prefill.waves = 4 : %value: index where [range(%value, 1, 8)]
+
+config.def @test.prefill.steps = 2 : %value: index where [range(%value, 2, 4)]
+
+func.def @geometry() -> (index, index) {
+  %steps = config.get @test.prefill.steps : index
+  %waves = config.get @test.prefill.waves : index
+  %tile = index.constant 16 : index
+  %columns = index.mul %waves, %tile : index
+  %width = index.mul %steps, %tile : index
+  func.return %columns, %width : index, index
+}
+
 template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
 
 template.decl @attention.prefill.paged_f16(%steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
@@ -8,17 +23,18 @@ template.decl @attention.prefill.paged_f16(%steps: index, %elements: index, %pac
 kernel.def @prefill() {
   %c1 = index.constant 1 : index
   %heads = index.constant 2 : index
-  %threads = index.constant 128 : index
+  %waves = config.get @test.prefill.waves : index
+  %wave_size = index.constant 32 : index
+  %threads = index.mul %waves, %wave_size : index
   kernel.launch.config workgroups(%heads, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%start: i32, %stop: i32, %first: i32, %history: i32, %pages: buffer, %keys: buffer, %values: buffer, %mass: buffer, %sums: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %steps = index.constant 2 : index
+  %steps = config.get @test.prefill.steps : index
   %page_count = index.constant 6 : index
   %packet = index.constant 8 : index
   %tile = index.constant 16 : index
-  %width = index.constant 32 : index
   %slots = index.constant 96 : index
   %heads = index.constant 2 : index
   %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
@@ -29,30 +45,34 @@ kernel.def @prefill() {
   %column = index.mul %wave, %tile : index
   %delta = index.cast %column : index to i32
   %query = scalar.addi %first, %delta : i32
-  %extent = scalar.constant 63 : i32
+  %columns, %width = func.call @geometry() : () -> (index, index)
+  %last_column = index.sub %columns, %c1 : index
+  %extent = index.cast %last_column : index to i32
   %last = scalar.addi %first, %extent : i32
   %begin = index.cast %start : i32 to index
   %end = index.cast %stop : i32 to index
-  %scale = scalar.constant 1.0 : f32
+  %scale = scalar.constant 0.69314718055994529 : f32
   %table = buffer.view %pages[%origin] : buffer -> view<[%page_count]xi32>
   %k = buffer.view %keys[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
   %v = buffer.view %values[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
-  %queries = vector.splatf 0.0 : vector<[%steps]x[%elements]xf16>
+  %queries = vector.splatf 1.0 : vector<[%steps]x[%elements]xf16>
   %weight, %bank = template.apply<@attention.prefill.paged_f16>(%steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, vector<[%steps]x8xf32>)
   %first_half = index.cmp ult, %lane, %tile : index
   scf.if %first_half {
-    %weights = buffer.view %mass[%origin] : buffer -> view<2x64xf32>
+    %weights = buffer.view %mass[%origin] : buffer -> view<2x[%columns]xf32>
     %query_column = index.add %column, %lane : index
-    view.store %weight, %weights[%head, %query_column] : f32, view<2x64xf32>
+    view.store %weight, %weights[%head, %query_column] : f32, view<2x[%columns]xf32>
   }
-  %stride = index.constant 8192 : offset
+  %float_bytes = index.constant 4 : offset
+  %head_values = index.mul %width, %columns : index
+  %stride = index.scale %head_values, %float_bytes : index, offset -> offset
   %head_offset = index.scale %head, %stride : index, offset -> offset
-  %out = buffer.view %sums[%head_offset] : buffer -> view<32x64xf32>
+  %out = buffer.view %sums[%head_offset] : buffer -> view<[%width]x[%columns]xf32>
   scf.for %step = [%c0 to %steps step %c1] unroll {
     %channel = index.mul %step, %tile : index
     %values_by_query = vector.extract %bank[%step] : vector<[%steps]x8xf32> -> vector<8xf32>
     %fragment = vector.fragment<result> %values_by_query shape [%tile, %tile] : vector<8xf32>
-    vector.fragment.store<result> %fragment, %out[%channel, %column] shape [%tile, %tile] : vector<8xf32>, view<32x64xf32>
+    vector.fragment.store<result> %fragment, %out[%channel, %column] shape [%tile, %tile] : vector<8xf32>, view<[%width]x[%columns]xf32>
   }
   kernel.return
 }
@@ -63,16 +83,22 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
   %c1 = index.constant 1 : index
   %heads = index.constant 2 : index
   %page_size = index.constant 16 : index
-  %width = index.constant 32 : index
-  %columns = index.constant 64 : index
+  %columns, %width = func.call @geometry() : () -> (index, index)
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
+  %marked0 = scalar.constant 18 : i32
+  %marked1 = scalar.constant 65 : i32
+  %half_weight = scalar.constant 0.5 : f32
+  %unit = scalar.constant 1.0 : f32
   %empty = scalar.constant 0.0 : f32
   %table = buffer.view %pages[%origin] : buffer -> view<6xi32>
-  %v = buffer.view %values[%origin] : buffer -> view<96x2x32xf16>
-  %weights = buffer.view %mass[%origin] : buffer -> view<2x64xf32>
-  %out = buffer.view %sums[%origin] : buffer -> view<2x32x64xf32>
+  %v = buffer.view %values[%origin] : buffer -> view<96x2x[%width]xf16>
+  %weights = buffer.view %mass[%origin] : buffer -> view<2x[%columns]xf32>
+  %out = buffer.view %sums[%origin] : buffer -> view<2x[%width]x[%columns]xf32>
   scf.for %head = [%c0 to %heads step %c1] {
+    %head_zero = index.cmp eq, %head, %c0 : index
+    %marked = scf.select %head_zero, %marked0, %marked1 : i32
+    %marked_index = index.cast %marked : i32 to index
     scf.for %column = [%c0 to %columns step %c1] {
       %delta = index.cast %column : index to i32
       %query = scalar.addi %first, %delta : i32
@@ -82,8 +108,15 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
       %span = scalar.subi %hi, %lo : i32
       %inclusive = scalar.addi %span, %c1_i32 : i32
       %count = scalar.maxsi %inclusive, %c0_i32 : i32
-      %weight = scalar.sitofp %count : i32 to f32
-      view.store %weight, %weights[%head, %column] : f32, view<2x64xf32>
+      %after_lo = scalar.cmpi sge, %marked, %lo : i32
+      %before_hi = scalar.cmpi sle, %marked, %hi : i32
+      %includes_peak = scalar.andi %after_lo, %before_hi : i1
+      %ordinary = scf.select %includes_peak, %half_weight, %unit : f32
+      %count_f = scalar.sitofp %count : i32 to f32
+      %half_count = scalar.mulf %count_f, %half_weight : f32
+      %with_peak = scalar.addf %half_count, %half_weight : f32
+      %weight = scf.select %includes_peak, %with_peak, %count_f : f32
+      view.store %weight, %weights[%head, %column] : f32, view<2x[%columns]xf32>
       %length = index.cast %count : i32 to index
       %begin = index.cast %lo : i32 to index
       scf.for %channel = [%c0 to %width step %c1] {
@@ -96,19 +129,28 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
           %physical = index.cast %page : i32 to index
           %within = index.rem %key, %page_size : index
           %row = index.madd %physical, %page_size, %within : index
-          %half = view.load %v[%row, %head, %channel] : view<96x2x32xf16> -> f16
+          %half = view.load %v[%row, %head, %channel] : view<96x2x[%width]xf16> -> f16
           %value = scalar.extf %half : f16 to f32
-          %next = scalar.addf %sum, %value : f32
+          %is_peak = index.cmp eq, %key, %marked_index : index
+          %factor = scf.select %is_peak, %unit, %ordinary : f32
+          %contribution = scalar.mulf %value, %factor : f32
+          %next = scalar.addf %sum, %contribution : f32
           scf.yield %next : f32
         }
-        view.store %total, %out[%head, %channel, %column] : f32, view<2x32x64xf32>
+        view.store %total, %out[%head, %channel, %column] : f32, view<2x[%width]x[%columns]xf32>
       }
     }
   }
   func.return
 }
 
-func.def @prepare(%trial: index, %values: buffer) -> (i32, i32, i32, i32) {
+func.def @prepare(%trial: index, %keys: buffer, %values: buffer) -> (i32, i32, i32, i32) {
+  %columns, %width = func.call @geometry() : () -> (index, index)
+  %origin = index.constant 0 : offset
+  %key_view = buffer.view %keys[%origin] : buffer -> view<96x2x[%width]xf16>
+  %marked_key = scalar.constant 1.0 : f16
+  view.store %marked_key, %key_view[66, 0, 5] : f16, view<96x2x[%width]xf16>
+  view.store %marked_key, %key_view[17, 1, 27] : f16, view<96x2x[%width]xf16>
   %starts = vector.constanti [0, 7, 0, 17, 8] : vector<5xi32>
   %stops = vector.constanti [95, 48, 47, 70, 10] : vector<5xi32>
   %queries = vector.constanti [64, 33, 16, 47, 16] : vector<5xi32>
@@ -120,14 +162,13 @@ func.def @prepare(%trial: index, %values: buffer) -> (i32, i32, i32, i32) {
   %c2 = index.constant 2 : index
   %exceptional = index.cmp uge, %trial, %c2 : index
   scf.if %exceptional {
-    %origin = index.constant 0 : offset
-    %view = buffer.view %values[%origin] : buffer -> view<96x2x32xf16>
+    %view = buffer.view %values[%origin] : buffer -> view<96x2x[%width]xf16>
     %nan = scalar.constant nan : f16
     %positive = scalar.constant inf : f16
     %negative = scalar.constant -inf : f16
-    view.store %nan, %view[68, 0, 11] : f16, view<96x2x32xf16>
-    view.store %positive, %view[58, 1, 27] : f16, view<96x2x32xf16>
-    view.store %negative, %view[87, 1, 3] : f16, view<96x2x32xf16>
+    view.store %nan, %view[68, 0, 11] : f16, view<96x2x[%width]xf16>
+    view.store %positive, %view[58, 1, 27] : f16, view<96x2x[%width]xf16>
+    view.store %negative, %view[87, 1, 3] : f16, view<96x2x[%width]xf16>
   }
   func.return %start, %stop, %query, %history : i32, i32, i32, i32
 }
@@ -135,15 +176,16 @@ func.def @prepare(%trial: index, %values: buffer) -> (i32, i32, i32, i32) {
 check.scenario public @paged_prefill {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[5](%trial: index, %entropy: check.entropy) {
+    %columns, %width = check.generate<@geometry>() : () -> (index, index)
     %pages = check.generate.iota offset(5) step(-1) period(6) : tensor<6xi32>
-    %keys = check.generate.fill value(0.0) : tensor<96x2x32xf16>
-    %values = check.generate.iota offset(-6.0) step(1.0) period(13) : tensor<96x2x32xf16>
-    %start, %stop, %query, %history = check.generate<@prepare>(%trial, %values) : (index, tensor<96x2x32xf16>) -> (i32, i32, i32, i32)
-    %mass = check.generate.fill value(-999.0) : tensor<2x64xf32>
-    %sums = check.generate.fill value(-999.0) : tensor<2x32x64xf32>
-    check.compare<@prefill, @reference>(%start, %stop, %query, %history, %pages, %keys, %values, %mass, %sums) : (i32, i32, i32, i32, tensor<6xi32>, tensor<96x2x32xf16>, tensor<96x2x32xf16>, tensor<2x64xf32>, tensor<2x32x64xf32>) -> () {
-      check.expect.approximate actual(%mass) expected(%mass) atol(0.0001) rtol(0.0) nan(same) : tensor<2x64xf32>, tensor<2x64xf32>
-      check.expect.approximate actual(%sums) expected(%sums) atol(0.0001) rtol(0.0) nan(same) : tensor<2x32x64xf32>, tensor<2x32x64xf32>
+    %keys = check.generate.fill value(0.0) : tensor<96x2x[%width]xf16>
+    %values = check.generate.iota offset(-6.0) step(1.0) period(13) : tensor<96x2x[%width]xf16>
+    %start, %stop, %query, %history = check.generate<@prepare>(%trial, %keys, %values) : (index, tensor<96x2x[%width]xf16>, tensor<96x2x[%width]xf16>) -> (i32, i32, i32, i32)
+    %mass = check.generate.fill value(-999.0) : tensor<2x[%columns]xf32>
+    %sums = check.generate.fill value(-999.0) : tensor<2x[%width]x[%columns]xf32>
+    check.compare<@prefill, @reference>(%start, %stop, %query, %history, %pages, %keys, %values, %mass, %sums) : (i32, i32, i32, i32, tensor<6xi32>, tensor<96x2x[%width]xf16>, tensor<96x2x[%width]xf16>, tensor<2x[%columns]xf32>, tensor<2x[%width]x[%columns]xf32>) -> () {
+      check.expect.approximate actual(%mass) expected(%mass) atol(0.0001) rtol(0.0) nan(same) : tensor<2x[%columns]xf32>, tensor<2x[%columns]xf32>
+      check.expect.approximate actual(%sums) expected(%sums) atol(0.0001) rtol(0.0) nan(same) : tensor<2x[%width]x[%columns]xf32>, tensor<2x[%width]x[%columns]xf32>
     }
   }
   check.return
