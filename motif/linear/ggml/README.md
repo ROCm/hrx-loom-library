@@ -236,10 +236,18 @@ Link the [plain projection](scaled_f16_prefill_store.loom),
 weight format. Both gated projections take the up weights immediately after
 the gate weights. The same activation fragment feeds both dot products. The
 caller selects the gate specified by its checkpoint. All entries use 256
-workitems in eight wave32 subgroups. Workgroup
-x selects output channels and workgroup y selects rows. A 64-row tile
+workitems in eight wave32 subgroups. The default grid maps workgroup X to
+output channels and workgroup Y to prompt rows. A 64-row tile
 produces 64 channels. The [128- and 256-row tiles](scaled_f16_wide.loom)
 produce 128 plain channels or 64 fused channels.
+
+A kernel with its own traversal calls `ggml.linear.scaled_f16.store.tile`
+or `ggml.linear.scaled_f16.gated.tile`. Their first two operands identify
+the logical row tile and output tile, counted from zero. The kernel supplies
+each pair once. For example, passing workgroup X as the row tile and Y as
+the output tile lets neighboring X groups reuse one weight panel across
+different prompt rows. The activation and weight layouts are the same in
+both orders.
 
 Both wide heights advance by 64 input values. Each lane holds the next
 compressed weight packet in registers while the workgroup contracts the

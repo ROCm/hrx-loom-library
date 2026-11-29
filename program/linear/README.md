@@ -40,6 +40,12 @@ weights at dispatch. Link the weight reader for Q4_K, Q5_K, Q6_K, or Q8_0.
 command.launch @ggml_project_scaled_f16_store[%tile_rows, %format, %contract_weights, %inputs, %outputs, %rows](%input, %scales, %weight, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
 ```
 
+The plain command visits output tiles along workgroup X. Its
+`ggml_project_scaled_f16_store_rows_first` counterpart takes the same
+arguments and visits row tiles along X. Neighboring groups can reuse a
+weight panel across prompt rows in that order. The matrix format, row
+extent, and stored values are identical.
+
 When a device producer determines the row count, pass views of the two count
 words to the `_indirect` entry. The first determines how many rows to dispatch.
 The second supplies the row extent seen by the kernel. They can refer to the
