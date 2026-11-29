@@ -44,7 +44,19 @@ template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements
 // The caller decides where to store complete and partial query tiles.
 template.decl @attention.prefill.paged_f16(%steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
 
+// A separate prefix loop specializes the common history before every query
+// in the group. It trades kernel text for fewer bounds and mask operations on
+// long histories. A constant false keeps the single compact loop. This choice
+// is uniform across the workgroup and changes only how panels are visited.
+template.decl @attention.prefill.paged_f16.scheduled(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
+
 template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16(%steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>) {
+  %separate_prefix = scalar.constant false : i1
+  %mass, %numerators = template.apply<@attention.prefill.paged_f16.scheduled>(%separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, vector<[%steps]x8xf32>)
+  template.return %mass, %numerators : f32, vector<[%steps]x8xf32>
+}
+
+template.def<@attention.prefill.paged_f16.scheduled> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_scheduled(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
@@ -103,86 +115,114 @@ template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.siz
   %distance = index.assume %distance_value [range(%distance_value, 0, 2147483647)] : index
   %last = index.div %distance, %panel : index
   %count = index.add %last, %c1 : index
-  %peak, %mass, %channels = scf.for %i = [%c0 to %count step %c1](%prior_peak = %empty_peak : f32, %prior_mass = %c0_f32 : f32, %prior = %zero_bank : vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
-    %start = index.madd %i, %panel, %begin : index
-    // Fewer query waves cover the remaining strips at workgroup stride.
-    // One vote per active strip marks exceptional value packets before the
-    // shared barrier. Fully visible panels can skip the vote.
-    scf.for %round = [%c0 to %rounds step %c1] unroll {
-      %first = index.cmp eq, %round, %c0 : index
-      %strip = index.madd %round, %waves, %wave_id : index
-      %in_tile = index.cmp ult, %strip, %workers_per_key : index
-      %loads = scf.select %first, %first_load, %in_tile : i1
-      scf.if %loads {
-        %load_row, %load_channel, %slot_id, %bit = scf.if %first -> (index, index, index, i32) {
-          scf.yield %row, %channel, %wave, %segment_bit : index, index, index, i32
-        } else {
-          %logical = index.madd %round, %group_size, %worker : index
-          %next_row, %next_channel, %next_bit = func.call pure @attention_prefill_packet_coordinates(%logical, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
-          %next_wave = index.assume %strip [lt(%strip, %workers_per_key)] : index
-          scf.yield %next_row, %next_channel, %next_wave, %next_bit : index, index, index, i32
-        }
-        %position = index.add %start, %load_row : index
-        %present = index.cmp ule, %position, %end : index
-        %k, %v = scf.if %present -> (vector<[%packet]xf16>, vector<[%packet]xf16>) {
-          %live_position = index.assume %position [range(%position, 0, 2147483647)] : index
-          %page_value = index.div %live_position, %tile : index
-          %page = index.assume %page_value [range(%page_value, 0, %last_page), lt(%page_value, %page_count)] : index
-          %page_i = view.load %pages[%page] : view<[%page_count]xi32> -> i32
-          %physical_i = scalar.assume %page_i [range(%page_i, 0, 134217727)] : i32
-          %physical = index.cast %physical_i : i32 to index
-          %within = index.rem %live_position, %tile : index
-          %slot_value = index.madd %physical, %tile, %within : index
-          %slot = index.assume %slot_value [range(%slot_value, 0, %last_slot), lt(%slot_value, %slots)] : index
-          %key = vector.load %keys[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
-          %value = vector.load %values[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
-          scf.yield %key, %value : vector<[%packet]xf16>, vector<[%packet]xf16>
-        } else {
-          scf.yield %zero_packet, %zero_packet : vector<[%packet]xf16>, vector<[%packet]xf16>
-        }
-        vector.store %k, %key_tile[%load_row, %load_channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
-        scf.for %j = [%c0 to %packet step %c1] unroll {
-          %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
-          %column_j = index.add %load_channel, %j : index
-          view.store %value_j, %value_tile[%column_j, %load_row] : f16, view<[%width]x[%value_pitch]xf16>
-        }
-        %vote_origin = index.cast %start : index to i32
-        %needs_vote = func.call pure @attention_prefill_panel_clipped(%vote_origin, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
-        scf.if %needs_vote {
-          %finite = vector.isfinitef %v : vector<[%packet]xf16> -> vector<[%packet]xi1>
-          %lane_finite = vector.reduce<andi> %finite, %true : vector<[%packet]xi1>, i1
-          %bad_lanes = scf.select %lane_finite, %c0_i32, %bit : i32
-          %bad = kernel.subgroup.reduce<ori> %bad_lanes {cluster_size = 32} : i32
-          scf.if %leader {
-            view.store %bad, %flags[%slot_id] : i32, view<[%workers_per_key]xi32>
+  // The last key of an entire panel must be in range for every query.
+  // If the left window clips the first panel, visit the whole interval with
+  // the ordinary per-panel checks. min(first_query, end) also bounds tail loads.
+  %begin_i = index.cast %begin : index to i32
+  %last_lane = scalar.constant 31 : i32
+  %visible_bound = scalar.maxsi %first_visible_query, %begin_i : i32
+  %visible_delta = scalar.subi %visible_bound, %begin_i : i32
+  %covers_start = scalar.cmpi sle, %earliest, %begin_i : i32
+  %complete = scalar.cmpi sge, %visible_delta, %last_lane : i32
+  %interior_first = scalar.andi %covers_start, %complete : i1
+  %last_start = scalar.maxsi %visible_delta, %last_lane : i32
+  %start_delta = scalar.subi %last_start, %last_lane : i32
+  %span = index.cast %start_delta : i32 to index
+  %last_full = index.div %span, %panel : index
+  %full_count = index.add %last_full, %c1 : index
+  %has_prefix = scalar.andi %separate_prefix, %interior_first : i1
+  %split = scf.select %has_prefix, %full_count, %c0 : index
+  %c2 = index.constant 2 : index
+  %peak, %mass, %channels = scf.for %phase = [%c0 to %c2 step %c1](%phase_peak = %empty_peak : f32, %phase_mass = %c0_f32 : f32, %phase_bank = %zero_bank : vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) unroll {
+    %interior = index.cmp eq, %phase, %c0 : index
+    %boundary = index.cmp ne, %phase, %c0 : index
+    %lo = scf.select %interior, %c0, %split : index
+    %hi = scf.select %interior, %split, %count : index
+    %pout, %mout, %vout = scf.for %i = [%lo to %hi step %c1](%prior_peak = %phase_peak : f32, %prior_mass = %phase_mass : f32, %prior = %phase_bank : vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
+      %start = index.madd %i, %panel, %begin : index
+      // Fewer query waves cover the remaining strips at workgroup stride.
+      // One vote per active strip marks exceptional value packets before the
+      // shared barrier. Fully visible panels can skip the vote.
+      scf.for %round = [%c0 to %rounds step %c1] unroll {
+        %first = index.cmp eq, %round, %c0 : index
+        %strip = index.madd %round, %waves, %wave_id : index
+        %in_tile = index.cmp ult, %strip, %workers_per_key : index
+        %loads = scf.select %first, %first_load, %in_tile : i1
+        scf.if %loads {
+          %load_row, %load_channel, %slot_id, %bit = scf.if %first -> (index, index, index, i32) {
+            scf.yield %row, %channel, %wave, %segment_bit : index, index, index, i32
+          } else {
+            %logical = index.madd %round, %group_size, %worker : index
+            %next_row, %next_channel, %next_bit = func.call pure @attention_prefill_packet_coordinates(%logical, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
+            %next_wave = index.assume %strip [lt(%strip, %workers_per_key)] : index
+            scf.yield %next_row, %next_channel, %next_wave, %next_bit : index, index, index, i32
+          }
+          %position = index.add %start, %load_row : index
+          %maybe_present = index.cmp ule, %position, %end : index
+          %present = scalar.ori %interior, %maybe_present : i1
+          %k, %v = scf.if %present -> (vector<[%packet]xf16>, vector<[%packet]xf16>) {
+            %live_position = index.assume %position [range(%position, 0, 2147483647)] : index
+            %page_value = index.div %live_position, %tile : index
+            %page = index.assume %page_value [range(%page_value, 0, %last_page), lt(%page_value, %page_count)] : index
+            %page_i = view.load %pages[%page] : view<[%page_count]xi32> -> i32
+            %physical_i = scalar.assume %page_i [range(%page_i, 0, 134217727)] : i32
+            %physical = index.cast %physical_i : i32 to index
+            %within = index.rem %live_position, %tile : index
+            %slot_value = index.madd %physical, %tile, %within : index
+            %slot = index.assume %slot_value [range(%slot_value, 0, %last_slot), lt(%slot_value, %slots)] : index
+            %key = vector.load %keys[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
+            %value = vector.load %values[%slot, %head, %load_channel] : view<[%slots]x[%heads]x[%width]xf16> -> vector<[%packet]xf16>
+            scf.yield %key, %value : vector<[%packet]xf16>, vector<[%packet]xf16>
+          } else {
+            scf.yield %zero_packet, %zero_packet : vector<[%packet]xf16>, vector<[%packet]xf16>
+          }
+          vector.store %k, %key_tile[%load_row, %load_channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
+          scf.for %j = [%c0 to %packet step %c1] unroll {
+            %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
+            %column_j = index.add %load_channel, %j : index
+            view.store %value_j, %value_tile[%column_j, %load_row] : f16, view<[%width]x[%value_pitch]xf16>
+          }
+          %vote_origin = index.cast %start : index to i32
+          %maybe_needs_vote = func.call pure @attention_prefill_panel_clipped(%vote_origin, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
+          %needs_vote = scalar.andi %boundary, %maybe_needs_vote : i1
+          scf.if %needs_vote {
+            %finite = vector.isfinitef %v : vector<[%packet]xf16> -> vector<[%packet]xi1>
+            %lane_finite = vector.reduce<andi> %finite, %true : vector<[%packet]xi1>, i1
+            %bad_lanes = scf.select %lane_finite, %c0_i32, %bit : i32
+            %bad = kernel.subgroup.reduce<ori> %bad_lanes {cluster_size = 32} : i32
+            scf.if %leader {
+              view.store %bad, %flags[%slot_id] : i32, view<[%workers_per_key]xi32>
+            }
           }
         }
       }
-    }
-    %base0 = index.cast %start : index to i32
-    %clips = func.call pure @attention_prefill_panel_clipped(%base0, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    %bad_segments = scf.if %clips -> (i32) {
-      %bad_by_wave = vector.load %flags[0] : view<[%workers_per_key]xi32> -> vector<[%workers_per_key]xi32>
-      %any_bad = vector.reduce<ori> %bad_by_wave, %c0_i32 : vector<[%workers_per_key]xi32>, i32
-      scf.yield %any_bad : i32
-    } else {
-      scf.yield %c0_i32 : i32
-    }
+      %base0 = index.cast %start : index to i32
+      %maybe_clips = func.call pure @attention_prefill_panel_clipped(%base0, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
+      %clips = scalar.andi %boundary, %maybe_clips : i1
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %bad_segments = scf.if %clips -> (i32) {
+        %bad_by_wave = vector.load %flags[0] : view<[%workers_per_key]xi32> -> vector<[%workers_per_key]xi32>
+        %any_bad = vector.reduce<ori> %bad_by_wave, %c0_i32 : vector<[%workers_per_key]xi32>, i32
+        scf.yield %any_bad : i32
+      } else {
+        scf.yield %c0_i32 : i32
+      }
 
-    %scores0 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %c0, %c0, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
-    %scores1 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %tile, %c0, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
-    %new_peak, %new_mass, %new_bank = scf.if %clips -> (f32, f32, vector<[%steps]x8xf32>) {
-      %has_edge = scalar.constant true : i1
-      %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%has_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %c0, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
-      scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
-    } else {
-      %no_edge = scalar.constant false : i1
-      %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%no_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %c0, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %c0_i32, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
-      scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
+      %scores0 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %c0, %c0, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
+      %scores1 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %tile, %c0, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
+      %new_peak, %new_mass, %new_bank = scf.if %clips -> (f32, f32, vector<[%steps]x8xf32>) {
+        %has_edge = scalar.constant true : i1
+        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%has_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %c0, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+        scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
+      } else {
+        %no_edge = scalar.constant false : i1
+        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%no_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %c0, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %c0_i32, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+        scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %new_peak, %new_mass, %new_bank : f32, f32, vector<[%steps]x8xf32>
     }
-    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    scf.yield %new_peak, %new_mass, %new_bank : f32, f32, vector<[%steps]x8xf32>
+    scf.yield %pout, %mout, %vout : f32, f32, vector<[%steps]x8xf32>
   }
   template.return %mass, %channels : f32, vector<[%steps]x8xf32>
 }
