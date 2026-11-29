@@ -16,6 +16,8 @@ A workgroup normalizing one row can give each lane’s partial sums of squares t
 
 For an embedding that feeds both a residual stream and a weighted, RMS-normalized stream, each lane passes its retained packet and the inverse RMS to `embedding.publish_row_and_rms_f32`. It writes the original F32 channels and their normalized, channel-weighted values in one pass. The caller can decode a vocabulary row or supply a projected image row before publication. [F32 embedding publication](embedding_publication.loom)
 
+For a recurrent projection with four causal taps, select the token’s span and pass its input, saved history, weights, and output views to `convolution.causal_silu4_f32`. The first token of a fresh span sees three zeros. A continuation sees the three saved samples in chronological order. Each call owns its output row, so forks can share their reader’s history before publishing to separate destinations. The accompanying `channel_workers` function sizes the channel axis for the same device traversal. [Depthwise convolution](causal_depthwise.loom)
+
 For rotary attention with a common phase per channel pair, pass the two F32
 values, cosine, and sine to `attention.rotary_pair_f32`. The caller chooses
 where to round. Inkling rounds the normalized channels to BF16 before rotation,
