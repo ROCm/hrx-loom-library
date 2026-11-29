@@ -1,5 +1,7 @@
-// Check both output contracts against the same independent gate and up dots.
-config.decl @prefill_test.tile_rows : %rows: index where [range(%rows, 64, 256), power_of_two(%rows)]
+// Each workload measures one projection and checks the unused destination's sentinel.
+config.def @prefill_test.tile_rows = 64 : %rows: index where [range(%rows, 64, 256), power_of_two(%rows)]
+
+config.def @prefill_test.half_output = false : i1
 
 func.decl pure @prompt_rows() -> (index)
 
@@ -29,13 +31,12 @@ kernel.def @gelu_projection(%tile: index, %rows: index) {
   kernel.return
 }
 
-command.def @gelu_destinations() launch(%input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %floats: buffer, %halves: buffer, %next_scales: buffer) {
+command.def @project_gelu() launch(%input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %floats: buffer, %halves: buffer, %next_scales: buffer) {
   %tile = config.get @prefill_test.tile_rows : index
   %rows = func.call pure @prompt_rows() : () -> (index)
-  %f32 = scalar.constant false : i1
-  %f16 = scalar.constant true : i1
-  kernel.launch @gelu_projection[%tile, %rows](%f32, %tile, %rows, %input, %scales, %gate, %up, %floats, %next_scales) : [index, index](i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
-  kernel.launch @gelu_projection[%tile, %rows](%f16, %tile, %rows, %input, %scales, %gate, %up, %halves, %next_scales) : [index, index](i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  %half = config.get @prefill_test.half_output : i1
+  %output = scf.select %half, %halves, %floats : buffer
+  kernel.launch @gelu_projection[%tile, %rows](%half, %tile, %rows, %input, %scales, %gate, %up, %output, %next_scales) : [index, index](i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -45,11 +46,11 @@ func.def @prepare_scales(%rows: index, %scales: buffer) {
   // The fixture always has three complete row tiles. Disable the first
   // row inside a live tile and give the second a nonunit packing scale.
   %first_rows = buffer.view %scales[%origin] : buffer -> view<2x2xf32>
-  %zero = scalar.constant 0.0 : f32
-  %double = scalar.constant 2.0 : f32
-  view.store %zero, %first_rows[0, 0] : f32, view<2x2xf32>
-  view.store %zero, %first_rows[0, 1] : f32, view<2x2xf32>
-  view.store %double, %first_rows[1, 0] : f32, view<2x2xf32>
+  %padding = scalar.constant 0.0 : f32
+  %packing_scale = scalar.constant 2.0 : f32
+  view.store %padding, %first_rows[0, 0] : f32, view<2x2xf32>
+  view.store %padding, %first_rows[0, 1] : f32, view<2x2xf32>
+  view.store %packing_scale, %first_rows[1, 0] : f32, view<2x2xf32>
   func.return
 }
 
@@ -61,6 +62,7 @@ func.def @gelu_reference(%input: buffer, %scales: buffer, %gate: buffer, %up: bu
   %channels = index.constant 128 : index
   %rows = func.call pure @prompt_rows() : () -> (index)
   %tile = config.get @prefill_test.tile_rows : index
+  %half_output = config.get @prefill_test.half_output : i1
   %scale = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
   %out32 = buffer.view %floats[%origin] : buffer -> view<[%rows]x128xf32>
   %out16 = buffer.view %halves[%origin] : buffer -> view<[%rows]x128xf16>
@@ -70,12 +72,14 @@ func.def @gelu_reference(%input: buffer, %scales: buffer, %gate: buffer, %up: bu
   %up_dot = scalar.constant 16.0 : f32
   scf.for %r = [%c0 to %rows step %c1] {
     %packing = view.load %scale[%r, 0] : view<[%rows]x2xf32> -> f32
-    %zero = scalar.constant 0.0 : f32
-    %one = scalar.constant 1.0 : f32
-    %active = scalar.cmpf one, %packing, %zero : f32
-    %marker = scf.select %active, %one, %zero : f32
-    view.store %marker, %next[%r, 0] : f32, view<[%rows]x2xf32>
-    view.store %marker, %next[%r, 1] : f32, view<[%rows]x2xf32>
+    %padding = scalar.constant 0.0 : f32
+    %unit = scalar.constant 1.0 : f32
+    %active = scalar.cmpf one, %packing, %padding : f32
+    %marker = scf.select %active, %unit, %padding : f32
+    scf.if %half_output {
+      view.store %marker, %next[%r, 0] : f32, view<[%rows]x2xf32>
+      view.store %marker, %next[%r, 1] : f32, view<[%rows]x2xf32>
+    }
     %group = index.div %r, %tile : index
     %write_tile = index.cmp ne, %group, %c1 : index
     scf.if %write_tile {
@@ -88,9 +92,12 @@ func.def @gelu_reference(%input: buffer, %scales: buffer, %gate: buffer, %up: bu
         %g = scalar.mulf %dot, %inverse : f32
         %activated = scalar.geluf<tanh> %g : f32
         %value = scalar.mulf %activated, %u : f32
-        %half = scalar.fptrunc %value : f32 to f16
-        view.store %value, %out32[%r, %c] : f32, view<[%rows]x128xf32>
-        view.store %half, %out16[%r, %c] : f16, view<[%rows]x128xf16>
+        scf.if %half_output {
+          %half = scalar.fptrunc %value : f32 to f16
+          view.store %half, %out16[%r, %c] : f16, view<[%rows]x128xf16>
+        } else {
+          view.store %value, %out32[%r, %c] : f32, view<[%rows]x128xf32>
+        }
       }
     }
   }
@@ -110,7 +117,7 @@ check.scenario public @gated_prompt_outputs {
     %floats = check.generate.fill value(-99.0) : tensor<[%rows]x128xf32>
     %halves = check.generate.fill value(-99.0) : tensor<[%rows]x128xf16>
     %next = check.generate.fill value(99.0) : tensor<[%rows]x2xf32>
-    check.compare<@gelu_destinations, @gelu_reference>(%input, %scales, %gate, %up, %floats, %halves, %next) : (tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>, tensor<17408xi8>, tensor<17408xi8>, tensor<[%rows]x128xf32>, tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>) -> () {
+    check.compare<@project_gelu, @gelu_reference>(%input, %scales, %gate, %up, %floats, %halves, %next) : (tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>, tensor<17408xi8>, tensor<17408xi8>, tensor<[%rows]x128xf32>, tensor<[%rows]x128xf16>, tensor<[%rows]x2xf32>) -> () {
       check.expect.approximate actual(%floats) expected(%floats) atol(5.0000000000000002e-05) rtol(0.0) nan(different) : tensor<[%rows]x128xf32>, tensor<[%rows]x128xf32>
       check.expect.equal actual(%halves) expected(%halves) : tensor<[%rows]x128xf16>
       check.expect.equal actual(%next) expected(%next) : tensor<[%rows]x2xf32>
@@ -118,3 +125,5 @@ check.scenario public @gated_prompt_outputs {
   }
   check.return
 }
+
+check.benchmark<@gated_prompt_outputs> @geglu_prefill

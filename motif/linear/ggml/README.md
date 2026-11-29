@@ -230,6 +230,13 @@ channels writes a unit scale and inverse for each live row, and zeros for
 each padding row, including an entirely inactive tile. Both forms consume
 the same packed weights and activations.
 
+The [projection benchmark](../../../program/linear/scaled_f16_geglu_test.loom)
+measures one Q8_0 GeGLU dispatch. Set `prefill_test.tile_rows` to 64, 128,
+or 256 and `prefill_test.half_output=true` to select the F16 destination with
+row scales. The F32 destination is the default. Each workload includes two
+live tiles and one padding tile, and checks that the unused destination
+keeps its initial values.
+
 ## Small Q5_K matrices with F32 storage
 
 `q5_k_f16_small.loom` contracts a complete 16- or 32-row input bank against
