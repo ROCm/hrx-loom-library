@@ -12,7 +12,11 @@ into production providers. Complete comparisons preserve inactive rows, guards,
 and immutable inputs even when live results have an explicit numerical bound.
 
 The planar projection scenario checks all five weight formats with exact-sized
-input and weight buffers and an extra output row. The optional
+input and weight buffers and an extra output row. Its 5,376-input Q4_K case
+assigns 224 partial-sum slots to 192 workitems. The five live results in the
+last output channel all require a second visit by the first workitems.
+
+The optional
 `//kernel/ggml/linear/test:planar_projection_stress` target checks the same
 projection at 2,560 × 8,192 and 4,096 × 2,560 (input × output channels).
 Its four- and five-token workloads cross the four-row tile boundary. For

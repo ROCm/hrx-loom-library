@@ -46,9 +46,11 @@ Each worker gathers its token tile once and retains the activations across
 its output panels. One 32-code weight group then serves every token in the
 tile. The [row contraction](q8_1_planar_rows.loom) reads the weight group,
 applies its format's dot product across the activation rows, and reduces
-the contributions from 32 lanes. The projection owns the destinations and
-the sum across groups. Link the projection schedule together with the
-weight providers used by the kernel.
+the contributions from 32 lanes. When several groups contribute, workitems
+sum their partials in group order. If a tile has more token and output slots
+than workitems, each workitem advances by the workgroup size to its next slot.
+Link the projection schedule together with the weight providers used by the
+kernel.
 
 A fused gate and up projection can call `ggml.q8_1_planar.dot_rows32` twice
 on the same activation codes, scales, and sums. Each call takes one decoded
