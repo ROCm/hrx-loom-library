@@ -18,3 +18,47 @@ func.def public pure inline @qwen38_gdn_inverse_qk_norms(%q_sum: f32, %k_sum: f3
   %k_inverse = scalar.rsqrtf<afn> %k_stable : f32
   func.return %q_inverse, %k_inverse : f32, f32
 }
+
+template.decl pure @normalization.weighted_rms_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+
+template.decl @qwen38.gdn_norm_gate.row(%output_is_f16: i1, %head0: index, %token0: index, %lane0: index, %token_count: index, %rms_epsilon: f32, %raw_output: buffer, %norm_weight: buffer, %z: buffer, %output: buffer)
+
+// Applies the per-head output normalization and z gate after the causal
+// recurrence has published its complete output matrix. The F16 specialization
+// rounds the F32 result once at its producer so all downstream WMMA tiles
+// consume the same operands without repeatedly loading and truncating F32.
+template.def<@qwen38.gdn_norm_gate.row> device @qwen38_gdn_norm_gate_row(%output_is_f16: i1, %head0: index, %token0: index, %lane0: index, %token_count: index, %rms_epsilon: f32, %raw_output: buffer, %norm_weight: buffer, %z: buffer, %output: buffer) {
+  %bounded_token_count = index.assume %token_count [range(%token_count, 1, 512)] : index
+  %head = index.assume %head0 [range(%head0, 0, 47)] : index
+  %token = index.assume %token0 [lt(%token0, %bounded_token_count)] : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 127)] : index
+  %c128 = index.constant 128 : index
+  %packet = index.constant 1 : index
+  %c0_offset = index.constant 0 : offset
+  %raw_view = buffer.view %raw_output[%c0_offset] : buffer -> view<[%bounded_token_count]x6144xf32>
+  %weight_view = buffer.view %norm_weight[%c0_offset] : buffer -> view<128xf32>
+  %z_view = buffer.view %z[%c0_offset] : buffer -> view<[%bounded_token_count]x6144xf32>
+  %output_f32_view = buffer.view %output[%c0_offset] : buffer -> view<[%bounded_token_count]x6144xf32>
+  %output_f16_view = buffer.view %output[%c0_offset] : buffer -> view<[%bounded_token_count]x6144xf16>
+  %head_base = index.mul %head, %c128 : index
+  %channel = index.add %head_base, %lane : index
+  %value = view.load %raw_view[%token, %channel] : view<[%bounded_token_count]x6144xf32> -> f32
+  %square = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %value, %value : f32
+  %sum = kernel.workgroup.reduce<addf> %square : f32
+  %weight = view.load %weight_view[%lane] : view<128xf32> -> f32
+  %values = vector.splat %value : vector<[%packet]xf32>
+  %weights = vector.splat %weight : vector<[%packet]xf32>
+  %inverse_width = scalar.constant 0.0078125 : f32
+  %weighted = template.apply<@normalization.weighted_rms_f32>(%packet, %inverse_width, %sum, %rms_epsilon, %values, %weights) : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+  %normalized = vector.extract %weighted[0] : vector<[%packet]xf32> -> f32
+  %z_value = view.load %z_view[%token, %channel] : view<[%bounded_token_count]x6144xf32> -> f32
+  %gate = scalar.siluf<afn> %z_value : f32
+  %result = scalar.mulf<nnan|ninf|nsz> %normalized, %gate : f32
+  scf.if %output_is_f16 {
+    %result_f16 = scalar.fptrunc %result : f32 to f16
+    view.store %result_f16, %output_f16_view[%token, %channel] : f16, view<[%bounded_token_count]x6144xf16>
+  } else {
+    view.store %result, %output_f32_view[%token, %channel] : f32, view<[%bounded_token_count]x6144xf32>
+  }
+  template.return
+}
