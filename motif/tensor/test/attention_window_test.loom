@@ -1,7 +1,7 @@
 // Compare a native matrix tile to a scalar sum over the visible keys for
 // each output column. Nonzero probabilities outside the window exercise
 // both boundaries. A masked NaN or infinity must leave a finite sum intact.
-// Allow native F32 dot-product rounding on the sixteen small products.
+// The scalar reference accumulates in F64 and rounds once at publication.
 template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 template.decl pure @attention.windowed_value_f16(%elements: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %values: vector<[%elements]xf16>, %probabilities: vector<[%elements]xf16>, %initial: vector<8xf32>) -> (vector<8xf32>)
@@ -54,25 +54,27 @@ func.def @reference_rows(%row_count: index, %storage_rows: index, %pitch: index,
       %begin = scalar.addi %first, %q : i32
       %end = scalar.addi %last, %q : i32
       %prior = view.load %input[%row, %query] : view<[%row_count]x16xf32> -> f32
-      %sum = scf.for %key = [%c0 to %tile step %c1](%acc = %prior : f32) -> (f32) {
+      %prior_wide = scalar.extf %prior : f32 to f64
+      %sum = scf.for %key = [%c0 to %tile step %c1](%acc = %prior_wide : f64) -> (f64) {
         %k = index.cast %key : index to i32
         %after = scalar.cmpi sge, %k, %begin : i32
         %before = scalar.cmpi sle, %k, %end : i32
         %visible = scalar.andi %after, %before : i1
-        %next = scf.if %visible -> (f32) {
+        %next = scf.if %visible -> (f64) {
           %value_key = index.add %key, %key_origin : index
           %value = view.load %v[%value_row, %value_key] : view<[%storage_rows]x[%pitch]xf16> -> f16
           %weight = view.load %p[%key, %query] : view<16x16xf16> -> f16
-          %wide_value = scalar.extf %value : f16 to f32
-          %wide_weight = scalar.extf %weight : f16 to f32
-          %total = scalar.fmaf %wide_value, %wide_weight, %acc : f32
-          scf.yield %total : f32
+          %wide_value = scalar.extf %value : f16 to f64
+          %wide_weight = scalar.extf %weight : f16 to f64
+          %total = scalar.fmaf %wide_value, %wide_weight, %acc : f64
+          scf.yield %total : f64
         } else {
-          scf.yield %acc : f32
+          scf.yield %acc : f64
         }
-        scf.yield %next : f32
+        scf.yield %next : f64
       }
-      view.store %sum, %out[%row, %query] : f32, view<[%row_count]x16xf32>
+      %rounded = scalar.fptrunc %sum : f64 to f32
+      view.store %rounded, %out[%row, %query] : f32, view<[%row_count]x16xf32>
     }
   }
   func.return
@@ -200,8 +202,11 @@ func.def @prepare_bank(%trial: index, %values: buffer) -> (i32, i32, i1) {
   %exceptional = index.cmp uge, %trial, %first_exceptional_trial : index
   %before_conservative = index.cmp ult, %trial, %conservative_trial : index
   %inject = scalar.andi %exceptional, %before_conservative : i1
+  %v = buffer.view %values[%origin] : buffer -> view<48x40xf16>
+  // Some queries see this value and others have already clipped its key.
+  %large = scalar.constant 60000.0 : f16
+  view.store %large, %v[32, 23] : f16, view<48x40xf16>
   scf.if %inject {
-    %v = buffer.view %values[%origin] : buffer -> view<48x40xf16>
     %nan = scalar.constant nan : f16
     %positive = scalar.constant inf : f16
     %negative = scalar.constant -inf : f16
@@ -216,13 +221,16 @@ func.def @prepare_bank(%trial: index, %values: buffer) -> (i32, i32, i1) {
 check.scenario public @padded_value_panel {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[10](%trial: index, %entropy: check.entropy) {
-    %values = check.generate.iota offset(-6.0) step(1.0) period(13) : tensor<48x40xf16>
-    %weights = check.generate.iota offset(1.0) step(1.0) period(3) : tensor<16x16xf16>
+    %value_seed = check.entropy.read %entropy[0] : check.entropy -> i64
+    %weight_seed = check.entropy.read %entropy[1] : check.entropy -> i64
+    %prior_seed = check.entropy.read %entropy[2] : check.entropy -> i64
+    %values = check.generate.random.uniform seed(%value_seed) range(-2.0 to 2.0) : tensor<48x40xf16>
+    %weights = check.generate.random.uniform seed(%weight_seed) range(0.125 to 1.0) : tensor<16x16xf16>
     %first, %last, %exceptional = check.generate<@prepare_bank>(%trial, %values) : (index, tensor<48x40xf16>) -> (i32, i32, i1)
-    %initial = check.generate.iota offset(-3.0) step(1.0) period(11) : tensor<32x16xf32>
+    %initial = check.generate.random.uniform seed(%prior_seed) range(-0.5 to 0.5) : tensor<32x16xf32>
     %output = check.generate.fill value(-99.0) : tensor<32x16xf32>
     check.compare<@value_bank, @bank_reference>(%first, %last, %exceptional, %values, %weights, %initial, %output) : (i32, i32, i1, tensor<48x40xf16>, tensor<16x16xf16>, tensor<32x16xf32>, tensor<32x16xf32>) -> () {
-      check.expect.approximate actual(%output) expected(%output) atol(2.0000000000000002e-05) rtol(9.9999999999999995e-07) nan(same) : tensor<32x16xf32>, tensor<32x16xf32>
+      check.expect.approximate actual(%output) expected(%output) atol(1.9999999999999999e-06) rtol(9.9999999999999995e-07) nan(same) : tensor<32x16xf32>, tensor<32x16xf32>
     }
   }
   check.return
