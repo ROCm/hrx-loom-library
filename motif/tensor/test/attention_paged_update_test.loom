@@ -1,0 +1,123 @@
+// Two waves share scores for 32 keys. Each publishes its own 16 of the 32
+// output channels. Distinct scores in the two key tiles give keys 0–15 half
+// the weight of keys 16–31. Three units of mass precede the staged panel.
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+kernel.def @update() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%bad_segments: i32, %values: buffer, %mass: buffer, %sums: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %packet = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %width = index.constant 32 : index
+  %pitch = index.constant 40 : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %channel = index.mul %wave, %tile : index
+  %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %panel = buffer.view %values[%origin] : buffer -> view<[%width]x[%pitch]xf16>
+  %first = vector.splatf -0.69314718055994529 : vector<8xf32>
+  %second = vector.splatf 0.0 : vector<8xf32>
+  %base = scalar.constant 0 : i32
+  %query = scalar.constant 24 : i32
+  %history = scalar.constant 16 : i32
+  %end = scalar.constant 31 : i32
+  %scale = scalar.constant 1.0 : f32
+  %edge = scalar.constant true : i1
+  %prior_peak = scalar.constant 0.0 : f32
+  %prior_mass = scalar.constant 3.0 : f32
+  %prior = vector.splatf 7.0 : vector<[%c1]x8xf32>
+  %peak, %weight, %bank = template.apply<@attention.paged_update_f16>(%edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %first, %second, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+  %first_half = index.cmp ult, %lane, %tile : index
+  scf.if %first_half {
+    %weights = buffer.view %mass[%origin] : buffer -> view<2x16xf32>
+    view.store %weight, %weights[%wave, %lane] : f32, view<2x16xf32>
+  }
+  %local = vector.extract %bank[0] : vector<[%c1]x8xf32> -> vector<8xf32>
+  %fragment = vector.fragment<result> %local shape [%tile, %tile] : vector<8xf32>
+  %out = buffer.view %sums[%origin] : buffer -> view<32x16xf32>
+  vector.fragment.store<result> %fragment, %out[%channel, 0] shape [%tile, %tile] : vector<8xf32>, view<32x16xf32>
+  kernel.return
+}
+
+func.def @reference(%bad_segments: i32, %values: buffer, %mass: buffer, %sums: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %first_visible_key = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %first_query_end = index.constant 25 : index
+  %width = index.constant 32 : index
+  %half = scalar.constant 0.5 : f32
+  %full = scalar.constant 1.0 : f32
+  %prior_mass = scalar.constant 3.0 : f32
+  %prior_sum = scalar.constant 7.0 : f32
+  %v = buffer.view %values[%origin] : buffer -> view<32x40xf16>
+  %weights = buffer.view %mass[%origin] : buffer -> view<2x16xf32>
+  %out = buffer.view %sums[%origin] : buffer -> view<32x16xf32>
+  scf.for %column = [%c0 to %tile step %c1] {
+    %begin = index.add %column, %first_visible_key : index
+    %after = index.add %column, %first_query_end : index
+    %end = index.min %after, %width : index
+    scf.for %channel = [%c0 to %width step %c1] {
+      %weight, %sum = scf.for %key = [%begin to %end step %c1](%m = %prior_mass : f32, %s = %prior_sum : f32) -> (f32, f32) {
+        %lower = index.cmp ult, %key, %tile : index
+        %p = scf.select %lower, %half, %full : f32
+        %value = view.load %v[%channel, %key] : view<32x40xf16> -> f16
+        %wide = scalar.extf %value : f16 to f32
+        %product = scalar.mulf %p, %wide : f32
+        %next_sum = scalar.addf %s, %product : f32
+        %next_mass = scalar.addf %m, %p : f32
+        scf.yield %next_mass, %next_sum : f32, f32
+      }
+      view.store %sum, %out[%channel, %column] : f32, view<32x16xf32>
+      %first_channel = index.cmp eq, %channel, %c0 : index
+      scf.if %first_channel {
+        view.store %weight, %weights[0, %column] : f32, view<2x16xf32>
+        view.store %weight, %weights[1, %column] : f32, view<2x16xf32>
+      }
+    }
+  }
+  func.return
+}
+
+func.def @prepare(%trial: index, %values: buffer) -> (i32) {
+  %c0 = index.constant 0 : index
+  %finite = scalar.constant 0 : i32
+  %exceptional = index.cmp ne, %trial, %c0 : index
+  %mask = scf.if %exceptional -> (i32) {
+    %origin = index.constant 0 : offset
+    %v = buffer.view %values[%origin] : buffer -> view<32x40xf16>
+    %nan = scalar.constant nan : f16
+    %inf = scalar.constant inf : f16
+    view.store %nan, %v[21, 13] : f16, view<32x40xf16>
+    view.store %inf, %v[30, 26] : f16, view<32x40xf16>
+    %upper_packets = scalar.constant 12 : i32
+    scf.yield %upper_packets : i32
+  } else {
+    scf.yield %finite : i32
+  }
+  func.return %mask : i32
+}
+
+check.scenario public @split_values {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %values = check.generate.iota offset(-5.0) step(1.0) period(13) : tensor<32x40xf16>
+    %mask = check.generate<@prepare>(%trial, %values) : (index, tensor<32x40xf16>) -> (i32)
+    %mass = check.generate.fill value(-999.0) : tensor<2x16xf32>
+    %sums = check.generate.fill value(-999.0) : tensor<32x16xf32>
+    check.compare<@update, @reference>(%mask, %values, %mass, %sums) : (i32, tensor<32x40xf16>, tensor<2x16xf32>, tensor<32x16xf32>) -> () {
+      check.expect.approximate actual(%mass) expected(%mass) atol(0.0001) rtol(0.0) nan(same) : tensor<2x16xf32>, tensor<2x16xf32>
+      check.expect.approximate actual(%sums) expected(%sums) atol(0.0001) rtol(0.0) nan(same) : tensor<32x16xf32>, tensor<32x16xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@split_values> @split_value_benchmark

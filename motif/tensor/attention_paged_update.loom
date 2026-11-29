@@ -1,0 +1,204 @@
+template.decl @attention.value_panel_f16(%steps: index, %elements: index, %rows: index, %pitch: index, %values: view<[%rows]x[%pitch]xf16>, %channel: index, %key: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %exceptional: i1, %probabilities: vector<[%elements]xf16>, %prior: vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+
+// Convert eight F32 result elements per lane into the F16 right operand.
+// On native eight-element operands the values are contiguous. Sixteen-element
+// operands replicate the interleaved values across the two halves of the wave.
+template.decl @attention.probability_operand_f16(%elements: index, %upper: i1, %values: vector<8xf32>) -> (vector<[%elements]xf16>)
+
+template.def<@attention.probability_operand_f16> device @contiguous_probability_f16(%elements: index, %upper: i1, %values: vector<8xf32>) -> (vector<[%elements]xf16>) where [eq(%elements, 8)] {
+  %half = vector.fptrunc %values : vector<8xf32> to vector<8xf16>
+  %result = vector.refine %half : vector<8xf16> -> vector<[%elements]xf16>
+  template.return %result : vector<[%elements]xf16>
+}
+
+template.def<@attention.probability_operand_f16> device @replicated_probability_f16(%elements: index, %upper: i1, %values: vector<8xf32>) -> (vector<[%elements]xf16>) where [eq(%elements, 16)] {
+  %half_wave = scalar.constant 16 : i32
+  %wave = scalar.constant 32 : i32
+  %partner, %valid = kernel.subgroup.shuffle<xor> %values, %half_wave, %wave : vector<8xf32>, i32, i32
+  %even = scf.select %upper, %partner, %values : vector<8xf32>
+  %odd = scf.select %upper, %values, %partner : vector<8xf32>
+  %interleaved = vector.interleave<0> %even, %odd : vector<8xf32>, vector<8xf32> -> vector<16xf32>
+  %half = vector.fptrunc %interleaved : vector<16xf32> to vector<16xf16>
+  %result = vector.refine %half : vector<16xf16> -> vector<[%elements]xf16>
+  template.return %result : vector<[%elements]xf16>
+}
+
+// The staging vote has one bit per input channel packet. Only a channel tile
+// touching an exceptional packet needs a per-query value mask at a window edge.
+template.decl @attention.value_panel_segments_f16(%steps: index, %elements: index, %rows: index, %pitch: index, %values: view<[%rows]x[%pitch]xf16>, %channel: index, %key: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %packet: index, %bad_segments: i32, %probabilities: vector<[%elements]xf16>, %prior: vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+
+template.def<@attention.value_panel_segments_f16> device @attention_value_panel_segments_f16(%steps: index, %elements: index, %rows: index, %pitch: index, %values: view<[%rows]x[%pitch]xf16>, %channel: index, %key: index, %keys: vector<[%elements]xi32>, %column: i32, %first_key: i32, %last_key: i32, %packet: index, %bad_segments: i32, %probabilities: vector<[%elements]xf16>, %prior: vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c15 = index.constant 15 : index
+  %all_bits = scalar.constant -1 : i32
+  %last_bit = scalar.constant 31 : i32
+  %none = scalar.constant false : i1
+  %bad = scalar.cmpi ne, %bad_segments, %c0_i32 : i32
+  %start_all = scalar.constant -15 : i32
+  %end_all = scalar.constant 15 : i32
+  %left = scalar.cmpi sgt, %first_key, %start_all : i32
+  %right = scalar.cmpi slt, %last_key, %end_all : i32
+  %edge = scalar.ori %left, %right : i1
+  %split = scalar.andi %bad, %edge : i1
+  %result = scf.if %split -> (vector<[%steps]x8xf32>) {
+    %empty = vector.splatf 0.0 : vector<[%c1]x8xf32>
+    %bank = scf.for %step = [%c0 to %steps step %c1](%carry = %prior : vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>) unroll {
+      %origin = index.madd %step, %tile, %channel : index
+      %last_channel = index.add %origin, %c15 : index
+      %first_packet = index.div %origin, %packet : index
+      %last_packet = index.div %last_channel, %packet : index
+      %first_i = index.cast %first_packet : index to i32
+      %last_i = index.cast %last_packet : index to i32
+      %shift = scalar.subi %last_bit, %last_i : i32
+      %above = scalar.shli %all_bits, %first_i : i32
+      %below = scalar.shrui %all_bits, %shift : i32
+      %packets = scalar.andi %above, %below : i32
+      %bits = scalar.andi %bad_segments, %packets : i32
+      %exceptional = scalar.cmpi ne, %bits, %c0_i32 : i32
+      %acc = vector.extract %carry[%step] : vector<[%steps]x8xf32> -> vector<8xf32>
+      %initial = vector.insert %acc into %empty[0] : vector<8xf32>, vector<[%c1]x8xf32>
+      %next = template.apply<@attention.value_panel_f16>(%c1, %elements, %rows, %pitch, %values, %origin, %key, %keys, %column, %first_key, %last_key, %exceptional, %probabilities, %initial) : (index, index, index, index, view<[%rows]x[%pitch]xf16>, index, index, vector<[%elements]xi32>, i32, i32, i32, i1, vector<[%elements]xf16>, vector<[%c1]x8xf32>) -> (vector<[%c1]x8xf32>)
+      %sum = vector.extract %next[0] : vector<[%c1]x8xf32> -> vector<8xf32>
+      %updated = vector.insert %sum into %carry[%step] : vector<8xf32>, vector<[%steps]x8xf32>
+      scf.yield %updated : vector<[%steps]x8xf32>
+    }
+    scf.yield %bank : vector<[%steps]x8xf32>
+  } else {
+    %bank = template.apply<@attention.value_panel_f16>(%steps, %elements, %rows, %pitch, %values, %channel, %key, %keys, %column, %first_key, %last_key, %none, %probabilities, %prior) : (index, index, index, index, view<[%rows]x[%pitch]xf16>, index, index, vector<[%elements]xi32>, i32, i32, i32, i1, vector<[%elements]xf16>, vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+    scf.yield %bank : vector<[%steps]x8xf32>
+  }
+  template.return %result : vector<[%steps]x8xf32>
+}
+
+// Advance online softmax over 32 keys for 16 query columns. Both 16-key
+// score fragments contain dot products over the entire query/key head,
+// beginning at keys base0 and base0 + 16. scale applies to both scores.
+// Each wave updates the peak and mass for those scores and the F32 value
+// numerators for [value_channel, value_channel + 16 * steps). value_channel
+// is a multiple of 16. The range fits in the staged [channel, key] view.
+//
+// At a clipped panel, column c sees the inclusive interval
+// [query_position + c - history, min(query_position + c, end_i)]. The
+// caller zero-fills positions outside the initialized cache range. Bit p of
+// bad_segments marks a possibly nonfinite value in channel packet p of the
+// whole view. Up to 32 packets cover the channels, and value_pitch is at
+// least 32. An interior panel covers every key for every query column.
+template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+template.def<@attention.paged_update_f16> device requires [#target.subgroup.size<32>] @attention_paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %c2_i32 = scalar.constant 2 : i32
+  %fully_visible_start = scalar.constant -15 : i32
+  %panel_last_key = scalar.constant 15 : i32
+  %c16_i32 = scalar.constant 16 : i32
+  %wave_i = scalar.constant 32 : i32
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty_peak = scalar.constant -3.0000000000000001e+38 : f32
+  %lane = kernel.subgroup.lane.id : index
+  %column = index.rem %lane, %tile : index
+  %column_i = index.cast %column : index to i32
+  %half = index.div %lane, %tile : index
+  %upper = index.cmp ne, %half, %c0 : index
+  %replicated = index.cmp eq, %elements, %tile : index
+  %half_i = index.cast %half : index to i32
+  %half_offset = index.mul %half, %c8 : index
+  %half_offset_i = index.cast %half_offset : index to i32
+  %value_first = scf.select %replicated, %c0_i32, %half_offset_i : i32
+  %value_keys = vector.iota %value_first step %c1_i32 : vector<[%elements]xi32>
+  %score_first = scf.select %replicated, %half_i, %half_offset_i : i32
+  %score_step = scf.select %replicated, %c2_i32, %c1_i32 : i32
+  %score_offsets = vector.iota %score_first step %score_step : vector<8xi32>
+  %query = scalar.addi %query_position, %column_i : i32
+  %query_bound = scalar.minsi %query, %end_i : i32
+  %first_allowed = scalar.subi %query, %history : i32
+  %query_v = vector.splat %query_bound : vector<8xi32>
+  %first_v = vector.splat %first_allowed : vector<8xi32>
+  %scale_v = vector.splat %scale : vector<8xf32>
+  %empty_v = vector.splat %empty_peak : vector<8xf32>
+  %masked_weight = vector.splatf 0.0 : vector<8xf32>
+  %oldest = scalar.subi %query_position, %history : i32
+  %base1 = scalar.addi %base0, %c16_i32 : i32
+  %scaled0 = vector.mulf %scores0, %scale_v : vector<8xf32>
+  %scaled1 = vector.mulf %scores1, %scale_v : vector<8xf32>
+  %masked0, %masked1, %live0, %live1 = scf.if %clipped -> (vector<8xf32>, vector<8xf32>, vector<8xi1>, vector<8xi1>) {
+    %base0_v = vector.splat %base0 : vector<8xi32>
+    %base1_v = vector.splat %base1 : vector<8xi32>
+    %keys0 = vector.addi %base0_v, %score_offsets : vector<8xi32>
+    %keys1 = vector.addi %base1_v, %score_offsets : vector<8xi32>
+    %lower0 = vector.cmpi sge, %keys0, %first_v : vector<8xi32> -> vector<8xi1>
+    %lower1 = vector.cmpi sge, %keys1, %first_v : vector<8xi32> -> vector<8xi1>
+    %upper0 = vector.cmpi sle, %keys0, %query_v : vector<8xi32> -> vector<8xi1>
+    %upper1 = vector.cmpi sle, %keys1, %query_v : vector<8xi32> -> vector<8xi1>
+    %use0 = vector.andi %lower0, %upper0 : vector<8xi1>
+    %use1 = vector.andi %lower1, %upper1 : vector<8xi1>
+    %edge0 = vector.select %use0, %scaled0, %empty_v : vector<8xf32>
+    %edge1 = vector.select %use1, %scaled1, %empty_v : vector<8xf32>
+    scf.yield %edge0, %edge1, %use0, %use1 : vector<8xf32>, vector<8xf32>, vector<8xi1>, vector<8xi1>
+  } else {
+    %all = scalar.constant true : i1
+    %visible = vector.splat %all : vector<8xi1>
+    scf.yield %scaled0, %scaled1, %visible, %visible : vector<8xf32>, vector<8xf32>, vector<8xi1>, vector<8xi1>
+  }
+  %max0 = vector.reduce<maxnumf> %masked0, %empty_peak : vector<8xf32>, f32
+  %max1 = vector.reduce<maxnumf> %masked1, %empty_peak : vector<8xf32>, f32
+  %local_max = scalar.maxnumf %max0, %max1 : f32
+  %other_max, %max_valid = kernel.subgroup.shuffle<xor> %local_max, %c16_i32, %wave_i : f32, i32, i32
+  %tile_max = scalar.maxnumf %local_max, %other_max : f32
+  %next_peak = scalar.maxnumf %prior_peak, %tile_max : f32
+  %delta = scalar.subf %prior_peak, %next_peak : f32
+  %keep = scalar.expf<afn> %delta : f32
+  %peak_v = vector.splat %next_peak : vector<8xf32>
+  %logp0 = vector.subf %masked0, %peak_v : vector<8xf32>
+  %logp1 = vector.subf %masked1, %peak_v : vector<8xf32>
+  %exp0 = vector.expf<afn> %logp0 : vector<8xf32>
+  %exp1 = vector.expf<afn> %logp1 : vector<8xf32>
+  %p0 = vector.select %live0, %exp0, %masked_weight : vector<8xf32>
+  %p1 = vector.select %live1, %exp1, %masked_weight : vector<8xf32>
+  %sum0 = vector.reduce<addf> %p0, %c0_f32 : vector<8xf32>, f32
+  %sum1 = vector.reduce<addf> %p1, %c0_f32 : vector<8xf32>, f32
+  %local_sum = scalar.addf %sum0, %sum1 : f32
+  %other_sum, %sum_valid = kernel.subgroup.shuffle<xor> %local_sum, %c16_i32, %wave_i : f32, i32, i32
+  %tile_mass = scalar.addf %local_sum, %other_sum : f32
+  %old_mass = scalar.mulf %prior_mass, %keep : f32
+  %next_mass = scalar.addf %old_mass, %tile_mass : f32
+  %keep_v = vector.splat %keep : vector<[%steps]x8xf32>
+  %carry = vector.mulf %prior, %keep_v : vector<[%steps]x8xf32>
+  %p0_half = template.apply<@attention.probability_operand_f16>(%elements, %upper, %p0) : (index, i1, vector<8xf32>) -> (vector<[%elements]xf16>)
+  %p1_half = template.apply<@attention.probability_operand_f16>(%elements, %upper, %p1) : (index, i1, vector<8xf32>) -> (vector<[%elements]xf16>)
+
+  %cutoff_left = scalar.maxsi %oldest, %fully_visible_start : i32
+  %lower0 = scalar.subi %cutoff_left, %base0 : i32
+  %lower1 = scalar.subi %cutoff_left, %base1 : i32
+  %upper0 = scalar.subi %query_position, %base0 : i32
+  %upper1 = scalar.subi %query_position, %base1 : i32
+  %first0 = scf.select %clipped, %lower0, %fully_visible_start : i32
+  %first1 = scf.select %clipped, %lower1, %fully_visible_start : i32
+  %last0 = scf.select %clipped, %upper0, %panel_last_key : i32
+  %last1 = scf.select %clipped, %upper1, %panel_last_key : i32
+  %past0 = scalar.cmpi sgt, %first0, %panel_last_key : i32
+  %future0 = scalar.cmpi slt, %last0, %fully_visible_start : i32
+  %empty0 = scalar.ori %past0, %future0 : i1
+  %sum_first = scf.if %empty0 -> (vector<[%steps]x8xf32>) {
+    scf.yield %carry : vector<[%steps]x8xf32>
+  } else {
+    %visible0 = template.apply<@attention.value_panel_segments_f16>(%steps, %elements, %width, %value_pitch, %value_tile, %value_channel, %c0, %value_keys, %column_i, %first0, %last0, %packet, %bad_segments, %p0_half, %carry) : (index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, index, vector<[%elements]xi32>, i32, i32, i32, index, i32, vector<[%elements]xf16>, vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+    scf.yield %visible0 : vector<[%steps]x8xf32>
+  }
+  %past1 = scalar.cmpi sgt, %first1, %panel_last_key : i32
+  %future1 = scalar.cmpi slt, %last1, %fully_visible_start : i32
+  %empty1 = scalar.ori %past1, %future1 : i1
+  %sum_second = scf.if %empty1 -> (vector<[%steps]x8xf32>) {
+    scf.yield %sum_first : vector<[%steps]x8xf32>
+  } else {
+    %visible1 = template.apply<@attention.value_panel_segments_f16>(%steps, %elements, %width, %value_pitch, %value_tile, %value_channel, %tile, %value_keys, %column_i, %first1, %last1, %packet, %bad_segments, %p1_half, %sum_first) : (index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, index, vector<[%elements]xi32>, i32, i32, i32, index, i32, vector<[%elements]xf16>, vector<[%steps]x8xf32>) -> (vector<[%steps]x8xf32>)
+    scf.yield %visible1 : vector<[%steps]x8xf32>
+  }
+  template.return %next_peak, %next_mass, %sum_second : f32, f32, vector<[%steps]x8xf32>
+}
