@@ -6,9 +6,13 @@ template.decl @attention.load_decode_f16(%rows: index, %heads: index, %width: in
 
 template.decl @attention.decode_rows_f32(%rows: index, %width: index, %lane: index, %query: vector<[%width]xf32>, %visible: vector<[%rows]xi1>, %keys: vector<[%rows]x[%width]xf32>, %values: vector<[%rows]x[%width]xf32>, %old_peak: f32, %old_mass: f32, %old_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
 
+template.decl pure @softmax.merge_f32(%width: index, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
 config.decl @test.decode.registers : i1
 
 config.decl @test.decode.rows : %value: index where [range(%value, 1, 32), power_of_two(%value)]
+
+config.def @test.decode.split = false : i1
 
 kernel.def @decode() {
   %c1 = index.constant 1 : index
@@ -27,25 +31,39 @@ kernel.def @decode() {
   %initial = vector.splat %prior_mass : vector<[%c2]xf32>
   %use_registers = config.get @test.decode.registers : i1
   %register_rows = config.get @test.decode.rows : index
+  %split = config.get @test.decode.split : i1
+  %empty_peak = scalar.constant -inf : f32
+  %empty_mass = scalar.constant 0.0 : f32
+  %empty_sum = vector.splatf 0.0 : vector<[%c2]xf32>
   %page_rows = index.constant 16 : index
   %rows = scf.select %use_registers, %register_rows, %page_rows : index
   %first = index.constant 0 : index
   %positions = index.constant 32 : index
   %peak, %mass, %sums = scf.for %row = [%first to %positions step %rows](%prior = %prior_peak : f32, %weight = %prior_mass : f32, %numerator = %initial : vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>) {
     %position = index.add %page, %row : index
+    // Independent splits start from empty state and merge after each panel.
+    %start_peak = scf.select %split, %empty_peak, %prior : f32
+    %start_mass = scf.select %split, %empty_mass, %weight : f32
+    %start_sum = scf.select %split, %empty_sum, %numerator : vector<[%c2]xf32>
     %panel_peak, %panel_mass, %panel_sum = scf.if %use_registers -> (f32, f32, vector<[%c2]xf32>) {
       %ks = view.subview %k[%row, 0, 0, 0] : view<32x2x32x2xf16> -> view<[%rows]x2x32x2xf16>
       %vs = view.subview %v[%row, 0, 0, 0] : view<32x2x32x2xf16> -> view<[%rows]x2x32x2xf16>
       %visible, %key_rows, %value_rows = template.apply<@attention.load_decode_f16>(%rows, %c2, %c2, %ks, %vs, %head, %lane, %position, %begin, %end) : (index, index, index, view<[%rows]x2x32x2xf16>, view<[%rows]x2x32x2xf16>, index, index, index, index, index) -> (vector<[%rows]xi1>, vector<[%rows]x[%c2]xf32>, vector<[%rows]x[%c2]xf32>)
-      %next_peak, %next_mass, %next_sum = template.apply<@attention.decode_rows_f32>(%rows, %c2, %lane, %query, %visible, %key_rows, %value_rows, %prior, %weight, %numerator) : (index, index, index, vector<[%c2]xf32>, vector<[%rows]xi1>, vector<[%rows]x[%c2]xf32>, vector<[%rows]x[%c2]xf32>, f32, f32, vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>)
+      %next_peak, %next_mass, %next_sum = template.apply<@attention.decode_rows_f32>(%rows, %c2, %lane, %query, %visible, %key_rows, %value_rows, %start_peak, %start_mass, %start_sum) : (index, index, index, vector<[%c2]xf32>, vector<[%rows]xi1>, vector<[%rows]x[%c2]xf32>, vector<[%rows]x[%c2]xf32>, f32, f32, vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>)
       scf.yield %next_peak, %next_mass, %next_sum : f32, f32, vector<[%c2]xf32>
     } else {
       %ks = view.subview %k[%row, 0, 0, 0] : view<32x2x32x2xf16> -> view<16x2x32x2xf16>
       %vs = view.subview %v[%row, 0, 0, 0] : view<32x2x32x2xf16> -> view<16x2x32x2xf16>
-      %page_peak, %page_mass, %page_sum = template.apply<@attention.decode_page_f16>(%c2, %c2, %ks, %vs, %head, %lane, %query, %position, %begin, %end, %prior, %weight, %numerator) : (index, index, view<16x2x32x2xf16>, view<16x2x32x2xf16>, index, index, vector<[%c2]xf32>, index, index, index, f32, f32, vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>)
+      %page_peak, %page_mass, %page_sum = template.apply<@attention.decode_page_f16>(%c2, %c2, %ks, %vs, %head, %lane, %query, %position, %begin, %end, %start_peak, %start_mass, %start_sum) : (index, index, view<16x2x32x2xf16>, view<16x2x32x2xf16>, index, index, vector<[%c2]xf32>, index, index, index, f32, f32, vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>)
       scf.yield %page_peak, %page_mass, %page_sum : f32, f32, vector<[%c2]xf32>
     }
-    scf.yield %panel_peak, %panel_mass, %panel_sum : f32, f32, vector<[%c2]xf32>
+    %result_peak, %result_mass, %result_sum = scf.if %split -> (f32, f32, vector<[%c2]xf32>) {
+      %joined_peak, %joined_mass, %joined_sum = template.apply<@softmax.merge_f32>(%c2, %prior, %weight, %numerator, %panel_peak, %panel_mass, %panel_sum) pure : (index, f32, f32, vector<[%c2]xf32>, f32, f32, vector<[%c2]xf32>) -> (f32, f32, vector<[%c2]xf32>)
+      scf.yield %joined_peak, %joined_mass, %joined_sum : f32, f32, vector<[%c2]xf32>
+    } else {
+      scf.yield %panel_peak, %panel_mass, %panel_sum : f32, f32, vector<[%c2]xf32>
+    }
+    scf.yield %result_peak, %result_mass, %result_sum : f32, f32, vector<[%c2]xf32>
   }
   view.store %peak, %dst[%lane, 0] : f32, view<32x4xf32>
   view.store %mass, %dst[%lane, 1] : f32, view<32x4xf32>

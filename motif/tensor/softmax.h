@@ -13,6 +13,6 @@ struct Scales {
   float incoming;
 };
 
-// A finite peak can absorb an empty peer with a peak of negative infinity.
+// Rescales a prior peak against an observed score. At least one is finite.
 [[loom::symbol("softmax.rescale_f32"), loom::pure]] Scales rescale(float prior_peak, float incoming_peak);
 }  // namespace softmax
