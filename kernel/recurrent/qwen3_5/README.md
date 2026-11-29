@@ -26,3 +26,33 @@ value-head geometry, fresh and continued rows, aliased and forked publication,
 inactive work, immutable operands, and complete state storage. See
 [component authoring](../../../docs/component-authoring.md) for the shared
 workflow.
+
+## Publishing scaled F16 projection input
+
+The recurrent output and the projection meet at
+`@qwen35_gdn_gate_scaled_f16`. The caller supplies the token count, the
+number of trained value heads, F32 recurrent values and gate logits laid out
+as `[token, head, channel]`, and the 128 learned channel weights. The third
+I32 word of each four-word token record selects live rows. An empty token
+batch launches zero workgroups.
+
+```loom
+kernel.launch @qwen35_gdn_gate_scaled_f16[%tokens](%value_heads, %tokens, %info, %raw, %weights, %logits, %scales, %packed) : [index](index, index, buffer, buffer, view<128xf32>, buffer, buffer, buffer)
+```
+
+For each live row the kernel applies RMS normalization with epsilon 1e-6
+to each head independently. It multiplies the normalized channels by their
+learned weights and the SiLU of their logits, then packs all heads using one
+GGML power-of-two scale. The projection receives the contiguous F16
+row and its F32 pair of packing scale and inverse scale. A live all-zero
+row uses unit scales. An inactive row writes two zero scales and leaves
+its packed storage untouched. The packed output and scale pairs occupy
+disjoint storage, separate from the read-only inputs.
+
+Keeping the gated values in registers through the row maximum removes one
+F32 write and two F32 reads per live channel. Each workgroup handles whole
+rows in a grid-stride loop that uses at most four workgroups per execution
+unit. The public head counts 16, 32, 48, and 64 and any token count share
+one entry. The checked benchmark covers every head count, signed gates, an
+outlier in the final head that rescales the entire row, and both inactive and
+live zero rows.
