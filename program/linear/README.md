@@ -50,8 +50,15 @@ its field offsets belong to the caller.
 command.launch @ggml_project_scaled_f16_store_indirect[%tile_rows, %format, %contract_weights, %inputs, %outputs](%grid_rows, %live_rows, %input, %scales, %weight, %output) : [index, index, i1, index, index](view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer)
 ```
 
-The row tiles cover 64, 128, or 256 rows. Pad the row extent to a whole tile
-and supply at most 8,192 rows. Each plain tile covers 64 output channels for
+The row tiles cover 64, 128, or 256 rows. For a prompt padded to a multiple
+of 64, `ggml_scaled_f16_fit_tile_rows(padded_rows, limit)` returns the largest
+tile that divides the extent and fits the caller's limit (64, 128, or 256).
+For example, 192 rows use three 64-row tiles. With a limit of 256, 384 rows
+use three 128-row tiles. An empty prompt returns the requested tile and
+launches zero row groups. The same choice works for indirect dispatch when
+both device counts are padded to a multiple of the selected tile.
+
+The maximum row extent is 8,192. Each plain tile covers 64 output channels for
 the 64-row schedule and 128 channels for the wider schedules. A fused tile
 covers 64 channels at every size. The output width must be a multiple of
 that channel count. The input width must be a multiple of 64 for Q8_0 or
