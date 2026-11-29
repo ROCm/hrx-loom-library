@@ -375,13 +375,10 @@ def _declare_test(
         visibility = visibility,
         **source_options
     )
-    _declare_benchmark_module(
-        name,
-        ":" + name + "_module",
-        tags,
-    )
+    module = source_options.get("module") or ":" + name + "_module"
+    _declare_benchmark_module(name, module, tags)
     if source_rule == _loom_cxx_test or not srcs:
-        _declare_module_policy_test(name, "test", ":" + name + "_module", tags, data = data)
+        _declare_module_policy_test(name, "test", module, tags, data = data)
     else:
         _declare_source_policy_test(name, "test", srcs, tags, data = data)
 

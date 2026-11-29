@@ -134,8 +134,11 @@ combined. Native `--config=asan` instruments tools built from HRX source;
 programs. An installed SDK retains its own native instrumentation. Additional
 sanitizer execution profiles are rejected by the library rules.
 
-Large regressions live in `_stress.loom` sources with `manual` and `stress`
-tags. Select their labels explicitly to run them with or without a sanitizer.
+Larger workloads carry the `manual` and `stress` tags. A stress suite can
+select new configurations of an existing test with
+`module = ":<test_name>_module"`. Both suites then execute the same linked
+program and oracle. A workload with its own source uses `_stress.loom`.
+Select stress labels explicitly to run them with or without a sanitizer.
 The `stress` tag allows a scheduled runner to discover this set; Bazel's
 wildcard expansion excludes manual targets even with `--test_tag_filters=stress`.
 Correctness runs execute scenarios once. Their benchmark declarations remain

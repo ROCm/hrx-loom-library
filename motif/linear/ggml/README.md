@@ -32,9 +32,15 @@ GGUF tensor type at preparation. The width alone sets the workgroup size
 through `ggml_q8_1_planar_projection_workgroup_size`. Each launch supplies its
 live row and output counts to `ggml_q8_1_planar_projection_grid`. For example,
 a 1,280-channel input uses 64 workitems whether one token or eight arrive.
-Workers stride over tiles beyond their budget. A zero budget
-disables the launch. The kernel body applies `ggml.q8_1_planar.panels` with the
-same dimensions, the tensor type, and an overwrite or accumulate argument.
+The budget covers the entire grid. X assigns workers to token tiles first,
+then Y divides the remaining budget among output tiles. With a four-token tile
+and a budget of 512, moving from four live tokens to five admits two token
+groups and at most 256 output groups per token group. Each worker strides
+over its remaining output tiles. Increasing Y gives more workers the same
+activation panel and reduces the number of output tiles each worker visits.
+A zero budget disables the launch. The kernel body applies
+`ggml.q8_1_planar.panels` with the same dimensions, the tensor type, and
+an overwrite or accumulate argument.
 
 Each worker gathers its token tile once and retains the activations across
 its output panels. One 32-code weight group then serves every token in the

@@ -10,19 +10,23 @@ template.def<@ggml.q6k.q8_1_planar.widen_product> pure target(@vulkan) priority(
   template.return %yes : i1
 }
 
-// Each channel has a different weight, and each token has its own activation
-// scale. A sixth score row guards the end of the five live rows.
+// Weight scales repeat every seven output channels. Each token has its
+// own activation scale. One inactive row guards the output.
 config.decl @test.planar.format : index
 
-config.decl @test.planar.width : %value: index where [range(%value, 32, 1280), multiple_of(%value, 32)]
+config.decl @test.planar.width : %value: index where [range(%value, 32, 9216), multiple_of(%value, 32)]
 
 config.decl @test.planar.tile_rows : %value: index where [range(%value, 1, 32), power_of_two(%value)]
 
 config.decl @test.planar.tile_outputs : %value: index where [range(%value, 1, 32)]
 
-config.decl @test.planar.budget : %value: index where [range(%value, 0, 3)]
+config.decl @test.planar.budget : %value: index where [range(%value, 0, 10000)]
 
 config.decl @test.planar.add : i32
+
+config.def @test.planar.rows = 5 : %value: index where [range(%value, 1, 32)]
+
+config.def @test.planar.outputs = 7 : %value: index where [range(%value, 1, 8192)]
 
 func.decl pure @ggml_q8_1_planar_projection_grid(%rows: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %budget: index) -> (index, index)
 
@@ -31,7 +35,7 @@ func.decl pure @ggml_q8_1_planar_projection_workgroup_size(%width: index) -> (in
 template.decl @ggml.q8_1_planar.panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.def @project(%row_count: index, %channel_count: index) {
-  %rows, %channels = index.assume %row_count, %channel_count [range(%row_count, 0, 5), range(%channel_count, 0, 7)] : index, index
+  %rows, %channels = index.assume %row_count, %channel_count [range(%row_count, 0, 32), range(%channel_count, 0, 8192)] : index, index
   %c1 = index.constant 1 : index
   %width = config.get @test.planar.width : index
   %tile_rows = config.get @test.planar.tile_rows : index
@@ -41,7 +45,7 @@ kernel.def @project(%row_count: index, %channel_count: index) {
   %items = func.call pure @ggml_q8_1_planar_projection_workgroup_size(%width) : (index) -> (index)
   kernel.launch.config workgroups(%x, %y, %c1) workgroup_size(%items, %c1, %c1) : index
 } launch(%row_count: index, %channel_count: index, %input: buffer, %weights: buffer, %scores: buffer) {
-  %rows, %channels = index.assume %row_count, %channel_count [range(%row_count, 0, 5), range(%channel_count, 0, 7)] : index, index
+  %rows, %channels = index.assume %row_count, %channel_count [range(%row_count, 0, 32), range(%channel_count, 0, 8192)] : index, index
   %width = config.get @test.planar.width : index
   %tile_rows = config.get @test.planar.tile_rows : index
   %tile_channels = config.get @test.planar.tile_outputs : index
@@ -51,12 +55,49 @@ kernel.def @project(%row_count: index, %channel_count: index) {
   kernel.return
 }
 
+// GGML records are counted independently of the production weight readers.
+func.def pure @weight_record(%format: index) -> (index, index) {
+  %small = index.constant 32 : index
+  %large = index.constant 256 : index
+  %values, %bytes = scf.switch %format -> (index, index) {
+    case 2 {
+      %size = index.constant 18 : index
+      scf.yield %small, %size : index, index
+    }
+    case 8 {
+      %size = index.constant 34 : index
+      scf.yield %small, %size : index, index
+    }
+    case 12 {
+      %size = index.constant 144 : index
+      scf.yield %large, %size : index, index
+    }
+    case 13 {
+      %size = index.constant 176 : index
+      scf.yield %large, %size : index, index
+    }
+    default {
+      %size = index.constant 210 : index
+      scf.yield %large, %size : index, index
+    }
+  }
+  func.return %values, %bytes : index, index
+}
+
+func.def pure @channel_scale(%channel: index) -> (index) {
+  %period = index.constant 7 : index
+  %c1 = index.constant 1 : index
+  %phase = index.rem %channel, %period : index
+  %scale = index.add %phase, %c1 : index
+  func.return %scale : index
+}
+
 // Opposite Q6_K half dots leave exactly -0.5 after rounding the low product
-// and fusing the high one. Channel c enables c+1 groups per weight block.
+// and fusing the high one. The channel scale selects one to seven groups.
 func.def @prepare_q6_weights(%weights: buffer, %width: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %channels = index.constant 7 : index
+  %channels = config.get @test.planar.outputs : index
   %block_size = index.constant 256 : index
   %blocks = index.div %width, %block_size : index
   %record_bytes = index.constant 210 : offset
@@ -65,7 +106,7 @@ func.def @prepare_q6_weights(%weights: buffer, %width: index) {
   %pair = vector.splati 127 : vector<2xi8>
   %factor = scalar.constant 1.9990234375 : f16
   scf.for %channel = [%c0 to %channels step %c1] {
-    %enabled = index.add %channel, %c1 : index
+    %enabled = func.call pure @channel_scale(%channel) : (index) -> (index)
     %base = index.mul %channel, %blocks : index
     scf.for %block = [%c0 to %blocks step %c1] {
       %record = index.add %base, %block : index
@@ -84,26 +125,24 @@ func.def @prepare_q6_weights(%weights: buffer, %width: index) {
 }
 
 // Q4_K and Q5_K use unit group scales and minima. Their two code planes
-// encode 3 and 19 respectively. Q8_0 stores -3 directly after its F16 scale.
+// encode 3 and 19 respectively. Q8_0 stores -3 directly. Q4_0 stores +3
+// in the low nibble and -5 in the high nibble, both biased by eight.
 func.def @prepare_constant_weights(%format: index, %weights: buffer, %width: index) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %channels = index.constant 7 : index
+  %channels = config.get @test.planar.outputs : index
   %q4_type = index.constant 12 : index
   %q8_type = index.constant 8 : index
   %q4 = index.cmp eq, %format, %q4_type : index
   %q8 = index.cmp eq, %format, %q8_type : index
-  %k_values = index.constant 256 : index
-  %q8_values = index.constant 32 : index
-  %block_size = scf.select %q8, %q8_values, %k_values : index
+  %q4_0_type = index.constant 2 : index
+  %q4_0 = index.cmp eq, %format, %q4_0_type : index
+  %small = scalar.ori %q4_0, %q8 : i1
+  %block_size, %record_size = func.call pure @weight_record(%format) : (index) -> (index, index)
   %blocks = index.div %width, %block_size : index
-  %q4_bytes = index.constant 144 : offset
-  %q5_bytes = index.constant 176 : offset
-  %q8_bytes = index.constant 34 : offset
-  %k_bytes = scf.select %q4, %q4_bytes, %q5_bytes : offset
-  %record_bytes = scf.select %q8, %q8_bytes, %k_bytes : offset
+  %record_bytes = index.cast %record_size : index to offset
   scf.for %channel = [%c0 to %channels step %c1] {
-    %ordinal = index.add %channel, %c1 : index
+    %ordinal = func.call pure @channel_scale(%channel) : (index) -> (index)
     %integer = index.cast %ordinal : index to i32
     %scale = scalar.uitofp %integer : i32 to f16
     %base = index.mul %channel, %blocks : index
@@ -112,10 +151,16 @@ func.def @prepare_constant_weights(%format: index, %weights: buffer, %width: ind
       %address = index.scale %block, %record_bytes : index, offset -> offset
       %scales = buffer.view %weights[%address] : buffer -> view<2xf16>
       view.store %scale, %scales[0] : f16, view<2xf16>
-      scf.if %q8 {
-        %bytes = buffer.view %weights[%address] : buffer -> view<34xi8>
-        %codes = vector.splati -3 : vector<32xi8>
-        vector.store %codes, %bytes[2] : vector<32xi8>, view<34xi8>
+      scf.if %small {
+        scf.if %q4_0 {
+          %bytes = buffer.view %weights[%address] : buffer -> view<18xi8>
+          %codes = vector.splati 59 : vector<16xi8>
+          vector.store %codes, %bytes[2] : vector<16xi8>, view<18xi8>
+        } else {
+          %bytes = buffer.view %weights[%address] : buffer -> view<34xi8>
+          %codes = vector.splati -3 : vector<32xi8>
+          vector.store %codes, %bytes[2] : vector<32xi8>, view<34xi8>
+        }
       } else {
         %minimum = scalar.constant 0.5 : f16
         view.store %minimum, %scales[1] : f16, view<2xf16>
@@ -145,21 +190,27 @@ func.def @prepare(%input: buffer, %weights: buffer) {
   %c0 = index.constant 0 : index
   %origin = index.constant 0 : offset
   %c1 = index.constant 1 : index
-  %rows = index.constant 5 : index
+  %rows = config.get @test.planar.rows : index
   %group_size = index.constant 32 : index
   %groups = index.div %width, %group_size : index
   %packed_bytes = index.mul %rows, %width : index
   %metadata_origin = index.cast %packed_bytes : index to offset
-  %codes = buffer.view %input[%origin] : buffer -> view<5x[%groups]x32xi8>
-  %metadata = buffer.view %input[%metadata_origin] : buffer -> view<5x[%groups]x2xf32>
+  %codes = buffer.view %input[%origin] : buffer -> view<[%rows]x[%groups]x32xi8>
+  %metadata = buffer.view %input[%metadata_origin] : buffer -> view<[%rows]x[%groups]x2xf32>
   %positive = vector.splati 127 : vector<16xi8>
   %negative = vector.splati -127 : vector<16xi8>
   %constant_codes = vector.splati 2 : vector<16xi8>
   %format = config.get @test.planar.format : index
   %q6_type = index.constant 14 : index
   %q6 = index.cmp eq, %format, %q6_type : index
-  %low = scf.select %q6, %positive, %constant_codes : vector<16xi8>
-  %high = scf.select %q6, %negative, %constant_codes : vector<16xi8>
+  %q4_0_type = index.constant 2 : index
+  %q4_0 = index.cmp eq, %format, %q4_0_type : index
+  %first_half_code = vector.splati 1 : vector<16xi8>
+  %second_half_code = vector.splati 3 : vector<16xi8>
+  %first = scf.select %q4_0, %first_half_code, %constant_codes : vector<16xi8>
+  %second = scf.select %q4_0, %second_half_code, %constant_codes : vector<16xi8>
+  %low = scf.select %q6, %positive, %first : vector<16xi8>
+  %high = scf.select %q6, %negative, %second : vector<16xi8>
   %c0_f32 = scalar.constant 0.0 : f32
   %constant_code_sum = scalar.constant 64.0 : f32
   %code_sum = scf.select %q6, %c0_f32, %constant_code_sum : f32
@@ -168,10 +219,10 @@ func.def @prepare(%input: buffer, %weights: buffer) {
     %integer = index.cast %ordinal : index to i32
     %scale = scalar.uitofp %integer : i32 to f32
     scf.for %group = [%c0 to %groups step %c1] {
-      vector.store %low, %codes[%row, %group, 0] : vector<16xi8>, view<5x[%groups]x32xi8>
-      vector.store %high, %codes[%row, %group, 16] : vector<16xi8>, view<5x[%groups]x32xi8>
-      view.store %scale, %metadata[%row, %group, 0] : f32, view<5x[%groups]x2xf32>
-      view.store %code_sum, %metadata[%row, %group, 1] : f32, view<5x[%groups]x2xf32>
+      vector.store %low, %codes[%row, %group, 0] : vector<16xi8>, view<[%rows]x[%groups]x32xi8>
+      vector.store %high, %codes[%row, %group, 16] : vector<16xi8>, view<[%rows]x[%groups]x32xi8>
+      view.store %scale, %metadata[%row, %group, 0] : f32, view<[%rows]x[%groups]x2xf32>
+      view.store %code_sum, %metadata[%row, %group, 1] : f32, view<[%rows]x[%groups]x2xf32>
     }
   }
   scf.if %q6 {
@@ -206,17 +257,22 @@ func.def @reference(%rows: index, %channels: index, %input: buffer, %weights: bu
   %q5_code = scalar.constant 19.0 : f32
   %q8_code = scalar.constant -3.0 : f32
   %affine_code = scf.select %q4, %q4_code, %q5_code : f32
-  %code = scf.select %q8, %q8_code, %affine_code : f32
+  // With inputs 1 and 3 on its two halves, Q4_0 contributes
+  // 1*(+3) + 3*(-5) per pair. Q8_0 contributes 2*(-3) twice.
+  %q4_0_type = index.constant 2 : index
+  %q4_0 = index.cmp eq, %format, %q4_0_type : index
+  %signed_codes = scalar.ori %q4_0, %q8 : i1
+  %code = scf.select %signed_codes, %q8_code, %affine_code : f32
   %affine_minimum = scalar.constant 0.5 : f32
   %c0_f32 = scalar.constant 0.0 : f32
-  %minimum = scf.select %q8, %c0_f32, %affine_minimum : f32
+  %minimum = scf.select %signed_codes, %c0_f32, %affine_minimum : f32
   %residual = scalar.constant -0.5 : f32
   scf.if %enabled {
     scf.for %t = [%c0 to %rows step %c1] {
       %row_scale = index.add %t, %c1 : index
       %block_scale = index.mul %row_scale, %blocks : index
       scf.for %c = [%c0 to %channels step %c1] {
-        %ordinal = index.add %c, %c1 : index
+        %ordinal = func.call pure @channel_scale(%c) : (index) -> (index)
         %sum = scf.if %q6 -> (f32) {
           %count = index.mul %ordinal, %block_scale : index
           %integer = index.cast %count : index to i32
@@ -249,18 +305,36 @@ func.def @reference(%rows: index, %channels: index, %input: buffer, %weights: bu
   func.return
 }
 
+func.def pure @fixture_dimensions() -> (index, index, index, index, index) {
+  %format = config.get @test.planar.format : index
+  %width = config.get @test.planar.width : index
+  %rows = config.get @test.planar.rows : index
+  %channels = config.get @test.planar.outputs : index
+  %c1 = index.constant 1 : index
+  %activation_values = index.constant 32 : index
+  %activation_bytes = index.constant 40 : index
+  %groups = index.div %width, %activation_values : index
+  %input_groups = index.mul %rows, %groups : index
+  %input_length = index.mul %input_groups, %activation_bytes : index
+  %values, %bytes = func.call pure @weight_record(%format) : (index) -> (index, index)
+  %blocks = index.div %width, %values : index
+  %records = index.mul %channels, %blocks : index
+  %weight_length = index.mul %records, %bytes : index
+  %guarded_rows = index.add %rows, %c1 : index
+  func.return %rows, %channels, %input_length, %weight_length, %guarded_rows : index, index, index, index, index
+}
+
 check.scenario public @planar_projection {
   check.trial[1](%trial: index, %entropy: check.entropy) {
-    %rows = check.literal value(5) : index
-    %channels = check.literal value(7) : index
-    %input = check.generate.fill value(0) : tensor<8000xi8>
-    %weights = check.generate.fill value(0) : tensor<8000xi8>
-    %scores = check.generate.fill value(17.5) : tensor<6x7xf32>
-    check.generate<@prepare>(%input, %weights) : (tensor<8000xi8>, tensor<8000xi8>) -> ()
-    check.compare<@project, @reference>[%rows, %channels](%rows, %channels, %input, %weights, %scores) : [index, index](index, index, tensor<8000xi8>, tensor<8000xi8>, tensor<6x7xf32>) -> () {
-      check.expect.bitwise actual(%scores) expected(%scores) : tensor<6x7xf32>
-      check.expect.bitwise actual(%input) expected(%input) : tensor<8000xi8>
-      check.expect.bitwise actual(%weights) expected(%weights) : tensor<8000xi8>
+    %rows, %channels, %input_length, %weight_length, %guarded_rows = check.generate<@fixture_dimensions>() : () -> (index, index, index, index, index)
+    %input = check.generate.fill value(0) : tensor<[%input_length]xi8>
+    %weights = check.generate.fill value(0) : tensor<[%weight_length]xi8>
+    %scores = check.generate.fill value(17.5) : tensor<[%guarded_rows]x[%channels]xf32>
+    check.generate<@prepare>(%input, %weights) : (tensor<[%input_length]xi8>, tensor<[%weight_length]xi8>) -> ()
+    check.compare<@project, @reference>[%rows, %channels](%rows, %channels, %input, %weights, %scores) : [index, index](index, index, tensor<[%input_length]xi8>, tensor<[%weight_length]xi8>, tensor<[%guarded_rows]x[%channels]xf32>) -> () {
+      check.expect.bitwise actual(%scores) expected(%scores) : tensor<[%guarded_rows]x[%channels]xf32>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<[%input_length]xi8>
+      check.expect.bitwise actual(%weights) expected(%weights) : tensor<[%weight_length]xi8>
     }
   }
   check.return
