@@ -3,15 +3,17 @@
 
 kernel.decl @qwen35_gdn_gate_scaled_f16(%requested_rows: index) launch(%heads: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer)
 
+kernel.decl @qwen35_gdn_gate_scaled_f16_zero_padded(%requested_rows: index) launch(%heads: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer)
+
 func.def @head_count(%configuration: index) -> (index) {
   %step = index.constant 16 : index
   %heads = index.madd %configuration, %step, %step : index
   func.return %heads : index
 }
 
-// Row 0 is inactive. In row 1 the last channel of the last head is the sole
-// value above the packing threshold. Row 2 is live with zero gate logits.
-// Row 3 retains the signed, channel-varying inputs.
+// Row 0 is inactive and contains NaNs. In row 1 the last channel of the
+// last head is the sole value above the packing threshold. Row 2 is live
+// with zero gate logits. Row 3 retains its signed, channel-varying inputs.
 func.def @prepare(%head_count: index, %raw: buffer, %gate: buffer) {
   %heads = index.assume %head_count [range(%head_count, 16, 64)] : index
   %c0 = index.constant 0 : index
@@ -32,6 +34,9 @@ func.def @prepare(%head_count: index, %raw: buffer, %gate: buffer) {
   view.store %spike, %z[1, %last, 127] : f32, view<4x[%heads]x128xf32>
   %columns = index.mul %heads, %width : index
   %row_bytes = index.scale %columns, %float_bytes : index, offset -> offset
+  %poison = scalar.constant nan : f32
+  %poison_bits = scalar.bitcast %poison : f32 to i32
+  buffer.fill %poison_bits, %raw[%origin], %row_bytes : i32
   %start = index.scale %empty_row, %row_bytes : index, offset -> offset
   buffer.fill %fill_bits, %gate[%start], %row_bytes : i32
   func.return
@@ -41,7 +46,7 @@ func.def @prepare(%head_count: index, %raw: buffer, %gate: buffer) {
 // the projection's F16 storage. The outlier's gated magnitude lies between
 // 32768 and 65536, so its entire row scales by 1/4. The other live rows
 // need no shift.
-func.def @reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+func.def @reference_rows(%padded: i1, %heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %width = index.constant 128 : index
@@ -49,6 +54,8 @@ func.def @reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %w
   %unused = scalar.constant 0 : i32
   %empty = scalar.constant 0.0 : f32
   %unit = scalar.constant 1.0 : f32
+  %inactive_scale = scf.select %padded, %unit, %empty : f32
+  %zero_half = scalar.constant 0.0 : f16
   %quarter = scalar.constant 0.25 : f32
   %outlier_inverse = scalar.constant 4.0 : f32
   %initial = scalar.constant 0.0 : f64
@@ -102,10 +109,29 @@ func.def @reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %w
         }
       }
     } else {
-      view.store %empty, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
-      view.store %empty, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      view.store %inactive_scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+      view.store %inactive_scale, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      scf.if %padded {
+        scf.for %head = [%c0 to %heads step %c1] {
+          scf.for %channel = [%c0 to %width step %c1] {
+            view.store %zero_half, %packed[%row, %head, %channel] : f16, view<[%rows]x[%heads]x128xf16>
+          }
+        }
+      }
     }
   }
+  func.return
+}
+
+func.def @reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %padded = scalar.constant false : i1
+  func.call @reference_rows(%padded, %heads, %rows, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @zero_padded_reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %padded = scalar.constant true : i1
+  func.call @reference_rows(%padded, %heads, %rows, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   func.return
 }
 
@@ -132,6 +158,30 @@ check.scenario public @gated_projection_rows configure[4](%configuration: index,
 
 check.benchmark<@gated_projection_rows> @gated_scaled_f16
 
+// Slots 0 and 3 are padding on both sides of a live, scaled row and a live zero row.
+check.scenario public @zero_padded_verifier_rows configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+  %rows = check.literal value(4) : index
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %heads = check.generate<@head_count>(%configuration) : (index) -> (index)
+    %info = check.generate.iota offset(-2) step(1) period(12) : tensor<4x4xi32>
+    %raw = check.generate.iota offset(-2.0) step(0.015625) period(193) : tensor<4x[%heads]x128xf32>
+    %weight = check.generate.iota offset(-1.0) step(0.015625) : tensor<128xf32>
+    %gate = check.generate.iota offset(-7.5) step(0.125) period(139) : tensor<4x[%heads]x128xf32>
+    check.generate<@prepare>(%heads, %raw, %gate) : (index, tensor<4x[%heads]x128xf32>, tensor<4x[%heads]x128xf32>) -> ()
+    %scales = check.generate.fill value(-13.0) : tensor<4x2xf32>
+    %packed = check.generate.fill value(-511.0) : tensor<4x[%heads]x128xf16>
+    %inactive = check.tensor.view %packed offset(0) : tensor<4x[%heads]x128xf16> -> tensor<[%heads]x128xf16>
+    check.compare<@qwen35_gdn_gate_scaled_f16_zero_padded, @zero_padded_reference>[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4x4xi32>, tensor<4x[%heads]x128xf32>, tensor<128xf32>, tensor<4x[%heads]x128xf32>, tensor<4x2xf32>, tensor<4x[%heads]x128xf16>) -> () {
+      check.expect.bitwise actual(%scales) expected(%scales) : tensor<4x2xf32>
+      check.expect.bitwise actual(%inactive) expected(%inactive) : tensor<[%heads]x128xf16>
+      check.expect.approximate actual(%packed) expected(%packed) atol(5.9604644775390625e-08) rtol(0.0009765625) nan(different) : tensor<4x[%heads]x128xf16>, tensor<4x[%heads]x128xf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@zero_padded_verifier_rows> @zero_padded_scaled_f16
+
 // Backing storage contains a live row. A zero-length request must leave both
 // outputs at their initial values, including the scale pair.
 check.case public @empty_batch {
@@ -144,6 +194,7 @@ check.case public @empty_batch {
   %scales = check.generate.fill value(-13.0) : tensor<2xf32>
   %packed = check.generate.fill value(-511.0) : tensor<16x128xf16>
   kernel.launch @qwen35_gdn_gate_scaled_f16[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4xi32>, tensor<16x128xf32>, tensor<128xf32>, tensor<16x128xf32>, tensor<2xf32>, tensor<16x128xf16>)
+  kernel.launch @qwen35_gdn_gate_scaled_f16_zero_padded[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4xi32>, tensor<16x128xf32>, tensor<128xf32>, tensor<16x128xf32>, tensor<2xf32>, tensor<16x128xf16>)
   %initial_scales = check.generate.fill value(-13.0) : tensor<2xf32>
   %initial_packed = check.generate.fill value(-511.0) : tensor<16x128xf16>
   check.expect.bitwise actual(%scales) expected(%initial_scales) : tensor<2xf32>

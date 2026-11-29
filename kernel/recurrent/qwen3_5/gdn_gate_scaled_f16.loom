@@ -9,9 +9,9 @@
 // The third I32 in each four-word token record marks a live row. Inputs are
 // row-major raw values and gate logits, plus 128 shared channel weights.
 // A live row writes its [scale, inverse] and its entire packed payload. An
-// inactive row writes [0, 0] and leaves the payload untouched. Rows of a
-// batch may have different scales. Both outputs are disjoint from each other
-// and from the read-only inputs.
+// inactive row either leaves its payload untouched with scales [0, 0], or
+// publishes positive F16 zeros with unit scales for a dense projection.
+// Both outputs are disjoint from each other and from the read-only inputs.
 
 template.decl pure @normalization.weighted_rms_silu_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>, %logits: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
 
@@ -19,8 +19,7 @@ func.decl pure @ggml_scaled_f16_scales(%maximum: f32) -> (f32, f32)
 
 template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
 
-kernel.def export("qwen35_gdn_gate_scaled_f16") @qwen35_gdn_gate_scaled_f16(%requested_rows: index) {
-  %c1 = index.constant 1 : index
+func.def pure inline @gated_f16_grid(%requested_rows: index) -> (index, index) {
   %workers_per_unit = index.constant 4 : index
   %portable_workers = index.constant 512 : index
   %units = target.execution.unit.count : index
@@ -29,8 +28,10 @@ kernel.def export("qwen35_gdn_gate_scaled_f16") @qwen35_gdn_gate_scaled_f16(%req
   %subgroups = index.constant 16 : index
   %wave = target.subgroup.size : index
   %threads = index.mul %subgroups, %wave : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  func.return %workers, %threads : index, index
+}
+
+func.def device inline @publish_gated_f16_rows(%zero_padding: i1, %head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
   %heads = index.assume %head_count [range(%head_count, 16, 64), multiple_of(%head_count, 16)] : index
   %rows = index.assume %row_count [gt(%row_count, 0)] : index
   %c0 = index.constant 0 : index
@@ -107,12 +108,43 @@ kernel.def export("qwen35_gdn_gate_scaled_f16") @qwen35_gdn_gate_scaled_f16(%req
         view.store %inverse, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
       }
     } else {
+      scf.if %zero_padding {
+        %padding = vector.splatf 0.0 : vector<[%packet]xf16>
+        scf.for %head_index = [%subgroup to %heads step %subgroups] {
+          %head = index.assume %head_index [ge(%head_index, 0), lt(%head_index, %heads)] : index
+          vector.store %padding, %packed[%row, %head, %channel] : vector<[%packet]xf16>, view<[%rows]x[%heads]x128xf16>
+        }
+      }
       scf.if %leader {
-        view.store %c0_f32, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
-        view.store %c0_f32, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+        %unit_scale = scalar.constant 1.0 : f32
+        %inactive_scale = scf.select %zero_padding, %unit_scale, %c0_f32 : f32
+        view.store %inactive_scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+        view.store %inactive_scale, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
       }
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
+  func.return
+}
+
+// A projection that masks inactive rows may leave their packed bytes untouched.
+kernel.def export("qwen35_gdn_gate_scaled_f16") @qwen35_gdn_gate_scaled_f16(%requested_rows: index) {
+  %c1 = index.constant 1 : index
+  %workers, %threads = func.call pure @gated_f16_grid(%requested_rows) : (index) -> (index, index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %zero_padding = scalar.constant false : i1
+  func.call @publish_gated_f16_rows(%zero_padding, %head_count, %row_count, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A dense projection can read the packed zeros for every padded row.
+kernel.def export("qwen35_gdn_gate_scaled_f16_zero_padded") @qwen35_gdn_gate_scaled_f16_zero_padded(%requested_rows: index) {
+  %c1 = index.constant 1 : index
+  %workers, %threads = func.call pure @gated_f16_grid(%requested_rows) : (index) -> (index, index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %zero_padding = scalar.constant true : i1
+  func.call @publish_gated_f16_rows(%zero_padding, %head_count, %row_count, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

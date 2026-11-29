@@ -29,10 +29,10 @@ workflow.
 
 ## Publishing scaled F16 projection input
 
-The recurrent output and the projection meet at
-`@qwen35_gdn_gate_scaled_f16`. The caller supplies the token count, the
-number of trained value heads, F32 recurrent values and gate logits laid out
-as `[token, head, channel]`, and the 128 learned channel weights. The third
+The recurrent gate can write the projection's scaled F16 input directly.
+The caller supplies the token count, the number of trained value heads, F32
+recurrent values and gate logits laid out as `[token, head, channel]`, and
+the 128 learned channel weights. The third
 I32 word of each four-word token record selects live rows. An empty token
 batch launches zero workgroups.
 
@@ -45,25 +45,34 @@ to each head independently. It multiplies the normalized channels by their
 learned weights and the SiLU of their logits, then packs all heads using one
 GGML power-of-two scale. The projection receives the contiguous F16
 row and its F32 pair of packing scale and inverse scale. A live all-zero
-row uses unit scales. An inactive row writes two zero scales and leaves
-its packed storage untouched. The packed output and scale pairs occupy
-disjoint storage, separate from the read-only inputs.
+row uses unit scales. Choose the entry according to how the projection
+reads inactive rows. Both take the arguments shown above.
+
+| Entry | Packed values in an inactive row | Scale and inverse | Consumer |
+| --- | --- | --- | --- |
+| `@qwen35_gdn_gate_scaled_f16` | Retains previous contents | 0, 0 | Projection that skips inactive rows |
+| `@qwen35_gdn_gate_scaled_f16_zero_padded` | Writes positive zero to every channel | 1, 1 | Dense projection that reads every verifier slot |
+
+The packed output and scale pairs occupy disjoint storage, separate from
+the read-only inputs.
 
 Keeping the gated values in registers through the row maximum removes one
 F32 write and two F32 reads per live channel. Each workgroup handles whole
 rows in a grid-stride loop. It budgets four workgroups per reported execution
-unit, or up to 512 workgroups when the deployment omits that count. One entry
-covers the public head counts 16, 32, 48, and 64 with any token count.
-The checked benchmark covers every head count, signed gates, an
-outlier in the final head that rescales the entire row, and both inactive and
-live zero rows.
+unit, or up to 512 workgroups when the deployment omits that count. Both
+entries cover head counts 16, 32, 48, and 64 with any token count.
+The checked benchmarks cover every head count, signed gates, an outlier in
+the final head that rescales the entire row, inactive inputs containing
+NaNs, and live zero rows.
 
 The opt-in `gdn_gate_scaled_f16_stress` target exercises all four head
-counts at 1, 33, 128, and 1,024 live tokens. Its `@gated_scaled_f16_shapes`
-benchmark measures one dispatch through completion. Each sample checks all
-packed channels and scale pairs against a closed-form reference when scenario
-correctness is enabled. Build `:gdn_gate_scaled_f16_stress_benchmark_module`
-in this package and select that benchmark on the desired device. See the
+counts at 1, 33, 128, and 1,024 token slots. The masked workload fills every
+slot. The zero-padded workload leaves every second slot inactive. The
+`@gated_scaled_f16_shapes` and `@zero_padded_scaled_f16_shapes` benchmarks
+each measure one dispatch through completion and can check every packed
+channel and scale against a closed-form reference. Build
+`:gdn_gate_scaled_f16_stress_benchmark_module` and select the desired
+benchmark on the device. See the
 [benchmark workflow](../../../docs/development.md#check-a-kernel-and-inspect-its-cost).
 
 ## Publishing planar Q8 projection input
