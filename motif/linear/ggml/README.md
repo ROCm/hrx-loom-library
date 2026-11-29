@@ -70,6 +70,11 @@ on the same activation codes, scales, and sums. Each call takes one decoded
 weight group and returns one F32 contribution per input row, in the supplied
 row order. The caller can therefore reduce and store the gate partials before
 loading the up weights. It owns the final activation, such as SiLU or tanh-GELU.
+The `@dot_two_weight_banks` example loads two activation rows once, applies
+different signed weights and scales to each projection, and checks both
+results in their original row order. This entry point lets a model reuse the
+arithmetic while retaining its measured workgroup grid and output layout.
+[Paired projection example](../../../kernel/ggml/linear/test/planar_test.loom)
 
 | GGUF tensor type | Weight contribution for one 32-value group |
 | --- | --- |
