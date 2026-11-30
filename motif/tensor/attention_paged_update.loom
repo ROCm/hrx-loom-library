@@ -73,9 +73,12 @@ template.def<@attention.value_panel_segments_f16> device @attention_value_panel_
   template.return %result : vector<[%steps]x8xf32>
 }
 
-// Advance online softmax over 32 keys for 16 query columns. Both 16-key
-// score fragments contain dot products over the entire query/key head,
-// beginning at keys base0 and base0 + 16. scale applies to both scores.
+// Advance online softmax over a pair of 16-key score fragments.
+template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+// Advance online softmax over one or two 16-key matrix tiles for 16 query
+// columns. Each score fragment contains dot products over the complete head.
+// The bank starts at key base0, with adjacent tiles in increasing key order.
 // Each wave updates the peak and mass for those scores and the F32 value
 // numerators for [value_channel, value_channel + 16 * steps). value_channel
 // is a multiple of 16. The range fits in the staged [channel, key] view.
@@ -91,11 +94,27 @@ template.def<@attention.value_panel_segments_f16> device @attention_value_panel_
 // caller zero-fills positions outside the initialized cache range. Bit p of
 // bad_segments marks a possibly nonfinite value in channel packet p of the
 // whole view. Up to 32 packets cover the channels, and value_pitch is at
-// least 32. An interior panel covers every key for every query column.
-template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+// least 16 * key_tiles. An interior panel covers every key for every query column.
+template.decl @attention.paged_update_f16.tiles(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
 
 template.def<@attention.paged_update_f16> device requires [#target.subgroup.size<32>] @attention_paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
+  %key_tiles = index.constant 2 : index
+  %empty = vector.splatf 0.0 : vector<[%key_tiles]x8xf32>
+  %first = vector.insert %scores0 into %empty[0] : vector<8xf32>, vector<[%key_tiles]x8xf32>
+  %scores = vector.insert %scores1 into %first[1] : vector<8xf32>, vector<[%key_tiles]x8xf32>
+  %peak, %mass, %bank = template.apply<@attention.paged_update_f16.tiles>(%key_tiles, %clipped, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %value_channel, %scores, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (index, i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<[%key_tiles]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+  template.return %peak, %mass, %bank : f32, f32, vector<[%steps]x8xf32>
+}
+
+template.def<@attention.paged_update_f16.tiles> device requires [#target.subgroup.size<32>] @attention_paged_update_tiles_f16(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) where [range(%key_tiles, 1, 2)] {
   %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  // Keep both independent reductions together for a two-tile panel. A
+  // one-tile specialization uses only the first fragment and value product.
+  %last_tile = index.sub %key_tiles, %c1 : index
+  %single = index.cmp eq, %last_tile, %c0 : index
+  %scores0 = vector.extract %scores[0] : vector<[%key_tiles]x8xf32> -> vector<8xf32>
+  %scores1 = vector.extract %scores[%last_tile] : vector<[%key_tiles]x8xf32> -> vector<8xf32>
   %c8 = index.constant 8 : index
   %tile = index.constant 16 : index
   %c0_i32 = scalar.constant 0 : i32
@@ -155,7 +174,8 @@ template.def<@attention.paged_update_f16> device requires [#target.subgroup.size
   }
   %max0 = vector.reduce<maxnumf> %masked0, %empty_peak : vector<8xf32>, f32
   %max1 = vector.reduce<maxnumf> %masked1, %empty_peak : vector<8xf32>, f32
-  %local_max = scalar.maxnumf %max0, %max1 : f32
+  %pair_max = scalar.maxnumf %max0, %max1 : f32
+  %local_max = scf.select %single, %max0, %pair_max : f32
   %other_max, %max_valid = kernel.subgroup.shuffle<xor> %local_max, %c16_i32, %wave_i : f32, i32, i32
   %tile_max = scalar.maxnumf %local_max, %other_max : f32
   %next_peak = scalar.maxnumf %prior_peak, %tile_max : f32
@@ -173,7 +193,8 @@ template.def<@attention.paged_update_f16> device requires [#target.subgroup.size
   %p1 = vector.select %live1, %exp1, %masked_weight : vector<8xf32>
   %sum0 = vector.reduce<addf> %p0, %c0_f32 : vector<8xf32>, f32
   %sum1 = vector.reduce<addf> %p1, %c0_f32 : vector<8xf32>, f32
-  %local_sum = scalar.addf %sum0, %sum1 : f32
+  %pair_sum = scalar.addf %sum0, %sum1 : f32
+  %local_sum = scf.select %single, %sum0, %pair_sum : f32
   %other_sum, %sum_valid = kernel.subgroup.shuffle<xor> %local_sum, %c16_i32, %wave_i : f32, i32, i32
   %tile_mass = scalar.addf %local_sum, %other_sum : f32
   %old_mass = scalar.mulf %prior_mass, %keep : f32
@@ -203,7 +224,8 @@ template.def<@attention.paged_update_f16> device requires [#target.subgroup.size
   }
   %past1 = scalar.cmpi sgt, %first1, %panel_last_key : i32
   %future1 = scalar.cmpi slt, %last1, %fully_visible_start : i32
-  %empty1 = scalar.ori %past1, %future1 : i1
+  %outside = scalar.ori %past1, %future1 : i1
+  %empty1 = scalar.ori %single, %outside : i1
   %sum_second = scf.if %empty1 -> (vector<[%steps]x8xf32>) {
     scf.yield %sum_first : vector<[%steps]x8xf32>
   } else {

@@ -1,11 +1,15 @@
-// Two waves share scores for 32 keys. Each publishes its own 16 of the 32
+// Two waves share scores for 16 or 32 keys. Each publishes its own 16 of the 32
 // output channels. Distinct scores in the two key tiles give keys 0–15 half
 // the weight of keys 16–31. Three units of mass precede the staged panel.
 // Raising both tiles by ln(2) halves that prior mass and its numerators.
 // Empty histories and scores below -3e38 exercise the full F32 peak range.
+config.def @test.panel.key_tiles = 2 : %value: index where [range(%value, 1, 2)]
+
 template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
 
 template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+template.decl @attention.paged_update_f16.tiles(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
 
 kernel.def @update() {
   %c1 = index.constant 1 : index
@@ -33,7 +37,17 @@ kernel.def @update() {
   %scale = scalar.constant 1.0 : f32
   %edge = scalar.constant true : i1
   %prior = vector.splat %prior_value : vector<[%c1]x8xf32>
-  %peak, %weight, %bank = template.apply<@attention.paged_update_f16>(%edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %first, %second, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+  %key_tiles = config.get @test.panel.key_tiles : index
+  %single = index.cmp eq, %key_tiles, %c1 : index
+  %peak, %weight, %bank = scf.if %single -> (f32, f32, vector<[%c1]x8xf32>) {
+    %empty = vector.splatf 0.0 : vector<[%c1]x8xf32>
+    %scores = vector.insert %first into %empty[0] : vector<8xf32>, vector<[%c1]x8xf32>
+    %local_peak, %local_mass, %local_values = template.apply<@attention.paged_update_f16.tiles>(%c1, %edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %scores, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (index, i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<[%c1]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+    scf.yield %local_peak, %local_mass, %local_values : f32, f32, vector<[%c1]x8xf32>
+  } else {
+    %local_peak, %local_mass, %local_values = template.apply<@attention.paged_update_f16>(%edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %first, %second, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+    scf.yield %local_peak, %local_mass, %local_values : f32, f32, vector<[%c1]x8xf32>
+  }
   %first_half = index.cmp ult, %lane, %tile : index
   scf.if %first_half {
     %stats = buffer.view %state[%origin] : buffer -> view<2x2x16xf32>
@@ -56,7 +70,9 @@ func.def @reference(%bad_segments: i32, %score_shift: f32, %query: i32, %prior_p
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
   %history = scalar.constant 16 : i32
-  %key_count = scalar.constant 32 : i32
+  %key_tiles = config.get @test.panel.key_tiles : index
+  %count = index.mul %key_tiles, %tile : index
+  %key_count = index.cast %count : index to i32
   %unit_weight = scalar.constant 1.0 : f32
   %no_weight = scalar.constant 0.0 : f32
   %log_half = scalar.constant -0.69314718055994529 : f32
@@ -74,9 +90,10 @@ func.def @reference(%bad_segments: i32, %score_shift: f32, %query: i32, %prior_p
     %clamped_stop = scalar.maxsi %bounded_stop, %c0_i32 : i32
     %begin = index.cast %clamped_start : i32 to index
     %end = index.cast %clamped_stop : i32 to index
-    // Every nonempty window in these trials reaches a key in the second tile.
     %visible = index.cmp ult, %begin, %end : index
-    %combined = scalar.maxnumf %prior_peak, %score_shift : f32
+    %second_visible = index.cmp ugt, %end, %tile : index
+    %panel_peak = scf.select %second_visible, %score_shift, %first_score : f32
+    %combined = scalar.maxnumf %prior_peak, %panel_peak : f32
     %peak = scf.select %visible, %combined, %prior_peak : f32
     %keep, %lower_weight, %upper_weight = scf.if %visible -> (f32, f32, f32) {
       %shift = scalar.subf %prior_peak, %peak : f32

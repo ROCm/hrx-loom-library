@@ -1,6 +1,5 @@
 // A panel needs per-query masking when it crosses either shared window bound.
-func.def pure inline @attention_prefill_panel_clipped(%base: i32, %earliest: i32, %first_visible: i32) -> (i1) {
-  %distance = scalar.constant 31 : i32
+func.def pure inline @attention_prefill_panel_clipped(%distance: i32, %base: i32, %earliest: i32, %first_visible: i32) -> (i1) {
   %last = scalar.addi %base, %distance : i32
   %left = scalar.cmpi slt, %base, %earliest : i32
   %right = scalar.cmpi sgt, %last, %first_visible : i32
@@ -8,24 +7,43 @@ func.def pure inline @attention_prefill_panel_clipped(%base: i32, %earliest: i32
   func.return %clipped : i1
 }
 
-// A wave stages one channel segment across 32 key positions. Adjacent lanes
-// write consecutive positions in each transposed value row. The segment bit
-// identifies the affected channels if a lane finds a nonfinite value.
-func.def pure inline @attention_prefill_packet_coordinates(%worker: index, %segments: index, %packet: index) -> (index, index, i32) {
-  %rows = index.constant 32 : index
+// Lanes own consecutive key positions, then the next packet of channels.
+// A half-wave beyond the final packet has no data or exceptional-value bit.
+func.def pure inline @attention_prefill_packet_coordinates(%worker: index, %rows: index, %segments: index, %packet: index, %whole_strips: i1) -> (index, index, i32, i1) {
+  %c0 = index.constant 0 : index
   %low_bit = scalar.constant 1 : i32
-  %row = index.rem %worker, %rows : index
-  %segment_value = index.div %worker, %rows : index
-  %segment = index.assume %segment_value [lt(%segment_value, %segments)] : index
+  %segment_value, %row = index.divrem %worker, %rows : index
+  %in_range = index.cmp ult, %segment_value, %segments : index
+  %owned = scalar.ori %whole_strips, %in_range : i1
+  %safe = scf.select %owned, %segment_value, %c0 : index
+  %segment = index.assume %safe [lt(%safe, %segments)] : index
   %channel = index.mul %segment, %packet : index
   %shift = index.cast %segment : index to i32
   %bit = scalar.shli %low_bit, %shift : i32
-  func.return %row, %channel, %bit : index, index, i32
+  func.return %row, %channel, %bit, %owned : index, index, i32, i1
 }
 
 template.decl @attention.query_key_f16(%steps: index, %elements: index, %key_rows: index, %pitch: index, %keys: view<[%key_rows]x[%pitch]xf16>, %first_key: index, %first_channel: index, %query: vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
 
-template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+template.decl @attention.paged_update_f16.tiles(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+// Read a wave's matrix tiles in key order. The caller has completed the
+// workgroup score exchange before reducing any of these fragments.
+template.decl @attention.prefill.load_scores(%key_tiles: index, %rows: index, %shared: view<[%rows]x16xf32>, %start: index) -> (vector<[%key_tiles]x8xf32>)
+
+template.def<@attention.prefill.load_scores> device @attention_prefill_load_scores(%key_tiles: index, %rows: index, %shared: view<[%rows]x16xf32>, %start: index) -> (vector<[%key_tiles]x8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %empty = vector.splatf 0.0 : vector<[%key_tiles]x8xf32>
+  %bank = scf.for %k = [%c0 to %key_tiles step %c1](%values = %empty : vector<[%key_tiles]x8xf32>) -> (vector<[%key_tiles]x8xf32>) unroll {
+    %row = index.madd %k, %tile, %start : index
+    %value = vector.fragment.load<result> %shared[%row, %c0] shape [%tile, %tile] : view<[%rows]x16xf32> -> vector<8xf32>
+    %next = vector.insert %value into %values[%k] : vector<8xf32>, vector<[%key_tiles]x8xf32>
+    scf.yield %next : vector<[%key_tiles]x8xf32>
+  }
+  template.return %bank : vector<[%key_tiles]x8xf32>
+}
 
 // All waves in a workgroup share one KV head. Each wave scores 16 queries
 // from query_position. The group streams 32 keys and values at a time from
@@ -59,6 +77,11 @@ template.decl @attention.prefill.paged_f16.scheduled(%separate_prefix: i1, %step
 // specialized. Waves share the peak and mass and return their own numerators.
 template.decl @attention.prefill.paged_f16.partitioned(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
+// The tiled entry specializes the number of 16-key matrix products resident
+// in a panel. One tile halves the key and score storage for wide heads.
+// Two tiles amortize page traversal and barriers across 32 keys.
+template.decl @attention.prefill.paged_f16.tiled(%key_tiles: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+
 // Return the number of cooperating waves only for a configuration that
 // covers the entire head, every channel packet, and the whole X workgroup.
 // Each staging packet has one bit in the exceptional-value mask.
@@ -68,7 +91,7 @@ template.def<@attention.prefill.channel_partitions> pure @attention_prefill_comp
   template.return %count : index
 }
 
-template.decl @attention.prefill.paged_f16.traverse(%parts: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+template.decl @attention.prefill.paged_f16.traverse(%key_tiles: index, %parts: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
 template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16(%steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) {
   %separate_prefix = scalar.constant false : i1
@@ -77,12 +100,19 @@ template.def<@attention.prefill.paged_f16> device requires [#target.subgroup.siz
 }
 
 template.def<@attention.prefill.paged_f16.scheduled> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_scheduled(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) {
+  %key_tiles = index.constant 2 : index
   %parts = index.constant 1 : index
-  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.traverse>(%parts, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.traverse>(%key_tiles, %parts, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (index, index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
   template.return %peak, %mass, %numerators : f32, f32, vector<[%steps]x8xf32>
 }
 
 template.def<@attention.prefill.paged_f16.partitioned> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_partitioned(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) where [gt(%steps, 0), gt(%width, 0), gt(%packet, 0)] {
+  %key_tiles = index.constant 2 : index
+  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.tiled>(%key_tiles, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+  template.return %peak, %mass, %numerators : f32, f32, vector<[%steps]x8xf32>
+}
+
+template.def<@attention.prefill.paged_f16.tiled> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_tiled(%key_tiles: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) where [range(%key_tiles, 1, 2), gt(%steps, 0), gt(%width, 0), gt(%packet, 0)] {
   %c1 = index.constant 1 : index
   %tile = index.constant 16 : index
   %wave_size = index.constant 32 : index
@@ -97,17 +127,18 @@ template.def<@attention.prefill.paged_f16.partitioned> device requires [#target.
   %group_threads = index.mul %nonzero_count, %wave_size : index
   %thread_tail = index.rem %threads_x, %group_threads : index
   %parts = template.apply<@attention.prefill.channel_partitions>(%count, %channel_tail, %thread_tail, %planes, %segments, %packet_tail) : (index, index, index, index, index, index) -> (index)
-  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.traverse>(%parts, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.traverse>(%key_tiles, %parts, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %keys, %values, %page_count, %pages, %queries, %begin, %end, %query_position, %first_query, %last_query, %history, %scale) : (index, index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
   template.return %peak, %mass, %numerators : f32, f32, vector<[%steps]x8xf32>
 }
 
-template.def<@attention.prefill.paged_f16.traverse> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_traverse(%parts: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) {
+template.def<@attention.prefill.paged_f16.traverse> device requires [#target.subgroup.size<32>] @attention_prefill_paged_f16_traverse(%key_tiles: index, %parts: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) where [range(%key_tiles, 1, 2)] {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
   %tile = index.constant 16 : index
-  %panel = index.constant 32 : index
-  %value_pitch = index.constant 40 : index
+  %wave_size = index.constant 32 : index
+  %panel = index.mul %key_tiles, %tile : index
+  %value_pitch = index.add %panel, %c8 : index
   %origin = index.constant 0 : offset
   %half_bytes = index.constant 2 : offset
   %c0_i32 = scalar.constant 0 : i32
@@ -127,26 +158,31 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
 
   %worker = kernel.workitem.id<x> : index
   %workers_per_key = index.div %width, %packet : index
+  %segments_per_strip = index.div %wave_size, %panel : index
+  %full_strips, %tail = index.divrem %workers_per_key, %segments_per_strip : index
+  %whole_strips = index.cmp eq, %tail, %c0 : index
+  %rounded_strips = index.add %full_strips, %c1 : index
+  %strips = scf.select %whole_strips, %full_strips, %rounded_strips : index
   %word_bytes = index.constant 4 : offset
-  %flag_bytes = index.scale %workers_per_key, %word_bytes : index, offset -> offset
+  %flag_bytes = index.scale %strips, %word_bytes : index, offset -> offset
   %flag_buffer = buffer.alloca<workgroup> align(16) %flag_bytes : buffer
-  %flags = buffer.view %flag_buffer[%origin] : buffer -> view<[%workers_per_key]xi32>
+  %flags = buffer.view %flag_buffer[%origin] : buffer -> view<[%strips]xi32>
   %wave_id = kernel.subgroup.id : index
-  // Each logical strip fills 32 consecutive packets. The first address is
+  // Each logical strip fills a wave of consecutive packets. The first address is
   // invariant across all history panels. Park surplus waves at a valid
   // address for this calculation. Only owning waves access the tile.
   %group_size = kernel.workgroup.size<x> : index
-  %waves = index.div %group_size, %panel : index
+  %waves = index.div %group_size, %wave_size : index
   %padding = index.sub %waves, %c1 : index
-  %rounded = index.add %workers_per_key, %padding : index
+  %rounded = index.add %strips, %padding : index
   %rounds = index.div %rounded, %waves : index
-  %all_load = index.cmp ule, %waves, %workers_per_key : index
-  %first_in_tile = index.cmp ult, %wave_id, %workers_per_key : index
+  %all_load = index.cmp ule, %waves, %strips : index
+  %first_in_tile = index.cmp ult, %wave_id, %strips : index
   %first_load = scalar.ori %all_load, %first_in_tile : i1
   %first_worker = scf.select %first_load, %worker, %c0 : index
   %first_wave = scf.select %first_load, %wave_id, %c0 : index
-  %wave = index.assume %first_wave [lt(%first_wave, %workers_per_key)] : index
-  %row, %channel, %segment_bit = func.call pure @attention_prefill_packet_coordinates(%first_worker, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
+  %wave = index.assume %first_wave [lt(%first_wave, %strips)] : index
+  %row, %channel, %segment_bit, %first_owned = func.call pure @attention_prefill_packet_coordinates(%first_worker, %panel, %workers_per_key, %packet, %whole_strips) : (index, index, index, index, i1) -> (index, index, i32, i1)
   %lane = kernel.subgroup.lane.id : index
   %leader = index.cmp eq, %lane, %c0 : index
   %pair_waves = index.constant 2 : index
@@ -157,12 +193,14 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
   %group_origin = index.mul %group, %parts : index
   %paired = index.cmp eq, %parts, %pair_waves : index
   %cooperate = index.cmp ugt, %parts, %c1 : index
-  // Each participating wave publishes two 16x16 F32 score tiles. A
-  // whole-head wave keeps its scores in registers throughout the panel.
-  %lane_score_bytes = index.constant 64 : offset
-  %score_bytes = index.scale %group_size, %lane_score_bytes : index, offset -> offset
+  // Cooperating waves exchange one 16x16 F32 matrix per key tile.
+  // Whole-head waves keep their scores in registers.
+  %row_bytes = index.constant 64 : offset
+  %score_rows = index.mul %waves, %panel : index
+  %score_bytes = index.scale %score_rows, %row_bytes : index, offset -> offset
   %score_buffer = buffer.alloca<workgroup> align(16) %score_bytes : buffer
-  %shared_scores = buffer.view %score_buffer[%origin] : buffer -> view<[%group_size]x16xf32>
+  %shared_scores = buffer.view %score_buffer[%origin] : buffer -> view<[%score_rows]x16xf32>
+  %empty_scores = vector.splatf 0.0 : vector<[%key_tiles]x8xf32>
   %end_i = index.cast %end : index to i32
   %first_visible_query = scalar.minsi %first_query, %end_i : i32
   %earliest = scalar.subi %last_query, %history : i32
@@ -178,7 +216,8 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
   // If the left window clips the first panel, visit the whole interval with
   // the ordinary per-panel checks. min(first_query, end) also bounds tail loads.
   %begin_i = index.cast %begin : index to i32
-  %last_lane = scalar.constant 31 : i32
+  %last_row = index.sub %panel, %c1 : index
+  %last_lane = index.cast %last_row : index to i32
   %visible_bound = scalar.maxsi %first_visible_query, %begin_i : i32
   %visible_delta = scalar.subi %visible_bound, %begin_i : i32
   %covers_start = scalar.cmpi sle, %earliest, %begin_i : i32
@@ -205,20 +244,21 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
       scf.for %round = [%c0 to %rounds step %c1] unroll {
         %first = index.cmp eq, %round, %c0 : index
         %strip = index.madd %round, %waves, %wave_id : index
-        %in_tile = index.cmp ult, %strip, %workers_per_key : index
+        %in_tile = index.cmp ult, %strip, %strips : index
         %loads = scf.select %first, %first_load, %in_tile : i1
         scf.if %loads {
-          %load_row, %load_channel, %slot_id, %bit = scf.if %first -> (index, index, index, i32) {
-            scf.yield %row, %channel, %wave, %segment_bit : index, index, index, i32
+          %load_row, %load_channel, %slot_id, %bit, %owned = scf.if %first -> (index, index, index, i32, i1) {
+            scf.yield %row, %channel, %wave, %segment_bit, %first_owned : index, index, index, i32, i1
           } else {
             %logical = index.madd %round, %group_size, %worker : index
-            %next_row, %next_channel, %next_bit = func.call pure @attention_prefill_packet_coordinates(%logical, %workers_per_key, %packet) : (index, index, index) -> (index, index, i32)
-            %next_wave = index.assume %strip [lt(%strip, %workers_per_key)] : index
-            scf.yield %next_row, %next_channel, %next_wave, %next_bit : index, index, index, i32
+            %next_row, %next_channel, %next_bit, %next_owned = func.call pure @attention_prefill_packet_coordinates(%logical, %panel, %workers_per_key, %packet, %whole_strips) : (index, index, index, index, i1) -> (index, index, i32, i1)
+            %next_wave = index.assume %strip [lt(%strip, %strips)] : index
+            scf.yield %next_row, %next_channel, %next_wave, %next_bit, %next_owned : index, index, index, i32, i1
           }
           %position = index.add %start, %load_row : index
           %maybe_present = index.cmp ule, %position, %end : index
-          %present = scalar.ori %interior, %maybe_present : i1
+          %in_panel = scalar.ori %interior, %maybe_present : i1
+          %present = scalar.andi %owned, %in_panel : i1
           %k, %v = scf.if %present -> (vector<[%packet]xf16>, vector<[%packet]xf16>) {
             %live_position = index.assume %position [range(%position, 0, 2147483647)] : index
             %page_value = index.div %live_position, %tile : index
@@ -235,14 +275,16 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
           } else {
             scf.yield %zero_packet, %zero_packet : vector<[%packet]xf16>, vector<[%packet]xf16>
           }
-          vector.store %k, %key_tile[%load_row, %load_channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
-          scf.for %j = [%c0 to %packet step %c1] unroll {
-            %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
-            %column_j = index.add %load_channel, %j : index
-            view.store %value_j, %value_tile[%column_j, %load_row] : f16, view<[%width]x[%value_pitch]xf16>
+          scf.if %owned {
+            vector.store %k, %key_tile[%load_row, %load_channel] : vector<[%packet]xf16>, view<[%panel]x[%key_pitch]xf16>
+            scf.for %j = [%c0 to %packet step %c1] unroll {
+              %value_j = vector.extract %v[%j] : vector<[%packet]xf16> -> f16
+              %column_j = index.add %load_channel, %j : index
+              view.store %value_j, %value_tile[%column_j, %load_row] : f16, view<[%width]x[%value_pitch]xf16>
+            }
           }
           %vote_origin = index.cast %start : index to i32
-          %maybe_needs_vote = func.call pure @attention_prefill_panel_clipped(%vote_origin, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
+          %maybe_needs_vote = func.call pure @attention_prefill_panel_clipped(%last_lane, %vote_origin, %earliest, %first_visible_query) : (i32, i32, i32, i32) -> (i1)
           %needs_vote = scalar.andi %boundary, %maybe_needs_vote : i1
           scf.if %needs_vote {
             %finite = vector.isfinitef %v : vector<[%packet]xf16> -> vector<[%packet]xi1>
@@ -250,74 +292,72 @@ template.def<@attention.prefill.paged_f16.traverse> device requires [#target.sub
             %bad_lanes = scf.select %lane_finite, %c0_i32, %bit : i32
             %bad = kernel.subgroup.reduce<ori> %bad_lanes {cluster_size = 32} : i32
             scf.if %leader {
-              view.store %bad, %flags[%slot_id] : i32, view<[%workers_per_key]xi32>
+              view.store %bad, %flags[%slot_id] : i32, view<[%strips]xi32>
             }
           }
         }
       }
       %base0 = index.cast %start : index to i32
-      %maybe_clips = func.call pure @attention_prefill_panel_clipped(%base0, %earliest, %first_visible_query) : (i32, i32, i32) -> (i1)
+      %maybe_clips = func.call pure @attention_prefill_panel_clipped(%last_lane, %base0, %earliest, %first_visible_query) : (i32, i32, i32, i32) -> (i1)
       %clips = scalar.andi %boundary, %maybe_clips : i1
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %bad_segments = scf.if %clips -> (i32) {
-        %bad_by_wave = vector.load %flags[0] : view<[%workers_per_key]xi32> -> vector<[%workers_per_key]xi32>
-        %any_bad = vector.reduce<ori> %bad_by_wave, %c0_i32 : vector<[%workers_per_key]xi32>, i32
+        %bad_by_wave = vector.load %flags[0] : view<[%strips]xi32> -> vector<[%strips]xi32>
+        %any_bad = vector.reduce<ori> %bad_by_wave, %c0_i32 : vector<[%strips]xi32>, i32
         scf.yield %any_bad : i32
       } else {
         scf.yield %c0_i32 : i32
       }
 
-      %partial0 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %c0, %part_channel, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
-      %partial1 = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %tile, %part_channel, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
-      %scores0, %scores1 = scf.if %cooperate -> (vector<8xf32>, vector<8xf32>) {
+      %partial = scf.for %k = [%c0 to %key_tiles step %c1](%values_so_far = %empty_scores : vector<[%key_tiles]x8xf32>) -> (vector<[%key_tiles]x8xf32>) unroll {
+        %key = index.mul %k, %tile : index
+        %value = template.apply<@attention.query_key_f16>(%steps, %elements, %panel, %key_pitch, %key_tile, %key, %part_channel, %queries) : (index, index, index, index, view<[%panel]x[%key_pitch]xf16>, index, index, vector<[%steps]x[%elements]xf16>) -> (vector<8xf32>)
+        %next = vector.insert %value into %values_so_far[%k] : vector<8xf32>, vector<[%key_tiles]x8xf32>
+        scf.yield %next : vector<[%key_tiles]x8xf32>
+      }
+      %scores = scf.if %cooperate -> (vector<[%key_tiles]x8xf32>) {
         %local_row = index.mul %wave_id, %panel : index
-        %next_local_row = index.add %local_row, %tile : index
-        vector.fragment.store<result> %partial0, %shared_scores[%local_row, %c0] shape [%tile, %tile] : vector<8xf32>, view<[%group_size]x16xf32>
-        vector.fragment.store<result> %partial1, %shared_scores[%next_local_row, %c0] shape [%tile, %tile] : vector<8xf32>, view<[%group_size]x16xf32>
+        scf.for %k = [%c0 to %key_tiles step %c1] unroll {
+          %row = index.madd %k, %tile, %local_row : index
+          %value = vector.extract %partial[%k] : vector<[%key_tiles]x8xf32> -> vector<8xf32>
+          vector.fragment.store<result> %value, %shared_scores[%row, %c0] shape [%tile, %tile] : vector<8xf32>, view<[%score_rows]x16xf32>
+        }
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-        // Two waves need only the partner's contribution. Larger groups
-        // add every fragment in channel order so all waves agree on softmax.
-        %complete0, %complete1 = scf.if %paired -> (vector<8xf32>, vector<8xf32>) {
+        // A pair adds its partner. Larger groups sum in channel order so
+        // that all waves agree on the softmax peak and weights.
+        %complete_scores = scf.if %paired -> (vector<[%key_tiles]x8xf32>) {
           %other_part = index.sub %c1, %part : index
           %other = index.madd %group, %parts, %other_part : index
           %other_wave = index.assume %other [lt(%other, %waves)] : index
           %partner_row = index.mul %other_wave, %panel : index
-          %next_partner_row = index.add %partner_row, %tile : index
-          %partner0 = vector.fragment.load<result> %shared_scores[%partner_row, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-          %partner1 = vector.fragment.load<result> %shared_scores[%next_partner_row, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-          %paired0 = vector.addf %partial0, %partner0 : vector<8xf32>
-          %paired1 = vector.addf %partial1, %partner1 : vector<8xf32>
-          scf.yield %paired0, %paired1 : vector<8xf32>, vector<8xf32>
+          %partner = template.apply<@attention.prefill.load_scores>(%key_tiles, %score_rows, %shared_scores, %partner_row) : (index, index, view<[%score_rows]x16xf32>, index) -> (vector<[%key_tiles]x8xf32>)
+          %pair = vector.addf %partial, %partner : vector<[%key_tiles]x8xf32>
+          scf.yield %pair : vector<[%key_tiles]x8xf32>
         } else {
           %first = index.assume %group_origin [ge(%group_origin, 0), lt(%group_origin, %waves)] : index
           %first_row = index.mul %first, %panel : index
-          %first_next = index.add %first_row, %tile : index
-          %initial0 = vector.fragment.load<result> %shared_scores[%first_row, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-          %initial1 = vector.fragment.load<result> %shared_scores[%first_next, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-          %sum0, %sum1 = scf.for %i = [%c1 to %parts step %c1](%prior0 = %initial0 : vector<8xf32>, %prior1 = %initial1 : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>) unroll {
+          %initial = template.apply<@attention.prefill.load_scores>(%key_tiles, %score_rows, %shared_scores, %first_row) : (index, index, view<[%score_rows]x16xf32>, index) -> (vector<[%key_tiles]x8xf32>)
+          %sum = scf.for %i = [%c1 to %parts step %c1](%acc = %initial : vector<[%key_tiles]x8xf32>) -> (vector<[%key_tiles]x8xf32>) unroll {
             %source = index.add %group_origin, %i : index
             %member = index.assume %source [ge(%source, 0), lt(%source, %waves)] : index
             %member_row = index.mul %member, %panel : index
-            %member_next = index.add %member_row, %tile : index
-            %addition0 = vector.fragment.load<result> %shared_scores[%member_row, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-            %addition1 = vector.fragment.load<result> %shared_scores[%member_next, %c0] shape [%tile, %tile] : view<[%group_size]x16xf32> -> vector<8xf32>
-            %next0 = vector.addf %prior0, %addition0 : vector<8xf32>
-            %next1 = vector.addf %prior1, %addition1 : vector<8xf32>
-            scf.yield %next0, %next1 : vector<8xf32>, vector<8xf32>
+            %addition = template.apply<@attention.prefill.load_scores>(%key_tiles, %score_rows, %shared_scores, %member_row) : (index, index, view<[%score_rows]x16xf32>, index) -> (vector<[%key_tiles]x8xf32>)
+            %updated = vector.addf %acc, %addition : vector<[%key_tiles]x8xf32>
+            scf.yield %updated : vector<[%key_tiles]x8xf32>
           }
-          scf.yield %sum0, %sum1 : vector<8xf32>, vector<8xf32>
+          scf.yield %sum : vector<[%key_tiles]x8xf32>
         }
-        scf.yield %complete0, %complete1 : vector<8xf32>, vector<8xf32>
+        scf.yield %complete_scores : vector<[%key_tiles]x8xf32>
       } else {
-        scf.yield %partial0, %partial1 : vector<8xf32>, vector<8xf32>
+        scf.yield %partial : vector<[%key_tiles]x8xf32>
       }
       %new_peak, %new_mass, %new_bank = scf.if %clips -> (f32, f32, vector<[%steps]x8xf32>) {
         %has_edge = scalar.constant true : i1
-        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%has_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %part_channel, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16.tiles>(%key_tiles, %has_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %part_channel, %scores, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (index, i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<[%key_tiles]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
         scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
       } else {
         %no_edge = scalar.constant false : i1
-        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16>(%no_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %part_channel, %scores0, %scores1, %scale, %base0, %query_position, %history, %end_i, %c0_i32, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+        %edge_peak, %edge_mass, %edge_values = template.apply<@attention.paged_update_f16.tiles>(%key_tiles, %no_edge, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %part_channel, %scores, %scale, %base0, %query_position, %history, %end_i, %c0_i32, %prior_peak, %prior_mass, %prior) : (index, i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<[%key_tiles]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
         scf.yield %edge_peak, %edge_mass, %edge_values : f32, f32, vector<[%steps]x8xf32>
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
