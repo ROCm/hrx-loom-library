@@ -54,8 +54,22 @@ kernel.launch @ggml_quantize_scaled_f16_f32_bounded[%rows, %budget](%rows, %widt
 
 The first scale word multiplies each input before conversion to F16. Its
 reciprocal in the second word restores the scale after the contraction.
-A zero row has two unit scales. A fused producer can use the same
-[row representation and collective](../../../motif/format/ggml/scaled_f16.loom).
+A kernel that already holds a row of F32 values in registers can compute
+the scales and write packed F16 directly from those registers. Each lane
+supplies the peak absolute value of the channels it owns.
+
+```loom
+%peak = kernel.workgroup.reduce<maxnumf> %lane_peak : f32
+%scale, %inverse = func.call pure @ggml_scaled_f16_scales(%peak) : (f32) -> (f32, f32)
+```
+
+A live row of zeros gets two unit scales. The producer chooses what to
+publish for an inactive row. For example, gated normalization can leave its
+payload untouched and publish two zero scale words when the consumer skips
+inactive rows. A kernel with F32 input already in a buffer can delegate
+both passes over the row to `ggml.scaled_f16.publish_row`.
+[Format and collective](../../../motif/format/ggml/scaled_f16.loom) ·
+[Fused normalization and packing](../../recurrent/qwen3_5/gdn_gate_scaled_f16.loom)
 
 ### Q8_1 x4
 

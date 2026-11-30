@@ -95,6 +95,11 @@ A `loom_model` target selects a card preset and its compiler composition.
 External weights, tokenizers, and recordings retain their acquisition
 descriptors. Small fixtures and swatches can be declared build inputs.
 
+A projection that consumes row-scaled F16 can share the format even when
+its producer also performs normalization. The library exposes a complete
+packing kernel, a workgroup operation for one row, and a pure function for a
+producer that already has the row peak. [Packing activations](../kernel/ggml/quantize/README.md#row-scaled-f16)
+
 ### Compose paged attention
 
 Take the cache layout from the kernel that writes it. For example, two layers
