@@ -2,28 +2,35 @@
 // query waves independently. Reversed pages and exceptional values expose
 // missed strips and values leaking across a causal or sliding-window edge.
 // One key per head has logit ln(2). The second head gets its score from the
-// final channel. When visible, the marked key gets unit weight and every
+// final channel of every partition. When visible, the marked key gets unit weight and every
 // other key gets one half. Without it every visible key gets one.
 config.def @test.prefill.separate_prefix = false : i1
 
-config.def @test.prefill.waves = 4 : %value: index where [range(%value, 1, 10)]
+config.def @test.prefill.parts = 1 : %value: index where [range(%value, 1, 8)]
+
+config.def @test.prefill.waves = 4 : %value: index where [range(%value, 1, 32)]
 
 config.def @test.prefill.steps = 2 : %value: index where [range(%value, 2, 16)]
 
 config.def @test.prefill.packet = 8 : %value: index where [range(%value, 1, 32)]
 
-func.def @geometry() -> (index, index) {
+func.def pure inline @geometry() -> (index, index) {
   %steps = config.get @test.prefill.steps : index
   %waves = config.get @test.prefill.waves : index
   %tile = index.constant 16 : index
-  %columns = index.mul %waves, %tile : index
-  %width = index.mul %steps, %tile : index
+  %parts = config.get @test.prefill.parts : index
+  %tiles = index.div %waves, %parts : index
+  %columns = index.mul %tiles, %tile : index
+  %channels_per_wave = index.mul %steps, %tile : index
+  %width = index.mul %parts, %channels_per_wave : index
   func.return %columns, %width : index, index
 }
 
 template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
 
 template.decl @attention.prefill.paged_f16.scheduled(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
+
+template.decl @attention.prefill.paged_f16.partitioned(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, vector<[%steps]x8xf32>)
 
 kernel.def @prefill() {
   %c1 = index.constant 1 : index
@@ -47,10 +54,14 @@ kernel.def @prefill() {
   %head = index.assume %head_id [range(%head_id, 0, 1)] : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
-  %column = index.mul %wave, %tile : index
+  %parts = config.get @test.prefill.parts : index
+  %query_tile, %part = index.divrem %wave, %parts : index
+  %column = index.mul %query_tile, %tile : index
+  %channels_per_wave = index.mul %steps, %tile : index
+  %first_channel = index.mul %part, %channels_per_wave : index
   %delta = index.cast %column : index to i32
   %query = scalar.addi %first, %delta : i32
-  %columns, %width = func.call @geometry() : () -> (index, index)
+  %columns, %width = func.call pure @geometry() : () -> (index, index)
   %last_column = index.sub %columns, %c1 : index
   %extent = index.cast %last_column : index to i32
   %last = scalar.addi %first, %extent : i32
@@ -62,9 +73,18 @@ kernel.def @prefill() {
   %v = buffer.view %values[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
   %queries = vector.splatf 1.0 : vector<[%steps]x[%elements]xf16>
   %separate_prefix = config.get @test.prefill.separate_prefix : i1
-  %weight, %bank = template.apply<@attention.prefill.paged_f16.scheduled>(%separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, vector<[%steps]x8xf32>)
+  %whole_head = index.cmp eq, %parts, %c1 : index
+  %weight, %bank = scf.if %whole_head -> (f32, vector<[%steps]x8xf32>) {
+    %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.scheduled>(%separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, vector<[%steps]x8xf32>)
+    scf.yield %local_weight, %local_bank : f32, vector<[%steps]x8xf32>
+  } else {
+    %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.partitioned>(%separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, vector<[%steps]x8xf32>)
+    scf.yield %local_weight, %local_bank : f32, vector<[%steps]x8xf32>
+  }
   %first_half = index.cmp ult, %lane, %tile : index
-  scf.if %first_half {
+  %first_part = index.cmp eq, %part, %c0 : index
+  %writes_mass = scalar.andi %first_half, %first_part : i1
+  scf.if %writes_mass {
     %weights = buffer.view %mass[%origin] : buffer -> view<2x[%columns]xf32>
     %query_column = index.add %column, %lane : index
     view.store %weight, %weights[%head, %query_column] : f32, view<2x[%columns]xf32>
@@ -75,7 +95,7 @@ kernel.def @prefill() {
   %head_offset = index.scale %head, %stride : index, offset -> offset
   %out = buffer.view %sums[%head_offset] : buffer -> view<[%width]x[%columns]xf32>
   scf.for %step = [%c0 to %steps step %c1] unroll {
-    %channel = index.mul %step, %tile : index
+    %channel = index.madd %step, %tile, %first_channel : index
     %values_by_query = vector.extract %bank[%step] : vector<[%steps]x8xf32> -> vector<8xf32>
     %fragment = vector.fragment<result> %values_by_query shape [%tile, %tile] : vector<8xf32>
     vector.fragment.store<result> %fragment, %out[%channel, %column] shape [%tile, %tile] : vector<8xf32>, view<[%width]x[%columns]xf32>
@@ -89,7 +109,7 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
   %c1 = index.constant 1 : index
   %heads = index.constant 2 : index
   %page_size = index.constant 16 : index
-  %columns, %width = func.call @geometry() : () -> (index, index)
+  %columns, %width = func.call pure @geometry() : () -> (index, index)
   %c0_i32 = scalar.constant 0 : i32
   %c1_i32 = scalar.constant 1 : i32
   %marked0 = scalar.constant 18 : i32
@@ -151,14 +171,34 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
 }
 
 func.def @prepare(%trial: index, %keys: buffer, %values: buffer) -> (i32, i32, i32, i32) {
-  %columns, %width = func.call @geometry() : () -> (index, index)
+  %columns, %width = func.call pure @geometry() : () -> (index, index)
   %origin = index.constant 0 : offset
   %key_view = buffer.view %keys[%origin] : buffer -> view<96x2x[%width]xf16>
   %marked_key = scalar.constant 1.0 : f16
   %c1 = index.constant 1 : index
   %last_channel = index.sub %width, %c1 : index
   view.store %marked_key, %key_view[66, 0, 5] : f16, view<96x2x[%width]xf16>
-  view.store %marked_key, %key_view[17, 1, %last_channel] : f16, view<96x2x[%width]xf16>
+  // Each partition contributes a distinct, exactly representable fraction
+  // of the second head's unit score through its last channel. Omitting or
+  // double-counting an interior partition changes the reference mass.
+  %c0 = index.constant 0 : index
+  %parts = config.get @test.prefill.parts : index
+  %channels_per_wave = index.div %width, %parts : index
+  %quarter = scalar.constant 0.25 : f32
+  %half = scalar.constant 0.5 : f32
+  %unit = scalar.constant 1.0 : f32
+  %next_piece, %left = scf.for %part = [%c0 to %parts step %c1](%piece = %quarter : f32, %remaining = %unit : f32) -> (f32, f32) {
+    %next = index.add %part, %c1 : index
+    %last = index.cmp eq, %next, %parts : index
+    %weight = scf.select %last, %remaining, %piece : f32
+    %value = scalar.fptrunc %weight : f32 to f16
+    %end = index.mul %next, %channels_per_wave : index
+    %channel = index.sub %end, %c1 : index
+    view.store %value, %key_view[17, 1, %channel] : f16, view<96x2x[%width]xf16>
+    %smaller = scalar.mulf %piece, %half : f32
+    %rest = scalar.subf %remaining, %weight : f32
+    scf.yield %smaller, %rest : f32, f32
+  }
   // Starting at key 7, the first complete 32-key panel ends at 38.
   // The last five trials bracket that boundary, expose two complete
   // panels, and clip the left edge with a sliding window.
