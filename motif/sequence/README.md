@@ -24,6 +24,24 @@ the middle one returns its physical row and one neighbor in each direction.
 A layer can choose its tile width directly from the list, even when a
 scheduler span ends inside the run.
 
+When the grid encodes the padded row capacity exactly, the kernel can recover
+the row stride from the grid. For example, a caller with 80 padded rows and
+16 rows per workgroup launches five X workgroups. The kernel uses that count to
+shape its row views.
+
+```loom
+%groups = kernel.workgroup.count<x> : index
+%rows_per_group = index.constant 16 : index
+%padded_rows = index.mul %groups, %rows_per_group : index
+```
+
+With four workgroups per 16 padded rows, the launch has 20 X workgroups and
+each group uses four in the same calculation. The tile list supplies the live
+rows in either schedule. Keeping the padded extent in the launch workload
+lets the service reuse one native kernel as capacity changes. A capped grid
+or a grid rounded up from the live count loses information about that count.
+Such a kernel takes the missing extent from the worklist or an argument.
+
 Gated DeltaNet replay reads adjacent QKV, alpha, and beta planes for each
 recurrent layer. Each is a row-major matrix with the producer's physical row
 capacity. With two rows of 16, 4, and 4 bytes, the second layer starts its
