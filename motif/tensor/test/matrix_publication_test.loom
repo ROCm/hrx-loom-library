@@ -4,6 +4,8 @@
 
 template.decl @tensor.matrix.store_bf16_tile_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %fragments_per_row: index, %fragment_count: index, %fragments: vector<[%fragment_count]x8xf32>, %output: view<[%rows]x[%columns]xbf16>)
 
+template.decl @tensor.matrix.store_transposed_f32_strip(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
+
 kernel.def @publish() {
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -100,3 +102,83 @@ check.scenario public @bounded_matrix_publication {
 }
 
 check.benchmark<@bounded_matrix_publication> @bounded_matrix_publication_benchmark
+
+// Two subgroups share a workgroup and publish different columns. Each writes
+// three fragments from the same 32x48 input, transposed into a 48x32 tile.
+kernel.def @publish_transposed() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %c2, %wave : index
+  kernel.launch.config workgroups(%c2, %c2, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%rows: index, %columns: index, %input: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %count = index.constant 3 : index
+  %side = index.constant 16 : index
+  %tile_rows = index.constant 48 : index
+  %tile_columns = index.constant 32 : index
+  %tile_elements = index.constant 256 : index
+  %slice_bytes = index.constant 1024 : offset
+  %total_bytes = index.constant 2048 : offset
+  %group_x = kernel.workgroup.id<x> : index
+  %group_y = kernel.workgroup.id<y> : index
+  %subgroup = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %elements = index.div %tile_elements, %wave : index
+  %row = index.mul %group_y, %tile_rows : index
+  %input_row = index.mul %subgroup, %side : index
+  %column = index.madd %group_x, %tile_columns, %input_row : index
+  %scratch = buffer.alloca<workgroup> align(16) %total_bytes : buffer
+  %offset = index.scale %subgroup, %slice_bytes : index, offset -> offset
+  // The source tile origins preserve the alignment of the input HAL allocation.
+  %aligned = buffer.assume.alignment %input {minimum_alignment = 16} : buffer
+  %source = buffer.view %aligned[%origin] : buffer -> view<32x48xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
+  %initial = vector.splatf 0.0 : vector<[%count]x[%elements]xf32>
+  %fragments = scf.for %i = [%c0 to %count step %c1](%bank = %initial : vector<[%count]x[%elements]xf32>) -> (vector<[%count]x[%elements]xf32>) unroll schedule(linear) {
+    %input_column = index.mul %i, %side : index
+    %fragment = vector.fragment.load<result> %source[%input_row, %input_column] shape [%side, %side] : view<32x48xf32> -> vector<[%elements]xf32>
+    %next = vector.insert %fragment into %bank[%i] : vector<[%elements]xf32>, vector<[%count]x[%elements]xf32>
+    scf.yield %next : vector<[%count]x[%elements]xf32>
+  }
+  template.apply<@tensor.matrix.store_transposed_f32_strip>(%rows, %columns, %row, %column, %lane, %count, %elements, %fragments, %destination, %scratch, %offset) : (index, index, index, index, index, index, index, vector<[%count]x[%elements]xf32>, view<[%rows]x[%columns]xf32>, buffer, offset)
+  kernel.return
+}
+
+func.def @reference_transposed(%rows: index, %columns: index, %input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile_rows = index.constant 48 : index
+  %tile_columns = index.constant 32 : index
+  %source = buffer.view %input[%origin] : buffer -> view<32x48xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xf32>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %source_column = index.rem %row, %tile_rows : index
+    scf.for %column = [%c0 to %columns step %c1] {
+      %source_row = index.rem %column, %tile_columns : index
+      %value = view.load %source[%source_row, %source_column] : view<32x48xf32> -> f32
+      view.store %value, %destination[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @bounded_transposed_matrix_publication {
+  check.trial[10](%trial: index, %entropy: check.entropy) {
+    %columns, %rows = check.generate<@geometry>(%trial) : (index) -> (index, index)
+    %seed = check.entropy.read %entropy[0] : check.entropy -> i64
+    %input = check.generate.random.uniform seed(%seed) range(-8.0 to 8.0) : tensor<32x48xf32>
+    %storage = check.generate.fill value(-99.0) : tensor<1977xf32>
+    %output = check.tensor.view %storage offset(16) : tensor<1977xf32> -> tensor<[%rows]x[%columns]xf32>
+    check.compare<@publish_transposed, @reference_transposed>(%rows, %columns, %input, %output) : (index, index, tensor<32x48xf32>, tensor<[%rows]x[%columns]xf32>) -> () {
+      check.expect.bitwise actual(%storage) expected(%storage) : tensor<1977xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@bounded_transposed_matrix_publication> @bounded_transposed_matrix_publication_benchmark

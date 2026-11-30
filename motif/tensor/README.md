@@ -137,6 +137,8 @@ Staged panels store the original 16-bit words. `tensor_matrix_panel_product` tak
 
 A contraction that returns a row-major bank of 16×16 F32 accumulators can pass the whole bank to `tensor.matrix.store_bf16_tile_wave32`. Supply the number of fragments per row and the first row and column in the output view. For example, a 32×64 wave tile supplies eight fragments, four per row. Each live element rounds once to BF16, including partial tiles at the matrix edges. A projection with a fused activation can still use `tensor.matrix.store_bf16_wave32` for each transformed fragment.
 
+A projection that contracts weights by tokens holds its F32 results in `[channel, token]` order. `tensor.matrix.store_transposed_f32_strip` writes a bank of those fragments into a `[token, channel]` output. Four fragments cover 64 consecutive tokens and 16 channels. The provider is `//motif/tensor:matrix_transposed_store`. The caller passes its subgroup lane ID, the destination origin, and one 1 KiB workgroup-memory slice per subgroup. The store handles both matrix edges and synchronizes reuse of the slice between fragments.
+
 The gated-delta update retains a 128-key state column in four adjacent lanes.
 It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
