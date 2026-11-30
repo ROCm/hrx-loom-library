@@ -95,6 +95,27 @@ A `loom_model` target selects a card preset and its compiler composition.
 External weights, tokenizers, and recordings retain their acquisition
 descriptors. Small fixtures and swatches can be declared build inputs.
 
+### Compose paged attention
+
+Take the cache layout from the kernel that writes it. For example, two layers
+can both have 32 query heads and 16 logical positions per page. A sliding
+layer might have 16 KV heads, 256 channels per head, and a 1,024-position
+window. A global layer might have four KV heads, 512 channels, and a physical
+stride of 32 positions between pages. The page table, stride, query scale,
+and visible history are inputs to the same prefill traversal. The layer
+binds its K and V views and chooses where to publish the output.
+[Paged prefill and executable caller](../motif/tensor/test/attention_prefill_paged_test.loom)
+
+For single-query decode on a 32-lane subgroup, the layer maps a logical
+position to its physical K and V rows and passes those views to
+`attention.decode_tile_f16`. Its register tile can cover all 16 rows or a
+smaller power of two. The visibility interval is in logical positions either
+way. The tile returns the softmax peak, mass, and weighted channel sums.
+One workgroup can carry those values across pages or several can produce
+partial results for a merge. The same library tests check both against a
+double-precision reference. [Decode caller](../motif/tensor/test/attention_decode_page_test.loom)
+and [attention schedules and layouts](../motif/tensor/README.md).
+
 ### Find the kernel a request runs
 
 Each preset's preparation program can name device entries at runtime.
