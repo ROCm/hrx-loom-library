@@ -45,13 +45,18 @@ func.def pure inline @cache_geometry() -> (index, index, index) {
   func.return %size, %pages, %slots : index, index, index
 }
 
-// The same kernel addresses KV pools with two through five interleaved heads.
-func.def pure @head_count(%trial: index) -> (index) {
+// Vary both the KV heads in the pool and the query heads that attend from
+// the same positions. Each query head keeps its own scores and output.
+func.def pure @head_counts(%trial: index) -> (index, index) {
+  %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
   %c4 = index.constant 4 : index
   %phase = index.rem %trial, %c4 : index
   %heads = index.add %c2, %phase : index
-  func.return %heads : index
+  %head_phase = index.rem %trial, %c3 : index
+  %query_heads = index.add %head_phase, %c1 : index
+  func.return %heads, %query_heads : index, index
 }
 
 func.def pure inline @physical_page(%logical: index, %pages: index) -> (index) {
@@ -85,7 +90,8 @@ kernel.def @prefill(%heads: index) {
   %wave_size = index.constant 32 : index
   %threads = index.mul %waves, %wave_size : index
   kernel.launch.config workgroups(%heads, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%start: i32, %stop: i32, %first: i32, %history: i32, %pages: buffer, %input_queries: buffer, %keys: buffer, %values: buffer, %peaks: buffer, %mass: buffer, %sums: buffer) {
+} launch(%head_group: index, %start: i32, %stop: i32, %first: i32, %history: i32, %pages: buffer, %input_queries: buffer, %keys: buffer, %values: buffer, %peaks: buffer, %mass: buffer, %sums: buffer) {
+  %query_heads = index.assume %head_group [range(%head_group, 1, 3)] : index
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -104,11 +110,18 @@ kernel.def @prefill(%heads: index) {
   %column = index.mul %query_tile, %tile : index
   %channels_per_wave = index.mul %steps, %tile : index
   %first_channel = index.mul %part, %channels_per_wave : index
-  %delta = index.cast %column : index to i32
+  %time_tile = index.div %query_tile, %query_heads : index
+  %first_position = index.mul %time_tile, %tile : index
+  %delta = index.cast %first_position : index to i32
   %query = scalar.addi %first, %delta : i32
   %columns, %width = func.call pure @geometry() : () -> (index, index)
-  %last_column = index.sub %columns, %c1 : index
-  %extent = index.cast %last_column : index to i32
+  %waves = config.get @test.prefill.waves : index
+  %query_tiles = index.div %waves, %parts : index
+  %last_tile = index.sub %query_tiles, %c1 : index
+  %last_time_tile = index.div %last_tile, %query_heads : index
+  %tile_end = index.constant 15 : index
+  %last_position = index.madd %last_time_tile, %tile, %tile_end : index
+  %extent = index.cast %last_position : index to i32
   %last = scalar.addi %first, %extent : i32
   %begin = index.cast %start : i32 to index
   %end = index.cast %stop : i32 to index
@@ -168,7 +181,8 @@ kernel.def @prefill(%heads: index) {
   kernel.return
 }
 
-func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages: buffer, %input_queries: buffer, %keys: buffer, %values: buffer, %peaks: buffer, %mass: buffer, %sums: buffer) {
+func.def @reference(%head_group: index, %start: i32, %stop: i32, %first: i32, %history: i32, %pages: buffer, %input_queries: buffer, %keys: buffer, %values: buffer, %peaks: buffer, %mass: buffer, %sums: buffer) {
+  %query_heads = index.assume %head_group [range(%head_group, 1, 3)] : index
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -185,6 +199,8 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
   %marked0 = scalar.constant 18 : i32
   %marked1 = scalar.constant 65 : i32
   %period = index.constant 3 : index
+  %tile = index.constant 16 : index
+  %columns_per_tile = index.mul %tile, %query_heads : index
   %half_weight = scalar.constant 0.5 : f32
   %quarter_weight = scalar.constant 0.25 : f32
   %unit = scalar.constant 1.0 : f32
@@ -207,7 +223,10 @@ func.def @reference(%start: i32, %stop: i32, %first: i32, %history: i32, %pages:
       %double_score = scalar.cmpi eq, %first_phase, %head_zero : i1
       %marked_peak = scf.select %double_score, %log_four, %log_two : f32
       %other_weight = scf.select %double_score, %quarter_weight, %half_weight : f32
-      %delta = index.cast %column : index to i32
+      %time_tile = index.div %column, %columns_per_tile : index
+      %in_tile = index.rem %column, %tile : index
+      %time = index.madd %time_tile, %tile, %in_tile : index
+      %delta = index.cast %time : index to i32
       %query = scalar.addi %first, %delta : i32
       %earliest = scalar.subi %query, %history : i32
       %lo = scalar.maxsi %earliest, %start : i32
@@ -362,7 +381,7 @@ func.def @prepare(%trial: index, %head_count: index, %pages: buffer, %input_quer
 check.scenario public @paged_prefill {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[10](%trial: index, %entropy: check.entropy) {
-    %heads = check.generate<@head_count>(%trial) : (index) -> (index)
+    %heads, %query_heads = check.generate<@head_counts>(%trial) : (index) -> (index, index)
     %columns, %width = check.generate<@geometry>() : () -> (index, index)
     %page_size, %page_count, %slots = check.generate<@cache_geometry>() : () -> (index, index, index)
     %pages = check.generate.fill value(-1) : tensor<[%page_count]xi32>
@@ -375,7 +394,7 @@ check.scenario public @paged_prefill {
     %peaks = check.generate.fill value(-999.0) : tensor<[%heads]x[%columns]xf32>
     %mass = check.generate.fill value(-999.0) : tensor<[%heads]x[%columns]xf32>
     %sums = check.generate.fill value(-999.0) : tensor<[%heads]x[%width]x[%columns]xf32>
-    check.compare<@prefill, @reference>[%heads](%start, %stop, %query, %history, %pages, %input_queries, %keys, %values, %peaks, %mass, %sums) : [index](i32, i32, i32, i32, tensor<[%page_count]xi32>, tensor<[%width]x[%columns]xf16>, tensor<[%slots]x[%heads]x[%width]xf16>, tensor<[%slots]x[%heads]x[%width]xf16>, tensor<[%heads]x[%columns]xf32>, tensor<[%heads]x[%columns]xf32>, tensor<[%heads]x[%width]x[%columns]xf32>) -> () {
+    check.compare<@prefill, @reference>[%heads](%query_heads, %start, %stop, %query, %history, %pages, %input_queries, %keys, %values, %peaks, %mass, %sums) : [index](index, i32, i32, i32, i32, tensor<[%page_count]xi32>, tensor<[%width]x[%columns]xf16>, tensor<[%slots]x[%heads]x[%width]xf16>, tensor<[%slots]x[%heads]x[%width]xf16>, tensor<[%heads]x[%columns]xf32>, tensor<[%heads]x[%columns]xf32>, tensor<[%heads]x[%width]x[%columns]xf32>) -> () {
       check.expect.equal actual(%peaks) expected(%peaks) : tensor<[%heads]x[%columns]xf32>
       check.expect.approximate actual(%mass) expected(%mass) atol(0.0001) rtol(0.0) nan(same) : tensor<[%heads]x[%columns]xf32>, tensor<[%heads]x[%columns]xf32>
       check.expect.approximate actual(%sums) expected(%sums) atol(0.0001) rtol(0.0) nan(same) : tensor<[%heads]x[%width]x[%columns]xf32>, tensor<[%heads]x[%width]x[%columns]xf32>
