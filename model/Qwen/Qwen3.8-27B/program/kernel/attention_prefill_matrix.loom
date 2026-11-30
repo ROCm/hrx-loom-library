@@ -55,7 +55,6 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
   %tail_key_value_stage_bytes = index.constant 8448 : offset
   %tail_key_value_columns = index.constant 264 : index
   %c0_f16 = scalar.constant 0.0 : f16
-  %c1_f32 = scalar.constant 1.0 : f32
   %attention_scale = scalar.constant 0.0625 : f32
   %negative_large = scalar.constant -1e+30 : f32
   %output_zero_values0 = vector.splatf 0.0 : vector<[%output_elements]xf32>
@@ -301,183 +300,42 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
     scf.yield %next_max, %next_sum, %next_output0, %next_output1, %next_output2, %next_output3 : vector<4xf32>, vector<4xf32>, vector<[%output_elements]xf32>, vector<[%output_elements]xf32>, vector<[%output_elements]xf32>, vector<[%output_elements]xf32>
   }
 
-  %sum0_scalar = vector.extract %final_sum[0] : vector<4xf32> -> f32
-  %sum1_scalar = vector.extract %final_sum[1] : vector<4xf32> -> f32
-  %sum2_scalar = vector.extract %final_sum[2] : vector<4xf32> -> f32
-  %sum3_scalar = vector.extract %final_sum[3] : vector<4xf32> -> f32
-  // Padded queries have no probability mass. Keep their unobserved arithmetic
-  // finite instead of dividing by zero before masking the final stores.
-  %safe_sum0 = scf.select %query_valid0, %sum0_scalar, %c1_f32 : f32
-  %safe_sum1 = scf.select %query_valid1, %sum1_scalar, %c1_f32 : f32
-  %safe_sum2 = scf.select %query_valid2, %sum2_scalar, %c1_f32 : f32
-  %safe_sum3 = scf.select %query_valid3, %sum3_scalar, %c1_f32 : f32
-  %inverse_sum0_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_sum0 : f32
-  %inverse_sum1_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_sum1 : f32
-  %inverse_sum2_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_sum2 : f32
-  %inverse_sum3_f32 = scalar.divf<nnan|ninf|nsz|arcp> %c1_f32, %safe_sum3 : f32
-  %inverse_sum0 = vector.splat %inverse_sum0_f32 : vector<[%output_elements]xf32>
-  %inverse_sum1 = vector.splat %inverse_sum1_f32 : vector<[%output_elements]xf32>
-  %inverse_sum2 = vector.splat %inverse_sum2_f32 : vector<[%output_elements]xf32>
-  %inverse_sum3 = vector.splat %inverse_sum3_f32 : vector<[%output_elements]xf32>
+  // Padded rows have zero mass and never publish a result.
+  %ones = vector.splatf 1.0 : vector<4xf32>
+  %safe_mass = vector.select %query_valid, %final_sum, %ones : vector<4xf32>
+  %reciprocal_masses = vector.divf<nnan|ninf|nsz|arcp> %ones, %safe_mass : vector<4xf32>
   %output_channel = index.add %query_head_base, %lane_output_channel : index
   // Retire scale readers when the full loop has no following tail.
   kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  vector.fragment.store<result> %final_output0, %product_stage_view[%c0, %subgroup_product_channel] shape [%c16, %c16] : vector<[%output_elements]xf32>, view<16x64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %publication_tile0 = index.constant 0 : index
-  %publication_owner0 = index.cmp eq, %lane_output_tile, %publication_tile0 : index
-  scf.if %publication_owner0 {
-    scf.if %query_valid0 {
-      %published = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum0 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token0 [lt(%query_token0, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
+  // The owning lanes finish their rows before the next stripe reuses the exchange.
+  scf.for %stripe = [%c0 to %c4 step %c1] unroll {
+    %fragment = scf.lookup %stripe {
+      0 = (%final_output0),
+      1 = (%final_output1),
+      2 = (%final_output2)
+    } default(%final_output3) : vector<[%output_elements]xf32>
+    vector.fragment.store<result> %fragment, %product_stage_view[%c0, %subgroup_product_channel] shape [%c16, %c16] : vector<[%output_elements]xf32>, view<16x64xf32>
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %owns_stripe = index.cmp eq, %lane_output_tile, %stripe : index
+    scf.if %owns_stripe {
+      scf.for %local_query = [%c0 to %c4 step %c1] unroll {
+        %row = index.add %subgroup_query_row, %local_query : index
+        %token = index.add %query_origin, %row : index
+        %query_live = index.cmp ult, %token, %token_count : index
+        scf.if %query_live {
+          %reciprocal = vector.extract %reciprocal_masses[%local_query] : vector<4xf32> -> f32
+          %inverse = vector.splat %reciprocal : vector<[%output_elements]xf32>
+          %row_values = vector.load %product_stage_view[%row, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
+          %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %row_values, %inverse : vector<[%output_elements]xf32>
+          %bounded_query_token = index.assume %token [lt(%token, %token_count)] : index
+          %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
+          %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
+          vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
+        }
+      }
     }
-    scf.if %query_valid1 {
-      %published = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum1 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token1 [lt(%query_token1, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid2 {
-      %published = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum2 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token2 [lt(%query_token2, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid3 {
-      %published = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum3 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token3 [lt(%query_token3, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  vector.fragment.store<result> %final_output1, %product_stage_view[%c0, %subgroup_product_channel] shape [%c16, %c16] : vector<[%output_elements]xf32>, view<16x64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %publication_tile1 = index.constant 1 : index
-  %publication_owner1 = index.cmp eq, %lane_output_tile, %publication_tile1 : index
-  scf.if %publication_owner1 {
-    scf.if %query_valid0 {
-      %published = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum0 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token0 [lt(%query_token0, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid1 {
-      %published = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum1 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token1 [lt(%query_token1, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid2 {
-      %published = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum2 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token2 [lt(%query_token2, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid3 {
-      %published = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum3 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token3 [lt(%query_token3, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  vector.fragment.store<result> %final_output2, %product_stage_view[%c0, %subgroup_product_channel] shape [%c16, %c16] : vector<[%output_elements]xf32>, view<16x64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %publication_tile2 = index.constant 2 : index
-  %publication_owner2 = index.cmp eq, %lane_output_tile, %publication_tile2 : index
-  scf.if %publication_owner2 {
-    scf.if %query_valid0 {
-      %published = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum0 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token0 [lt(%query_token0, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid1 {
-      %published = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum1 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token1 [lt(%query_token1, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid2 {
-      %published = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum2 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token2 [lt(%query_token2, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid3 {
-      %published = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum3 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token3 [lt(%query_token3, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  vector.fragment.store<result> %final_output3, %product_stage_view[%c0, %subgroup_product_channel] shape [%c16, %c16] : vector<[%output_elements]xf32>, view<16x64xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %publication_tile3 = index.constant 3 : index
-  %publication_owner3 = index.cmp eq, %lane_output_tile, %publication_tile3 : index
-  scf.if %publication_owner3 {
-    scf.if %query_valid0 {
-      %published = vector.load %product_stage_view[%query_row0, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum0 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token0 [lt(%query_token0, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid1 {
-      %published = vector.load %product_stage_view[%query_row1, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum1 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token1 [lt(%query_token1, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid2 {
-      %published = vector.load %product_stage_view[%query_row2, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum2 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token2 [lt(%query_token2, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-    scf.if %query_valid3 {
-      %published = vector.load %product_stage_view[%query_row3, %lane_product_channel] : view<16x64xf32> -> vector<[%output_elements]xf32>
-      %normalized = vector.mulf<reassoc|nnan|ninf|nsz|contract> %published, %inverse_sum3 : vector<[%output_elements]xf32>
-      %bounded_query_token = index.assume %query_token3 [lt(%query_token3, %token_count)] : index
-      %gate_values = vector.load %gate_view[%bounded_query_token, %output_channel] : view<[%token_count]x6144xf32> -> vector<[%output_elements]xf32>
-      %gated = vector.mulf<nnan|ninf|nsz> %normalized, %gate_values : vector<[%output_elements]xf32>
-      vector.store %gated, %output_view[%bounded_query_token, %output_channel] : vector<[%output_elements]xf32>, view<[%token_count]x6144xf32>
-    }
-  }
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   template.return
 }
 
