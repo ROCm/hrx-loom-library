@@ -11,6 +11,8 @@ config.def @test.prefill.key_tiles = 2 : %value: index where [range(%value, 1, 2
 
 config.def @test.prefill.page_size = 16 : %value: index where [gt(%value, 0)]
 
+config.def @test.prefill.page_padding = 0 : %value: index where [ge(%value, 0)]
+
 config.def @test.prefill.parts = 1 : %value: index where [range(%value, 1, 8)]
 
 config.def @test.prefill.waves = 4 : %value: index where [range(%value, 1, 32)]
@@ -33,16 +35,18 @@ func.def pure inline @geometry() -> (index, index) {
 
 // The resident owns 96 logical positions in a larger physical KV pool.
 // Its page table lists every other physical page in descending order.
-func.def pure inline @cache_geometry() -> (index, index, index) {
+func.def pure inline @cache_geometry() -> (index, index, index, index) {
   %size = config.get @test.prefill.page_size : index
+  %padding = config.get @test.prefill.page_padding : index
+  %stride = index.add %size, %padding : index
   %last = index.constant 95 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %last_page = index.div %last, %size : index
   %pages = index.add %last_page, %c1 : index
   %pool_pages = index.mul %pages, %c2 : index
-  %slots = index.mul %pool_pages, %size : index
-  func.return %size, %pages, %slots : index, index, index
+  %slots = index.mul %pool_pages, %stride : index
+  func.return %size, %stride, %pages, %slots : index, index, index, index
 }
 
 // Vary both the KV heads in the pool and the query heads that attend from
@@ -69,10 +73,10 @@ func.def pure inline @physical_page(%logical: index, %pages: index) -> (index) {
 }
 
 func.def pure inline @reversed_slot(%position: index) -> (index) {
-  %size, %pages, %slots = func.call pure @cache_geometry() : () -> (index, index, index)
+  %size, %stride, %pages, %slots = func.call pure @cache_geometry() : () -> (index, index, index, index)
   %page, %within = index.divrem %position, %size : index
   %physical = func.call pure @physical_page(%page, %pages) : (index, index) -> (index)
-  %slot = index.madd %physical, %size, %within : index
+  %slot = index.madd %physical, %stride, %within : index
   func.return %slot : index
 }
 
@@ -82,7 +86,7 @@ template.decl @attention.prefill.paged_f16.scheduled(%separate_prefix: i1, %step
 
 template.decl @attention.prefill.paged_f16.partitioned(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
-template.decl @attention.prefill.paged_f16.mapped(%key_tiles: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_size: index, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+template.decl @attention.prefill.paged_f16.mapped(%key_tiles: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_size: index, %page_stride: index, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
 kernel.def @prefill(%heads: index) {
   %c1 = index.constant 1 : index
@@ -98,7 +102,7 @@ kernel.def @prefill(%heads: index) {
   %steps = config.get @test.prefill.steps : index
   %packet = config.get @test.prefill.packet : index
   %tile = index.constant 16 : index
-  %page_size, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index)
+  %page_size, %page_stride, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index, index)
   %heads = kernel.workgroup.count<x> : index
   %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
   %head_id = kernel.workgroup.id<x> : index
@@ -143,9 +147,11 @@ kernel.def @prefill(%heads: index) {
   %narrow = index.cmp eq, %key_tiles, %c1 : index
   %default_page_size = index.constant 16 : index
   %other_pages = index.cmp ne, %page_size, %default_page_size : index
-  %mapped = scalar.ori %other_pages, %narrow : i1
+  %padded = index.cmp ne, %page_stride, %page_size : index
+  %custom_pages = scalar.ori %other_pages, %padded : i1
+  %mapped = scalar.ori %custom_pages, %narrow : i1
   %peak, %weight, %bank = scf.if %mapped -> (f32, f32, vector<[%steps]x8xf32>) {
-    %local_peak, %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.mapped>(%key_tiles, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_size, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+    %local_peak, %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.mapped>(%key_tiles, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_size, %page_stride, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, index, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
     scf.yield %local_peak, %local_weight, %local_bank : f32, f32, vector<[%steps]x8xf32>
   } else {
     %full_peak, %full_mass, %full_bank = scf.if %whole_head -> (f32, f32, vector<[%steps]x8xf32>) {
@@ -186,8 +192,8 @@ func.def @reference(%head_group: index, %start: i32, %stop: i32, %first: i32, %h
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %page_size, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index)
-  %pool_pages = index.div %slots, %page_size : index
+  %page_size, %page_stride, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index, index)
+  %pool_pages = index.div %slots, %page_stride : index
   %columns, %width = func.call pure @geometry() : () -> (index, index)
   %peak_storage = buffer.length %peaks
   %peak_bytes = index.cast %peak_storage : offset to index
@@ -259,7 +265,7 @@ func.def @reference(%head_group: index, %start: i32, %stop: i32, %first: i32, %h
           %physical_value = index.cast %physical_i : i32 to index
           %physical = index.assume %physical_value [ge(%physical_value, 0), lt(%physical_value, %pool_pages)] : index
           %within = index.rem %key, %page_size : index
-          %row = index.madd %physical, %page_size, %within : index
+          %row = index.madd %physical, %page_stride, %within : index
           %half = view.load %v[%row, %head, %channel] : view<[%slots]x[%heads]x[%width]xf16> -> f16
           %value = scalar.extf %half : f16 to f32
           %is_peak = index.cmp eq, %key, %marked_index : index
@@ -279,7 +285,7 @@ func.def @prepare(%trial: index, %head_count: index, %pages: buffer, %input_quer
   %heads = index.assume %head_count [ge(%head_count, 2)] : index
   %columns, %width = func.call pure @geometry() : () -> (index, index)
   %origin = index.constant 0 : offset
-  %page_size, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index)
+  %page_size, %page_stride, %page_count, %slots = func.call pure @cache_geometry() : () -> (index, index, index, index)
   %map = buffer.view %pages[%origin] : buffer -> view<[%page_count]xi32>
   %key_view = buffer.view %keys[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
   %query_view = buffer.view %input_queries[%origin] : buffer -> view<[%width]x[%columns]xf16>
@@ -383,7 +389,7 @@ check.scenario public @paged_prefill {
   check.trial[10](%trial: index, %entropy: check.entropy) {
     %heads, %query_heads = check.generate<@head_counts>(%trial) : (index) -> (index, index)
     %columns, %width = check.generate<@geometry>() : () -> (index, index)
-    %page_size, %page_count, %slots = check.generate<@cache_geometry>() : () -> (index, index, index)
+    %page_size, %page_stride, %page_count, %slots = check.generate<@cache_geometry>() : () -> (index, index, index, index)
     %pages = check.generate.fill value(-1) : tensor<[%page_count]xi32>
     // Unused query channels meet zero keys. Positive filler keeps those
     // products at +0 for the exact peak check on native matrix hardware.
