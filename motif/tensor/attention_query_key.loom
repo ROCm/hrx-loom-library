@@ -31,6 +31,36 @@ template.def<@attention.query_key_f16> device @attention_query_key_f16(%steps: i
   template.return %score : vector<8xf32>
 }
 
+// Each 32-lane wave supplies 16 query columns. Replicated operands take all
+// 16 channels from either half-wave. Split operands take channels 0..7 or
+// 8..15. The element count comes from the target's matrix layout.
+func.def public pure inline @attention.query_lane_channel(%lane: index, %elements: index) -> (index) {
+  %tile = index.constant 16 : index
+  %half = index.div %lane, %tile : index
+  %stride = index.sub %tile, %elements : index
+  %first = index.mul %half, %stride : index
+  %channel = index.assume %first [range(%first, 0, 8)] : index
+  func.return %channel : index
+}
+
+// Retain the selected head of a token-major F32 query [row, head, channel]
+// across key panels. Each 16-channel group supplies one F16 RHS fragment.
+// The caller selects the live row and the first channel owned by this lane.
+template.decl @attention.pack_query_f32(%steps: index, %elements: index, %rows: index, %heads: index, %queries: view<[%rows]x[%heads]x[%steps]x16xf32>, %row: index, %head: index, %channel: index) -> (vector<[%steps]x[%elements]xf16>)
+
+template.def<@attention.pack_query_f32> device requires [#target.subgroup.size<32>] @attention_pack_query_f32(%steps: index, %elements: index, %rows: index, %heads: index, %queries: view<[%rows]x[%heads]x[%steps]x16xf32>, %row: index, %head: index, %channel: index) -> (vector<[%steps]x[%elements]xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %empty = vector.splatf 0.0 : vector<[%steps]x[%elements]xf16>
+  %bank = scf.for %step = [%c0 to %steps step %c1](%slices = %empty : vector<[%steps]x[%elements]xf16>) -> (vector<[%steps]x[%elements]xf16>) unroll {
+    %raw = vector.load %queries[%row, %head, %step, %channel] : view<[%rows]x[%heads]x[%steps]x16xf32> -> vector<[%elements]xf32>
+    %values = vector.fptrunc %raw : vector<[%elements]xf32> to vector<[%elements]xf16>
+    %next = vector.insert %values into %slices[%step] : vector<[%elements]xf16>, vector<[%steps]x[%elements]xf16>
+    scf.yield %next : vector<[%steps]x[%elements]xf16>
+  }
+  template.return %bank : vector<[%steps]x[%elements]xf16>
+}
+
 // The two half-waves use the same 16 query rows. Each lane supplies a view of
 // its row with at least 16 * steps contiguous channels. Both halves read all
 // 16 channels on replicated operands, or eight consecutive channels each on
@@ -42,9 +72,7 @@ template.def<@attention.query_key_row_f32> device requires [#target.subgroup.siz
   %c1 = index.constant 1 : index
   %tile = index.constant 16 : index
   %lane = kernel.subgroup.lane.id : index
-  %half = index.div %lane, %tile : index
-  %half_stride = index.sub %tile, %elements : index
-  %first = index.mul %half, %half_stride : index
+  %first = func.call pure @attention.query_lane_channel(%lane, %elements) : (index, index) -> (index)
   %initial = vector.splatf 0.0 : vector<8xf32>
   %score = scf.for %step = [%c0 to %steps step %c1](%prior = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
     %query_channel = index.madd %step, %tile, %first : index
