@@ -20,6 +20,27 @@ using ValuePacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(1
 using ValueHalf = std::float16_t __attribute__((ext_vector_type(8)));
 using ValueHalfPacket = loom::type::float8_e4m3fn_t __attribute__((ext_vector_type(8)));
 
+// One workgroup stages 16 positions with eight K16 packets per position.
+// Rotating the position by the packet number distributes matrix reads across
+// banks. Each plane carries one half of every operand.
+namespace key_tile {
+constexpr unsigned entries = 8 * 16;
+
+LOOM_INLINE static unsigned index(unsigned packet, unsigned position) {
+  return packet * 16 + (position + packet) % 16;
+}
+
+LOOM_INLINE static void store(matrix::BFloat16x8* low, matrix::BFloat16x8* high, unsigned at, Operand value) {
+  low[at] = loom::vector::slice<matrix::BFloat16x8>(value, 0u);
+  high[at] = loom::vector::slice<matrix::BFloat16x8>(value, 8u);
+}
+
+LOOM_INLINE static Operand load(const matrix::BFloat16x8* low, const matrix::BFloat16x8* high, unsigned packet, unsigned position) {
+  unsigned at = index(packet, position);
+  return loom::vector::concat<0, Operand>(low[at], high[at]);
+}
+}  // namespace key_tile
+
 LOOM_INLINE static Operand page_keys(bool compact, const BFloat* base, unsigned packet, unsigned time) {
   if (!compact) {
     const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);

@@ -12,6 +12,7 @@ namespace history = inkling::history;
 namespace matrix = tensor::matrix::wave32;
 namespace fragment = loom::vector::fragment;
 namespace kernel = loom::kernel;
+namespace key_tile = inkling::attention::key_tile;
 namespace approx = loom::scalar::approximate;
 using matrix::Accumulator;
 using BFloat = std::bfloat16_t;
@@ -212,11 +213,6 @@ LOOM_INLINE static void synchronize() {
   kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>();
 }
 
-LOOM_INLINE static Operand key_operand(const HalfOperand* low, const HalfOperand* high, unsigned packet, unsigned column) {
-  unsigned at = packet * 16 + (column + packet) % 16;
-  return loom::vector::concat<0, Operand>(low[at], high[at]);
-}
-
 LOOM_INLINE static Accumulator weighted(Operand high, Operand low, Operand value, Accumulator prior) {
   return matrix::multiply(low, value, matrix::multiply(high, value, prior));
 }
@@ -247,10 +243,10 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
     if (key < start) retained += history::page_word(geometry, pages[key / page_tokens]);
     if (key + page_tokens <= start) {
       for (unsigned i = thread; i < head_channels; i += threads) {
-        unsigned packet = i / 16, time = i % 16, at = packet * 16 + (time + packet) % 16;
+        unsigned packet = i / 16, time = i % 16;
+        unsigned slot = key_tile::index(packet, time);
         Operand k = attention::page_keys(geometry.compact, retained, packet, time);
-        key_low[at] = loom::vector::slice<HalfOperand>(k, 0u);
-        key_high[at] = loom::vector::slice<HalfOperand>(k, 8u);
+        key_tile::store(key_low, key_high, slot, k);
         auto bits = attention::page_values(geometry.compact, retained, i, 1.f);
         reinterpret_cast<Operand*>(value_columns)[i] = geometry.compact ? loom::convert<Operand>(__builtin_bit_cast(ValueRow, bits)) : __builtin_bit_cast(Operand, bits);
       }
@@ -266,9 +262,7 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
           k = reinterpret_cast<const Operand*>(token)[packet];
           v = reinterpret_cast<const Operand*>(token + kv_heads * head_channels)[packet];
         }
-        unsigned at = packet * 16 + (time + packet) % 16;
-        key_low[at] = loom::vector::slice<HalfOperand>(k, 0u);
-        key_high[at] = loom::vector::slice<HalfOperand>(k, 8u);
+        key_tile::store(key_low, key_high, key_tile::index(packet, time), k);
         [[loom::unroll]] for (unsigned i = 0; i < 16; ++i) value_columns[(packet * 16 + i) * 16 + time] = v[i];
       }
     }
@@ -282,14 +276,14 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
       bias_low[thread] = loom::convert<Operand>(weights - loom::convert<attention::Float16>(high));
     }
     synchronize();
-    Accumulator dots = matrix::multiply(matrix::load_operand(held_query + wave * 16 + column), key_operand(key_low, key_high, 0, column), {});
-    dots = matrix::multiply(q1, key_operand(key_low, key_high, 1, column), dots);
-    dots = matrix::multiply(q2, key_operand(key_low, key_high, 2, column), dots);
-    dots = matrix::multiply(q3, key_operand(key_low, key_high, 3, column), dots);
-    dots = matrix::multiply(q4, key_operand(key_low, key_high, 4, column), dots);
-    dots = matrix::multiply(q5, key_operand(key_low, key_high, 5, column), dots);
-    dots = matrix::multiply(q6, key_operand(key_low, key_high, 6, column), dots);
-    dots = matrix::multiply(q7, key_operand(key_low, key_high, 7, column), dots);
+    Accumulator dots = matrix::multiply(matrix::load_operand(held_query + wave * 16 + column), key_tile::load(key_low, key_high, 0, column), {});
+    dots = matrix::multiply(q1, key_tile::load(key_low, key_high, 1, column), dots);
+    dots = matrix::multiply(q2, key_tile::load(key_low, key_high, 2, column), dots);
+    dots = matrix::multiply(q3, key_tile::load(key_low, key_high, 3, column), dots);
+    dots = matrix::multiply(q4, key_tile::load(key_low, key_high, 4, column), dots);
+    dots = matrix::multiply(q5, key_tile::load(key_low, key_high, 5, column), dots);
+    dots = matrix::multiply(q6, key_tile::load(key_low, key_high, 6, column), dots);
+    dots = matrix::multiply(q7, key_tile::load(key_low, key_high, 7, column), dots);
     Accumulator bias{};
     if (has_bias) {
       Accumulator left = matrix::multiply(rel, bias_high[column], matrix::multiply(rel, bias_low[column], {}));
@@ -337,8 +331,8 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
 
 [[loom::kernel(verify_grid)]] void inkling_attention_verify(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const attention::SharedHistory* plan,
                                                            const BFloat* queries, const BFloat* aux, const BFloat* staged, const BFloat* cache, const float* relative, Partial* partials) {
-  LOOM_WORKGROUP HalfOperand key_low[8 * 16];
-  LOOM_WORKGROUP HalfOperand key_high[8 * 16];
+  LOOM_WORKGROUP HalfOperand key_low[key_tile::entries];
+  LOOM_WORKGROUP HalfOperand key_high[key_tile::entries];
   LOOM_WORKGROUP BFloat value_columns[head_channels * 16];
   LOOM_WORKGROUP Operand bias_low[32];
   LOOM_WORKGROUP Operand bias_high[32];

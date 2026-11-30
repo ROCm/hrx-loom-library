@@ -8,6 +8,7 @@
 #include <loomcxx/numeric.h>
 
 namespace kernel = loom::kernel;
+namespace key_tile = inkling::attention::key_tile;
 namespace matrix = tensor::matrix::wave32;
 namespace history = inkling::history;
 namespace approx = loom::scalar::approximate;
@@ -67,11 +68,6 @@ static kernel::configuration prompt_grid(unsigned rows, unsigned spans, unsigned
   return {{use_prompt_tiles(rows, spans) ? (budget + ranges - 1) / ranges : 0, ranges, 1}, {threads, 1, 1}};
 }
 
-LOOM_INLINE static Operand key_operand(const Half* low, const Half* high, unsigned packet, unsigned column) {
-  unsigned index = packet * 16 + (column + packet) % 16;
-  return loom::vector::concat<0, Operand>(low[index], high[index]);
-}
-
 struct Probability {
   // Native FP16 or BF16 matrix operand selected together with the values.
   ValueWords primary;
@@ -121,8 +117,8 @@ LOOM_INLINE static void synchronize() {
 // the three query heads belonging to this K/V head.
 [[loom::kernel(prompt_grid)]] void inkling_attention_prompt(bool full, unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* projection, const BFloat* query_relative, const BFloat* aux, const BFloat* staged, const BFloat* cache, const float* relative, const float* partial, BFloat* output) {
   const auto geometry = inkling_target_kv_geometry();
-  LOOM_WORKGROUP Half key_low[8 * 16];
-  LOOM_WORKGROUP Half key_high[8 * 16];
+  LOOM_WORKGROUP Half key_low[key_tile::entries];
+  LOOM_WORKGROUP Half key_high[key_tile::entries];
   LOOM_WORKGROUP unsigned short values[channels * 16];
   LOOM_WORKGROUP Operand bias_high[48];
   LOOM_WORKGROUP Operand bias_low[48];
@@ -190,10 +186,10 @@ LOOM_INLINE static void synchronize() {
         unsigned residue = full ? 0 : key % geometry.window_slots;
         if (full && key + 16 <= start) {
           if (thread < 128) {
-            unsigned packet = thread / 16, time = thread % 16, entry = packet * 16 + (time + packet) % 16;
+            unsigned packet = thread / 16, time = thread % 16;
+            unsigned slot = key_tile::index(packet, time);
             Operand k = page_keys(geometry.compact, retained, packet, time);
-            key_low[entry] = loom::vector::slice<Half>(k, 0u);
-            key_high[entry] = loom::vector::slice<Half>(k, 8u);
+            key_tile::store(key_low, key_high, slot, k);
             reinterpret_cast<ValueWords*>(values)[thread] = page_values(geometry.compact, retained, thread, 1.f);
           }
         } else if (thread < 128) {
@@ -210,9 +206,7 @@ LOOM_INLINE static void synchronize() {
             k_values = reinterpret_cast<const Operand*>(memory)[packet];
             v = reinterpret_cast<const Operand*>(memory + (k >= start ? 1024 : channels))[packet];
           }
-          unsigned entry = packet * 16 + (time + packet) % 16;
-          key_low[entry] = loom::vector::slice<Half>(k_values, 0u);
-          key_high[entry] = loom::vector::slice<Half>(k_values, 8u);
+          key_tile::store(key_low, key_high, key_tile::index(packet, time), k_values);
           [[loom::unroll]] for (unsigned j = 0; j < 16; ++j) {
             values[(packet * 16 + j) * 16 + time] = geometry.compact ?
                 __builtin_bit_cast(unsigned short, std::float16_t(v[j])) : __builtin_bit_cast(unsigned short, v[j]);
@@ -228,14 +222,14 @@ LOOM_INLINE static void synchronize() {
         }
         synchronize();
         const Operand* queries = reinterpret_cast<const Operand*>(attended) + wave * 16 + column;
-        Accumulator dots = matrix::multiply(key_operand(key_low, key_high, 0, column), matrix::load_operand(queries), {});
-        dots = matrix::multiply(key_operand(key_low, key_high, 1, column), matrix::load_operand(queries + query_packets), dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 2, column), query2, dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 3, column), query3, dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 4, column), query4, dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 5, column), query5, dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 6, column), query6, dots);
-        dots = matrix::multiply(key_operand(key_low, key_high, 7, column), query7, dots);
+        Accumulator dots = matrix::multiply(key_tile::load(key_low, key_high, 0, column), matrix::load_operand(queries), {});
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 1, column), matrix::load_operand(queries + query_packets), dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 2, column), query2, dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 3, column), query3, dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 4, column), query4, dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 5, column), query5, dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 6, column), query6, dots);
+        dots = matrix::multiply(key_tile::load(key_low, key_high, 7, column), query7, dots);
         Accumulator bias{};
         if (has_relative) {
           unsigned distance = 16 * band + 15 - column;
@@ -320,8 +314,8 @@ struct PageScores {
 };
 
 LOOM_INLINE static PageScores add_key_packet(PageScores dots, const Half* key_low, const Half* key_high, unsigned packet, unsigned column, Operand query) {
-  return {matrix::multiply(key_operand(key_low, key_high, packet, column), query, dots.first),
-          matrix::multiply(key_operand(key_low + 128, key_high + 128, packet, column), query, dots.second)};
+  return {matrix::multiply(key_tile::load(key_low, key_high, packet, column), query, dots.first),
+          matrix::multiply(key_tile::load(key_low + key_tile::entries, key_high + key_tile::entries, packet, column), query, dots.second)};
 }
 
 // Assemble the two shared-memory halves as native floating-point fragments.
@@ -364,7 +358,7 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
 // operand of V * P, so no transposed probability tile visits shared memory.
 [[loom::kernel(prefix_grid)]] void inkling_attention_prefix(unsigned visit, const Word64* origins, const unsigned* epoch, const unsigned* coords, const BFloat* query_relative, const BFloat* aux, const BFloat* cache, float* partial, const inkling::attention::SharedHistory* plan) {
   const auto geometry = inkling_target_kv_geometry();
-  LOOM_WORKGROUP Half key_low[256], key_high[256];
+  LOOM_WORKGROUP Half key_low[2 * key_tile::entries], key_high[2 * key_tile::entries];
   LOOM_WORKGROUP HalfWords value_low[256], value_high[256];
   LOOM_WORKGROUP Operand first_query[12 * 16];
   unsigned thread = kernel::workitem::id.x, wave = kernel::subgroup::id(), lane = kernel::subgroup::lane_id();
@@ -414,9 +408,8 @@ LOOM_INLINE static PromptBand shared_band(const unsigned* epoch, unsigned ordina
             Size offset = inkling::history::page_word(geometry, pages[key / page_positions + which]);
             Operand keys = page_keys(geometry.compact, head + offset, packet, time);
             ValueWords values = page_values(geometry.compact, head + offset, piece, 1.f / prefix_probability_gain);
-            unsigned skew = which * 128 + packet * 16 + (time + packet) % 16;
-            key_low[skew] = loom::vector::slice<Half>(keys, 0u);
-            key_high[skew] = loom::vector::slice<Half>(keys, 8u);
+            unsigned slot = which * key_tile::entries + key_tile::index(packet, time);
+            key_tile::store(key_low, key_high, slot, keys);
             // Consecutive lanes read consecutive 128-bit halves from each array.
             value_low[thread] = loom::vector::slice<HalfWords>(values, 0u);
             value_high[thread] = loom::vector::slice<HalfWords>(values, 8u);
