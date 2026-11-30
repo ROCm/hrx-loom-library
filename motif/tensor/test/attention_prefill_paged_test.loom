@@ -4,7 +4,10 @@
 // One key per head has logit ln(2) or ln(4), depending on the query column.
 // Heads after the first get that dot product from a different partition for
 // each query column. When the marked key is visible, every other key has half
-// or quarter weight. All of these weights are exactly representable in F16.
+// or quarter weight. The extended-range trials give head zero a 2^-26 tail
+// and a large, finite cached value after its peak.
+config.def @test.prefill.extend_probability_range = false : i1
+
 config.def @test.prefill.separate_prefix = false : i1
 
 config.def @test.prefill.key_tiles = 2 : %value: index where [range(%value, 1, 2)]
@@ -97,7 +100,7 @@ template.decl @attention.prefill.paged_f16.scheduled(%separate_prefix: i1, %step
 
 template.decl @attention.prefill.paged_f16.partitioned(%separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
-template.decl @attention.prefill.paged_f16.mapped(%key_tiles: index, %separate_prefix: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_size: index, %page_stride: index, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+template.decl @attention.prefill.paged_f16.mapped(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_size: index, %page_stride: index, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
 
 kernel.def @prefill(%heads: index) {
   %c1 = index.constant 1 : index
@@ -161,9 +164,11 @@ kernel.def @prefill(%heads: index) {
   %padding = config.get @test.prefill.page_padding : index
   %padded = index.cmp ne, %padding, %c0 : index
   %custom_pages = scalar.ori %other_pages, %padded : i1
-  %mapped = scalar.ori %custom_pages, %narrow : i1
+  %extended = config.get @test.prefill.extend_probability_range : i1
+  %mapped_geometry = scalar.ori %custom_pages, %narrow : i1
+  %mapped = scalar.ori %mapped_geometry, %extended : i1
   %peak, %weight, %bank = scf.if %mapped -> (f32, f32, vector<[%steps]x8xf32>) {
-    %local_peak, %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.mapped>(%key_tiles, %separate_prefix, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_size, %page_stride, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (index, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, index, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+    %local_peak, %local_weight, %local_bank = template.apply<@attention.prefill.paged_f16.mapped>(%key_tiles, %separate_prefix, %extended, %steps, %elements, %packet, %width, %slots, %heads, %head, %k, %v, %page_size, %page_stride, %page_count, %table, %queries, %begin, %end, %query, %first, %last, %history, %scale) : (index, i1, i1, index, index, index, index, index, index, index, view<[%slots]x[%heads]x[%width]xf16>, view<[%slots]x[%heads]x[%width]xf16>, index, index, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
     scf.yield %local_peak, %local_weight, %local_bank : f32, f32, vector<[%steps]x8xf32>
   } else {
     %full_peak, %full_mass, %full_bank = scf.if %whole_head -> (f32, f32, vector<[%steps]x8xf32>) {
@@ -227,6 +232,10 @@ func.def @reference(%head_group: index, %stride_arg: index, %start: i32, %stop: 
   %no_peak = scalar.constant -inf : f32
   %log_two = scalar.constant 0.69314718055994529 : f32
   %log_four = scalar.addf %log_two, %log_two : f32
+  %extended = config.get @test.prefill.extend_probability_range : i1
+  %tail_power = scalar.constant 26.0 : f32
+  %tail_log = scalar.mulf %tail_power, %log_two : f32
+  %tail_weight = scalar.constant 1.4901161193847656e-08 : f32
   %maxima = buffer.view %peaks[%origin] : buffer -> view<[%heads]x[%columns]xf32>
   %table = buffer.view %pages[%origin] : buffer -> view<[%page_count]xi32>
   %v = buffer.view %values[%origin] : buffer -> view<[%pool_pages]x[%page_stride]x[%heads]x[%width]xf16>
@@ -240,8 +249,11 @@ func.def @reference(%head_group: index, %stride_arg: index, %start: i32, %stop: 
       %phase = index.rem %column, %period : index
       %first_phase = index.cmp eq, %phase, %c0 : index
       %double_score = scalar.cmpi eq, %first_phase, %head_zero : i1
-      %marked_peak = scf.select %double_score, %log_four, %log_two : f32
-      %other_weight = scf.select %double_score, %quarter_weight, %half_weight : f32
+      %normal_peak = scf.select %double_score, %log_four, %log_two : f32
+      %normal_weight = scf.select %double_score, %quarter_weight, %half_weight : f32
+      %long_tail = scalar.andi %head_zero, %extended : i1
+      %marked_peak = scf.select %long_tail, %tail_log, %normal_peak : f32
+      %other_weight = scf.select %long_tail, %tail_weight, %normal_weight : f32
       %time_tile = index.div %column, %columns_per_tile : index
       %in_tile = index.rem %column, %tile : index
       %time = index.madd %time_tile, %tile, %in_tile : index
@@ -301,7 +313,10 @@ func.def @prepare(%trial: index, %stride_arg: index, %head_count: index, %pages:
   %map = buffer.view %pages[%origin] : buffer -> view<[%page_count]xi32>
   %key_view = buffer.view %keys[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
   %query_view = buffer.view %input_queries[%origin] : buffer -> view<[%width]x[%columns]xf16>
-  %marked_key = scalar.constant 1.0 : f16
+  %unit_key = scalar.constant 1.0 : f16
+  %tail_key = scalar.constant 26.0 : f16
+  %extended = config.get @test.prefill.extend_probability_range : i1
+  %marked_key = scf.select %extended, %tail_key, %unit_key : f16
   %c1 = index.constant 1 : index
   %c0 = index.constant 0 : index
   scf.for %i = [%c0 to %page_count step %c1] {
@@ -310,6 +325,17 @@ func.def @prepare(%trial: index, %stride_arg: index, %head_count: index, %pages:
     view.store %entry, %map[%i] : i32, view<[%page_count]xi32>
   }
   %last_channel = index.sub %width, %c1 : index
+  // In this trial every query sees both the peak and the late key. A unit
+  // F16 operand loses its 2^-26 weight and a 2^-11 contribution to channel 3.
+  %complete = index.cmp eq, %trial, %c0 : index
+  %tail = scalar.andi %extended, %complete : i1
+  scf.if %tail {
+    %late_key = index.constant 47 : index
+    %late_slot = func.call pure @reversed_slot(%late_key, %page_stride) : (index, index) -> (index)
+    %large = scalar.constant 32768.0 : f16
+    %v = buffer.view %values[%origin] : buffer -> view<[%slots]x[%heads]x[%width]xf16>
+    view.store %large, %v[%late_slot, 0, 3] : f16, view<[%slots]x[%heads]x[%width]xf16>
+  }
   %position18 = index.constant 18 : index
   %slot18 = func.call pure @reversed_slot(%position18, %page_stride) : (index, index) -> (index)
   view.store %marked_key, %key_view[%slot18, 0, 5] : f16, view<[%slots]x[%heads]x[%width]xf16>
@@ -319,7 +345,8 @@ func.def @prepare(%trial: index, %stride_arg: index, %head_count: index, %pages:
   scf.for %column = [%c0 to %columns step %c1] {
     %phase = index.rem %column, %period : index
     %first = index.cmp eq, %phase, %c0 : index
-    %query = scf.select %first, %c2_f16, %marked_key : f16
+    %normal_query = scf.select %first, %c2_f16, %unit_key : f16
+    %query = scf.select %extended, %unit_key, %normal_query : f16
     view.store %query, %query_view[5, %column] : f16, view<[%width]x[%columns]xf16>
   }
   // At the last channel of partition p the key is 2^-p. Column c supplies

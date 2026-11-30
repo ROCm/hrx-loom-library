@@ -97,6 +97,12 @@ template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements
 // least 16 * key_tiles. An interior panel covers every key for every query column.
 template.decl @attention.paged_update_f16.tiles(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
 
+// Each panel in one traversal uses the same weight units. Extended range
+// carries both the F32 mass and the channel sums in units of 2^-14 while
+// the peak remains the maximum score. The traversal restores ordinary
+// units before publishing the range for normalization or merging.
+template.decl @attention.paged_update_f16.accumulate(%key_tiles: index, %extend_probability_range: i1, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
 template.def<@attention.paged_update_f16> device requires [#target.subgroup.size<32>] @attention_paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) {
   %key_tiles = index.constant 2 : index
   %empty = vector.splatf 0.0 : vector<[%key_tiles]x8xf32>
@@ -107,6 +113,28 @@ template.def<@attention.paged_update_f16> device requires [#target.subgroup.size
 }
 
 template.def<@attention.paged_update_f16.tiles> device requires [#target.subgroup.size<32>] @attention_paged_update_tiles_f16(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) where [range(%key_tiles, 1, 2)] {
+  %ordinary = scalar.constant false : i1
+  %peak, %mass, %bank = template.apply<@attention.paged_update_f16.accumulate>(%key_tiles, %ordinary, %clipped, %steps, %elements, %packet, %width, %value_pitch, %value_tile, %value_channel, %scores, %scale, %base0, %query_position, %history, %end_i, %bad_segments, %prior_peak, %prior_mass, %prior) : (index, i1, i1, index, index, index, index, index, view<[%width]x[%value_pitch]xf16>, index, vector<[%key_tiles]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+  template.return %peak, %mass, %bank : f32, f32, vector<[%steps]x8xf32>
+}
+
+// Subtract the actual F32 peak before shifting the exponent. At large
+// absolute scores, subtracting ln(16384) from the peak can round away.
+func.def pure inline @attention_matrix_weight_f32(%relative: vector<8xf32>, %extend_probability_range: i1) -> (vector<8xf32>) {
+  %weight = scf.if %extend_probability_range -> (vector<8xf32>) {
+    %log2_e = vector.splatf 1.4426950408889634 : vector<8xf32>
+    %bias = vector.splatf 14.0 : vector<8xf32>
+    %power = vector.fmaf %relative, %log2_e, %bias : vector<8xf32>
+    %scaled = vector.exp2f<afn> %power : vector<8xf32>
+    scf.yield %scaled : vector<8xf32>
+  } else {
+    %ordinary = vector.expf<afn> %relative : vector<8xf32>
+    scf.yield %ordinary : vector<8xf32>
+  }
+  func.return %weight : vector<8xf32>
+}
+
+template.def<@attention.paged_update_f16.accumulate> device requires [#target.subgroup.size<32>] @attention_paged_accumulate_f16(%key_tiles: index, %extend_probability_range: i1, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>) where [range(%key_tiles, 1, 2)] {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   // Keep both independent reductions together for a two-tile panel. A
@@ -187,8 +215,8 @@ template.def<@attention.paged_update_f16.tiles> device requires [#target.subgrou
   %peak_v = vector.splat %weight_origin : vector<8xf32>
   %logp0 = vector.subf %masked0, %peak_v : vector<8xf32>
   %logp1 = vector.subf %masked1, %peak_v : vector<8xf32>
-  %exp0 = vector.expf<afn> %logp0 : vector<8xf32>
-  %exp1 = vector.expf<afn> %logp1 : vector<8xf32>
+  %exp0 = func.call pure @attention_matrix_weight_f32(%logp0, %extend_probability_range) : (vector<8xf32>, i1) -> (vector<8xf32>)
+  %exp1 = func.call pure @attention_matrix_weight_f32(%logp1, %extend_probability_range) : (vector<8xf32>, i1) -> (vector<8xf32>)
   %p0 = vector.select %live0, %exp0, %masked_weight : vector<8xf32>
   %p1 = vector.select %live1, %exp1, %masked_weight : vector<8xf32>
   %sum0 = vector.reduce<addf> %p0, %c0_f32 : vector<8xf32>, f32
