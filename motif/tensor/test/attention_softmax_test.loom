@@ -1,0 +1,196 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @test.softmax.queries : index
+
+config.decl @test.softmax.tile : index
+
+template.decl @attention.softmax_tile_f16(%capacity: index, %score_pitch: index, %scores: view<[%capacity]x[%score_pitch]xf32>, %weight_pitch: index, %probabilities: view<[%capacity]x[%weight_pitch]xf16>, %tile_rows: index, %valid_rows: index, %key_origin: index, %query_row: index, %queries: index, %query_positions: vector<[%queries]xi32>, %query_valid: vector<[%queries]xi1>, %current_max: vector<[%queries]xf32>, %current_sum: vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>)
+
+// Scores and weights have different row pitches. Three guard columns precede
+// the query packet, and both views have guard rows beyond the tile.
+kernel.def @update() {
+  %c1 = index.constant 1 : index
+  %width = target.subgroup.size : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%width, %c1, %c1) : index
+} launch(%live: index, %scores: buffer, %positions: buffer, %prior: buffer, %weights: buffer, %result: buffer) {
+  %tile = config.get @test.softmax.tile : index
+  %queries = config.get @test.softmax.queries : index
+  %capacity = index.constant 67 : index
+  %score_pitch = index.constant 16 : index
+  %weight_pitch = index.constant 20 : index
+  %base = index.constant 17 : index
+  %first = index.constant 3 : index
+  %origin = index.constant 0 : offset
+  %score_view = buffer.view %scores[%origin] : buffer -> view<67x16xf32>
+  %weight_view = buffer.view %weights[%origin] : buffer -> view<67x20xf16>
+  %limits = buffer.view %positions[%origin] : buffer -> view<16xi32>
+  %state = buffer.view %prior[%origin] : buffer -> view<2x16xf32>
+  %out = buffer.view %result[%origin] : buffer -> view<3x16xf32>
+  %ends = vector.load %limits[%first] : view<16xi32> -> vector<[%queries]xi32>
+  %first_position = vector.splati 0 : vector<[%queries]xi32>
+  %active = vector.cmpi sge, %ends, %first_position : vector<[%queries]xi32> -> vector<[%queries]xi1>
+  %old_peak = vector.load %state[0, %first] : view<2x16xf32> -> vector<[%queries]xf32>
+  %old_mass = vector.load %state[1, %first] : view<2x16xf32> -> vector<[%queries]xf32>
+  %peak, %mass, %factor = template.apply<@attention.softmax_tile_f16>(%capacity, %score_pitch, %score_view, %weight_pitch, %weight_view, %tile, %live, %base, %first, %queries, %ends, %active, %old_peak, %old_mass) : (index, index, view<67x16xf32>, index, view<67x20xf16>, index, index, index, index, index, vector<[%queries]xi32>, vector<[%queries]xi1>, vector<[%queries]xf32>, vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>)
+  %lane = kernel.subgroup.lane.id : index
+  %c0 = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.if %leader {
+    vector.store %peak, %out[0, %first] : vector<[%queries]xf32>, view<3x16xf32>
+    vector.store %mass, %out[1, %first] : vector<[%queries]xf32>, view<3x16xf32>
+    vector.store %factor, %out[2, %first] : vector<[%queries]xf32>, view<3x16xf32>
+  }
+  kernel.return
+}
+
+// Compute one query at a time. The reference visits only its visible interval
+// for the maximum, then sums unrounded exponentials in F64.
+func.def @reference(%live: index, %scores: buffer, %positions: buffer, %prior: buffer, %weights: buffer, %result: buffer) {
+  %tile = config.get @test.softmax.tile : index
+  %queries = config.get @test.softmax.queries : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %first = index.constant 3 : index
+  %base = index.constant 17 : index
+  %tile_live = index.min %tile, %live : index
+  %z = scalar.constant 0.0 : f64
+  %negative = scalar.constant -inf : f32
+  %origin = index.constant 0 : offset
+  %input = buffer.view %scores[%origin] : buffer -> view<67x16xf32>
+  %output = buffer.view %weights[%origin] : buffer -> view<67x20xf16>
+  %limits = buffer.view %positions[%origin] : buffer -> view<16xi32>
+  %state = buffer.view %prior[%origin] : buffer -> view<2x16xf32>
+  %out = buffer.view %result[%origin] : buffer -> view<3x16xf32>
+  scf.for %q = [%c0 to %queries step %c1] {
+    %column = index.add %first, %q : index
+    %limit_word = view.load %limits[%column] : view<16xi32> -> i32
+    %limit = index.cast %limit_word : i32 to index
+    %after = index.add %limit, %c1 : index
+    %start = index.max %after, %base : index
+    %length = index.sub %start, %base : index
+    %visible = index.min %length, %tile_live : index
+    %before = view.load %state[0, %column] : view<2x16xf32> -> f32
+    %old_mass = view.load %state[1, %column] : view<2x16xf32> -> f32
+    %peak = scf.for %r = [%c0 to %visible step %c1](%prev = %before : f32) -> (f32) {
+      %score = view.load %input[%r, %column] : view<67x16xf32> -> f32
+      %next = scalar.maxnumf %prev, %score : f32
+      scf.yield %next : f32
+    }
+    %has_peak = scalar.cmpf one, %peak, %negative : f32
+    %wide_peak = scalar.extf %peak : f32 to f64
+    %factor = scf.if %has_peak -> (f64) {
+      %previous = scalar.extf %before : f32 to f64
+      %shift = scalar.subf %previous, %wide_peak : f64
+      %scale = scalar.expf %shift : f64
+      scf.yield %scale : f64
+    } else {
+      scf.yield %z : f64
+    }
+    %prior_mass = scalar.extf %old_mass : f32 to f64
+    %initial = scalar.mulf %prior_mass, %factor : f64
+    %mass = scf.for %r = [%c0 to %tile step %c1](%sum = %initial : f64) -> (f64) {
+      %within = index.cmp ult, %r, %visible : index
+      %contributes = scalar.andi %within, %has_peak : i1
+      %weight = scf.if %contributes -> (f64) {
+        %score = view.load %input[%r, %column] : view<67x16xf32> -> f32
+        %wide = scalar.extf %score : f32 to f64
+        %delta = scalar.subf %wide, %wide_peak : f64
+        %exp = scalar.expf %delta : f64
+        scf.yield %exp : f64
+      } else {
+        scf.yield %z : f64
+      }
+      %half = scalar.fptrunc %weight : f64 to f16
+      view.store %half, %output[%r, %column] : f16, view<67x20xf16>
+      %next = scalar.addf %sum, %weight : f64
+      scf.yield %next : f64
+    }
+    %mass32 = scalar.fptrunc %mass : f64 to f32
+    %factor32 = scalar.fptrunc %factor : f64 to f32
+    view.store %peak, %out[0, %column] : f32, view<3x16xf32>
+    view.store %mass32, %out[1, %column] : f32, view<3x16xf32>
+    view.store %factor32, %out[2, %column] : f32, view<3x16xf32>
+  }
+  func.return
+}
+
+// Empty, partial, and full tiles share the same addressable scores. Within
+// each, queries have distinct histories and some carry a previous partition.
+func.def @prepare(%trial: index, %scores: buffer, %positions: buffer, %prior: buffer) -> (index) {
+  %tile = config.get @test.softmax.tile : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c11 = index.constant 11 : index
+  %c16 = index.constant 16 : index
+  %c67 = index.constant 67 : index
+  %empty = index.cmp eq, %trial, %c0 : index
+  %partial = index.cmp eq, %trial, %c1 : index
+  %extreme = index.cmp eq, %trial, %c2 : index
+  %all_negative = index.cmp eq, %trial, %c3 : index
+  %short = index.sub %tile, %c2 : index
+  %length = scf.select %partial, %short, %tile : index
+  %live = scf.select %empty, %c0, %length : index
+  %origin = index.constant 0 : offset
+  %xs = buffer.view %scores[%origin] : buffer -> view<67x16xf32>
+  %ends = buffer.view %positions[%origin] : buffer -> view<16xi32>
+  %state = buffer.view %prior[%origin] : buffer -> view<2x16xf32>
+  %disabled_position = scalar.constant -1 : i32
+  %nan = scalar.constant nan : f32
+  %inf = scalar.constant inf : f32
+  %negative = scalar.constant -inf : f32
+  %low = scalar.constant -2e+30 : f32
+  %empty_mass = scalar.constant 0.0 : f32
+  %prior_peak = scalar.constant -1.25 : f32
+  %prior_mass = scalar.constant 1.75 : f32
+  scf.for %col = [%c0 to %c16 step %c1] {
+    %one_past = index.mul %col, %c11 : index
+    %limit = index.add %one_past, %c16 : index
+    %word = index.cast %limit : index to i32
+    %mod = index.rem %col, %c5 : index
+    %disabled = index.cmp eq, %mod, %c1 : index
+    %signed_end = scf.select %disabled, %disabled_position, %word : i32
+    view.store %signed_end, %ends[%col] : i32, view<16xi32>
+    %bit = index.andi %col, %c1 : index
+    %even = index.cmp eq, %bit, %c0 : index
+    %fresh = scalar.ori %even, %extreme : i1
+    %peak = scf.select %fresh, %negative, %prior_peak : f32
+    %mass = scf.select %fresh, %empty_mass, %prior_mass : f32
+    view.store %peak, %state[0, %col] : f32, view<2x16xf32>
+    view.store %mass, %state[1, %col] : f32, view<2x16xf32>
+    %poison = scf.select %even, %nan, %inf : f32
+    scf.for %r = [%c0 to %c67 step %c1] {
+      %outside = index.cmp uge, %r, %one_past : index
+      %tail = index.cmp uge, %r, %live : index
+      %hidden = scalar.ori %disabled, %outside : i1
+      %masked = scalar.ori %hidden, %tail : i1
+      %normal = view.load %xs[%r, %col] : view<67x16xf32> -> f32
+      %value = scf.select %extreme, %low, %normal : f32
+      %selected = scf.select %all_negative, %negative, %value : f32
+      %input = scf.select %masked, %poison, %selected : f32
+      view.store %input, %xs[%r, %col] : f32, view<67x16xf32>
+    }
+  }
+  func.return %live : index
+}
+
+check.scenario public @causal_tile {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %scores = check.generate.iota offset(-4.0) step(0.125) period(67) : tensor<67x16xf32>
+    %positions = check.generate.fill value(0) : tensor<16xi32>
+    %state = check.generate.fill value(0.0) : tensor<2x16xf32>
+    %live = check.generate<@prepare>(%trial, %scores, %positions, %state) : (index, tensor<67x16xf32>, tensor<16xi32>, tensor<2x16xf32>) -> (index)
+    %weights = check.generate.fill value(-7.0) : tensor<67x20xf16>
+    %result = check.generate.fill value(-7.0) : tensor<3x16xf32>
+    check.compare<@update, @reference>(%live, %scores, %positions, %state, %weights, %result) : (index, tensor<67x16xf32>, tensor<16xi32>, tensor<2x16xf32>, tensor<67x20xf16>, tensor<3x16xf32>) -> () {
+      check.expect.equal actual(%weights) expected(%weights) : tensor<67x20xf16>
+      check.expect.approximate actual(%result) expected(%result) atol(1.0000000000000001e-05) rtol(9.9999999999999995e-07) nan(different) : tensor<3x16xf32>, tensor<3x16xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@causal_tile> @softmax_update

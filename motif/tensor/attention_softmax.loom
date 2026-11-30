@@ -1,0 +1,81 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Advance an online softmax over a tile of consecutive keys. Each subgroup
+// owns adjacent query columns starting at query_row. A query sees live keys
+// through its inclusive unsigned 32-bit position. Both views are [key, query]
+// with contiguous query columns and independent row pitches. The query packet
+// fits in both rows. The tile has 0 < tile_rows <= capacity. The caller can
+// supply any live prefix from zero to tile_rows. Only the tile_rows by queries
+// rectangle is written, with zero weights beyond the live prefix.
+// The caller publishes scores before entry and synchronizes probability readers.
+//
+// Each visible score is finite or -infinity (zero weight). Hidden scores may
+// contain any bit pattern. The empty state is (-infinity, 0). The result holds
+// the new F32 peak and mass and the factor for the prior weighted value sum.
+// Probabilities round to F16 only on store. The mass uses the F32 weights.
+template.decl @attention.softmax_tile_f16(%capacity: index, %score_pitch: index, %scores: view<[%capacity]x[%score_pitch]xf32>, %weight_pitch: index, %probabilities: view<[%capacity]x[%weight_pitch]xf16>, %tile_rows: index, %valid_rows: index, %key_origin: index, %query_row: index, %queries: index, %query_positions: vector<[%queries]xi32>, %query_valid: vector<[%queries]xi1>, %current_max: vector<[%queries]xf32>, %current_sum: vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>)
+
+template.def<@attention.softmax_tile_f16> device @attention_softmax_tile_f16(%capacity: index, %score_pitch: index, %scores: view<[%capacity]x[%score_pitch]xf32>, %weight_pitch: index, %probabilities: view<[%capacity]x[%weight_pitch]xf16>, %tile_rows: index, %valid_rows: index, %key_origin: index, %query_row: index, %queries: index, %query_positions: vector<[%queries]xi32>, %query_valid: vector<[%queries]xi1>, %current_max: vector<[%queries]xf32>, %current_sum: vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = target.subgroup.size : index
+  %padding = index.sub %width, %c1 : index
+  %rounded_rows = index.add %tile_rows, %padding : index
+  %packets = index.div %rounded_rows, %width : index
+  %negative = vector.splatf -inf : vector<[%queries]xf32>
+  %empty_sum = vector.splatf 0.0 : vector<[%queries]xf32>
+  %empty_scores = vector.splatf -inf : vector<[%packets]x[%queries]xf32>
+  %score_bank = scf.for %packet = [%c0 to %packets step %c1](%old_scores = %empty_scores : vector<[%packets]x[%queries]xf32>) -> (vector<[%packets]x[%queries]xf32>) unroll {
+    %row = index.madd %packet, %width, %lane : index
+    %live = index.cmp ult, %row, %valid_rows : index
+    %masked = scf.if %live -> (vector<[%queries]xf32>) {
+      %bounded_row = index.assume %row [lt(%row, %tile_rows)] : index
+      %value = vector.load %scores[%bounded_row, %query_row] : view<[%capacity]x[%score_pitch]xf32> -> vector<[%queries]xf32>
+      %key = index.add %key_origin, %row : index
+      %key_word = index.cast %key : index to i32
+      %keys = vector.splat %key_word : vector<[%queries]xi32>
+      %causal = vector.cmpi ule, %keys, %query_positions : vector<[%queries]xi32> -> vector<[%queries]xi1>
+      %valid = vector.andi %causal, %query_valid : vector<[%queries]xi1>
+      %score = vector.select %valid, %value, %negative : vector<[%queries]xf32>
+      scf.yield %score : vector<[%queries]xf32>
+    } else {
+      scf.yield %negative : vector<[%queries]xf32>
+    }
+    %next_scores = vector.insert %masked into %old_scores[%packet] : vector<[%queries]xf32>, vector<[%packets]x[%queries]xf32>
+    scf.yield %next_scores : vector<[%packets]x[%queries]xf32>
+  }
+  %first_scores = vector.extract %score_bank[0] : vector<[%packets]x[%queries]xf32> -> vector<[%queries]xf32>
+  %local_max = scf.for %packet = [%c1 to %packets step %c1](%maximum = %first_scores : vector<[%queries]xf32>) -> (vector<[%queries]xf32>) unroll {
+    %values = vector.extract %score_bank[%packet] : vector<[%packets]x[%queries]xf32> -> vector<[%queries]xf32>
+    %next = vector.maxnumf %maximum, %values : vector<[%queries]xf32>
+    scf.yield %next : vector<[%queries]xf32>
+  }
+  %block_max = kernel.subgroup.reduce<maxnumf> %local_max : vector<[%queries]xf32>
+  %next_max = vector.maxnumf %current_max, %block_max : vector<[%queries]xf32>
+  // An entirely masked tile preserves an empty peak. Subtract a finite
+  // origin so its weights and prior scale are zero even in that case.
+  %floor = vector.splatf -3.4028234663852886e+38 : vector<[%queries]xf32>
+  %origin = vector.maxnumf %next_max, %floor : vector<[%queries]xf32>
+  %local_sum = scf.for %packet = [%c0 to %packets step %c1](%sum = %empty_sum : vector<[%queries]xf32>) -> (vector<[%queries]xf32>) unroll {
+    %values = vector.extract %score_bank[%packet] : vector<[%packets]x[%queries]xf32> -> vector<[%queries]xf32>
+    %delta = vector.subf<reassoc|nnan|nsz> %values, %origin : vector<[%queries]xf32>
+    %probability = vector.expf<afn> %delta : vector<[%queries]xf32>
+    %half = vector.fptrunc %probability : vector<[%queries]xf32> to vector<[%queries]xf16>
+    %row = index.madd %packet, %width, %lane : index
+    %in_tile = index.cmp ult, %row, %tile_rows : index
+    scf.if %in_tile {
+      %bounded_row = index.assume %row [lt(%row, %tile_rows)] : index
+      vector.store %half, %probabilities[%bounded_row, %query_row] : vector<[%queries]xf16>, view<[%capacity]x[%weight_pitch]xf16>
+    }
+    %next = vector.addf<reassoc|nnan|ninf|nsz> %sum, %probability : vector<[%queries]xf32>
+    scf.yield %next : vector<[%queries]xf32>
+  }
+  %block_sum = kernel.subgroup.reduce<addf> %local_sum : vector<[%queries]xf32>
+  %old_delta = vector.subf<reassoc|nnan|nsz> %current_max, %origin : vector<[%queries]xf32>
+  %old_scale = vector.expf<afn> %old_delta : vector<[%queries]xf32>
+  %scaled_sum = vector.mulf<reassoc|nnan|ninf|nsz|contract> %current_sum, %old_scale : vector<[%queries]xf32>
+  %next_sum = vector.addf<reassoc|nnan|ninf|nsz> %scaled_sum, %block_sum : vector<[%queries]xf32>
+  template.return %next_max, %next_sum, %old_scale : vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>
+}
