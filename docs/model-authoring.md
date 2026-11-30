@@ -116,6 +116,21 @@ partial results for a merge. The same library tests check both against a
 double-precision reference. [Decode caller](../motif/tensor/test/attention_decode_page_test.loom)
 and [attention schedules and layouts](../motif/tensor/README.md).
 
+When three query heads share a KV head, a subgroup can read eight rows once
+with `attention.load_decode_f16` and call `attention.decode_rows_f32` for each
+query. Each query carries its own peak, mass, and channel sums into the next
+eight rows. The two visits still cover one 16-position cache page. A layer
+can use this schedule for long histories and the single-query tile for short
+histories with the same cache and weights. [Grouped decode](../motif/tensor/attention_decode_registers.loom)
+
+The returned state also lets layers share the reader when their outputs differ.
+Ordinary attention divides the merged channel sums by the merged mass. A gated
+layer can multiply that result by its per-channel gate. A learned attention
+sink contributes a score but zero values. Inkling seeds one partition per
+query with `(peak = sink, mass = 1, sums = 0)` and starts every other partition
+empty. Merging then counts the sink exactly once, even when no cache row is
+visible. [Inkling decode](../model/thinkingmachines/Inkling-2-Mini/program/attention_decode.cxx)
+
 ### Find the kernel a request runs
 
 Each preset's preparation program can name device entries at runtime.
