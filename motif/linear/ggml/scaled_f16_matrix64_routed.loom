@@ -1,0 +1,173 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Eight wave32 subgroups project one 64-row expert tile onto 64 outputs.
+// The directory stores (expert, live rows) per tile. A negative expert
+// leaves the destination tile untouched. The row map stores flattened
+// token * routes_per_token + route indices, with negative values for padding.
+// Activations are row-major F16. Each token's pair of F32 scales contains
+// its packing scale and inverse. The inverse restores both F32 dot products
+// before SiLU(gate) * up is written in routed row order.
+//
+// Gate and up independently select a GGUF packet reader and an expert byte
+// stride. Each bank stores output-major rows of whole GGUF records. Depth
+// is positive and divisible by 64 and both record lengths. Output channels
+// and routed capacity are multiples of 64. Padding rows of an active
+// tile receive zeros. The caller supplies one
+// 256-workitem group per (row tile, output tile), with disjoint output.
+
+template.decl @ggml.scaled_f16.weight_layout(%format: index) -> (index, offset, index)
+
+template.decl @ggml.scaled_f16.prefetch16(%format: index, %words: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<[%words]xi32>, i8, f16)
+
+template.decl @ggml.scaled_f16.decode16(%format: index, %contract_weights: i1, %words: index, %column: index, %packet: vector<[%words]xi32>, %scale_code: i8, %factor: f16) -> (vector<16xf16>)
+
+template.decl @tensor.matrix.f16_16x32.accumulate_pair_f32(%depth: index, %rows: index, %columns: index, %pitch: index, %left: buffer, %first: buffer, %second: buffer, %row: index, %column: index, %first_low: vector<8xf32>, %first_high: vector<8xf32>, %second_low: vector<8xf32>, %second_high: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+
+func.decl pure @ggml.scaled_f16.gated_product(%gelu: i1, %gate: vector<8xf32>, %up: vector<8xf32>) -> (vector<8xf32>)
+
+// The expert pitch may include padding between matrices. Within a matrix
+// the depth and the selected packet layout determine each output row's pitch.
+template.decl @ggml.linear.scaled_f16_matrix64.routed_weight_row(%format: index, %depth: index, %expert: index, %expert_pitch: offset, %row: index) -> (offset, index)
+
+template.def<@ggml.linear.scaled_f16_matrix64.routed_weight_row> device @weight_row(%format: index, %depth: index, %expert: index, %expert_pitch: offset, %row: index) -> (offset, index) {
+  %elements, %bytes, %words = template.apply<@ggml.scaled_f16.weight_layout>(%format) : (index) -> (index, offset, index)
+  %records = index.div %depth, %elements : index
+  %row_pitch = index.scale %records, %bytes : index, offset -> offset
+  %matrix = index.scale %expert, %expert_pitch : index, offset -> offset
+  %within_matrix = index.scale %row, %row_pitch : index, offset -> offset
+  %origin = index.add %matrix, %within_matrix : offset
+  template.return %origin, %words : offset, index
+}
+
+template.decl @ggml.linear.scaled_f16_matrix64.routed_swiglu(%row_tile: index, %output_tile: index, %expert_count: index, %routes_per_token: index, %gate_format: index, %gate_expert_pitch: offset, %up_format: index, %up_expert_pitch: offset, %rows: index, %depth: index, %columns: index, %tokens: index, %directory: buffer, %row_map: buffer, %input: buffer, %row_scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+template.def<@ggml.linear.scaled_f16_matrix64.routed_swiglu> device requires [#target.subgroup.size<32>] @routed_swiglu(%row_tile: index, %output_tile: index, %expert_count: index, %routes_per_token: index, %gate_format: index, %gate_expert_pitch: offset, %up_format: index, %up_expert_pitch: offset, %rows: index, %depth: index, %columns: index, %tokens: index, %directory: buffer, %row_map: buffer, %input: buffer, %row_scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %fragment = index.constant 16 : index
+  %wave_columns = index.constant 32 : index
+  %tile = index.constant 64 : index
+  %pitch = index.constant 72 : index
+  %origin = index.constant 0 : offset
+  %c0_i32 = scalar.constant 0 : i32
+  %row_tiles = index.div %rows, %tile : index
+  %column_tiles = index.div %columns, %tile : index
+  %tile_id = index.assume %row_tile [lt(%row_tile, %row_tiles)] : index
+  %column_id = index.assume %output_tile [lt(%output_tile, %column_tiles)] : index
+  %entries = buffer.view %directory[%origin] : buffer -> view<[%row_tiles]x2xi32>
+  %expert_id = view.load %entries[%tile_id, 0] : view<[%row_tiles]x2xi32> -> i32
+  %active = scalar.cmpi sge, %expert_id, %c0_i32 : i32
+  scf.if %active {
+    %last_expert = index.sub %expert_count, %c1 : index
+    %last_i32 = index.cast %last_expert : index to i32
+    %clamped = scalar.minsi %expert_id, %last_i32 : i32
+    %expert = index.cast %clamped : i32 to index
+    %thread_id = kernel.workitem.id<x> : index
+    %thread = index.assume %thread_id [range(%thread_id, 0, 255)] : index
+    %subgroup_id = kernel.subgroup.id : index
+    %wave = index.assume %subgroup_id [range(%subgroup_id, 0, 7)] : index
+    %row_group = index.div %wave, %c2 : index
+    %column_group = index.rem %wave, %c2 : index
+    %wave_row = index.mul %row_group, %fragment : index
+    %wave_column = index.mul %column_group, %wave_columns : index
+    %high_column = index.add %wave_column, %fragment : index
+    %first_row = index.mul %tile_id, %tile : index
+    %first_column = index.mul %column_id, %tile : index
+    %first = index.madd %first_row, %columns, %first_column : index
+    %float_bytes = index.constant 4 : offset
+    %byte_offset = index.scale %first, %float_bytes : index, offset -> offset
+    %layout = encoding.layout.strided [%columns, %c1] : encoding<layout>
+    %destination = buffer.view %output[%byte_offset] : buffer -> view<64x64xf32, %layout>
+    %staging_row = index.div %thread, %c4 : index
+    %quarter = index.rem %thread, %c4 : index
+    %staging_column = index.mul %quarter, %fragment : index
+    %absolute_row = index.add %first_row, %staging_row : index
+    %routed_row = index.assume %absolute_row [lt(%absolute_row, %rows)] : index
+    %routes = buffer.view %row_map[%origin] : buffer -> view<[%rows]xi32>
+    %assignment = view.load %routes[%routed_row] : view<[%rows]xi32> -> i32
+    %valid = scalar.cmpi sge, %assignment, %c0_i32 : i32
+    %nonnegative = scalar.maxsi %assignment, %c0_i32 : i32
+    %flat = index.cast %nonnegative : i32 to index
+    %token_id = index.div %flat, %routes_per_token : index
+    %token = index.assume %token_id [lt(%token_id, %tokens)] : index
+    %weight_row = index.add %first_column, %staging_row : index
+    %channel = index.assume %weight_row [lt(%weight_row, %columns)] : index
+    %gate_row, %gate_words = template.apply<@ggml.linear.scaled_f16_matrix64.routed_weight_row>(%gate_format, %depth, %expert, %gate_expert_pitch, %channel) : (index, index, index, offset, index) -> (offset, index)
+    %up_row, %up_words = template.apply<@ggml.linear.scaled_f16_matrix64.routed_weight_row>(%up_format, %depth, %expert, %up_expert_pitch, %channel) : (index, index, index, offset, index) -> (offset, index)
+    %count_i32 = view.load %entries[%tile_id, 1] : view<[%row_tiles]x2xi32> -> i32
+    %live_i32 = scalar.assume %count_i32 [range(%count_i32, 0, 64)] : i32
+    %live_rows = index.cast %live_i32 : i32 to index
+    %wave_live = index.cmp ult, %wave_row, %live_rows : index
+
+    %panel_bytes = index.constant 9216 : offset
+    %input_panel = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
+    %gate_panel = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
+    %up_panel = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
+    %input_tile = buffer.view %input_panel[%origin] : buffer -> view<64x72xf16>
+    %gate_tile = buffer.view %gate_panel[%origin] : buffer -> view<64x72xf16>
+    %up_tile = buffer.view %up_panel[%origin] : buffer -> view<64x72xf16>
+    %activations = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%depth]xf16>
+    %scales = buffer.view %row_scales[%origin] : buffer -> view<[%tokens]x2xf32>
+    %empty_row = vector.splatf 0.0 : vector<8xf32>
+    %init = vector.fragment<init> %empty_row shape [%fragment, %fragment] : vector<8xf32>
+    %panels = index.div %depth, %tile : index
+    %last_panel = index.sub %panels, %c1 : index
+    %fused = scalar.constant true : i1
+    %first_input = vector.load %activations[%token, %staging_column] : view<[%tokens]x[%depth]xf16> -> vector<16xf16>
+    %first_gate, %first_gate_scale, %first_gate_factor = template.apply<@ggml.scaled_f16.prefetch16>(%gate_format, %gate_words, %gate, %gate_row, %staging_column) : (index, index, buffer, offset, index) -> (vector<[%gate_words]xi32>, i8, f16)
+    %first_up, %first_up_scale, %first_up_factor = template.apply<@ggml.scaled_f16.prefetch16>(%up_format, %up_words, %up, %up_row, %staging_column) : (index, index, buffer, offset, index) -> (vector<[%up_words]xi32>, i8, f16)
+
+    %gate0, %gate1, %up0, %up1, %last_input, %last_gate, %last_gate_scale, %last_gate_factor, %last_up, %last_up_scale, %last_up_factor = scf.for %step = [%c0 to %panels step %c1](%g0 = %init : vector<8xf32>, %g1 = %init : vector<8xf32>, %u0 = %init : vector<8xf32>, %u1 = %init : vector<8xf32>, %values = %first_input : vector<16xf16>, %gate_packet = %first_gate : vector<[%gate_words]xi32>, %gate_scale = %first_gate_scale : i8, %gate_factor = %first_gate_factor : f16, %up_packet = %first_up : vector<[%up_words]xi32>, %up_scale = %first_up_scale : i8, %up_factor = %first_up_factor : f16) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<16xf16>, vector<[%gate_words]xi32>, i8, f16, vector<[%up_words]xi32>, i8, f16) unroll(%c2) {
+      %column = index.madd %step, %tile, %staging_column : index
+      %padding = vector.splatf 0.0 : vector<16xf16>
+      %live_input = scf.select %valid, %values, %padding : vector<16xf16>
+      vector.store %live_input, %input_tile[%staging_row, %staging_column] : vector<16xf16>, view<64x72xf16>
+      %gate_values = template.apply<@ggml.scaled_f16.decode16>(%gate_format, %fused, %gate_words, %column, %gate_packet, %gate_scale, %gate_factor) : (index, i1, index, index, vector<[%gate_words]xi32>, i8, f16) -> (vector<16xf16>)
+      vector.store %gate_values, %gate_tile[%staging_row, %staging_column] : vector<16xf16>, view<64x72xf16>
+      %up_values = template.apply<@ggml.scaled_f16.decode16>(%up_format, %fused, %up_words, %column, %up_packet, %up_scale, %up_factor) : (index, i1, index, index, vector<[%up_words]xi32>, i8, f16) -> (vector<16xf16>)
+      vector.store %up_values, %up_tile[%staging_row, %staging_column] : vector<16xf16>, view<64x72xf16>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      // Start reading the following packed records while this panel is in LDS.
+      %following = index.add %step, %c1 : index
+      %clamped_step = index.min %following, %last_panel : index
+      %next = index.assume %clamped_step [lt(%clamped_step, %panels)] : index
+      %next_column = index.madd %next, %tile, %staging_column : index
+      %next_input = vector.load %activations[%token, %next_column] : view<[%tokens]x[%depth]xf16> -> vector<16xf16>
+      %next_gate, %next_gate_scale, %next_gate_factor = template.apply<@ggml.scaled_f16.prefetch16>(%gate_format, %gate_words, %gate, %gate_row, %next_column) : (index, index, buffer, offset, index) -> (vector<[%gate_words]xi32>, i8, f16)
+      %next_up, %next_up_scale, %next_up_factor = template.apply<@ggml.scaled_f16.prefetch16>(%up_format, %up_words, %up, %up_row, %next_column) : (index, index, buffer, offset, index) -> (vector<[%up_words]xi32>, i8, f16)
+      %a, %b, %c, %d = scf.if %wave_live -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %a0, %a1, %b0, %b1 = template.apply<@tensor.matrix.f16_16x32.accumulate_pair_f32>(%tile, %tile, %tile, %pitch, %input_panel, %gate_panel, %up_panel, %wave_row, %wave_column, %g0, %g1, %u0, %u1) : (index, index, index, index, buffer, buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        scf.yield %a0, %a1, %b0, %b1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      } else {
+        scf.yield %g0, %g1, %u0, %u1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %a, %b, %c, %d, %next_input, %next_gate, %next_gate_scale, %next_gate_factor, %next_up, %next_up_scale, %next_up_factor : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<16xf16>, vector<[%gate_words]xi32>, i8, f16, vector<[%up_words]xi32>, i8, f16
+    }
+
+    // All waves have finished reading the final activation panel. Its first
+    // 4 KiB now distribute the inverse token scale in result-fragment order.
+    %inverses = buffer.view %input_panel[%origin] : buffer -> view<64x16xf32>
+    %writer = index.cmp eq, %quarter, %c0 : index
+    scf.if %writer {
+      %inverse = view.load %scales[%token, 1] : view<[%tokens]x2xf32> -> f32
+      %repeated = vector.splat %inverse : vector<16xf32>
+      vector.store %repeated, %inverses[%staging_row, 0] : vector<16xf32>, view<64x16xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %inverse_fragment = vector.fragment.load<result> %inverses[%wave_row, %c0] shape [%fragment, %fragment] : view<64x16xf32> -> vector<8xf32>
+    %g0 = vector.mulf %gate0, %inverse_fragment : vector<8xf32>
+    %g1 = vector.mulf %gate1, %inverse_fragment : vector<8xf32>
+    %u0 = vector.mulf %up0, %inverse_fragment : vector<8xf32>
+    %u1 = vector.mulf %up1, %inverse_fragment : vector<8xf32>
+    %false = scalar.constant false : i1
+    %low = func.call pure @ggml.scaled_f16.gated_product(%false, %g0, %u0) : (i1, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    %high = func.call pure @ggml.scaled_f16.gated_product(%false, %g1, %u1) : (i1, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+    vector.fragment.store<result> %low, %destination[%wave_row, %wave_column] shape [%fragment, %fragment] : vector<8xf32>, view<64x64xf32, %layout>
+    vector.fragment.store<result> %high, %destination[%wave_row, %high_column] shape [%fragment, %fragment] : vector<8xf32>, view<64x64xf32, %layout>
+  }
+  template.return
+}

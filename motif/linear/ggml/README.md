@@ -397,6 +397,23 @@ reads. Buffers need no padding. The public
 sampled-count ABI and worker budget, while a model owns selection between
 this schedule and its other projection implementations.
 
+## Routed gate and up projection
+
+One 256-thread wave32 workgroup projects a 64-row tile for one expert onto
+64 output channels. The gate and up banks each supply their GGUF format and
+the byte distance between experts. For example, a Q4_K gate can share one
+activation load and the same matrix loop with a Q6_K up projection. The
+formats select the packed loads and F16 weight reconstruction during
+specialization. Both products accumulate in F32.
+
+The route directory supplies the expert and live row count per tile. Each
+row's flattened route ID selects the input token and its inverse packing
+scale. An active tile writes SiLU(gate) × up in routed row order, including
+zeros for padding. A negative expert leaves the entire tile untouched.
+The caller supplies the grid, routing, packet providers for the checkpoint
+formats, and the target declarations that select the hardware's fragment
+layout. [Matrix targets](../../../target/matrix.loom) · [Projection source](scaled_f16_matrix64_routed.loom) · [Executable example](../test/scaled_f16_routed_test.loom)
+
 ## Routed down projection
 
 A wave32 workgroup of 256 threads projects 128 output columns for 1 to 128
