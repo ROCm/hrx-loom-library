@@ -63,6 +63,14 @@ channels of the next record and uses that record's F16 scale. The result is
 an F32 vector. Inkling keeps its four-channel packets for a row reduction,
 and Flash-Next rounds its eight-channel packets directly into BF16 residuals.
 
+A projection that keeps Q8_0 codes and scales separate can call
+`ggml.q8_0.block_offsets` with its matrix origin, row stride, and block
+coordinates. Original records advance 34 bytes for each block. In the
+prepared layout four rows share a group. Each block advances eight bytes
+in its scale plane and 128 bytes in its code plane. The returned offsets
+include the matrix origin. A row reader uses `ggml.q8_0.block_strides` to
+advance through successive blocks while choosing its own arithmetic.
+
 An IQ4_NL lookup passes the byte offset of an 18-byte block to
 `ggml_iq4_nl_decode_f32` and gets 32 scaled values in channel order.
 Flash-Next uses the same reader for checkpoint and cached rows and rounds
