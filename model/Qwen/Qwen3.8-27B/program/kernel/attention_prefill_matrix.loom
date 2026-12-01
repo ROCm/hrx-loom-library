@@ -13,6 +13,8 @@
 // The shared body receives logical and physical extents explicitly; only
 // concrete wrappers resolve the model's cache-capacity configuration.
 
+template.decl @tensor.matrix.stage_rows_f16(%source_rows: index, %source_pitch: index, %source: view<[%source_rows]x[%source_pitch]xf16>, %first_row: index, %first_column: index, %live_rows: index, %tile_rows: index, %tile_pitch: index, %tile: view<[%tile_rows]x[%tile_pitch]xf16>, %columns: index, %packet: index, %worker: index, %workers: index, %unroll: index)
+
 template.decl @tensor.matrix.broadcast_rows_f32(%rows: index, %columns: index, %count: index, %first_row: index, %lane: index, %values: vector<[%count]xf32>, %output: view<[%rows]x[%columns]xf32>)
 
 template.decl @attention.softmax_tile_f16(%capacity: index, %score_pitch: index, %scores: view<[%capacity]x[%score_pitch]xf32>, %weight_pitch: index, %probabilities: view<[%capacity]x[%weight_pitch]xf16>, %tile_rows: index, %valid_rows: index, %key_origin: index, %query_row: index, %queries: index, %query_positions: vector<[%queries]xi32>, %query_valid: vector<[%queries]xi1>, %current_max: vector<[%queries]xf32>, %current_sum: vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>)
@@ -47,7 +49,6 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
   %matrix_elements = index.div %c256, %width : index
   %output_elements = index.div %c256, %width : index
   %lanes_per_output_tile = index.div %width, %c4 : index
-  %load_iterations = index.div %c1024, %width : index
   %query_packet_size = index.div %c256, %width : index
   %c0_offset = index.constant 0 : offset
   %query_stage_bytes = index.constant 8448 : offset
@@ -56,7 +57,7 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
   %product_stage_bytes = index.constant 4096 : offset
   %tail_key_value_stage_bytes = index.constant 8448 : offset
   %tail_key_value_columns = index.constant 264 : index
-  %c0_f16 = scalar.constant 0.0 : f16
+  %cache_packet = index.constant 8 : index
   %attention_scale = scalar.constant 0.0625 : f32
   %negative_large = scalar.constant -1e+30 : f32
   %output_zero_values0 = vector.splatf 0.0 : vector<[%output_elements]xf32>
@@ -215,22 +216,7 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
     %physical_tail_origin = func.call @qwen38_kv_position(%logical_capacity, %map, %map_origin, %tail_key_origin, %pool_capacity) : (index, buffer, offset, index, index) -> (index)
     %tail_remaining = index.sub %context_count, %tail_key_origin : index
     %tail_key_count = index.min %tail_remaining, %c16 : index
-    scf.for %load_iteration = [%c0 to %load_iterations step %c1] unroll {
-      %linear = index.madd %load_iteration, %workgroup_size, %workitem : index
-      %tail_key_row = index.div %linear, %c256 : index
-      %tail_key_channel = index.rem %linear, %c256 : index
-      %tail_key_valid = index.cmp ult, %tail_key_row, %tail_key_count : index
-      %tail_key_value = scf.if %tail_key_valid -> (f16) {
-        %tail_key_token0 = index.add %physical_tail_origin, %tail_key_row : index
-        %tail_key_token = index.assume %tail_key_token0 [lt(%tail_key_token0, %physical_capacity)] : index
-        %global_key_channel = index.add %key_value_head_base, %tail_key_channel : index
-        %loaded = view.load %key_view[%tail_key_token, %global_key_channel] : view<[%physical_capacity]x1024xf16> -> f16
-        scf.yield %loaded : f16
-      } else {
-        scf.yield %c0_f16 : f16
-      }
-      view.store %tail_key_value, %tail_key_value_stage_view[%tail_key_row, %tail_key_channel] : f16, view<16x264xf16>
-    }
+    template.apply<@tensor.matrix.stage_rows_f16>(%physical_capacity, %c1024, %key_view, %physical_tail_origin, %key_value_head_base, %tail_key_count, %c16, %tail_key_value_columns, %tail_key_value_stage_view, %c256, %cache_packet, %workitem, %workgroup_size, %c4) : (index, index, view<[%physical_capacity]x1024xf16>, index, index, index, index, index, view<16x264xf16>, index, index, index, index, index)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     scf.if %tail_score_wave {
       %tail_score_init_values = vector.splatf 0.0 : vector<[%matrix_elements]xf32>
@@ -244,22 +230,7 @@ template.def<@qwen38.attention.matrix> device @qwen38_attention_matrix(%logical_
     template.apply<@tensor.matrix.broadcast_rows_f32>(%c16, %c16, %c4, %subgroup_query_row, %lane, %old_scale, %scale_view) : (index, index, index, index, index, vector<[%c4]xf32>, view<16x16xf32>)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
-    scf.for %load_iteration = [%c0 to %load_iterations step %c1] unroll {
-      %linear = index.madd %load_iteration, %workgroup_size, %workitem : index
-      %tail_value_row = index.div %linear, %c256 : index
-      %tail_value_channel = index.rem %linear, %c256 : index
-      %tail_value_valid = index.cmp ult, %tail_value_row, %tail_key_count : index
-      %tail_value = scf.if %tail_value_valid -> (f16) {
-        %tail_value_token0 = index.add %physical_tail_origin, %tail_value_row : index
-        %tail_value_token = index.assume %tail_value_token0 [lt(%tail_value_token0, %physical_capacity)] : index
-        %global_value_channel = index.add %key_value_head_base, %tail_value_channel : index
-        %loaded = view.load %value_view[%tail_value_token, %global_value_channel] : view<[%physical_capacity]x1024xf16> -> f16
-        scf.yield %loaded : f16
-      } else {
-        scf.yield %c0_f16 : f16
-      }
-      view.store %tail_value, %tail_key_value_stage_view[%tail_value_row, %tail_value_channel] : f16, view<16x264xf16>
-    }
+    template.apply<@tensor.matrix.stage_rows_f16>(%physical_capacity, %c1024, %value_view, %physical_tail_origin, %key_value_head_base, %tail_key_count, %c16, %tail_key_value_columns, %tail_key_value_stage_view, %c256, %cache_packet, %workitem, %workgroup_size, %c4) : (index, index, view<[%physical_capacity]x1024xf16>, index, index, index, index, index, view<16x264xf16>, index, index, index, index, index)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %fragment_scale = vector.fragment.load<init> %scale_view[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<[%output_elements]xf32>

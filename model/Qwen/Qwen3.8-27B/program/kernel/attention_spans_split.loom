@@ -3,6 +3,8 @@
 // history partitions publish F32 online-softmax state, which the merge
 // combines before applying the per-channel gate.
 
+template.decl @tensor.matrix.stage_rows_f16(%source_rows: index, %source_pitch: index, %source: view<[%source_rows]x[%source_pitch]xf16>, %first_row: index, %first_column: index, %live_rows: index, %tile_rows: index, %tile_pitch: index, %tile: view<[%tile_rows]x[%tile_pitch]xf16>, %columns: index, %packet: index, %worker: index, %workers: index, %unroll: index)
+
 template.decl @tensor.matrix.broadcast_rows_f32(%rows: index, %columns: index, %count: index, %first_row: index, %lane: index, %values: vector<[%count]xf32>, %output: view<[%rows]x[%columns]xf32>)
 
 template.decl @attention.softmax_tile_f16(%capacity: index, %score_pitch: index, %scores: view<[%capacity]x[%score_pitch]xf32>, %weight_pitch: index, %probabilities: view<[%capacity]x[%weight_pitch]xf16>, %tile_rows: index, %valid_rows: index, %key_origin: index, %query_row: index, %queries: index, %query_positions: vector<[%queries]xi32>, %query_valid: vector<[%queries]xi1>, %current_max: vector<[%queries]xf32>, %current_sum: vector<[%queries]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]xf32>)
@@ -110,9 +112,7 @@ template.def<@qwen38.attention.spans_split.matrix> device @qwen38_attention_span
   %output_elements = index.div %c256, %width : index
   %load_stride = index.mul %workgroup_size, %c8 : index
   %c128 = index.constant 128 : index
-  %c512 = index.constant 512 : index
   %query_load_iterations = index.div %c128, %width : index
-  %cache_load_iterations = index.div %c512, %width : index
   %c0_offset = index.constant 0 : offset
   %query_stage_bytes = index.constant 8448 : offset
   %score_stage_bytes = index.constant 6144 : offset
@@ -218,6 +218,8 @@ template.def<@qwen38.attention.spans_split.matrix> device @qwen38_attention_span
   %subgroup_product_channel = index.mul %subgroup, %c64 : index
   %lane_output_channel = index.mul %lane, %output_elements : index
   %workitem_vector = index.mul %workitem, %c8 : index
+  %c1024 = index.constant 1024 : index
+  %key_value_head_base = index.mul %key_head, %c256 : index
 
   %key_layout = encoding.layout.dense : encoding<layout>
   %query_transposed_layout = encoding.layout.strided [1, 264] : encoding<layout>
@@ -270,23 +272,7 @@ template.def<@qwen38.attention.spans_split.matrix> device @qwen38_attention_span
     %physical_origin = index.assume %physical_origin0 [multiple_of(%physical_origin0, 64)] : index
     %remaining = index.sub %split_end, %key_origin : index
     %tile_token_count = index.min %remaining, %c64 : index
-    scf.for %load_iteration = [%c0 to %cache_load_iterations step %c1] unroll {
-      %linear = index.madd %load_iteration, %load_stride, %workitem_vector : index
-      %tile_row = index.div %linear, %c256 : index
-      %channel0 = index.rem %linear, %c256 : index
-      %channel = index.assume %channel0 [range(%channel0, 0, 248), multiple_of(%channel0, 8)] : index
-      %row_valid = index.cmp ult, %tile_row, %tile_token_count : index
-      %key_value = scf.if %row_valid -> (vector<8xf16>) {
-        %token0 = index.add %physical_origin, %tile_row : index
-        %token = index.assume %token0 [lt(%token0, %cache_capacity)] : index
-        %key_head_channel = index.madd %key_head, %c256, %channel : index
-        %loaded = vector.load %key_view[%token, %key_head_channel] : view<[%cache_capacity]x1024xf16> -> vector<8xf16>
-        scf.yield %loaded : vector<8xf16>
-      } else {
-        scf.yield %c0_f16x8 : vector<8xf16>
-      }
-      vector.store %key_value, %key_value_stage_view[%tile_row, %channel] : vector<8xf16>, view<64x264xf16>
-    }
+    template.apply<@tensor.matrix.stage_rows_f16>(%cache_capacity, %c1024, %key_view, %physical_origin, %key_value_head_base, %tile_token_count, %c64, %key_value_columns, %key_value_stage_view, %c256, %c8, %workitem, %workgroup_size, %c16) : (index, index, view<[%cache_capacity]x1024xf16>, index, index, index, index, index, view<64x264xf16>, index, index, index, index, index)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %score_init_values = vector.splatf 0.0 : vector<[%matrix_elements]xf32>
@@ -301,23 +287,7 @@ template.def<@qwen38.attention.spans_split.matrix> device @qwen38_attention_span
 
     // Reuse the same LDS allocation for V after every score consumer has
     // completed. This keeps the total workgroup allocation below 64 KiB.
-    scf.for %load_iteration = [%c0 to %cache_load_iterations step %c1] unroll {
-      %linear = index.madd %load_iteration, %load_stride, %workitem_vector : index
-      %tile_row = index.div %linear, %c256 : index
-      %channel0 = index.rem %linear, %c256 : index
-      %channel = index.assume %channel0 [range(%channel0, 0, 248), multiple_of(%channel0, 8)] : index
-      %row_valid = index.cmp ult, %tile_row, %tile_token_count : index
-      %value = scf.if %row_valid -> (vector<8xf16>) {
-        %token0 = index.add %physical_origin, %tile_row : index
-        %token = index.assume %token0 [lt(%token0, %cache_capacity)] : index
-        %key_head_channel = index.madd %key_head, %c256, %channel : index
-        %loaded = vector.load %value_view[%token, %key_head_channel] : view<[%cache_capacity]x1024xf16> -> vector<8xf16>
-        scf.yield %loaded : vector<8xf16>
-      } else {
-        scf.yield %c0_f16x8 : vector<8xf16>
-      }
-      vector.store %value, %key_value_stage_view[%tile_row, %channel] : vector<8xf16>, view<64x264xf16>
-    }
+    template.apply<@tensor.matrix.stage_rows_f16>(%cache_capacity, %c1024, %value_view, %physical_origin, %key_value_head_base, %tile_token_count, %c64, %key_value_columns, %key_value_stage_view, %c256, %c8, %workitem, %workgroup_size, %c16) : (index, index, view<[%cache_capacity]x1024xf16>, index, index, index, index, index, view<64x264xf16>, index, index, index, index, index)
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
 
     %fragment_scale = vector.fragment.load<result> %scale_view[%c0, %c0] shape [%c16, %c16] : view<16x16xf32> -> vector<[%output_elements]xf32>
