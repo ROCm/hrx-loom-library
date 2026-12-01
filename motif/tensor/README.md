@@ -99,6 +99,8 @@ A fused gate and up projection can gather token rows once in lane-dependent orde
 
 For [greedy token selection](argmax.loom), each lane can scan its share of a vocabulary row with `selection_argmax_f32_pair`. Pass the lane winners to `selection.argmax_f32.workgroup` to get the maximum score and lowest token ID with that score. The result has the same two fields as the input, so a second workgroup can merge partition winners with the same operation.
 
+Expert routers can keep scores in registers through selection and publish each winner once. For example, when a 256-thread workgroup owns 512 expert logits, thread `i` supplies the pair at `i` and `i + 256` to `selection_topk_striped_f32_workgroup`. With a count of ten, threads 0 through 9 receive the selected scores and IDs in rank order. The caller can apply its own mixing rule. A projection that finishes one row per subgroup can use `selection_softmax_topk_striped_f32_subgroup` to compute the full F32 softmax, rank its rounded probabilities, and normalize just the selected weights. The two orders of operations can pick different expert IDs when probabilities underflow to zero. Both resolve ties by lower expert ID. [Striped selection](topk_striped.loom)
+
 Target-neutral algorithms coexist with native fragment implementations. A
 fragment provider names its required subgroup and external target contract;
 the composition leaf supplies the concrete binding. Storage and synchronization
