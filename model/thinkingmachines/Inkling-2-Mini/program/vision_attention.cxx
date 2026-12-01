@@ -90,11 +90,11 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
       }
       peak = next;
       mass = mass * scale + probability;
-      // The native result-to-left-operand transfer rounds to BF16. Carry
-      // its rounding remainder through a second FP16 value contraction.
+      // The value matrix is FP16. Preserve the BF16 rounding boundary of
+      // both probability terms before converting them for that product.
       auto rounded = loom::convert<matrix::BFloat16x8>(probability);
       Half16 weights = loom::convert<Half16>(matrix::repack_lhs(probability));
-      Half16 remainder = loom::convert<Half16>(matrix::repack_lhs(probability - loom::convert<Accumulator>(rounded)));
+      Half16 remainder = loom::convert<Half16>(matrix::repack_lhs(matrix::bf16_remainder(probability, rounded)));
       const auto* values = reinterpret_cast<const Half16*>(input + 2 * plane_elements + page * 1024) + column;
       sum0 = add_values(values, weights, remainder, sum0 * scale);
       sum1 = add_values(values + 16, weights, remainder, sum1 * scale);

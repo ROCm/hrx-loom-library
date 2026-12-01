@@ -120,6 +120,8 @@ A projection can stage activations and output-major F16 weights in two shared pa
 
 A C++ kernel can use the same layout through `//motif/tensor:matrix_wmma_cxx`. For F16 or BF16 packets, each lane reads the K values its hardware consumes. The accumulator stays in registers for the next product. A fused output can use `wmma::row(first_row, lane / 16, element)` to locate the logical row of each result.
 
+When an F32 softmax tile feeds a BF16 matrix product, one rounding can discard a small probability correction. `wmma::repack_lhs_pair(p)` and `wmma::repack_rhs_pair(p)` return the leading BF16 operand and its BF16 rounding correction in the requested matrix layout. Accumulate the leading product first, then the correction. Flash-Next uses the same split before writing the two terms into shared memory. Inkling uses the register operands directly. Each caller still chooses whether its accuracy contract calls for the second product.
+
 ```cpp
 #include "motif/tensor/matrix_wmma.h"
 namespace wmma = tensor::matrix::wave32;

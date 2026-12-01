@@ -5,6 +5,7 @@
 
 #include <loomcxx/fragment.h>
 #include <loomcxx/kernel.h>
+#include <loomcxx/numeric.h>
 #include <loomcxx/template.h>
 #include <loomcxx/vector.h>
 #include <stdfloat>
@@ -81,6 +82,33 @@ LOOM_INLINE static Packet repack_rhs(Part local) {
   Part partner = loom::kernel::subgroup::shuffle_xor(local, 16u, 32u).value;
   bool upper = loom::kernel::subgroup::lane_id() >= 16;
   return loom::vector::interleave<0, Packet>(upper ? partner : local, upper ? local : partner);
+}
+
+template <class Packet>
+struct OperandPair {
+  // Matrix operand containing the rounded leading term.
+  Packet primary;
+  // Matrix operand containing the rounded error of the leading term.
+  Packet remainder;
+};
+
+// Subtract the already rounded BF16 term in F32 accumulator order, before
+// rearranging the correction for a matrix operand or writing it to memory.
+[[loom::symbol("tensor.matrix.wmma16.wave32.bf16_remainder"), loom::pure]] Accumulator bf16_remainder(Accumulator values, BFloat16x8 primary);
+
+// Preserve the BF16 rounding error for a second value contraction. Each tile
+// stays in registers. Apply the primary product before adding the remainder.
+LOOM_INLINE static OperandPair<BFloat16x16> repack_lhs_pair(Accumulator values) {
+  auto primary = repack_lhs(values);
+  auto rounded = loom::convert<BFloat16x8>(values);
+  return {primary, repack_lhs(bf16_remainder(values, rounded))};
+}
+
+LOOM_INLINE static OperandPair<BFloat16x16> repack_rhs_pair(Accumulator values) {
+  auto rounded = loom::convert<BFloat16x8>(values);
+  auto primary = repack_rhs<BFloat16x16>(rounded);
+  auto remainder = loom::convert<BFloat16x8>(bf16_remainder(values, rounded));
+  return {primary, repack_rhs<BFloat16x16>(remainder)};
 }
 
 // Both operands already have the element type, width, and K interval expected

@@ -82,9 +82,8 @@ LOOM_INLINE static Probability probability_operand(bool compact, Accumulator wei
     auto half = loom::convert<ValueHalf>(weights * compact_gain);
     return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<ValueRow>(half)), {}, true};
   }
-  Half rounded = loom::convert<Half>(weights);
-  Half remainder = loom::convert<Half>(weights - loom::convert<Accumulator>(rounded));
-  return {__builtin_bit_cast(ValueWords, matrix::repack_rhs<Operand>(rounded)), matrix::repack_rhs<Operand>(remainder), false};
+  auto pair = matrix::repack_rhs_pair(weights);
+  return {__builtin_bit_cast(ValueWords, pair.primary), pair.remainder, false};
 }
 
 LOOM_INLINE static Accumulator accumulate_values(ValueWords bits, Probability probability, Accumulator prior) {

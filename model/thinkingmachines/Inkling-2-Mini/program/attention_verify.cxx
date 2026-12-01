@@ -57,10 +57,7 @@ struct BFloatDot {
   static LOOM_INLINE Sum product(Input left, Input right, Sum sum) { return matrix::multiply(left, right, sum); }
   static LOOM_INLINE Accumulator scores(Sum sum, const BFloat* page, unsigned half, float gain) { return sum * gain; }
   using Weights = Operand;
-  static LOOM_INLINE Weights weights(Accumulator p) { return matrix::repack_rhs<Operand>(loom::convert<HalfOperand>(p)); }
-  static LOOM_INLINE Weights remainder(Accumulator p) {
-    return weights(p - loom::convert<Accumulator>(loom::convert<HalfOperand>(p)));
-  }
+  static LOOM_INLINE matrix::OperandPair<Weights> weights(Accumulator p) { return matrix::repack_rhs_pair(p); }
   static LOOM_INLINE Accumulator accumulate(const BFloat* base, unsigned channel, Weights p, Weights r, Accumulator sum) {
     const auto& page = *reinterpret_cast<const history::BFloatPageHead*>(base);
     Operand v = matrix::load_operand(reinterpret_cast<const Operand*>(page.values[channel]));
@@ -137,10 +134,12 @@ struct CompactDot {
     return scores;
   }
   using Weights = ValueRow;
-  static LOOM_INLINE Weights weights(Accumulator p) { return matrix::repack_rhs<ValueRow>(loom::convert<ValueHalf>(p * probability_gain)); }
-  static LOOM_INLINE Weights remainder(Accumulator p) {
+  static LOOM_INLINE matrix::OperandPair<Weights> weights(Accumulator p) {
     Accumulator scaled = p * probability_gain;
-    return matrix::repack_rhs<ValueRow>(loom::convert<ValueHalf>(scaled - loom::convert<Accumulator>(loom::convert<ValueHalf>(scaled))));
+    ValueHalf primary = loom::convert<ValueHalf>(scaled);
+    Weights operand = matrix::repack_rhs<ValueRow>(primary);
+    ValueHalf remainder = loom::convert<ValueHalf>(scaled - loom::convert<Accumulator>(primary));
+    return {operand, matrix::repack_rhs<ValueRow>(remainder)};
   }
   static LOOM_INLINE Accumulator accumulate(const BFloat* base, unsigned channel, Weights p, Weights r, Accumulator sum) {
     const auto& page = *reinterpret_cast<const history::CompactPageHead*>(base);
@@ -190,7 +189,7 @@ LOOM_INLINE static void distant_pages(unsigned rows, unsigned head, unsigned fir
     Accumulator p{};
     [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) p[i] = approx::expf(scores[i] - next);
     mass = mass * scale + p;
-    auto primary = Format::weights(p), residual = Format::remainder(p);
+    auto [primary, residual] = Format::weights(p);
     s0 = Format::accumulate(page, column, primary, residual, s0 * scale); s1 = Format::accumulate(page, 16 + column, primary, residual, s1 * scale);
     s2 = Format::accumulate(page, 32 + column, primary, residual, s2 * scale); s3 = Format::accumulate(page, 48 + column, primary, residual, s3 * scale);
     s4 = Format::accumulate(page, 64 + column, primary, residual, s4 * scale); s5 = Format::accumulate(page, 80 + column, primary, residual, s5 * scale);
@@ -308,8 +307,7 @@ LOOM_INLINE static void near_pages(unsigned head, unsigned first, unsigned posit
     }
     peak = next;
     mass = mass * scale + p;
-    Operand high = matrix::repack_lhs(p);
-    Operand low = matrix::repack_lhs(p - loom::convert<Accumulator>(loom::convert<HalfOperand>(p)));
+    auto [high, low] = matrix::repack_lhs_pair(p);
     const Operand* v = reinterpret_cast<const Operand*>(value_columns) + column;
     s0 = weighted(high, low, v[0], s0 * scale); s1 = weighted(high, low, v[16], s1 * scale);
     s2 = weighted(high, low, v[32], s2 * scale); s3 = weighted(high, low, v[48], s3 * scale);

@@ -241,8 +241,7 @@ LOOM_INLINE static void attend_matrix(History history, unsigned begin, unsigned 
     }
     peak = next;
     mass = mass * scale + p;
-    Operand weights = matrix::repack_lhs(p);
-    Operand remainder = matrix::repack_lhs(p - loom::convert<Accumulator>(loom::convert<matrix::BFloat16x8>(p)));
+    auto [weights, remainder] = matrix::repack_lhs_pair(p);
     const auto* v = reinterpret_cast<const Operand*>(values) + column;
     sum0 = add_values(v, weights, remainder, sum0 * scale);
     sum1 = add_values(v + 16, weights, remainder, sum1 * scale);
