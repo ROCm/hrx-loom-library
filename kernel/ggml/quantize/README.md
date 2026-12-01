@@ -71,6 +71,24 @@ both passes over the row to `ggml.scaled_f16.publish_row`.
 [Format and collective](../../../motif/format/ggml/scaled_f16.loom) ·
 [Fused normalization and packing](../../recurrent/qwen3_5/gdn_gate_scaled_f16.loom)
 
+Expert routing can leave partly filled or unused tiles in a matrix. The
+routed packer accepts a `tiles × 2` I32 directory. Each entry gives the
+expert ID and the number of live rows at the start of its tile. Supply the
+tile count, tile height, and channel width at launch so specialization can
+select the packing geometry.
+
+```loom
+kernel.launch @ggml_quantize_scaled_f16_f32_routed[%tiles, %tile_rows, %width](%tiles, %tile_rows, %width, %input, %scales, %packed, %directory) : [index, index, index](index, index, index, buffer, buffer, buffer, buffer)
+```
+
+For an occupied tile, live rows use the ordinary row-scaled F16 format.
+Each remaining row gets positive zero halves and two unit scales, so the
+next matrix multiply can read a whole tile. A negative expert ID leaves
+the entire tile untouched. The directory and the three matrix buffers are
+disjoint. The tile height is positive, the total capacity is at most
+2,097,152 rows, and zero tiles disable the launch. The same channel-width
+limits apply as for the dense packer. [Routed packer](scaled_f16_routed.loom)
+
 ### Q8_1 x4
 
 The bounded x4 entry adds a caller-owned workgroup budget to the configuration

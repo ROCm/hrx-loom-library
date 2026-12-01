@@ -1,4 +1,10 @@
-# Q8 activation quantization checks
+# GGML activation quantization checks
+
+The [row-scaled F16 checks](scaled_f16_test.loom) verify the scale pair
+and binary16 rounding for complete rows. The [routed checks](scaled_f16_routed_test.loom)
+put nonzero inputs in tile padding, leave holes between occupied tiles,
+and compare all four buffers against an independent reference. Extra rows
+guard the ends of the allocations, including the zero-tile dispatch.
 
 The [planar checks](q8_1_planar_test.loom) pack zero, one, or two rows of
 65 blocks. The last workgroup has a single active lane. The same scenario
