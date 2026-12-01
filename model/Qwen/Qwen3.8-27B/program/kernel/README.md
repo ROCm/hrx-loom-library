@@ -34,6 +34,14 @@ owns staging, native matrix fragments, and output publication. Wider model
 schedules also use the shared packed-code accessor, so their physical Q5
 interpretation remains identical.
 
+In gated-delta prefill, the wave32 Q5_K projection writes eight adjacent
+channels per lane. The wave64 Q4_K and Q6_K projections in attention and
+drafting write four. Each passes its native accumulator strip to the
+same tensor store, which transposes it into token-major output and clips
+the final tile. Q6_K can add directly to the existing residual. Wide
+channel tiles divide their subgroups into rounds to share four scratch
+slots.
+
 The narrow alpha projection retains seven aligned K partitions and its ordered
 reducer. Four subgroups share each decoded panel; their width determines the
 staging stride, matrix carrier, and publication packets. Each partition owns
