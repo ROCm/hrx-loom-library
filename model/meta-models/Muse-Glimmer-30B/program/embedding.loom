@@ -1,0 +1,69 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @ggml.q8_0.decode_row_packet(%width: index, %input: buffer, %row_origin: offset, %packet: index) -> (vector<[%width]xf32>)
+
+template.decl @normalization.biased_mean_square_f32(%partial_width: index, %width: index, %squares: vector<[%partial_width]xf32>, %epsilon: f32) -> (f32)
+
+template.decl @embedding.publish_row_and_rms_f32(%rows: index, %packet_count: index, %packet_width: index, %row: index, %packet: index, %inverse_rms: f32, %values: vector<[%packet_width]xf32>, %weights: buffer, %raw: buffer, %weighted: buffer)
+
+// Muse normalizes the embedding before it becomes the first residual. The
+// first attention projection takes a second RMS normalization with a learned
+// gain. A workgroup keeps a complete row in registers while producing both.
+kernel.def export("muse_embed_tokens") @muse_embed_tokens(%rows: index) {
+  %one = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = index.min %rows, %units : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%live_rows: i32, %ids: buffer, %table: buffer, %gain: buffer, %residual: buffer, %attention: buffer) {
+  %rows0 = index.cast %live_rows : i32 to index
+  %rows = index.assume %rows0 [ge(%rows0, 0)] : index
+  %origin = index.constant 0 : offset
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<[%rows]xi32>
+  %row_bytes = index.constant 7072 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %rounds = index.constant 13 : index
+  %packets = index.constant 1664 : index
+  %width = index.constant 6656 : index
+  %zero_f = scalar.constant 0.0 : f32
+  %epsilon = scalar.constant 1.0000000000000001e-05 : f32
+  %empty = vector.splatf 0.0 : vector<13x4xf32>
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %first = kernel.workgroup.id<x> : index
+  %stride = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  scf.for %row = [%first to %rows step %stride] {
+    %id = view.load %ids_view[%row] : view<[%rows]xi32> -> i32
+    %index = index.cast %id : i32 to index
+    %token = index.assume %index [range(%index, 0, 202047)] : index
+    %source = index.scale %token, %row_bytes : index, offset -> offset
+    %bank, %squares = scf.for %i = [%zero to %rounds step %one](%saved = %empty : vector<13x4xf32>, %sum = %zeros : vector<4xf32>) -> (vector<13x4xf32>, vector<4xf32>) unroll {
+      %packet = index.madd %i, %threads, %lane : index
+      %decoded = template.apply<@ggml.q8_0.decode_row_packet>(%four, %table, %source, %packet) : (index, buffer, offset, index) -> (vector<[%four]xf32>)
+      %values = vector.slice %decoded[0] : vector<[%four]xf32> -> vector<4xf32>
+      %next = vector.insert %values into %saved[%i] : vector<4xf32>, vector<13x4xf32>
+      %square = vector.mulf %values, %values : vector<4xf32>
+      %acc = vector.addf %sum, %square : vector<4xf32>
+      scf.yield %next, %acc : vector<13x4xf32>, vector<4xf32>
+    }
+    %mean = template.apply<@normalization.biased_mean_square_f32>(%four, %width, %squares, %zero_f) : (index, index, vector<4xf32>, f32) -> (f32)
+    %biased = scalar.addf %mean, %epsilon : f32
+    %inv = scalar.rsqrtf<afn> %biased : f32
+    // Normalizing the input changes its mean square from m to m/(m+eps).
+    %normalized_mean = scalar.divf %mean, %biased : f32
+    %second = scalar.addf %normalized_mean, %epsilon : f32
+    %attn_inv = scalar.rsqrtf<afn> %second : f32
+    %gains = vector.splat %inv : vector<4xf32>
+    scf.for %i = [%zero to %rounds step %one] unroll {
+      %packet = index.madd %i, %threads, %lane : index
+      %values = vector.extract %bank[%i] : vector<13x4xf32> -> vector<4xf32>
+      %normalized = vector.mulf %values, %gains : vector<4xf32>
+      template.apply<@embedding.publish_row_and_rms_f32>(%rows, %packets, %four, %row, %packet, %attn_inv, %normalized, %gain, %residual, %attention) : (index, index, index, index, index, f32, vector<4xf32>, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
