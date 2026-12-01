@@ -128,6 +128,8 @@ A projection can stage activations and output-major F16 weights in two shared pa
 %sum = vector.mma %lhs, %rhs, %prior : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
 ```
 
+When two projections use the same activation, `tensor.matrix.f16_16x32.accumulate_pair_f32` reads each K16 activation fragment once. A wave accumulates 16 rows and 32 output columns from each weight panel. Its four F32 fragments carry the two products across successive panels. A dense SwiGLU caller publishes contiguous rows. A routed caller can gather rows for a selected expert into the same panel layout. Both own the input rounding, barriers, and activation applied to the completed products. [Paired projection](matrix_pair.loom)
+
 A C++ kernel can use the same layout through `//motif/tensor:matrix_wmma_cxx`. For F16 or BF16 packets, each lane reads the K values its hardware consumes. The accumulator stays in registers for the next product. A fused output can use `wmma::row(first_row, lane / 16, element)` to locate the logical row of each result.
 
 When an F32 softmax tile feeds a BF16 matrix product, one rounding can discard a small probability correction. `wmma::repack_lhs_pair(p)` and `wmma::repack_rhs_pair(p)` return the leading BF16 operand and its BF16 rounding correction in the requested matrix layout. Accumulate the leading product first, then the correction. Flash-Next uses the same split before writing the two terms into shared memory. Inkling uses the register operands directly. Each caller still chooses whether its accuracy contract calls for the second product.
