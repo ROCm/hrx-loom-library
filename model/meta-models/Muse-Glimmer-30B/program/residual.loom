@@ -1,0 +1,56 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @normalization.rms_row_f32.values(%width: index, %threads: index, %packet_count: index, %row_origin: offset, %epsilon: f32, %input: buffer, %weight: buffer) -> (vector<[%packet_count]x4xf32>)
+
+template.decl @normalization.biased_mean_square_f32(%partial_width: index, %width: index, %squares: vector<[%partial_width]xf32>, %epsilon: f32) -> (f32)
+
+template.decl @embedding.publish_row_and_rms_f32(%rows: index, %packet_count: index, %packet_width: index, %row: index, %packet: index, %inverse_rms: f32, %values: vector<[%packet_width]xf32>, %weights: buffer, %raw: buffer, %weighted: buffer)
+
+// Both sublayers end with this operation. Update the residual in place and
+// publish its normalized value for the next projection. The post-branch RMS
+// and the next sublayer's input RMS use different epsilons and learned gains.
+kernel.def export("muse_complete_residual") @muse_complete_residual(%live: view<1xi32>) {
+  %count = view.load %live[0] : view<1xi32> -> i32
+  %bounded = scalar.assume %count [range(%count, 0, 1024)] : i32
+  %rows = index.cast %bounded : i32 to index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%branch: buffer, %post_gain: buffer, %residual: buffer, %next_gain: buffer, %normalized: buffer) {
+  %row = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %width = index.constant 6656 : index
+  %threads = index.constant 128 : index
+  %rounds = index.constant 13 : index
+  %packets = index.constant 1664 : index
+  %packet_width = index.constant 4 : index
+  %row_bytes = index.constant 26624 : offset
+  %origin = index.scale %row, %row_bytes : index, offset -> offset
+  %post_epsilon = scalar.constant 1e-08 : f32
+  %next_epsilon = scalar.constant 1.0000000000000001e-05 : f32
+  %branch_values = template.apply<@normalization.rms_row_f32.values>(%width, %threads, %rounds, %origin, %post_epsilon, %branch, %post_gain) : (index, index, index, offset, f32, buffer, buffer) -> (vector<[%rounds]x4xf32>)
+  %previous = buffer.view %residual[%origin] : buffer -> view<1664x4xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %empty = vector.splatf 0.0 : vector<4xf32>
+  %updated, %squares = scf.for %i = [%c0 to %rounds step %c1](%bank = %branch_values : vector<[%rounds]x4xf32>, %sum = %empty : vector<4xf32>) -> (vector<[%rounds]x4xf32>, vector<4xf32>) unroll {
+    %packet = index.madd %i, %threads, %lane : index
+    %prior = vector.load %previous[%packet, %c0] : view<1664x4xf32> -> vector<4xf32>
+    %contribution = vector.extract %bank[%i] : vector<[%rounds]x4xf32> -> vector<4xf32>
+    %value = vector.addf %prior, %contribution : vector<4xf32>
+    %next = vector.insert %value into %bank[%i] : vector<4xf32>, vector<[%rounds]x4xf32>
+    %square = vector.mulf<contract> %value, %value : vector<4xf32>
+    %sum_next = vector.addf<contract> %sum, %square : vector<4xf32>
+    scf.yield %next, %sum_next : vector<[%rounds]x4xf32>, vector<4xf32>
+  }
+  %mean = template.apply<@normalization.biased_mean_square_f32>(%packet_width, %width, %squares, %next_epsilon) : (index, index, vector<4xf32>, f32) -> (f32)
+  %inverse = scalar.rsqrtf<afn> %mean : f32
+  scf.for %i = [%c0 to %rounds step %c1] unroll {
+    %packet = index.madd %i, %threads, %lane : index
+    %value = vector.extract %updated[%i] : vector<[%rounds]x4xf32> -> vector<4xf32>
+    template.apply<@embedding.publish_row_and_rms_f32>(%rows, %packets, %packet_width, %row, %packet, %inverse, %value, %next_gain, %residual, %normalized) : (index, index, index, index, index, f32, vector<4xf32>, buffer, buffer, buffer)
+  }
+  kernel.return
+}
