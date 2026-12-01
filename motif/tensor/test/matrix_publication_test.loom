@@ -4,7 +4,9 @@
 
 template.decl @tensor.matrix.store_bf16_tile_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %fragments_per_row: index, %fragment_count: index, %fragments: vector<[%fragment_count]x8xf32>, %output: view<[%rows]x[%columns]xbf16>)
 
-template.decl @tensor.matrix.store_transposed_f32_strip(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
+config.decl @test.matrix_publication.packet_width : %value: index where [range(%value, 1, 16), power_of_two(%value)]
+
+template.decl @tensor.matrix.store_transposed_f32_strip_packets(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %packet_width: index, %add_to_output: i1, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
 
 kernel.def @publish() {
   %c1 = index.constant 1 : index
@@ -111,7 +113,7 @@ kernel.def @publish_transposed() {
   %wave = target.subgroup.size : index
   %threads = index.mul %c2, %wave : index
   kernel.launch.config workgroups(%c2, %c2, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%rows: index, %columns: index, %input: buffer, %output: buffer) {
+} launch(%rows: index, %columns: index, %add_to_output: i1, %input: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %origin = index.constant 0 : offset
   %c1 = index.constant 1 : index
@@ -144,11 +146,12 @@ kernel.def @publish_transposed() {
     %next = vector.insert %fragment into %bank[%i] : vector<[%elements]xf32>, vector<[%count]x[%elements]xf32>
     scf.yield %next : vector<[%count]x[%elements]xf32>
   }
-  template.apply<@tensor.matrix.store_transposed_f32_strip>(%rows, %columns, %row, %column, %lane, %count, %elements, %fragments, %destination, %scratch, %offset) : (index, index, index, index, index, index, index, vector<[%count]x[%elements]xf32>, view<[%rows]x[%columns]xf32>, buffer, offset)
+  %width = config.get @test.matrix_publication.packet_width : index
+  template.apply<@tensor.matrix.store_transposed_f32_strip_packets>(%rows, %columns, %row, %column, %lane, %count, %elements, %width, %add_to_output, %fragments, %destination, %scratch, %offset) : (index, index, index, index, index, index, index, index, i1, vector<[%count]x[%elements]xf32>, view<[%rows]x[%columns]xf32>, buffer, offset)
   kernel.return
 }
 
-func.def @reference_transposed(%rows: index, %columns: index, %input: buffer, %output: buffer) {
+func.def @reference_transposed(%rows: index, %columns: index, %add_to_output: i1, %input: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -161,20 +164,38 @@ func.def @reference_transposed(%rows: index, %columns: index, %input: buffer, %o
     scf.for %column = [%c0 to %columns step %c1] {
       %source_row = index.rem %column, %tile_columns : index
       %value = view.load %source[%source_row, %source_column] : view<32x48xf32> -> f32
-      view.store %value, %destination[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+      %result = scf.if %add_to_output -> (f32) {
+        %previous = view.load %destination[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
+        %sum = scalar.addf %previous, %value : f32
+        scf.yield %sum : f32
+      } else {
+        scf.yield %value : f32
+      }
+      view.store %result, %destination[%row, %column] : f32, view<[%rows]x[%columns]xf32>
     }
   }
   func.return
 }
 
+func.def @transposed_geometry(%trial: index) -> (index, index, i1) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %shape = index.div %trial, %c2 : index
+  %mode = index.rem %trial, %c2 : index
+  %add_to_output = index.cmp ne, %mode, %c0 : index
+  %columns, %rows = func.call @geometry(%shape) : (index) -> (index, index)
+  func.return %columns, %rows, %add_to_output : index, index, i1
+}
+
 check.scenario public @bounded_transposed_matrix_publication {
-  check.trial[10](%trial: index, %entropy: check.entropy) {
-    %columns, %rows = check.generate<@geometry>(%trial) : (index) -> (index, index)
+  check.trial[20](%trial: index, %entropy: check.entropy) {
+    %columns, %rows, %add_to_output = check.generate<@transposed_geometry>(%trial) : (index) -> (index, index, i1)
     %seed = check.entropy.read %entropy[0] : check.entropy -> i64
     %input = check.generate.random.uniform seed(%seed) range(-8.0 to 8.0) : tensor<32x48xf32>
-    %storage = check.generate.fill value(-99.0) : tensor<1977xf32>
+    %output_seed = check.entropy.read %entropy[1] : check.entropy -> i64
+    %storage = check.generate.random.uniform seed(%output_seed) range(-16.0 to 16.0) : tensor<1977xf32>
     %output = check.tensor.view %storage offset(16) : tensor<1977xf32> -> tensor<[%rows]x[%columns]xf32>
-    check.compare<@publish_transposed, @reference_transposed>(%rows, %columns, %input, %output) : (index, index, tensor<32x48xf32>, tensor<[%rows]x[%columns]xf32>) -> () {
+    check.compare<@publish_transposed, @reference_transposed>(%rows, %columns, %add_to_output, %input, %output) : (index, index, i1, tensor<32x48xf32>, tensor<[%rows]x[%columns]xf32>) -> () {
       check.expect.bitwise actual(%storage) expected(%storage) : tensor<1977xf32>
     }
   }

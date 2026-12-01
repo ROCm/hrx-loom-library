@@ -153,6 +153,8 @@ A contraction that returns a row-major bank of 16×16 F32 accumulators can pass 
 
 A projection that contracts weights by tokens holds its F32 results in `[channel, token]` order. `tensor.matrix.store_transposed_f32_strip` writes a bank of those fragments into a `[token, channel]` output. Four fragments cover 64 consecutive tokens and 16 channels. The provider is `//motif/tensor:matrix_transposed_store`. The caller passes its subgroup lane ID, the destination origin, and one 1 KiB workgroup-memory slice per subgroup. The store handles both matrix edges and synchronizes reuse of the slice between fragments.
 
+`tensor.matrix.store_transposed_f32_strip_packets` also takes the number of consecutive channels to write per packet and whether to add to the destination. A wave32 projection can use eight channels per lane, and a wave64 projection can use four. Either choice covers a 16-by-16 fragment in one packet per lane. Residual projections read and update only the live destination elements. Subgroups can reuse the same scratch slice in different rounds when the caller orders the rounds with a workgroup barrier.
+
 The gated-delta update retains a 128-key state column in four adjacent lanes.
 It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state

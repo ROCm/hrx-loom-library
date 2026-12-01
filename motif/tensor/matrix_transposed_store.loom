@@ -5,16 +5,28 @@
 // Fragment i starts at (first_row + 16*i, first_column) in the output.
 // The strip clips both axes, including partial four-value stores. All lanes
 // enter with their subgroup lane ID. Each subgroup owns a disjoint, 16-byte
-// aligned 1 KiB scratch slice. The strip fences access between fragments.
-// A caller reusing that slice after the strip fences its next overwrite.
+// aligned 1 KiB scratch slice while it publishes. The strip fences the slice
+// between fragments. The caller fences its next overwrite after the strip.
 template.decl @tensor.matrix.store_transposed_f32_strip(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
 
+// Each packet has a statically selected width of 1, 2, 4, 8, or 16 channels.
+// Set add_to_output to accumulate into the destination. Both modes touch only
+// live elements. The fragment order, origin, and scratch contract are the same.
+template.decl @tensor.matrix.store_transposed_f32_strip_packets(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %packet_width: index, %add_to_output: i1, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
+
 template.def<@tensor.matrix.store_transposed_f32_strip> device @tensor_matrix_store_transposed_f32_strip(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset) {
+  %width = index.constant 4 : index
+  %add = scalar.constant false : i1
+  template.apply<@tensor.matrix.store_transposed_f32_strip_packets>(%rows, %columns, %first_row, %first_column, %lane, %count, %elements, %width, %add, %fragments, %output, %scratch, %scratch_offset) : (index, index, index, index, index, index, index, index, i1, vector<[%count]x[%elements]xf32>, view<[%rows]x[%columns]xf32>, buffer, offset)
+  template.return
+}
+
+template.def<@tensor.matrix.store_transposed_f32_strip_packets> device @tensor_matrix_store_transposed_f32_strip_packets(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %packet_width: index, %add_to_output: i1, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset) where [range(%packet_width, 1, 16), power_of_two(%packet_width)] {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
-  %packet_width = index.constant 4 : index
   %side = index.constant 16 : index
-  %packets = index.constant 64 : index
+  %packets_per_row = index.div %side, %packet_width : index
+  %packets = index.mul %side, %packets_per_row : index
   %subgroup_size = target.subgroup.size : index
   %transposed_layout = encoding.layout.strided [1, %side] : encoding<layout>
   %transposed = buffer.view %scratch[%scratch_offset] : buffer -> view<16x16xf32, %transposed_layout>
@@ -28,22 +40,33 @@ template.def<@tensor.matrix.store_transposed_f32_strip> device @tensor_matrix_st
     vector.fragment.store<result> %fragment, %transposed[%c0, %c0] shape [%side, %side] : vector<[%elements]xf32>, view<16x16xf32, %transposed_layout>
     kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
     %row_offset = index.mul %ordinal, %side : index
-    scf.for %packet = [%lane to %packets step %subgroup_size] unroll {
-      %local_row0 = index.div %packet, %packet_width : index
-      %local_row = index.assume %local_row0 [range(%local_row0, 0, 15)] : index
-      %packet_in_row = index.rem %packet, %packet_width : index
+    scf.for %first_packet = [%c0 to %packets step %subgroup_size] unroll {
+      %packet = index.add %first_packet, %lane : index
+      %in_tile = index.cmp ult, %packet, %packets : index
+      %local_row = index.div %packet, %packets_per_row : index
+      %packet_in_row = index.rem %packet, %packets_per_row : index
       %local_column = index.mul %packet_in_row, %packet_width : index
       %strip_row = index.add %local_row, %row_offset : index
       %row = index.add %first_row, %strip_row : index
       %column = index.add %first_column, %local_column : index
       %live_row = index.cmp ult, %row, %rows : index
       %live_column = index.cmp ult, %column, %columns : index
-      %live = scalar.andi %live_row, %live_column : i1
+      %in_output = scalar.andi %live_row, %live_column : i1
+      %live = scalar.andi %in_tile, %in_output : i1
       scf.if %live {
+        %tile_row = index.assume %local_row [range(%local_row, 0, 15)] : index
         %bounded_row, %row_count = index.assume %row, %rows [lt(%row, %rows)] : index, index
-        %values = vector.load %dense[%local_row, %local_column] : view<16x16xf32> -> vector<4xf32>
-        %mask = vector.mask.range [%column to %columns step %c1] : index -> vector<4xi1>
-        vector.store.mask %values, %output[%bounded_row, %column], %mask : vector<4xf32>, view<[%rows]x[%columns]xf32>, vector<4xi1>
+        %values = vector.load %dense[%tile_row, %local_column] : view<16x16xf32> -> vector<[%packet_width]xf32>
+        %mask = vector.mask.range [%column to %columns step %c1] : index -> vector<[%packet_width]xi1>
+        %result = scf.if %add_to_output -> (vector<[%packet_width]xf32>) {
+          %zero = vector.splatf 0.0 : vector<[%packet_width]xf32>
+          %previous = vector.load.mask %output[%bounded_row, %column], %mask, %zero : view<[%rows]x[%columns]xf32>, vector<[%packet_width]xi1>, vector<[%packet_width]xf32>
+          %sum = vector.addf %previous, %values : vector<[%packet_width]xf32>
+          scf.yield %sum : vector<[%packet_width]xf32>
+        } else {
+          scf.yield %values : vector<[%packet_width]xf32>
+        }
+        vector.store.mask %result, %output[%bounded_row, %column], %mask : vector<[%packet_width]xf32>, view<[%rows]x[%columns]xf32>, vector<[%packet_width]xi1>
       }
     }
   }
