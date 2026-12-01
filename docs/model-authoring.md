@@ -118,6 +118,13 @@ and visible history are inputs to the same prefill traversal. The layer
 binds its K and V views and chooses where to publish the output.
 [Paged prefill and executable caller](../motif/tensor/test/attention_prefill_paged_test.loom)
 
+For a packed F32 query and a dense F16 cache arranged as
+`[layer, K/V, slot, KV head, channel]`, the planar prefill entry selects
+both planes and packs the query across cooperating waves. The model passes
+the resident's page IDs as a view. Two models can locate that view at
+different byte offsets and use the same prefill implementation.
+[Planar cache example](../motif/tensor/test/attention_prefill_planar_test.loom)
+
 For single-query decode on a 32-lane subgroup, the layer maps a logical
 position to its physical K and V rows and passes those views to
 `attention.decode_tile_f16`. Its register tile can cover all 16 rows or a
