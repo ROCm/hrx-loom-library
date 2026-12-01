@@ -161,6 +161,10 @@ template <bool record_runs, bool record_spans = false>
   partition_tiles<true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
 }
 
+[[loom::inline]] void classify_tile_worklist(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+  partition_tiles<true, true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
+}
+
 [[loom::inline]] void classify_tile_spans(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
   partition_tiles<false, true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
 }

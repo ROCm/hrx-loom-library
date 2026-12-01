@@ -39,6 +39,13 @@ struct TileRun {
     loom::type::index physical_rows, loom::type::index emitted_rows,
     Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count);
 
+// Full entries contain the neighboring complete tiles in the run. Partial
+// entries contain their consecutive row extents. Both share a single pass
+// over the token records. Individual entries are physical row IDs.
+[[loom::symbol("sequence_attention_classify_tile_worklist")]] void classify_tile_worklist(
+    loom::type::index physical_rows, loom::type::index emitted_rows,
+    Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count);
+
 // As in classify_tiles, full tiles and individual entries are row IDs.
 // A partial entry also carries up to 16 consecutive rows from its start.
 // The extra extent fits in the same four-byte list slot.
@@ -67,7 +74,7 @@ struct TileQuery {
 // Columns 0..15 share a causal tile. All lanes in a listed tile may read
 // their indicated query row, including the inactive lanes needed for WMMA.
 // Only active columns can write. tile must be less than tile_count. Partial
-// tiles require classify_tile_spans.
+// tiles require classify_tile_spans or classify_tile_worklist.
 [[loom::symbol("sequence_attention_tile_query")]] TileQuery tile_query(
     loom::type::index physical_rows, unsigned tile, unsigned column, bool partial,
     Buffer records, Buffer tiles);

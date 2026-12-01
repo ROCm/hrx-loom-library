@@ -142,16 +142,16 @@ LOOM_CHECK_CASE(full_tile_run_entry) {
   check::expect_equal(decoded, true);
 }
 
-constexpr unsigned span_rows = 64;
+constexpr unsigned span_rows = 96;
 
 // The second run resumes the first resident at positions 29..31 after a gap.
-// Only the individual fallback owns those rows. The final 19-row run begins
-// three positions before a page boundary and continues for a full tile.
+// Only the individual fallback owns those rows. The final run begins three
+// positions before a page boundary and continues for two adjacent full tiles.
 static void prepare_spans(check::ordinal trial, Buffer storage, Buffer shape) {
   auto records = loom::buffer::view<span_rows, 4>(storage, {});
   for (unsigned row = 0; row < span_rows; ++row) {
     bool active = (row >= 3 && row < 12) || (row >= 14 && row < 17) ||
-                  (row >= 20 && row < 36) || (row >= 40 && row < 59);
+                  (row >= 20 && row < 36) || (row >= 40 && row < 75);
     unsigned resident = row < 20 ? 1 : row < 40 ? 2 : 3;
     unsigned position = row < 20 ? row + 15 : row < 40 ? row + 28 : row + 21;
     view::store(resident, records, row, 0);
@@ -166,6 +166,11 @@ static void prepare_spans(check::ordinal trial, Buffer storage, Buffer shape) {
 [[loom::kernel(configure)]] void classify_spans(Buffer shape, Buffer records, Buffer tiles, Buffer fallback, Buffer count) {
   unsigned physical_rows = view::load(loom::buffer::view<1>(shape, {}), 0);
   attention::classify_tile_spans(loom::index::cast(physical_rows), index{span_rows}, records, tiles, fallback, count);
+}
+
+[[loom::kernel(configure)]] void classify_worklist(Buffer shape, Buffer records, Buffer tiles, Buffer fallback, Buffer count) {
+  unsigned physical_rows = view::load(loom::buffer::view<1>(shape, {}), 0);
+  attention::classify_tile_worklist(loom::index::cast(physical_rows), index{span_rows}, records, tiles, fallback, count);
 }
 
 // Each lane has a distinct observation slot, including when its query is inactive.
@@ -185,9 +190,10 @@ static unsigned observation(unsigned row, unsigned resident, unsigned origin, un
   }
 }
 
-LOOM_COMMAND_PROGRAM void classify_then_read([[loom::launch]] Buffer shape, Buffer records, Buffer tiles, Buffer fallback, Buffer count, Buffer columns) {
+LOOM_COMMAND_PROGRAM void classify_then_read([[loom::launch]] Buffer shape, Buffer records, Buffer spans, Buffer tiles, Buffer fallback, Buffer count, Buffer columns) {
   [[loom::serial]] {
-    kernel::launch<classify_spans>(kernel::workload(1u), shape, records, tiles, fallback, count);
+    kernel::launch<classify_spans>(kernel::workload(1u), shape, records, spans, fallback, count);
+    kernel::launch<classify_worklist>(kernel::workload(1u), shape, records, tiles, fallback, count);
     kernel::launch<inspect_columns>(kernel::workload(1u), shape, records, tiles, columns);
   }
 }
@@ -202,21 +208,27 @@ static void reference_span(Buffer columns, unsigned slot, unsigned first, unsign
   }
 }
 
-static void reference_spans(Buffer shape, Buffer, Buffer tiles, Buffer fallback, Buffer count, Buffer columns) {
-  unsigned physical_rows = view::load(loom::buffer::view<1>(shape, {}), 0);
+static void reference_lists(unsigned physical_rows, Buffer tiles, bool with_neighbors) {
   loom::assume(physical_rows <= packet_rows);
   auto ids = loom::buffer::view<packet_rows>(tiles, {});
-  view::store(2u, ids, 0);
+  view::store(3u, ids, 0);
   view::store(20u, ids, 1);
-  view::store(43u, ids, 2);
-  for (unsigned i = 3; i <= physical_rows / 16; ++i) view::store(0u, ids, i);
+  view::store(with_neighbors ? 43u | (1u << 22) : 43u, ids, 2);
+  view::store(with_neighbors ? 59u | (1u << 13) : 59u, ids, 3);
+  for (unsigned i = 4; i <= physical_rows / 16; ++i) view::store(0u, ids, i);
   view::store(2u, ids, physical_rows / 2);
   view::store(3u | (8u << 13), ids, physical_rows / 2 + 1);
   view::store(40u | (15u << 13), ids, physical_rows / 2 + 2);
+}
+
+static void reference_spans(Buffer shape, Buffer, Buffer spans, Buffer tiles, Buffer fallback, Buffer count, Buffer columns) {
+  unsigned physical_rows = view::load(loom::buffer::view<1>(shape, {}), 0);
+  reference_lists(physical_rows, spans, false);
+  reference_lists(physical_rows, tiles, true);
   auto individuals = loom::buffer::view<span_rows>(fallback, {});
   unsigned size = 0;
   for (unsigned row = 0; row < span_rows; ++row) {
-    if (row < 3 || (row >= 12 && row < 20) || (row >= 36 && row < 40) || row >= 59) {
+    if (row < 3 || (row >= 12 && row < 20) || (row >= 36 && row < 40) || row >= 75) {
       loom::assume(size < span_rows);
       view::store(row, individuals, size++);
     }
@@ -224,6 +236,7 @@ static void reference_spans(Buffer shape, Buffer, Buffer tiles, Buffer fallback,
   view::store(size, loom::buffer::view<1>(count, {}), 0);
   reference_span(columns, 0, 20, 0, 16, 2, 48);
   reference_span(columns, 16, 43, 0, 16, 3, 64);
+  reference_span(columns, 32, 59, 0, 16, 3, 80);
   reference_span(columns, 128, 3, 2, 9, 1, 16);
   reference_span(columns, 144, 40, 13, 3, 3, 48);
 }
@@ -231,13 +244,15 @@ static void reference_spans(Buffer shape, Buffer, Buffer tiles, Buffer fallback,
 LOOM_CHECK_SCENARIO(partial_tile_ownership) {
   check::trial<2>([](check::ordinal trial, check::entropy) {
     const auto records = check::fill<packet_rows * 4, unsigned>(0);
+    const auto spans = check::fill<packet_rows, unsigned>(~0u);
     const auto tiles = check::fill<packet_rows, unsigned>(~0u);
     const auto fallback = check::fill<packet_rows, unsigned>(~0u);
     const auto count = check::fill<1, unsigned>(~0u);
     const auto columns = check::fill<256, unsigned>(~0u);
     const auto shape = check::fill<1, unsigned>(0);
     check::generate<prepare_spans>(trial, records, shape);
-    check::compare<classify_then_read, reference_spans>(shape, records, tiles, fallback, count, columns, [&] {
+    check::compare<classify_then_read, reference_spans>(shape, records, spans, tiles, fallback, count, columns, [&] {
+      check::expect_bitwise(spans, spans);
       check::expect_bitwise(tiles, tiles);
       check::expect_bitwise(fallback, fallback);
       check::expect_bitwise(count, count);

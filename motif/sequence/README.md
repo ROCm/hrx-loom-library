@@ -24,6 +24,12 @@ the middle one returns its physical row and one neighbor in each direction.
 A layer can choose its tile width directly from the list, even when a
 scheduler span ends inside the run.
 
+Models that group full tiles and also dispatch partial attention use
+`classify_tile_worklist`. For a run covering positions 11 through 47, it
+publishes one partial entry for positions 11–15 and two full entries at 16
+and 32. Each full entry identifies the neighboring full tile. All three
+entries come from the same classifier dispatch and occupy four bytes each.
+
 A partial-tile consumer can use `classify_tile_spans` to receive its row extent in the same four-byte list entry. The classifier already knows where the resident’s consecutive positions end. All layers read that result. A workgroup compares its tile index with `tile_count` and calls `tile_query` for each of the 16 query columns. Every column receives a valid physical row for cooperative computation. Its `active` flag controls the output store. For a run starting at position 18 and ending at 26, columns 2 through 10 may publish. If the same resident resumes at position 29 after a gap, that row belongs to a separate dispatch. [Worklist interface](attention_tiles.h) · [Executable ownership example](test/attention_tiles_test.cxx)
 
 When the grid encodes the padded row capacity exactly, the kernel can recover
