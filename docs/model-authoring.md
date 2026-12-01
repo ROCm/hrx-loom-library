@@ -128,12 +128,23 @@ partial results for a merge. The same library tests check both against a
 double-precision reference. [Decode caller](../motif/tensor/test/attention_decode_page_test.loom)
 and [attention schedules and layouts](../motif/tensor/README.md).
 
-When three query heads share a KV head, a subgroup can read eight rows once
-with `attention.load_decode_f16` and call `attention.decode_rows_f32` for each
-query. Each query carries its own peak, mass, and channel sums into the next
-eight rows. The two visits still cover one 16-position cache page. A layer
-can use this schedule for long histories and the single-query tile for short
-histories with the same cache and weights. [Grouped decode](../motif/tensor/attention_decode_registers.loom)
+When query heads share a KV head, pass their scaled channels to
+`attention.decode_queries_f16` as a `vector<[%queries]x[%width]xf32>`.
+For example, with four query heads per KV head and 256 channels per head,
+two 32-lane subgroups can take two queries each. Each lane supplies eight
+channels per query. Its subgroup reads the same eight KV rows once for both
+queries, carrying a separate peak, mass, and weighted sum for each. Two
+such visits cover a 16-position page. A caller that distributes queries
+differently can reuse the same loaded rows through `attention.load_decode_f16`
+and `attention.decode_rows_f32`. [Grouped-query example](../motif/tensor/test/attention_decode_queries_test.loom)
+
+When splitting long histories across workgroups, the layer's window and
+the context capacity give the launch an upper bound. A sliding layer with
+a 512-key window and 32 keys per split needs at most 16 splits per KV head
+and token. A full-history layer in the same command uses the context
+capacity. At execution, each token's visible history determines how many
+partials the split kernel writes and the merge reads. Timing both kernels
+together captures the extra reads when smaller splits produce more partials.
 
 The returned state also lets layers share the reader when their outputs differ.
 Ordinary attention divides the merged channel sums by the merged mass. A gated
