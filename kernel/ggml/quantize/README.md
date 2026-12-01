@@ -52,6 +52,16 @@ same bytes. The bounded form supports up to 2,097,152 rows with a budget of
 kernel.launch @ggml_quantize_scaled_f16_f32_bounded[%rows, %budget](%rows, %width, %input, %scales, %packed) : [index, index](index, index, buffer, buffer, buffer)
 ```
 
+For a prompt whose live count is produced on the device, pass views of the
+live row count and the rounded physical extent. The producer guarantees
+`0 <= live <= padded <= 8192`. Only live rows need input storage. The
+packer writes positive zero halves and two zero scales for each padding row.
+A zero physical extent leaves both output buffers untouched.
+
+```loom
+kernel.launch @ggml_pack_scaled_f16_prompt[%padded](%live, %width, %input, %scales, %packed) : [view<1xi32>](view<1xi32>, index, buffer, buffer, buffer)
+```
+
 The first scale word multiplies each input before conversion to F16. Its
 reciprocal in the second word restores the scale after the contraction.
 A kernel that already holds a row of F32 values in registers can compute
