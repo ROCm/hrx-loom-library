@@ -312,6 +312,34 @@ The wave32 layout selects a replicated K16 operand on gfx11 or one K8 packet
 per half-wave on gfx12. Both layouts consume the same staged values and
 publish F16 in the original row order.
 
+## Full tiles from F32 activations and packed Q5_K or Q6_K weights
+
+One workgroup projects 128 consecutive activation rows into a rectangle of an
+F32 output matrix. Each pair of subgroups covers 16 columns. Eight subgroups
+therefore write a 128 × 64 tile, and sixteen write a 128 × 128 tile. The caller
+sets the one-dimensional workgroup size and supplies the allocated row count,
+input and output channel counts, and the first row and column of the tile.
+
+```loom
+func.call @ggml_linear_q5_k_f16_full_tile(%rows, %inputs, %outputs, %first_row, %first_column, %input, %weights, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+```
+
+Use `ggml_linear_q6_k_f16_full_tile` for Q6_K. Both read the original weights,
+one contiguous row per output channel. Every 256 input channels occupy 176
+bytes in Q5_K or 210 bytes in Q6_K. The input and output are dense row-major
+F32 matrices. All three buffers are disjoint and the entire tile fits, including
+any padded rows that the caller wants to compute. Vulkan cooperative stores
+require a 16-byte-aligned destination and a row stride and first column that are
+multiples of four F32 elements.
+
+The workgroup reads each pair of quantization coefficients once per channel
+and group, then reuses each decoded weight panel across all 128 rows. It rounds
+weights and activations to F16 in workgroup memory. Four native F32 accumulator
+fragments per subgroup survive the entire input reduction and store directly to
+the destination. A 64-column tile uses 19 KiB of workgroup storage. The
+[callable tile](qk_f16_full_tile.loom) leaves grid traversal and partial-tile
+policy to its caller.
+
 ## Q6_K matrices with F16 storage
 
 `q6_k_f16_matrix.loom` reuses a 256-row by 256-channel tile with K64 read-ahead
