@@ -113,6 +113,8 @@ For a dense 16×16×16 half-precision WMMA, `tensor.matrix.wmma16.wave32.layout`
 
 For example, paged attention loads a query in groups of 16 channels. A lane loads `operand_elements` channels starting at `(lane / 16) * (16 - operand_elements)` within the group. Lanes 16–31 read from channel 0 on RDNA 3 and channel 8 on RDNA 4. When a partial tile publishes only its live queries, `element * element_stride + (lane / 16) * half_stride` locates each result channel within its group. The same attention kernel can use both layouts. [Wave32 fragment layout](matrix_wmma.loom)
 
+`attention.prefill.store_row_f32` publishes one lane’s channel packets for a live query. The caller gives it the physical output row, the first channel, the distance between packets and the stride between elements. For example, on RDNA 3, a half-wave starting at channel 1 writes 1, 3, …, 15 and then 17, 19, …, 31. All channels use the query’s reciprocal softmax mass. A gated model supplies its raw F32 gate logits. An ungated model can pass the output view for both bindings. A ragged tile calls the same routine only for rows it owns. [F32 attention output](attention_prefill_store.loom)
+
 A projection can stage activations and output-major F16 weights in two shared panels. In this example each panel has 64 rows and a physical pitch of 72 half elements. Once the workgroup has published the panels, the weight reader supplies the right operand for a 16×16×16 tile at the requested K and output-column origins. The caller can reuse it across several activation tiles. [Transposed weight panels](matrix_transposed_rhs.loom)
 
 ```loom
