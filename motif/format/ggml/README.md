@@ -17,11 +17,34 @@ Every 18-byte record holds sixteen low nibbles, followed in channel order
 by the high nibbles of the same bytes. Code 8 represents zero. A vocabulary
 projection can reuse the decoded block across several draft tokens.
 
-Q4_K and Q5_K share an affine header. A consumer with a block's byte
-origin can read its scale and minimum once with
-`ggml_q4_k_load_scale_minimum`, then request either sixteen-code half of
-that group with `ggml_q4_k_load_codes16` or `ggml_q5_k_load_codes16`.
-The existing `load_chunk16` forms return all three values together.
+Q4_K and Q5_K share a 16-byte affine header across the eight groups in a
+256-weight block. A kernel that has loaded the four header words can keep
+them in registers and select coefficients for each group with one call.
+Flash-Next does this inside its expert projection.
+[Expert projection](../../../model/Qwen/Qwen3.8-Flash-Next/program/kernel/expert_block.loom)
+
+```loom
+%scale, %minimum = func.call @ggml_q4_k_scaled_metadata(%header, %group) : (vector<4xi32>, index) -> (f32, f32)
+```
+
+A kernel reading from a buffer can call `ggml_q4_k_load_scale_minimum` for
+one group at the block's byte origin and then load either 16-code half with
+`ggml_q4_k_load_codes16` or `ggml_q5_k_load_codes16`. The corresponding
+`load_chunk16` functions return a half-group and its coefficients together.
+For a complete group,
+`ggml_q4_k_load_group32` and `ggml_q5_k_load_group32` return 32 unsigned
+codes, the F32 scale, and the F32 minimum. The value of each weight is
+`scale * code - minimum`. These group readers take a row byte origin, a
+block ordinal within the row, and a group ordinal from 0 through 7. A caller
+that already holds the block's byte origin passes it with block ordinal zero.
+
+Q6_K uses two signed scales per 32 weights. `ggml_q6_k_load_group32` returns
+the 32 centered codes in channel order, both signed byte scales, and the
+block factor widened from F16 to F32. The first scale covers channels 0–15,
+and the second covers 16–31. An integer dot product can use the codes
+directly. A consumer materializing weights computes each half's F32
+coefficient as `signed_scale * block_factor` and multiplies its codes by
+that coefficient. [Q6_K projection](../../../kernel/attention/qwen3_5/projection.loom)
 
 An embedding reading original Q8_0 rows can use `ggml.q8_0.decode_row_packet`.
 Pass the number of channels per packet, the table, the row's byte offset, and

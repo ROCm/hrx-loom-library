@@ -100,6 +100,13 @@ its producer also performs normalization. The library exposes a complete
 packing kernel, a workgroup operation for one row, and a pure function for a
 producer that already has the row peak. [Packing activations](../kernel/ggml/quantize/README.md#row-scaled-f16)
 
+A projection reading GGML weights can share the format at the point where
+it consumes the data. A Q4_K or Q5_K kernel that already holds the four
+header words can pass them to `ggml_q4_k_scaled_metadata` and reuse them
+across eight groups. A kernel reading a complete group can request codes
+and scales together. The model still chooses how many activation rows
+reuse each weight load. [GGML weight readers](../motif/format/ggml/README.md)
+
 ### Compose paged attention
 
 Take the cache layout from the kernel that writes it. For example, two layers
