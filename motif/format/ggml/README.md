@@ -46,6 +46,15 @@ directly. A consumer materializing weights computes each half's F32
 coefficient as `signed_scale * block_factor` and multiplies its codes by
 that coefficient. [Q6_K projection](../../../kernel/attention/qwen3_5/projection.loom)
 
+A projection that retains the Q6_K coefficients can use
+`ggml_q6_k_load_codes4` or `ggml_q6_k_load_codes8` to load consecutive
+centered F32 codes. For example, eight-code packet 3 reads channels 24–31
+and uses the second coefficient. A consumer working with packed integers
+can call `ggml.q6_k.load_packed_codes` with a word count and the first word
+within the group. Each returned word holds four codes in channel order,
+one per byte, biased by 32. Both reads cover exactly the requested span
+of each code plane. [Q6_K format](q6_k.loom)
+
 An embedding reading original Q8_0 rows can use `ggml.q8_0.decode_row_packet`.
 Pass the number of channels per packet, the table, the row's byte offset, and
 the packet ordinal within that row. Widths 1, 2, 4, 8, 16, and 32 divide the
