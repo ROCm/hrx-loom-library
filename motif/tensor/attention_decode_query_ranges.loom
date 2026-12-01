@@ -1,0 +1,49 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @attention.load_decode_f16(%rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %position: index, %begin: index, %end: index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+
+template.decl @attention.decode_rows_f32(%rows: index, %width: index, %lane: index, %query: vector<[%width]xf32>, %visible: vector<[%rows]xi1>, %keys: vector<[%rows]x[%width]xf32>, %values: vector<[%rows]x[%width]xf32>, %old_peak: f32, %old_mass: f32, %old_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+// Update several scaled queries over one readable physical KV panel. Query q
+// sees logical keys in [begins[q], ends[q]). This lets consecutive verification
+// tokens reuse each cache load even where their causal histories or partitions
+// end on different rows. Each query carries its own peak, mass, and numerator.
+// A row excluded from one query can contain a NaN that is visible to another.
+template.decl @attention.decode_query_ranges_f16(%queries: index, %rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%queries]x[%width]xf32>, %position: index, %begins: vector<[%queries]xindex>, %ends: vector<[%queries]xindex>, %peaks: vector<[%queries]xf32>, %masses: vector<[%queries]xf32>, %sums: vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>)
+
+template.def<@attention.decode_query_ranges_f16> device @decode_query_ranges_f16(%queries: index, %rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%queries]x[%width]xf32>, %position: index, %begins: vector<[%queries]xindex>, %ends: vector<[%queries]xindex>, %peaks: vector<[%queries]xf32>, %masses: vector<[%queries]xf32>, %sums: vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  // Load the whole physical panel in local row coordinates. Each query tests
+  // its own logical coordinates below before accumulating scores and values.
+  %readable, %key_rows, %value_rows = template.apply<@attention.load_decode_f16>(%rows, %heads, %width, %keys, %values, %head, %lane, %c0, %c0, %rows) : (index, index, index, view<[%rows]x[%heads]x32x[%width]xf16>, view<[%rows]x[%heads]x32x[%width]xf16>, index, index, index, index, index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+  %false = scalar.constant false : i1
+  %none = vector.splat %false : vector<[%rows]xi1>
+  %hidden_value = vector.splatf 0.0 : vector<[%width]xf32>
+  %next_peaks, %next_masses, %next_sums = scf.for %i = [%c0 to %queries step %c1](%peak_bank = %peaks : vector<[%queries]xf32>, %mass_bank = %masses : vector<[%queries]xf32>, %sum_bank = %sums : vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>) unroll {
+    %begin = vector.extract %begins[%i] : vector<[%queries]xindex> -> index
+    %end = vector.extract %ends[%i] : vector<[%queries]xindex> -> index
+    %visible, %included = scf.for %r = [%c0 to %rows step %c1](%mask = %none : vector<[%rows]xi1>, %values_for_query = %value_rows : vector<[%rows]x[%width]xf32>) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>) unroll {
+      %key = index.add %position, %r : index
+      %after_begin = index.cmp uge, %key, %begin : index
+      %before_end = index.cmp ult, %key, %end : index
+      %live = scalar.andi %after_begin, %before_end : i1
+      %value = vector.extract %value_rows[%r] : vector<[%rows]x[%width]xf32> -> vector<[%width]xf32>
+      %safe = scf.select %live, %value, %hidden_value : vector<[%width]xf32>
+      %updated_mask = vector.insert %live into %mask[%r] : i1, vector<[%rows]xi1>
+      %updated_values = vector.insert %safe into %values_for_query[%r] : vector<[%width]xf32>, vector<[%rows]x[%width]xf32>
+      scf.yield %updated_mask, %updated_values : vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>
+    }
+    %q = vector.extract %query[%i] : vector<[%queries]x[%width]xf32> -> vector<[%width]xf32>
+    %previous_peak = vector.extract %peaks[%i] : vector<[%queries]xf32> -> f32
+    %previous_mass = vector.extract %masses[%i] : vector<[%queries]xf32> -> f32
+    %previous_sum = vector.extract %sums[%i] : vector<[%queries]x[%width]xf32> -> vector<[%width]xf32>
+    %peak, %mass, %sum = template.apply<@attention.decode_rows_f32>(%rows, %width, %lane, %q, %visible, %key_rows, %included, %previous_peak, %previous_mass, %previous_sum) : (index, index, index, vector<[%width]xf32>, vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+    %updated_peaks = vector.insert %peak into %peak_bank[%i] : f32, vector<[%queries]xf32>
+    %updated_masses = vector.insert %mass into %mass_bank[%i] : f32, vector<[%queries]xf32>
+    %updated_sums = vector.insert %sum into %sum_bank[%i] : vector<[%width]xf32>, vector<[%queries]x[%width]xf32>
+    scf.yield %updated_peaks, %updated_masses, %updated_sums : vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>
+  }
+  template.return %next_peaks, %next_masses, %next_sums : vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>
+}

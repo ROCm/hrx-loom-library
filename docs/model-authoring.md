@@ -138,6 +138,12 @@ such visits cover a 16-position page. A caller that distributes queries
 differently can reuse the same loaded rows through `attention.load_decode_f16`
 and `attention.decode_rows_f32`. [Grouped-query example](../motif/tensor/test/attention_decode_queries_test.loom)
 
+For consecutive tokens sharing a KV head, pass one begin and end per token
+to `attention.decode_query_ranges_f16`. Four verification tokens can read
+the same physical panel while each sees only its own causal prefix. A
+partition with no visible keys contributes zero mass. [Independent query
+intervals](../motif/tensor/attention_decode_query_ranges.loom)
+
 When splitting long histories across workgroups, the layer's window and
 the context capacity give the launch an upper bound. A sliding layer with
 a 512-key window and 32 keys per split needs at most 16 splits per KV head
