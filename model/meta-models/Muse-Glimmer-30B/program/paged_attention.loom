@@ -1,0 +1,196 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @attention.prefill.planar_f32(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %rows: index, %query_heads: index, %queries: buffer, %row: index, %head: index, %slots: index, %kv_heads: index, %cache: buffer, %layer: index, %kv: index, %page_size: index, %page_count: index, %pages: view<[%page_count]xi32>, %first_query: i32, %last_key: index, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+
+template.decl @attention.prefill.store_row_f32(%packets: index, %elements: index, %rows: index, %columns: index, %row: index, %first_channel: index, %packet_stride: index, %element_stride: index, %inverse_mass: f32, %values: vector<[%packets]x[%elements]xf32>, %gated: i1, %gate: view<[%rows]x[%columns]xf32>, %output: view<[%rows]x[%columns]xf32>)
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+func.decl @sequence_attention_classify_tile_spans(%rows: index, %emitted: index, %records: buffer, %tiles: buffer, %individual: buffer, %count: buffer)
+
+func.decl @sequence_attention_tile_query(%rows: index, %tile: i32, %column: i32, %partial: i1, %records: buffer, %tiles: buffer) -> (i1, i32, i32, i32, i32)
+
+func.decl pure @sequence_resident_row(%directory: buffer, %resident: index) -> (view<5xi64>)
+
+func.decl readonly @sequence_resident_map_origin(%entry: view<5xi64>) -> (i64)
+
+template.decl @attention.decode_page_f16(%heads: index, %width: index, %keys: view<16x[%heads]x32x[%width]xf16>, %values: view<16x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %page_position: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+// Worklists contain 16-row spans and individual rows. All layers consume the
+// same classification. Page numbers are resident-relative and the page map
+// stores physical pages from the common pool.
+func.def readonly inline @muse_resident_pages(%directory: buffer, %owner: i32, %page_count: index) -> (view<[%page_count]xi32>) {
+  %id = scalar.assume %owner [ge(%owner, 0)] : i32
+  %resident = index.cast %id : i32 to index
+  %entry = func.call pure @sequence_resident_row(%directory, %resident) : (buffer, index) -> (view<5xi64>)
+  %raw = func.call readonly @sequence_resident_map_origin(%entry) : (view<5xi64>) -> (i64)
+  %nonnegative = scalar.assume %raw [ge(%raw, 0)] : i64
+  %origin = index.cast %nonnegative : i64 to offset
+  %pages = buffer.view %directory[%origin] : buffer -> view<[%page_count]xi32>
+  func.return %pages : view<[%page_count]xi32>
+}
+
+kernel.def export("muse_classify_attention") @muse_classify_attention() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %count_buf: view<1xi32>, %records: buffer, %tiles: buffer, %individual: buffer, %count: buffer) {
+  %raw = view.load %count_buf[0] : view<1xi32> -> i32
+  %value = scalar.assume %raw [range(%raw, 0, 8192)] : i32
+  %emitted = index.cast %value : i32 to index
+  func.call @sequence_attention_classify_tile_spans(%capacity, %emitted, %records, %tiles, %individual, %count) : (index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Sixteen positions share a KV head across its sixteen query heads. The
+// shared paged matrix routine applies the layer window before softmax.
+kernel.def export("muse_attend_tiles") @muse_attend_tiles(%total_raw: i32) {
+  %c1 = index.constant 1 : index
+  %kv_heads = index.constant 2 : index
+  %threads = index.constant 512 : index
+  %bounded = scalar.assume %total_raw [range(%total_raw, 0, 8192)] : i32
+  %groups = index.cast %bounded : i32 to index
+  kernel.launch.config workgroups(%groups, %kv_heads, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%rows: index, %slots: index, %page_count: index, %layer: index, %history: i32, %records: buffer, %tiles_buf: buffer, %directory: buffer, %queries: buffer, %cache: buffer, %gates_buf: buffer, %result_buf: buffer) {
+  %z = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %grouped_heads = index.constant 16 : index
+  %width = index.constant 128 : index
+  %heads = index.constant 32 : index
+  %columns = index.constant 4096 : index
+  %tile = index.constant 16 : index
+  %scale = scalar.constant 0.088388347648318447 : f32
+  %off = scalar.constant false : i1
+  %gated = scalar.constant true : i1
+  %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %block = kernel.workgroup.id<x> : index
+  %kv = kernel.workgroup.id<y> : index
+  %head = index.madd %kv, %grouped_heads, %wave : index
+  %list = buffer.view %tiles_buf[%z] : buffer -> view<[%rows]xi32>
+  %full = view.load %list[0] : view<[%rows]xi32> -> i32
+  %id = index.cast %block : index to i32
+  %column = index.rem %lane, %tile : index
+  %col_i = index.cast %column : index to i32
+  %partial = scalar.cmpi uge, %id, %full : i32
+  %partial_id = scalar.subi %id, %full : i32
+  %ordinal = scf.select %partial, %partial_id, %id : i32
+  %live, %input_row, %owner, %first_q, %last_q = func.call @sequence_attention_tile_query(%rows, %ordinal, %col_i, %partial, %records, %tiles_buf) : (index, i32, i32, i1, buffer, buffer) -> (i1, i32, i32, i32, i32)
+  %row_raw = index.cast %input_row : i32 to index
+  %row = index.assume %row_raw [ge(%row_raw, 0), lt(%row_raw, %rows)] : index
+  %pages = func.call readonly @muse_resident_pages(%directory, %owner, %page_count) : (buffer, i32, index) -> (view<[%page_count]xi32>)
+  %end_value = scalar.assume %last_q [range(%last_q, 0, 2147483647)] : i32
+  %last_key = index.cast %end_value : i32 to index
+  %peak, %mass, %bank = template.apply<@attention.prefill.planar_f32>(%c2, %off, %off, %c8, %elements, %c8, %width, %rows, %heads, %queries, %row, %head, %slots, %c2, %cache, %layer, %kv, %tile, %page_count, %pages, %first_q, %last_key, %history, %scale) : (index, i1, i1, index, index, index, index, index, index, buffer, index, index, index, index, buffer, index, index, index, index, view<[%page_count]xi32>, i32, index, i32, f32) -> (f32, f32, vector<[%c8]x8xf32>)
+  scf.if %live {
+    %half = index.div %lane, %tile : index
+    %replicated = index.cmp eq, %elements, %tile : index
+    %contiguous = index.mul %half, %c8 : index
+    %begin = scf.select %replicated, %half, %contiguous : index
+    %stride = scf.select %replicated, %c2, %c1 : index
+    %channel = index.madd %head, %width, %begin : index
+    %gates = buffer.view %gates_buf[%z] : buffer -> view<[%rows]x[%columns]xf32>
+    %result = buffer.view %result_buf[%z] : buffer -> view<[%rows]x[%columns]xf32>
+    %unit = scalar.constant 1.0 : f32
+    %inverse = scalar.divf %unit, %mass : f32
+    %packets = vector.refine %bank : vector<[%c8]x8xf32> -> vector<[%c8]x[%c8]xf32>
+    template.apply<@attention.prefill.store_row_f32>(%c8, %c8, %rows, %columns, %row, %channel, %tile, %stride, %inverse, %packets, %gated, %gates, %result) : (index, index, index, index, index, index, index, index, f32, vector<[%c8]x[%c8]xf32>, i1, view<[%rows]x[%columns]xf32>, view<[%rows]x[%columns]xf32>)
+  }
+  kernel.return
+}
+
+// Independent rows visit just the resident pages intersecting the window.
+// The two worklists write disjoint output rows and can run concurrently.
+kernel.def export("muse_attend_rows") @muse_attend_rows(%raw: i32) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %threads = index.constant 512 : index
+  %bounded = scalar.assume %raw [range(%raw, 0, 8192)] : i32
+  %groups = index.cast %bounded : i32 to index
+  kernel.launch.config workgroups(%groups, %c2, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%rows: index, %slots: index, %page_count: index, %layer: index, %history: i32, %records: buffer, %individual: buffer, %directory: buffer, %queries: buffer, %cache: buffer, %gates: buffer, %output: buffer) {
+  %z = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %width = index.constant 4 : index
+  %tile = index.constant 16 : index
+  %slot_bytes = index.constant 512 : offset
+  %page_bytes = index.constant 8192 : offset
+  %value_plane = index.scale %slots, %slot_bytes : index, offset -> offset
+  %plane_index = index.mul %layer, %c2 : index
+  %layer_origin = index.scale %plane_index, %value_plane : index, offset -> offset
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %group_raw = kernel.workgroup.id<x> : index
+  %group = index.assume %group_raw [ge(%group_raw, 0), lt(%group_raw, %rows)] : index
+  %kv = kernel.workgroup.id<y> : index
+  %head = index.madd %kv, %tile, %wave : index
+  %ids = buffer.view %individual[%z] : buffer -> view<[%rows]xi32>
+  %raw_row = view.load %ids[%group] : view<[%rows]xi32> -> i32
+  %row_i = index.cast %raw_row : i32 to index
+  %row = index.assume %row_i [ge(%row_i, 0), lt(%row_i, %rows)] : index
+  %entries = buffer.view %records[%z] : buffer -> view<[%rows]x4xi32>
+  %active_word = view.load %entries[%row, 2] : view<[%rows]x4xi32> -> i32
+  %inactive = scalar.constant 0 : i32
+  %live = scalar.cmpi ne, %active_word, %inactive : i32
+  scf.if %live {
+    %owner = view.load %entries[%row, 0] : view<[%rows]x4xi32> -> i32
+    %pos = view.load %entries[%row, 1] : view<[%rows]x4xi32> -> i32
+    %position_value = scalar.assume %pos [range(%pos, 0, 2147483646)] : i32
+    %pages = func.call readonly @muse_resident_pages(%directory, %owner, %page_count) : (buffer, i32, index) -> (view<[%page_count]xi32>)
+    %position = index.cast %position_value : i32 to index
+    %start = scalar.subi %position_value, %history : i32
+    %first_pos = scalar.maxsi %start, %inactive : i32
+    %begin = index.cast %first_pos : i32 to index
+    %end = index.add %position, %c1 : index
+    %first_page = index.div %begin, %tile : index
+    %last_page = index.div %position, %tile : index
+    %limit = index.add %last_page, %c1 : index
+    %inputs = buffer.view %queries[%z] : buffer -> view<[%rows]x32x128xf32>
+    %channel = index.mul %lane, %width : index
+    %q = vector.load %inputs[%row, %head, %channel] : view<[%rows]x32x128xf32> -> vector<[%width]xf32>
+    %scale = vector.splatf 0.088388347648318447 : vector<[%width]xf32>
+    %query = vector.mulf %q, %scale : vector<[%width]xf32>
+    %negative_inf = scalar.constant -inf : f32
+    %empty_mass = scalar.constant 0.0 : f32
+    %empty = vector.splatf 0.0 : vector<[%width]xf32>
+    %peak, %mass, %sum = scf.for %p = [%first_page to %limit step %c1](%prior = %negative_inf : f32, %weight = %empty_mass : f32, %numerator = %empty : vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>) {
+      %page = index.assume %p [ge(%p, 0), lt(%p, %page_count)] : index
+      %id = view.load %pages[%page] : view<[%page_count]xi32> -> i32
+      %page_id = scalar.assume %id [range(%id, 0, 2147483647)] : i32
+      %physical_page = index.cast %page_id : i32 to index
+      %key_offset = index.scale %physical_page, %page_bytes : index, offset -> offset
+      %key_origin = index.add %layer_origin, %key_offset : offset
+      %value_origin = index.add %value_plane, %key_origin : offset
+      %keys = buffer.view %cache[%key_origin] : buffer -> view<16x[%c2]x32x[%width]xf16>
+      %values = buffer.view %cache[%value_origin] : buffer -> view<16x[%c2]x32x[%width]xf16>
+      %page_position = index.mul %p, %tile : index
+      %m, %l, %n = template.apply<@attention.decode_page_f16>(%c2, %width, %keys, %values, %kv, %lane, %query, %page_position, %begin, %end, %prior, %weight, %numerator) : (index, index, view<16x[%c2]x32x[%width]xf16>, view<16x[%c2]x32x[%width]xf16>, index, index, vector<[%width]xf32>, index, index, index, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+      scf.yield %m, %l, %n : f32, f32, vector<[%width]xf32>
+    }
+    %gate = buffer.view %gates[%z] : buffer -> view<[%rows]x32x128xf32>
+    %out = buffer.view %output[%z] : buffer -> view<[%rows]x32x128xf32>
+    %logits = vector.load %gate[%row, %head, %channel] : view<[%rows]x32x128xf32> -> vector<[%width]xf32>
+    %factors = vector.logisticf<afn> %logits : vector<[%width]xf32>
+    %unit = scalar.constant 1.0 : f32
+    %inv = scalar.divf %unit, %mass : f32
+    %repeated = vector.splat %inv : vector<[%width]xf32>
+    %norm = vector.mulf %sum, %repeated : vector<[%width]xf32>
+    %gated = vector.mulf %norm, %factors : vector<[%width]xf32>
+    vector.store %gated, %out[%row, %head, %channel] : vector<[%width]xf32>, view<[%rows]x32x128xf32>
+  }
+  kernel.return
+}
+
+// Tile and individual worklists share the cache and target disjoint output rows.
+command.def public @muse_apply_attention(%capacity: index, %slots: index, %pages: index, %layer: index, %history: i32, %tile_count: i32, %row_count: i32) launch(%records: buffer, %tiles: buffer, %ids: buffer, %directory: buffer, %prepared: buffer, %cache: buffer, %gates: buffer, %attended: buffer) {
+  command.concurrent {
+    kernel.launch @muse_attend_tiles[%tile_count](%capacity, %slots, %pages, %layer, %history, %records, %tiles, %directory, %prepared, %cache, %gates, %attended) : [i32](index, index, index, index, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_attend_rows[%row_count](%capacity, %slots, %pages, %layer, %history, %records, %ids, %directory, %prepared, %cache, %gates, %attended) : [i32](index, index, index, index, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

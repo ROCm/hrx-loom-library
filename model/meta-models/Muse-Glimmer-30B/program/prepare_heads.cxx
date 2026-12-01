@@ -35,8 +35,8 @@ LOOM_INLINE static Float4 prepare_head(Float4 input, Float4 weight, bool rotary,
 }
 
 // One workgroup consumes a token. All layers reuse its phase table and slot
-// directory. The layer binding starts at its K plane, followed by its V plane.
-[[loom::kernel(head_grid)]] void muse_prepare_heads(bool rotary, unsigned slots, const unsigned* destinations, const Float4* phases, const Float4* query_gain, const Float4* key_gain, const Float4* queries, const Float4* keys, const Float4* values, Float4* prepared, Half4* cache) {
+// directory. Each layer has a K plane followed by a V plane in the shared cache.
+[[loom::kernel(head_grid)]] void muse_prepare_heads(bool rotary, unsigned slots, unsigned layer, const unsigned* destinations, const Float4* phases, const Float4* query_gain, const Float4* key_gain, const Float4* queries, const Float4* keys, const Float4* values, Float4* prepared, Half4* cache) {
   unsigned row = kernel::workgroup::id.x;
   unsigned worker = kernel::workitem::id.x;
   unsigned lane = worker % lanes, head = worker / lanes;
@@ -49,7 +49,9 @@ LOOM_INLINE static Float4 prepare_head(Float4 input, Float4 weight, bool rotary,
   if (head < kv_heads) {
     Size source = (Size(row) * kv_heads + head) * lanes + lane;
     Size target = (Size(destinations[row]) * kv_heads + head) * lanes + lane;
-    cache[target] = loom::convert<Half4>(prepare_head(keys[source], key_gain[lane], rotary, phase));
-    cache[Size(slots) * kv_heads * lanes + target] = loom::convert<Half4>(values[source]);
+    Size plane = Size(slots) * kv_heads * lanes;
+    Size key = (2 * Size(layer)) * plane + target;
+    cache[key] = loom::convert<Half4>(prepare_head(keys[source], key_gain[lane], rotary, phase));
+    cache[key + plane] = loom::convert<Half4>(values[source]);
   }
 }
