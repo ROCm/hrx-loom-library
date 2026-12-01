@@ -37,10 +37,23 @@ constexpr unsigned neighbor_mask = (1u << neighbor_bits) - 1;
   return index;
 }
 
+[[loom::inline]] static unsigned run_end(unsigned right, unsigned first_row, unsigned limit) {
+  return right ? first_row + scalar::cttzi(right) : limit;
+}
+
 // Bits are ordered by physical row. The prefix sum reserves consecutive output slots.
-[[loom::inline]] static void write_ids(unsigned bits, unsigned first_row, unsigned slot, type::index extent, List output) {
+template <bool record_spans = false>
+[[loom::inline]] static void write_ids(unsigned bits, unsigned first_row, unsigned slot, type::index extent, List output, unsigned boundaries = 0, unsigned limit = 0) {
   while (bits) {
-    view::store(first_row + scalar::cttzi(bits), output, list_index(slot, extent));
+    unsigned row = first_row + scalar::cttzi(bits);
+    unsigned entry = row;
+    if constexpr (record_spans) {
+      // bits ^ (bits - 1) covers all positions through the row being emitted.
+      unsigned right = boundaries & ~(bits ^ (bits - 1));
+      unsigned following = run_end(right, first_row, limit) - row - 1;
+      entry |= (following < tile_rows ? following : tile_rows - 1) << row_bits;
+    }
+    view::store(entry, output, list_index(slot, extent));
     bits &= bits - 1;
     ++slot;
   }
@@ -50,7 +63,7 @@ constexpr unsigned neighbor_mask = (1u << neighbor_bits) - 1;
 // three words are resident ID, absolute position, and an active flag. Adjacent
 // records belong to the same run when both are active, on the same resident,
 // and their positions are consecutive. A scheduler span may end inside a run.
-template <bool record_runs>
+template <bool record_runs, bool record_spans = false>
 [[loom::inline]] static void partition_tiles(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
   loom::assume(loom::predicate::range(physical_rows, 16, 8192));
   unsigned size = loom::index::cast<unsigned>(physical_rows);
@@ -99,7 +112,7 @@ template <bool record_runs>
     unsigned through = bit | (bit - 1);
     unsigned left = boundaries & through, right = boundaries & ~through;
     unsigned begin = left ? first_row + 31 - scalar::ctlzi(left) : preceding;
-    unsigned end = right ? first_row + scalar::cttzi(right) : limit_boundary;
+    unsigned end = run_end(right, first_row, limit_boundary);
     if (!(active & bit) || end - begin <= short_run) {
       if (row < limit) individual |= bit;
     } else if ((aligned & bit) && end - row >= tile_rows) {
@@ -128,7 +141,7 @@ template <bool record_runs>
   } else {
     write_ids(full, first_row, 1 + slots[0], physical_rows, tile_ids);
   }
-  write_ids(partial, first_row, size / 2 + 1 + slots[1], physical_rows, tile_ids);
+  write_ids<record_spans>(partial, first_row, size / 2 + 1 + slots[1], physical_rows, tile_ids, boundaries, limit_boundary);
   write_ids(individual, first_row, slots[2], physical_rows, fallback_ids);
   for (unsigned i = full_count + worker; i < size / tile_rows; i += workers)
     view::store(0u, tile_ids, list_index(1 + i, physical_rows));
@@ -146,6 +159,35 @@ template <bool record_runs>
 
 [[loom::inline]] void classify_tile_runs(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
   partition_tiles<true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
+}
+
+[[loom::inline]] void classify_tile_spans(type::index physical_rows, type::index emitted_rows, Buffer records, Buffer tiles, Buffer fallback, Buffer fallback_count) {
+  partition_tiles<false, true>(physical_rows, emitted_rows, records, tiles, fallback, fallback_count);
+}
+
+[[loom::inline]] unsigned tile_count(type::index physical_rows, bool partial, Buffer tiles) {
+  auto ids = loom::buffer::view<type::dynamic>(tiles, {physical_rows});
+  unsigned list = partial ? loom::index::cast<unsigned>(physical_rows) / 2 : 0;
+  return view::load(ids, list_index(list, physical_rows));
+}
+
+[[loom::inline]] TileQuery tile_query(type::index physical_rows, unsigned tile, unsigned column, bool partial, Buffer records, Buffer tiles) {
+  auto ids = loom::buffer::view<type::dynamic>(tiles, {physical_rows});
+  unsigned list = partial ? loom::index::cast<unsigned>(physical_rows) / 2 : 0;
+  unsigned entry = view::load(ids, list_index(list + 1 + tile, physical_rows));
+  unsigned row = entry & row_mask;
+  auto input = loom::buffer::view<type::dynamic, 4>(records, {physical_rows});
+  auto first = list_index(row, physical_rows);
+  unsigned resident = view::load(input, first, type::index{0});
+  unsigned position = view::load(input, first, type::index{1});
+  unsigned first_column = partial ? position % tile_rows : 0;
+  unsigned following = partial ? entry >> row_bits : tile_rows - 1;
+  unsigned end_column = first_column + following;
+  unsigned last_column = end_column < tile_rows ? end_column : tile_rows - 1;
+  unsigned relative = column - first_column;
+  bool active = relative <= last_column - first_column;
+  unsigned origin = position - first_column;
+  return {active, row + (active ? relative : 0), resident, origin, origin + last_column};
 }
 
 }  // namespace sequence::attention
