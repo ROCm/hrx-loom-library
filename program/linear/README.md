@@ -46,14 +46,15 @@ arguments and visits row tiles along X. Neighboring groups can reuse a
 weight panel across prompt rows in that order. The matrix format, row
 extent, and stored values are identical.
 
-When a device producer determines the row count, pass views of the two count
-words to the `_indirect` entry. The first determines how many rows to dispatch.
-The second supplies the row extent seen by the kernel. They can refer to the
-same word. A zero grid leaves the output untouched. The enclosing record and
-its field offsets belong to the caller.
+When a device producer determines the row count, the enclosing command loads
+it after the producer completes. Each projection can reuse that SSA value to
+size its grid. The kernel also receives the view that describes its input
+extent. Both counts may come from the same word. A zero grid leaves the
+output untouched.
 
 ```loom
-command.launch @ggml_project_scaled_f16_store_indirect[%tile_rows, %format, %contract_weights, %inputs, %outputs](%grid_rows, %live_rows, %input, %scales, %weight, %output) : [index, index, i1, index, index](view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer)
+%panel_rows = view.load %grid_rows[0] : view<1xi32> -> i32
+command.launch @ggml_project_scaled_f16_store_indirect[%tile_rows, %format, %contract_weights, %inputs, %outputs, %panel_rows](%live_rows, %input, %scales, %weight, %output) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
 ```
 
 The row tiles cover 64, 128, or 256 rows. For a prompt padded to a multiple

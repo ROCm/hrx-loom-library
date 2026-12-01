@@ -16,10 +16,8 @@ using Size = __SIZE_TYPE__;
 constexpr unsigned lanes = 32, head_width = 128, query_heads = 32, kv_heads = 2;
 constexpr unsigned heads_per_group = 8;
 
-using RowCount = loom::type::view<loom::type::shape<1>, const unsigned>;
-
-static kernel::configuration head_grid(RowCount live) {
-  return {{loom::view::load(live, 0), 1, 1}, {heads_per_group * lanes, 1, 1}};
+static kernel::configuration head_grid(unsigned live) {
+  return {{live, 1, 1}, {heads_per_group * lanes, 1, 1}};
 }
 
 // One group of 32 lanes covers a head. A packet holds two adjacent rotary

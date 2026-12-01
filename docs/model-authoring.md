@@ -204,6 +204,14 @@ produce the same expert assignments. The sparse run must also build a panel
 directory, while the matrix run must leave the directory's sentinel intact.
 [Expert panel test](../model/thinkingmachines/Inkling-2-Mini/test/expert_panels_test.loom).
 
+When a device classifies work for a stack of decoder layers, read the live
+rows, padded rows, and worklist lengths together, immediately after the
+classifier. Pass those SSA values through the layer commands. Loom can then
+compute the indirect grids once and reuse them across layers, including
+concurrent projections. Reading each count inside each launch gives it a
+new observation point. A later producer that changes the worklist starts a
+new set of observations. [Device-counted projections](../program/linear/README.md)
+
 ### Add a speculative decoder
 
 A drafter proposes tokens. The target model evaluates the anchor and those
