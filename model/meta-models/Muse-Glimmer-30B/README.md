@@ -12,4 +12,6 @@ The caller chooses scratch capacity when preparing the command and supplies the 
 
 Given gated attention, `muse_prompt_finish_block` projects it back to the hidden width and runs the dense feed-forward network. Both branches update the residual in place and produce the normalized input for the next matrix multiply. Each update uses the branch's learned post-normalization with epsilon `1e-8`, then the next input's learned normalization with epsilon `1e-5`. The Q8_0 output projection, paired Q4_K gate/up projection with SwiGLU, and Q4_K down projection come from the library. [Block composition](program/feed_forward.loom) · [Residual update](program/residual.loom)
 
+The output head uses the final learned RMS gain, the Q8_0 vocabulary matrix, and the checkpoint's scale and cap. A raw dot product `d` becomes `20 * tanh(0.1961161345243454 * d / 20)` before sampling. This preserves the ranking of distinct unsaturated logits while changing the probabilities a temperature sampler sees. [Vocabulary scores](program/vocabulary.loom)
+
 Build the linked bytecode with `bazel build //model/meta-models/Muse-Glimmer-30B:decoder`. The numerical checks under `//model/meta-models/Muse-Glimmer-30B/test/...` run without checkpoint files.
