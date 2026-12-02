@@ -2,37 +2,29 @@
 // SPDX-License-Identifier: MIT
 
 #include "motif/tensor/head_pair.h"
-#include "motif/tensor/matrix_wmma.h"
+#include "motif/vision/matrix_attention.h"
 #include "vision_geometry.h"
 #include <loomcxx/math.h>
 #include <loomcxx/numeric.h>
 
 namespace kernel = loom::kernel;
 namespace approximate = loom::scalar::approximate;
-namespace matrix = tensor::matrix::wave32;
-namespace vision = inkling::vision;
-using vision::element_grid;
+namespace image = inkling::vision;
+using image::element_grid;
 using Half = std::float16_t;
 using Float2 = attention::Pair;
 using Half2 = Half __attribute__((ext_vector_type(2)));
-using matrix::Accumulator;
-using matrix::load_operand;
-using matrix::multiply;
-using Half16 = matrix::Float16x16;
 
-// One wave owns sixteen queries in one head. Four waves share a workgroup,
-// and the physical grid is bounded across all sixteen heads.
 static kernel::configuration attention_grid(unsigned rows, unsigned units) {
-  unsigned groups = (rows + 63) / 64, limit = (4 * units + 15) / 16;
-  return {{groups < limit ? groups : limit, 16, 1}, {128, 1, 1}};
+  return vision::attention::grid(rows, 16, units);
 }
 
 // Each Q/K tile holds sixteen 64-channel rows. V is transposed within
 // the same tile at publication. All three planes reuse the FFN workspace.
-[[loom::kernel(element_grid)]] void inkling_vision_pack(const unsigned* merged_rows, const vision::Byte* batch, const Float2* query, const Float2* key, const Float2* value, Half* packed) {
-  unsigned rows = vision::encoder_rows(merged_rows), tiles = (rows + 15) / 16;
-  unsigned plane_elements = 16 * tiles * 1024, columns = vision::patch_axis(vision::image_plane(batch).width);
-  for (unsigned i = vision::first_element(); i < 16 * tiles * 512; i += vision::element_stride()) {
+[[loom::kernel(element_grid)]] void inkling_vision_pack(const unsigned* merged_rows, const image::Byte* batch, const Float2* query, const Float2* key, const Float2* value, Half* packed) {
+  unsigned rows = image::encoder_rows(merged_rows), tiles = (rows + 15) / 16;
+  unsigned plane_elements = 16 * tiles * 1024, columns = image::patch_axis(image::image_plane(batch).width);
+  for (unsigned i = image::first_element(); i < 16 * tiles * 512; i += image::element_stride()) {
     unsigned row = i / 512, head = (i / 32) % 16, pair = i % 32;
     unsigned tile = (head * tiles + row / 16) * 1024;
     Float2 q{}, k{}, v{};
@@ -55,60 +47,12 @@ static kernel::configuration attention_grid(unsigned rows, unsigned units) {
   }
 }
 
-[[loom::inline]] static Accumulator add_values(const Half16* input, Half16 weights, Half16 remainder, Accumulator prior) {
-  Half16 value = load_operand(input);
-  return multiply(remainder, value, multiply(weights, value, prior));
-}
-
-// Online softmax keeps the running maximum, unrounded mass, and four
-// output fragments in FP32. No query-by-key score matrix is materialized.
+// Inkling attends to the class row and every live patch in the image.
 [[loom::kernel(attention_grid)]] void inkling_vision_matrix_attention(const unsigned* merged_rows, const Half* packed, float* output) {
-  unsigned rows = vision::encoder_rows(merged_rows), tiles = (rows + 15) / 16;
-  unsigned plane_elements = 16 * tiles * 1024, head = kernel::workgroup::id.y;
-  unsigned lane = kernel::subgroup::lane_id(), column = lane % 16;
+  unsigned rows = image::encoder_rows(merged_rows), tiles = (rows + 15) / 16;
+  unsigned head = kernel::workgroup::id.y;
   unsigned first = 4 * unsigned(kernel::workgroup::id.x) + unsigned(kernel::subgroup::id());
   unsigned stride = 4 * unsigned(kernel::workgroup::count.x);
-  const Half* input = packed + head * tiles * 1024;
-  for (unsigned tile = first; tile < tiles; tile += stride) {
-    const auto* query = reinterpret_cast<const Half16*>(input + tile * 1024 + column * 64);
-    Half16 q0 = load_operand(query), q1 = load_operand(query + 1), q2 = load_operand(query + 2), q3 = load_operand(query + 3);
-    Accumulator peak{}, mass{}, sum0{}, sum1{}, sum2{}, sum3{};
-    [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) peak[i] = -1.e30f;
-    for (unsigned page = 0; page < tiles; ++page) {
-      const auto* keys = reinterpret_cast<const Half16*>(input + plane_elements + page * 1024 + column * 64);
-      Accumulator scores = multiply(q0, load_operand(keys), {});
-      scores = multiply(q1, load_operand(keys + 1), scores);
-      scores = multiply(q2, load_operand(keys + 2), scores);
-      scores = multiply(q3, load_operand(keys + 3), scores);
-      bool live = page * 16 + column < rows;
-      [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) scores[i] = live ? scores[i] * 0.125f : -1.e30f;
-      Accumulator next = kernel::subgroup::reduce::maxnumf<16>(loom::vector::maxnumf(peak, scores));
-      Accumulator scale{}, probability{};
-      [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-        scale[i] = approximate::expf(peak[i] - next[i]);
-        probability[i] = live ? approximate::expf(scores[i] - next[i]) : 0.0f;
-      }
-      peak = next;
-      mass = mass * scale + probability;
-      // The value matrix is FP16. Preserve the BF16 rounding boundary of
-      // both probability terms before converting them for that product.
-      auto rounded = loom::convert<matrix::BFloat16x8>(probability);
-      Half16 weights = loom::convert<Half16>(matrix::repack_lhs(probability));
-      Half16 remainder = loom::convert<Half16>(matrix::repack_lhs(matrix::bf16_remainder(probability, rounded)));
-      const auto* values = reinterpret_cast<const Half16*>(input + 2 * plane_elements + page * 1024) + column;
-      sum0 = add_values(values, weights, remainder, sum0 * scale);
-      sum1 = add_values(values + 16, weights, remainder, sum1 * scale);
-      sum2 = add_values(values + 32, weights, remainder, sum2 * scale);
-      sum3 = add_values(values + 48, weights, remainder, sum3 * scale);
-    }
-    mass = kernel::subgroup::reduce::addf<16>(mass);
-    [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) {
-      unsigned row = matrix::row(tile * 16, lane / 16, i);
-      if (row < rows) {
-        float* channels = output + row * 1024 + head * 64 + column;
-        channels[0] = sum0[i] / mass[i]; channels[16] = sum1[i] / mass[i];
-        channels[32] = sum2[i] / mass[i]; channels[48] = sum3[i] / mass[i];
-      }
-    }
-  }
+  for (unsigned tile = first; tile < tiles; tile += stride)
+    vision::attention::attend_tile<4>(packed + head * tiles * 1024, 16 * tiles * 1024, tile, 0, rows, rows, 1024, 0.125f, output + head * 64);
 }

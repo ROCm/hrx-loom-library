@@ -41,3 +41,10 @@ product. [Wave32 matrix operands](../tensor/matrix_wmma.h)
 The [Qwen3.8 family](qwen3_8/README.md) shares its 1152-wide feed-forward
 schedule between original F16 and BF16 matrix representations, with F32
 accumulation and residuals.
+
+Inkling's 64-channel heads and Muse's 96-channel heads use the same
+[bidirectional attention tile](matrix_attention.h). The caller packs Q and K
+by patch rows and V by channel, then supplies a consecutive key range per
+query tile. A global layer passes the full image. A windowed layer places
+patches in window order and passes only the selected window. Both use F32
+online softmax and store only the final output for each live patch.
