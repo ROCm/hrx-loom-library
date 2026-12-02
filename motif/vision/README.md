@@ -4,11 +4,19 @@ Vision motifs own reusable image-encoder arithmetic and storage contracts.
 Their callers supply geometry, precision, and buffers. Model composition owns
 checkpoint names, launches, and output lifetimes.
 
-Qwen and Inkling read decoded pixels in display coordinates. The shared
+Qwen, Inkling, and Muse read decoded pixels in display coordinates. The shared
 pixel routines resolve the EXIF orientation to an origin and two signed strides
 outside the pixel loop. Each caller reads the original pixel storage and supplies its
-trained alpha background, white for Qwen and an 8-pixel checkerboard for Inkling.
+trained alpha background, white for Qwen and Muse and an 8-pixel checkerboard for Inkling.
 The same address calculation covers RGB and RGBA. [Pixel routines](pixels.loom)
+
+Qwen and Muse use the same tiled, separable device filter. The host prepares
+one coefficient table per axis and uploads the original pixels once. Qwen
+selects bicubic F32 coefficients and writes interleaved RGB8. Muse selects
+signed 22-fractional-bit Lanczos coefficients, rounds to a byte after each
+axis, and writes normalized F16 directly into channel-major patches. A
+workgroup keeps eight horizontal rows in shared memory for the vertical
+pass. [Device filter](resize.loom), [packet layout](../../program/text/image_pixels.loom)
 
 Inkling and Muse interpolate learned position tables at patch centers. The table
 stores consecutive channels for each spatial position. Inkling samples columns

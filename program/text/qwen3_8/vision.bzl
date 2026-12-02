@@ -33,7 +33,7 @@ def qwen38_vision(name, checkpoint, attention):
             "//motif/vision/qwen3_8:merger",
             "//motif/vision/qwen3_8:normalization",
             "//motif/vision/qwen3_8:patch",
-            "//motif/vision/qwen3_8:resize",
+            "//motif/vision:resize",
             "//motif/vision/qwen3_8:workspace",
             "//target:matrix",
         ],

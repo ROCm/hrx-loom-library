@@ -1,25 +1,46 @@
-// Qwen3.8 antialiased bicubic RGB8 resize from prepared image packets.
-//
-// The launch selects a cohort directory entry and writes that image to
-// a tightly packed RGB8 plane beginning at output_offset. Plane 0 or 1 selects
-// a temporal input; a repeated frame shares its offset. Each plane owns axis
-// starts, coefficient offsets, F32 weights, RGB/RGBA pixels, and orientation
-// bits. Straight alpha composites over white before interpolation. F32 filter
-// results round to nearest-even and clamp to [0,255] on output.
-//
-// A group of 256 threads owns tile_x and tile_count consecutive 16-row bands
-// starting at first_tile_y. The group reads the plane header once and reuses
-// an 8x32x3 F32 panel for both filter axes throughout its bands.
-// The image selects a live directory entry in its cohort. The plane is 0 or 1.
-// Input and output storage are disjoint.
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// One 256-thread workgroup filters consecutive 32x16 tiles of a prepared
+// RGB/RGBA plane, compositing over white at the original sample positions.
+// The horizontal panel covers eight input rows; both axes reuse it in LDS.
+// Floating coefficients retain the horizontal F32 result. Signed 22-bit
+// fractional coefficients round to a byte after each axis. Both choices
+// specialize when linked. A zero patch side emits interleaved RGB8, and a
+// positive side emits normalized [-1,1] F16 channels in square patch order.
+// The caller provides disjoint input/output storage and whole output patches.
 
 func.decl pure @vision.pixel.strides(%layout: i32, %width: i32, %height: i32) -> (i32, i32, i32)
 
 func.decl pure @vision.pixel.composite(%foreground: i32, %alpha: i32, %background: i32) -> (i32)
 
-template.decl @qwen38.vision.resize(%tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer)
+func.def pure inline @resize_byte_fixed(%sum: i32) -> (i32) {
+  %half = scalar.constant 2097152 : i32
+  %bits = scalar.constant 22 : i32
+  %zero = scalar.constant 0 : i32
+  %maximum = scalar.constant 255 : i32
+  %biased = scalar.addi %sum, %half : i32
+  %rounded = scalar.shrsi %biased, %bits : i32
+  %low = scalar.maxsi %rounded, %zero : i32
+  %byte = scalar.minsi %low, %maximum : i32
+  func.return %byte : i32
+}
 
-template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer) {
+// Each workgroup owns one shared panel and one private pair of RGB sums per
+// lane. Callers allocate them once and reuse them across all planes and tiles.
+template.decl @vision.resize.workspace() -> (buffer, buffer)
+
+template.def<@vision.resize.workspace> device @resize_workspace() -> (buffer, buffer) {
+  %panel_bytes = index.constant 3072 : offset
+  %panel_buffer = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
+  %accumulator_bytes = index.constant 24 : offset
+  %accumulator_buffer = buffer.alloca<private> align(4) %accumulator_bytes : buffer
+  template.return %panel_buffer, %accumulator_buffer : buffer, buffer
+}
+
+template.decl @vision.resize.bands(%fixed: i1, %patch_side: index, %tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer, %panel_buffer: buffer, %accumulator_buffer: buffer)
+
+template.def<@vision.resize.bands> device @separable_resize(%fixed: i1, %patch_side: index, %tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer, %panel_buffer: buffer, %accumulator_buffer: buffer) {
   %origin = index.constant 0 : offset
   %range_stride = index.constant 16 : offset
   %range_offset = index.scale %image, %range_stride : index, offset -> offset
@@ -104,26 +125,27 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
   %horizontal_starts = buffer.view %input_noalias[%horizontal_starts_offset] : buffer -> view<[%target_width]xi32>
   %horizontal_offsets = buffer.view %input_noalias[%horizontal_offsets_offset] : buffer -> view<[%horizontal_offsets_count]xi32>
   %horizontal_weights = buffer.view %input_noalias[%horizontal_weights_offset] : buffer -> view<[%horizontal_count]xf32>
+  %horizontal_fixed = buffer.view %input_noalias[%horizontal_weights_offset] : buffer -> view<[%horizontal_count]xi32>
   %vertical_starts = buffer.view %input_noalias[%vertical_starts_offset] : buffer -> view<[%target_height]xi32>
   %vertical_offsets = buffer.view %input_noalias[%vertical_offsets_offset] : buffer -> view<[%vertical_offsets_count]xi32>
   %vertical_weights = buffer.view %input_noalias[%vertical_weights_offset] : buffer -> view<[%vertical_count]xf32>
+  %vertical_fixed = buffer.view %input_noalias[%vertical_weights_offset] : buffer -> view<[%vertical_count]xi32>
   %result = buffer.view %output_noalias[%output_offset] : buffer -> view<[%output_count]xi8>
+  %patches = buffer.view %output_noalias[%output_offset] : buffer -> view<[%output_count]xf16>
+  %patch_output = index.cmp ne, %patch_side, %c0 : index
 
   %thread = kernel.workitem.id<x> : index
   %column = index.rem %thread, %c32 : index
   %source_lane = index.div %thread, %c32 : index
   %x0 = index.madd %tile_x, %c32, %column : index
   %live_x = index.cmp ult, %x0, %target_width : index
-  %panel_bytes = index.constant 3072 : offset
-  %panel_buffer = buffer.alloca<workgroup> align(16) %panel_bytes : buffer
   %panel = buffer.view %panel_buffer[%origin] : buffer -> view<8x32x3xf32>
-  %accumulator_bytes = index.constant 24 : offset
-  %accumulator_buffer = buffer.alloca<private> align(4) %accumulator_bytes : buffer
   %accumulators = buffer.view %accumulator_buffer[%origin] : buffer -> view<2x3xf32>
+  %accumulators_fixed = buffer.view %accumulator_buffer[%origin] : buffer -> view<2x3xi32>
   scf.for %tile = [%c0 to %tile_count step %c1] {
     %tile_y = index.add %first_tile_y, %tile : index
     %first_y0 = index.mul %tile_y, %c16 : index
-    %first_y = index.assume %first_y0 [lt(%first_y0, %target_height)] : index
+    %first_y = index.assume %first_y0 [ge(%first_y0, 0), lt(%first_y0, %target_height)] : index
     %last_target_y = index.sub %target_height, %c1 : index
     %last_y0 = index.add %first_y, %c15 : index
     %last_y1 = index.min %last_y0, %last_target_y : index
@@ -142,7 +164,11 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
     %band_end = index.assume %band_end0 [ge(%band_end0, 1), le(%band_end0, %source_height)] : index
     scf.for %pixel = [%c0 to %c2 step %c1] unroll {
       scf.for %channel = [%c0 to %c3 step %c1] unroll {
-        view.store %c0_f32, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+        scf.if %fixed {
+          view.store %c0_i32, %accumulators_fixed[%pixel, %channel] : i32, view<2x3xi32>
+        } else {
+          view.store %c0_f32, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+        }
       }
     }
 
@@ -151,8 +177,8 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
       %live_source_y = index.cmp ult, %source_y0, %band_end : index
       %live_source = scalar.andi %live_x, %live_source_y : i1
       %red, %green, %blue = scf.if %live_source -> (f32, f32, f32) {
-        %x = index.assume %x0 [lt(%x0, %target_width)] : index
-        %source_y = index.assume %source_y0 [lt(%source_y0, %source_height)] : index
+        %x = index.assume %x0 [ge(%x0, 0), lt(%x0, %target_width)] : index
+        %source_y = index.assume %source_y0 [ge(%source_y0, 0), lt(%source_y0, %source_height)] : index
         %next_x = index.add %x, %c1 : index
         %start_word = view.load %horizontal_starts[%x] : view<[%target_width]xi32> -> i32
         %begin_word = view.load %horizontal_offsets[%x] : view<[%horizontal_offsets_count]xi32> -> i32
@@ -162,7 +188,7 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
         %end0 = index.cast %end_word : i32 to index
         %begin = index.assume %begin0 [ge(%begin0, 0), lt(%begin0, %horizontal_count)] : index
         %end = index.assume %end0 [ge(%end0, 1), le(%end0, %horizontal_count)] : index
-        %red_sum, %green_sum, %blue_sum = scf.for %tap = [%begin to %end step %c1](%r = %c0_f32 : f32, %g = %c0_f32 : f32, %b = %c0_f32 : f32) -> (f32, f32, f32) {
+        %red_sum, %green_sum, %blue_sum, %red_fixed, %green_fixed, %blue_fixed = scf.for %tap = [%begin to %end step %c1](%r = %c0_f32 : f32, %g = %c0_f32 : f32, %b = %c0_f32 : f32, %ri = %c0_i32 : i32, %gi = %c0_i32 : i32, %bi = %c0_i32 : i32) -> (f32, f32, f32, i32, i32, i32) {
           %relative = index.sub %tap, %begin : index
           %source_x = index.add %start, %relative : index
           %source_x_i32 = index.cast %source_x : index to i32
@@ -198,20 +224,43 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
           } else {
             scf.yield %red_wide, %green_wide, %blue_wide : i32, i32, i32
           }
-          %red_float = scalar.uitofp %red_rgb : i32 to f32
-          %green_float = scalar.uitofp %green_rgb : i32 to f32
-          %blue_float = scalar.uitofp %blue_rgb : i32 to f32
           %weight_index = index.assume %tap [ge(%tap, 0), lt(%tap, %horizontal_count)] : index
-          %weight = view.load %horizontal_weights[%weight_index] : view<[%horizontal_count]xf32> -> f32
-          %red_product = scalar.mulf %red_float, %weight : f32
-          %green_product = scalar.mulf %green_float, %weight : f32
-          %blue_product = scalar.mulf %blue_float, %weight : f32
-          %next_red = scalar.addf %r, %red_product : f32
-          %next_green = scalar.addf %g, %green_product : f32
-          %next_blue = scalar.addf %b, %blue_product : f32
-          scf.yield %next_red, %next_green, %next_blue : f32, f32, f32
+          %nr, %ng, %nb, %nr_i, %ng_i, %nb_i = scf.if %fixed -> (f32, f32, f32, i32, i32, i32) {
+            %weight = view.load %horizontal_fixed[%weight_index] : view<[%horizontal_count]xi32> -> i32
+            %dr = scalar.muli %red_rgb, %weight : i32
+            %dg = scalar.muli %green_rgb, %weight : i32
+            %db = scalar.muli %blue_rgb, %weight : i32
+            %next_r = scalar.addi %ri, %dr : i32
+            %next_g = scalar.addi %gi, %dg : i32
+            %next_b = scalar.addi %bi, %db : i32
+            scf.yield %r, %g, %b, %next_r, %next_g, %next_b : f32, f32, f32, i32, i32, i32
+          } else {
+            %red_float = scalar.uitofp %red_rgb : i32 to f32
+            %green_float = scalar.uitofp %green_rgb : i32 to f32
+            %blue_float = scalar.uitofp %blue_rgb : i32 to f32
+            %weight = view.load %horizontal_weights[%weight_index] : view<[%horizontal_count]xf32> -> f32
+            %red_product = scalar.mulf %red_float, %weight : f32
+            %green_product = scalar.mulf %green_float, %weight : f32
+            %blue_product = scalar.mulf %blue_float, %weight : f32
+            %next_red = scalar.addf %r, %red_product : f32
+            %next_green = scalar.addf %g, %green_product : f32
+            %next_blue = scalar.addf %b, %blue_product : f32
+            scf.yield %next_red, %next_green, %next_blue, %ri, %gi, %bi : f32, f32, f32, i32, i32, i32
+          }
+          scf.yield %nr, %ng, %nb, %nr_i, %ng_i, %nb_i : f32, f32, f32, i32, i32, i32
         }
-        scf.yield %red_sum, %green_sum, %blue_sum : f32, f32, f32
+        %hr, %hg, %hb = scf.if %fixed -> (f32, f32, f32) {
+          %rb = func.call pure @resize_byte_fixed(%red_fixed) : (i32) -> (i32)
+          %gb = func.call pure @resize_byte_fixed(%green_fixed) : (i32) -> (i32)
+          %bb = func.call pure @resize_byte_fixed(%blue_fixed) : (i32) -> (i32)
+          %rf = scalar.uitofp %rb : i32 to f32
+          %gf = scalar.uitofp %gb : i32 to f32
+          %bf = scalar.uitofp %bb : i32 to f32
+          scf.yield %rf, %gf, %bf : f32, f32, f32
+        } else {
+          scf.yield %red_sum, %green_sum, %blue_sum : f32, f32, f32
+        }
+        scf.yield %hr, %hg, %hb : f32, f32, f32
       } else {
         scf.yield %c0_f32, %c0_f32, %c0_f32 : f32, f32, f32
       }
@@ -225,7 +274,7 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
         %live_y = index.cmp ult, %y0, %target_height : index
         %live = scalar.andi %live_x, %live_y : i1
         scf.if %live {
-          %y = index.assume %y0 [lt(%y0, %target_height)] : index
+          %y = index.assume %y0 [ge(%y0, 0), lt(%y0, %target_height)] : index
           %next_y = index.add %y, %c1 : index
           %start_word = view.load %vertical_starts[%y] : view<[%target_height]xi32> -> i32
           %begin_word = view.load %vertical_offsets[%y] : view<[%vertical_offsets_count]xi32> -> i32
@@ -244,13 +293,22 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
               %relative = index.sub %source_y, %start : index
               %weight_index0 = index.add %begin, %relative : index
               %weight_index = index.assume %weight_index0 [ge(%weight_index0, 0), lt(%weight_index0, %vertical_count)] : index
-              %weight = view.load %vertical_weights[%weight_index] : view<[%vertical_count]xf32> -> f32
               scf.for %channel = [%c0 to %c3 step %c1] unroll {
                 %value = view.load %panel[%panel_row, %column, %channel] : view<8x32x3xf32> -> f32
-                %prior = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
-                %product = scalar.mulf %value, %weight : f32
-                %next = scalar.addf %prior, %product : f32
-                view.store %next, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+                scf.if %fixed {
+                  %weight = view.load %vertical_fixed[%weight_index] : view<[%vertical_count]xi32> -> i32
+                  %byte = scalar.fptoui %value : f32 to i32
+                  %prior = view.load %accumulators_fixed[%pixel, %channel] : view<2x3xi32> -> i32
+                  %product = scalar.muli %byte, %weight : i32
+                  %next = scalar.addi %prior, %product : i32
+                  view.store %next, %accumulators_fixed[%pixel, %channel] : i32, view<2x3xi32>
+                } else {
+                  %weight = view.load %vertical_weights[%weight_index] : view<[%vertical_count]xf32> -> f32
+                  %prior = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
+                  %product = scalar.mulf %value, %weight : f32
+                  %next = scalar.addf %prior, %product : f32
+                  view.store %next, %accumulators[%pixel, %channel] : f32, view<2x3xf32>
+                }
               }
             }
           }
@@ -266,16 +324,43 @@ template.def<@qwen38.vision.resize> device @qwen38_vision_resize_body(%tile_x: i
       scf.if %live {
         %destination_pixel = index.madd %y, %target_width, %x0 : index
         scf.for %channel = [%c0 to %c3 step %c1] unroll {
-          %value = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
-          %rounded = scalar.roundevenf %value : f32
-          %maximum = scalar.constant 255.0 : f32
-          %clamped_low = scalar.maxnumf %rounded, %c0_f32 : f32
-          %clamped = scalar.minnumf %clamped_low, %maximum : f32
-          %integer = scalar.fptoui %clamped : f32 to i32
-          %byte = scalar.trunci %integer : i32 to i8
-          %element0 = index.madd %destination_pixel, %c3, %channel : index
-          %element = index.assume %element0 [lt(%element0, %output_count)] : index
-          view.store %byte, %result[%element] : i8, view<[%output_count]xi8>
+          %integer = scf.if %fixed -> (i32) {
+            %sum = view.load %accumulators_fixed[%pixel, %channel] : view<2x3xi32> -> i32
+            %value = func.call pure @resize_byte_fixed(%sum) : (i32) -> (i32)
+            scf.yield %value : i32
+          } else {
+            %value = view.load %accumulators[%pixel, %channel] : view<2x3xf32> -> f32
+            %rounded = scalar.roundevenf %value : f32
+            %maximum = scalar.constant 255.0 : f32
+            %clamped_low = scalar.maxnumf %rounded, %c0_f32 : f32
+            %clamped = scalar.minnumf %clamped_low, %maximum : f32
+            %word = scalar.fptoui %clamped : f32 to i32
+            scf.yield %word : i32
+          }
+          scf.if %patch_output {
+            %patch_x = index.div %x0, %patch_side : index
+            %patch_y = index.div %y, %patch_side : index
+            %columns = index.div %target_width, %patch_side : index
+            %patch = index.madd %patch_y, %columns, %patch_x : index
+            %plane = index.madd %patch, %c3, %channel : index
+            %local_y = index.rem %y, %patch_side : index
+            %local_x = index.rem %x0, %patch_side : index
+            %row = index.madd %plane, %patch_side, %local_y : index
+            %element0 = index.madd %row, %patch_side, %local_x : index
+            %element = index.assume %element0 [ge(%element0, 0), lt(%element0, %output_count)] : index
+            %value = scalar.uitofp %integer : i32 to f32
+            %scale = scalar.constant 127.5 : f32
+            %one = scalar.constant 1.0 : f32
+            %scaled = scalar.divf %value, %scale : f32
+            %normalized = scalar.subf %scaled, %one : f32
+            %half = scalar.fptrunc %normalized : f32 to f16
+            view.store %half, %patches[%element] : f16, view<[%output_count]xf16>
+          } else {
+            %byte = scalar.trunci %integer : i32 to i8
+            %element0 = index.madd %destination_pixel, %c3, %channel : index
+            %element = index.assume %element0 [ge(%element0, 0), lt(%element0, %output_count)] : index
+            view.store %byte, %result[%element] : i8, view<[%output_count]xi8>
+          }
         }
       }
     }

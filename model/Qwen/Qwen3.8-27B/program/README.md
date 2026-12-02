@@ -141,12 +141,7 @@ image packet and the output dimensions chosen by the shared
 image preprocessing specification is published in its
 [processor configuration](https://huggingface.co/Qwen/Qwen3.8-27B/blob/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0/preprocessor_config.json).
 
-The shared [pixel provider](../../../../program/text/qwen3_8/vision_pixels.loom)
-prepares antialiased bicubic coefficient tables, preserving
-the decoded RGB/RGBA planes and display orientations. A cohort has one native
-range directory followed by prepared image or frame-pair packets. Their offsets
-address each plane's axis plans and aligned decoded pixels. F32 weights use
-the specified F64 sampling-center evaluation before explicit rounding. The shared encoder filters the planes on the device. [Encoder entries](../../../../program/text/qwen3_8/vision_encoder.loom)
+The [Qwen pixel provider](../../../../program/text/qwen3_8/vision_pixels.loom) chooses antialiased bicubic coefficients with F64 sampling centers and F32 weights. The shared packet holds the original decoded pixels, display orientation, and axis tables for one image or a pair of video frames. The device filters the planes using those tables and supplies RGB8 to the trained encoder. [Packet layout](../../../../program/text/image_pixels.loom), [device filter](../../../../motif/vision/resize.loom)
 
 The checkpoint supplies the 5,120-column width for both service preparation
 and the trained output projection. The shared Qwen controller uses it to
