@@ -18,7 +18,8 @@
 // (0..10000, with zero disabling the launch). A logical group can write its
 // result directly. Multiple groups use 4 * ceil(width/1024) * tile_rows *
 // tile_outputs bytes of workgroup memory. Select tiles within the target's
-// capacity. Physical subgroups must contain complete 32-lane groups.
+// capacity. SwiGLU reads two weight banks per activation gather and uses one
+// partial per bank. Physical subgroups must contain complete 32-lane groups.
 
 template.decl @ggml.q8_1_planar.gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
 
@@ -41,7 +42,29 @@ func.def inline @store_value(%output: buffer, %rows: index, %outputs: index, %to
   func.return
 }
 
-func.def inline @project_tile(%format: index, %width: index, %tile_rows: index, %tile_outputs: index, %rows: index, %outputs: index, %first_token: index, %first_output: index, %accumulate: i32, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>, %weight: buffer, %output: buffer, %partial_buffer: buffer) {
+func.def pure inline @apply_swiglu(%gate: f32, %up: f32) -> (f32) {
+  %one = scalar.constant 1.0 : f32
+  %negative = scalar.negf %gate : f32
+  %exponential = scalar.expf<afn> %negative : f32
+  %denominator = scalar.addf %exponential, %one : f32
+  %activation = scalar.divf %gate, %denominator : f32
+  %result = scalar.mulf %activation, %up : f32
+  func.return %result : f32
+}
+
+func.def readonly inline @sum_partials(%waves: index, %tile_outputs: index, %tile_rows: index, %partials: view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>, %output_index: index, %row_index: index) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %sum = scf.for %w = [%c0 to %waves step %c1](%acc = %c0_f32 : f32) -> (f32) {
+    %part = view.load %partials[%w, %output_index, %row_index] : view<[%waves]x[%tile_outputs]x[%tile_rows]xf32> -> f32
+    %next = scalar.addf %acc, %part : f32
+    scf.yield %next : f32
+  }
+  func.return %sum : f32
+}
+
+func.def inline @project_tile(%format: index, %width: index, %tile_rows: index, %tile_outputs: index, %rows: index, %outputs: index, %first_token: index, %first_output: index, %accumulate: i32, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>, %weight: buffer, %up: buffer, %output: buffer, %partial_buffer: buffer, %up_buffer: buffer, %gated: i1) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %lanes = index.constant 32 : index
@@ -68,19 +91,36 @@ func.def inline @project_tile(%format: index, %width: index, %tile_rows: index, 
   %published_token = index.add %first_token, %local_token : index
   %publishes_token = index.cmp ult, %published_token, %rows : index
   %partials = buffer.view %partial_buffer[%origin] : buffer -> view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
+  %up_partials = buffer.view %up_buffer[%origin] : buffer -> view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
   scf.for %r = [%c0 to %live_outputs step %c1] {
     %channel = index.add %first_output, %r : index
     %sum = func.call @ggml_q8_1_planar_project_rows32(%format, %width, %tile_rows, %workitem, %channel, %live_group, %activation, %scales, %code_sums, %weight) : (index, index, index, index, index, i1, vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>, buffer) -> (f32)
+    %second = scf.if %gated -> (f32) {
+      %value = func.call @ggml_q8_1_planar_project_rows32(%format, %width, %tile_rows, %workitem, %channel, %live_group, %activation, %scales, %code_sums, %up) : (index, index, index, index, index, i1, vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>, buffer) -> (f32)
+      scf.yield %value : f32
+    } else {
+      scf.yield %c0_f32 : f32
+    }
     scf.if %publishes {
       scf.if %single_wave {
         scf.if %publishes_token {
           // Preserve the first addition in the ordered inter-wave sum.
-          %result = scalar.addf %c0_f32, %sum : f32
+          %primary = scalar.addf %c0_f32, %sum : f32
+          %result = scf.if %gated -> (f32) {
+            %up_value = scalar.addf %c0_f32, %second : f32
+            %combined = func.call pure @apply_swiglu(%primary, %up_value) : (f32, f32) -> (f32)
+            scf.yield %combined : f32
+          } else {
+            scf.yield %primary : f32
+          }
           func.call @store_value(%output, %rows, %outputs, %published_token, %channel, %result, %accumulate) : (buffer, index, index, index, index, f32, i32)
         }
       } else {
         %wave_index, %output_index, %token_index = index.assume %wave, %r, %local_token [lt(%wave, %waves), lt(%r, %tile_outputs), lt(%local_token, %tile_rows)] : index, index, index
         view.store %sum, %partials[%wave_index, %output_index, %token_index] : f32, view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
+        scf.if %gated {
+          view.store %second, %up_partials[%wave_index, %output_index, %token_index] : f32, view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>
+        }
       }
     }
   }
@@ -95,13 +135,16 @@ func.def inline @project_tile(%format: index, %width: index, %tile_rows: index, 
       %live = index.cmp ult, %token, %rows : index
       scf.if %live {
         %output_index, %row_index = index.assume %r, %t [lt(%r, %tile_outputs), lt(%t, %tile_rows)] : index, index
-        %sum = scf.for %w = [%c0 to %waves step %c1](%acc = %c0_f32 : f32) -> (f32) {
-          %part = view.load %partials[%w, %output_index, %row_index] : view<[%waves]x[%tile_outputs]x[%tile_rows]xf32> -> f32
-          %next = scalar.addf %acc, %part : f32
-          scf.yield %next : f32
+        %sum = func.call @sum_partials(%waves, %tile_outputs, %tile_rows, %partials, %output_index, %row_index) : (index, index, index, view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>, index, index) -> (f32)
+        %result = scf.if %gated -> (f32) {
+          %up_sum = func.call @sum_partials(%waves, %tile_outputs, %tile_rows, %up_partials, %output_index, %row_index) : (index, index, index, view<[%waves]x[%tile_outputs]x[%tile_rows]xf32>, index, index) -> (f32)
+          %combined = func.call pure @apply_swiglu(%sum, %up_sum) : (f32, f32) -> (f32)
+          scf.yield %combined : f32
+        } else {
+          scf.yield %sum : f32
         }
         %channel = index.add %first_output, %r : index
-        func.call @store_value(%output, %rows, %outputs, %token, %channel, %sum, %accumulate) : (buffer, index, index, index, index, f32, i32)
+        func.call @store_value(%output, %rows, %outputs, %token, %channel, %result, %accumulate) : (buffer, index, index, index, index, f32, i32)
       }
     }
   }
@@ -143,9 +186,7 @@ func.def public pure inline @ggml_q8_1_planar_projection_geometry(%width: index,
   func.return %columns, %rows, %workitems : index, index, index
 }
 
-template.decl @ggml.q8_1_planar.panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer)
-
-template.def<@ggml.q8_1_planar.panels> device @project_panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer) where [range(%width, 32, 32768), multiple_of(%width, 32), range(%tile_rows, 1, 32), power_of_two(%tile_rows), range(%tile_outputs, 1, 32)] {
+func.def inline @project_panels_impl(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %up: buffer, %output: buffer, %gated: i1) {
   %values_per_wave = index.constant 1024 : index
   %multiple_waves = index.cmp ugt, %width, %values_per_wave : index
   %column = kernel.workgroup.id<x> : index
@@ -160,6 +201,12 @@ template.def<@ggml.q8_1_planar.panels> device @project_panels(%format: index, %w
   %partial_slots = index.mul %tile_slots, %wave_count : index
   %allocation_bytes = index.scale %partial_slots, %f32_bytes : index, offset -> offset
   %partial_buffer = buffer.alloca<workgroup> align(16) %allocation_bytes : buffer
+  %up_buffer = scf.if %gated -> (buffer) {
+    %extra = buffer.alloca<workgroup> align(16) %allocation_bytes : buffer
+    scf.yield %extra : buffer
+  } else {
+    scf.yield %partial_buffer : buffer
+  }
   %c1 = index.constant 1 : index
   %lanes = index.constant 32 : index
   %groups = index.div %width, %lanes : index
@@ -178,8 +225,25 @@ template.def<@ggml.q8_1_planar.panels> device @project_panels(%format: index, %w
         kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       }
       %first_output = index.mul %j, %tile_outputs : index
-      func.call @project_tile(%format, %width, %tile_rows, %tile_outputs, %rows, %outputs, %first_token, %first_output, %accumulate, %activation, %scales, %code_sums, %weight, %output, %partial_buffer) : (index, index, index, index, index, index, index, index, i32, vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>, buffer, buffer, buffer)
+      func.call @project_tile(%format, %width, %tile_rows, %tile_outputs, %rows, %outputs, %first_token, %first_output, %accumulate, %activation, %scales, %code_sums, %weight, %up, %output, %partial_buffer, %up_buffer, %gated) : (index, index, index, index, index, index, index, index, i32, vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>, buffer, buffer, buffer, buffer, buffer, i1)
     }
   }
+  func.return
+}
+
+template.decl @ggml.q8_1_planar.panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer)
+
+template.def<@ggml.q8_1_planar.panels> device @project_panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %accumulate: i32, %input: buffer, %weight: buffer, %output: buffer) where [range(%width, 32, 32768), multiple_of(%width, 32), range(%tile_rows, 1, 32), power_of_two(%tile_rows), range(%tile_outputs, 1, 32)] {
+  %gated = scalar.constant false : i1
+  func.call @project_panels_impl(%format, %width, %outputs, %tile_rows, %tile_outputs, %rows, %accumulate, %input, %weight, %weight, %output, %gated) : (index, index, index, index, index, index, i32, buffer, buffer, buffer, buffer, i1)
+  template.return
+}
+
+template.decl @ggml.q8_1_planar.swiglu.panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %input: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+template.def<@ggml.q8_1_planar.swiglu.panels> device @project_swiglu_panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %input: buffer, %weight: buffer, %up: buffer, %output: buffer) where [range(%width, 32, 32768), multiple_of(%width, 32), range(%tile_rows, 1, 32), power_of_two(%tile_rows), range(%tile_outputs, 1, 32)] {
+  %gated = scalar.constant true : i1
+  %accumulate = scalar.constant 0 : i32
+  func.call @project_panels_impl(%format, %width, %outputs, %tile_rows, %tile_outputs, %rows, %accumulate, %input, %weight, %up, %output, %gated) : (index, index, index, index, index, index, i32, buffer, buffer, buffer, buffer, i1)
   template.return
 }

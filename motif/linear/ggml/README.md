@@ -65,7 +65,15 @@ than workitems, each workitem advances by the workgroup size to its next slot.
 Link the projection schedule together with the weight providers used by the
 kernel.
 
-A fused gate and up projection can call `ggml.q8_1_planar.dot_rows32` twice
+For SwiGLU, `ggml.q8_1_planar.swiglu.panels` takes the same tile dimensions,
+the gate and up weight banks, and a single destination. Each worker gathers
+its activation tile once, projects it through both banks, and writes
+`silu(gate) * up` directly. When several waves share a tile, each bank has
+one partial per wave and output element in workgroup memory. Both full-sized
+intermediate tensors and the separate activation dispatch disappear.
+[Single- and multi-wave example](../../../kernel/ggml/linear/test/planar_swiglu_test.loom)
+
+A projection with a custom activation can call `ggml.q8_1_planar.dot_rows32` twice
 on the same activation codes, scales, and sums. Each call takes one decoded
 weight group and returns one F32 contribution per input row, in the supplied
 row order. The caller can therefore reduce and store the gate partials before

@@ -1,0 +1,83 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @test.width : %width: index where [range(%width, 32, 1056), multiple_of(%width, 32)]
+
+func.decl pure @ggml_q8_1_planar_projection_workgroup_size(%width: index) -> (index)
+
+template.decl @ggml.q8_1_planar.swiglu.panels(%format: index, %width: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %rows: index, %input: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+kernel.def @project() {
+  %one = index.constant 1 : index
+  %width = config.get @test.width : index
+  %threads = func.call pure @ggml_q8_1_planar_projection_workgroup_size(%width) : (index) -> (index)
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %width = config.get @test.width : index
+  %q8 = index.constant 8 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  template.apply<@ggml.q8_1_planar.swiglu.panels>(%q8, %width, %one, %four, %four, %one, %input, %gate, %up, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Unit activation and weight codes give 32 per nonzero group. The two banks
+// turn that into +1 and -3. At width 1056 the last group is in a second wave.
+func.def @prepare(%input: buffer, %gate: buffer, %up: buffer) {
+  %width = config.get @test.width : index
+  %lanes = index.constant 32 : index
+  %groups = index.div %width, %lanes : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %metadata = index.cast %width : index to offset
+  %activation = buffer.view %input[%metadata] : buffer -> view<[%groups]x2xf32>
+  %gates = buffer.view %gate[%origin] : buffer -> view<[%groups]x17xf16>
+  %ups = buffer.view %up[%origin] : buffer -> view<[%groups]x17xf16>
+  %last = index.sub %groups, %one : index
+  %unit = scalar.constant 1.0 : f32
+  %sum = scalar.constant 32.0 : f32
+  %off = scalar.constant 0.0 : f16
+  %a = scalar.constant 0.03125 : f16
+  %b = scalar.constant -0.09375 : f16
+  scf.for %group = [%zero to %groups step %one] {
+    %first_group = index.cmp eq, %group, %zero : index
+    %last_group = index.cmp eq, %group, %last : index
+    %active = scalar.ori %first_group, %last_group : i1
+    %gate_scale = scf.select %active, %a, %off : f16
+    %up_scale = scf.select %active, %b, %off : f16
+    view.store %unit, %activation[%group, 0] : f32, view<[%groups]x2xf32>
+    view.store %sum, %activation[%group, 1] : f32, view<[%groups]x2xf32>
+    view.store %gate_scale, %gates[%group, 0] : f16, view<[%groups]x17xf16>
+    view.store %up_scale, %ups[%group, 0] : f16, view<[%groups]x17xf16>
+  }
+  func.return
+}
+
+func.def @reference(%input: buffer, %gate: buffer, %up: buffer, %expected: buffer) {
+  %origin = index.constant 0 : offset
+  %width = config.get @test.width : index
+  %lanes = index.constant 32 : index
+  %single = index.cmp eq, %width, %lanes : index
+  %silu1_times_minus3 = scalar.constant -2.1931757926940918 : f32
+  %silu2_times_minus6 = scalar.constant -10.569564819335938 : f32
+  %value = scf.select %single, %silu1_times_minus3, %silu2_times_minus6 : f32
+  %result = buffer.view %expected[%origin] : buffer -> view<2xf32>
+  view.store %value, %result[0] : f32, view<2xf32>
+  func.return
+}
+
+check.scenario public @two_quantized_banks {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    // The largest shape has 33 groups, each with 40 activation or 34 weight bytes.
+    %input = check.generate.fill value(1) : tensor<1320xi8>
+    %gate = check.generate.fill value(1) : tensor<1122xi8>
+    %up = check.generate.fill value(1) : tensor<1122xi8>
+    %output = check.generate.fill value(17.5) : tensor<2xf32>
+    check.generate<@prepare>(%input, %gate, %up) : (tensor<1320xi8>, tensor<1122xi8>, tensor<1122xi8>) -> ()
+    check.compare<@project, @reference>(%input, %gate, %up, %output) : (tensor<1320xi8>, tensor<1122xi8>, tensor<1122xi8>, tensor<2xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(9.9999999999999995e-07) rtol(9.9999999999999995e-07) nan(different) : tensor<2xf32>, tensor<2xf32>
+    }
+  }
+  check.return
+}
