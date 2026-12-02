@@ -1,72 +1,35 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+func.decl pure @ggml_scaled_f16_split_schedule(%scheduled: i32, %outputs: index, %wide_columns: index, %wide_rows: index) -> (i32, i32)
+
+template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
+
 kernel.decl @ggml_pack_scaled_f16_prompt(%padded: i32) launch(%live: view<1xi32>, %width: index, %input: buffer, %scales: buffer, %packed: buffer)
 
 command.decl @ggml_project_scaled_f16_store_indirect(%tile: index, %format: index, %contract: i1, %width: index, %outputs: index, %grid: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %out: buffer)
 
 command.decl @ggml_project_scaled_f16_swiglu_indirect(%tile: index, %format: index, %contract: i1, %width: index, %outputs: index, %grid: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %out: buffer)
 
-template.decl @ggml.q4k.q8_1_x4.single.body(%capacity: index, %width: index, %channels: index, %input: buffer, %weights: buffer, %out: buffer)
-
-template.decl @ggml.q8_0.q8_1_x4.body(%capacity: index, %width: index, %channels: index, %input: buffer, %weights: buffer, %out: buffer)
-
-// One row streams weights directly. Short packets share every loaded weight
-// across four rows. Long prompts use the same 64-row matrix tile at any length.
-func.def pure inline @partition(%rows: i32) -> (index, index, i32) {
+// Short projections keep each planar activation panel live across output
+// channels. Prompt tiles share the scaled F16 matrix schedule.
+func.def pure inline @partition(%rows: i32) -> (index, i32) {
   %limit = scalar.constant 32 : i32
   %zero = scalar.constant 0 : i32
   %small = scalar.cmpi ule, %rows, %limit : i32
   %n = scf.select %small, %rows, %zero : i32
   %wide = scf.select %small, %zero, %rows : i32
   %narrow = index.cast %n : i32 to index
-  %one = index.constant 1 : index
-  %z = index.constant 0 : index
-  %is_one = index.cmp eq, %narrow, %one : index
-  %single = scf.select %is_one, %one, %z : index
-  %shared = scf.select %is_one, %z, %narrow : index
-  func.return %single, %shared, %wide : index, index, i32
+  func.return %narrow, %wide : index, i32
 }
-
-kernel.decl @ggml_quantize_q8_1_x4_grid(%rows: index, %width: index) launch(%input: buffer, %output: buffer)
 
 kernel.decl @ggml_quantize_q8_1_planar_grid(%rows: index, %width: index) launch(%row_width: index, %input: buffer, %output: buffer)
 
-template.decl @ggml.q6k.q8_1_x4.single.body(%capacity: index, %width: index, %channels: index, %input: buffer, %weights: buffer, %out: buffer)
-
 command.def public @muse_pack(%schedule: i32, %width: index) launch(%live: view<1xi32>, %input: buffer, %scales: buffer, %packed: buffer) {
-  %small, %shared, %wide = func.call pure @partition(%schedule) : (i32) -> (index, index, i32)
-  kernel.launch @ggml_quantize_q8_1_planar_grid[%shared, %width](%width, %input, %packed) : [index, index](index, buffer, buffer)
-  kernel.launch @ggml_quantize_q8_1_x4_grid[%small, %width](%input, %packed) : [index, index](buffer, buffer)
+  %narrow, %wide = func.call pure @partition(%schedule) : (i32) -> (index, i32)
+  kernel.launch @ggml_quantize_q8_1_planar_grid[%narrow, %width](%width, %input, %packed) : [index, index](index, buffer, buffer)
   kernel.launch @ggml_pack_scaled_f16_prompt[%wide](%live, %width, %input, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
   command.return
-}
-
-kernel.def @linear_live(%rows: index, %outputs: index) {
-  %threads = index.constant 256 : index
-  %one = index.constant 1 : index
-  %wave = target.subgroup.size : index
-  %channels = index.div %threads, %wave : index
-  %tail = index.sub %channels, %one : index
-  %rounded = index.add %outputs, %tail : index
-  %tiles = index.div %rounded, %channels : index
-  kernel.launch.config workgroups(%tiles, %rows, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%format: index, %width: index, %channels: index, %input: buffer, %weight: buffer, %output: buffer) {
-  %capacity = kernel.workgroup.count<y> : index
-  %f8 = index.constant 8 : index
-  %q8 = index.cmp eq, %format, %f8 : index
-  %f6 = index.constant 14 : index
-  %q6 = index.cmp eq, %format, %f6 : index
-  scf.if %q8 {
-    template.apply<@ggml.q8_0.q8_1_x4.body>(%capacity, %width, %channels, %input, %weight, %output) : (index, index, index, buffer, buffer, buffer)
-  } else {
-    scf.if %q6 {
-      template.apply<@ggml.q6k.q8_1_x4.single.body>(%capacity, %width, %channels, %input, %weight, %output) : (index, index, index, buffer, buffer, buffer)
-    } else {
-      template.apply<@ggml.q4k.q8_1_x4.single.body>(%capacity, %width, %channels, %input, %weight, %output) : (index, index, index, buffer, buffer, buffer)
-    }
-  }
-  kernel.return
 }
 
 func.decl pure @ggml_q8_1_planar_projection_geometry(%width: index, %rows: index, %outputs: index, %tile_rows: index, %tile_outputs: index, %limit: index) -> (index, index, index)
@@ -105,7 +68,10 @@ kernel.def @panels_hidden(%rows: index, %outputs: index) {
   %tile_outputs = index.constant 4 : index
   %units = target.execution.unit.count : index
   %groups = index.constant 16 : index
-  %limit = index.mul %units, %groups : index
+  %portable = index.constant 256 : index
+  %bound = index.constant 8192 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %groups, %portable) pure : (index, index, index) -> (index)
+  %limit = index.min %resident, %bound : index
   %x, %y, %threads = func.call pure @ggml_q8_1_planar_projection_geometry(%width, %rows, %outputs, %tile_rows, %tile_outputs, %limit) : (index, index, index, index, index, index) -> (index, index, index)
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
@@ -121,7 +87,10 @@ kernel.def @panels_attention(%rows: index, %outputs: index) {
   %tile_outputs = index.constant 4 : index
   %units = target.execution.unit.count : index
   %groups = index.constant 16 : index
-  %limit = index.mul %units, %groups : index
+  %portable = index.constant 256 : index
+  %bound = index.constant 8192 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %groups, %portable) pure : (index, index, index) -> (index)
+  %limit = index.min %resident, %bound : index
   %x, %y, %threads = func.call pure @ggml_q8_1_planar_projection_geometry(%width, %rows, %outputs, %tile_rows, %tile_outputs, %limit) : (index, index, index, index, index, index) -> (index, index, index)
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
@@ -137,7 +106,10 @@ kernel.def @panels_ff(%rows: index, %outputs: index) {
   %tile_outputs = index.constant 4 : index
   %units = target.execution.unit.count : index
   %groups = index.constant 16 : index
-  %limit = index.mul %units, %groups : index
+  %portable = index.constant 256 : index
+  %bound = index.constant 8192 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %groups, %portable) pure : (index, index, index) -> (index)
+  %limit = index.min %resident, %bound : index
   %x, %y, %threads = func.call pure @ggml_q8_1_planar_projection_geometry(%width, %rows, %outputs, %tile_rows, %tile_outputs, %limit) : (index, index, index, index, index, index) -> (index, index, index)
   %one = index.constant 1 : index
   kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
@@ -149,28 +121,31 @@ kernel.def @panels_ff(%rows: index, %outputs: index) {
 
 // These three reduction widths come from the checkpoint's hidden, attention,
 // and intermediate dimensions. Each has a static physical workgroup size.
-command.def @project_narrow(%width: index, %outputs: index, %small: index, %shared: index, %format: index) launch(%rows: view<1xi32>, %input: buffer, %weight: buffer, %out: buffer) {
-  kernel.launch @linear_live[%small, %outputs](%format, %width, %outputs, %input, %weight, %out) : [index, index](index, index, index, buffer, buffer, buffer)
+command.def @project_narrow(%width: index, %outputs: index, %narrow: index, %format: index) launch(%rows: view<1xi32>, %input: buffer, %weight: buffer, %out: buffer) {
   %hidden_width = index.constant 6656 : index
   %attention_width = index.constant 4096 : index
   %hidden_k = index.cmp eq, %width, %hidden_width : index
   %attention_k = index.cmp eq, %width, %attention_width : index
   scf.if %hidden_k {
-    kernel.launch @panels_hidden[%shared, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
+    kernel.launch @panels_hidden[%narrow, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
   } else {
     scf.if %attention_k {
-      kernel.launch @panels_attention[%shared, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
+      kernel.launch @panels_attention[%narrow, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
     } else {
-      kernel.launch @panels_ff[%shared, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
+      kernel.launch @panels_ff[%narrow, %outputs](%format, %outputs, %rows, %input, %weight, %out) : [index, index](index, index, view<1xi32>, buffer, buffer, buffer)
     }
   }
   command.return
 }
 
 command.def public @muse_project(%tile: index, %format: index, %contract: i1, %width: index, %outputs: index, %schedule: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %out: buffer) {
-  %small, %shared, %wide = func.call pure @partition(%schedule) : (i32) -> (index, index, i32)
-  command.launch @project_narrow[%width, %outputs, %small, %shared, %format](%rows, %input, %weight, %out) : [index, index, index, index, index](view<1xi32>, buffer, buffer, buffer)
-  command.launch @ggml_project_scaled_f16_store_indirect[%tile, %format, %contract, %width, %outputs, %wide](%rows, %input, %scales, %weight, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+  %narrow, %wide = func.call pure @partition(%schedule) : (i32) -> (index, i32)
+  command.launch @project_narrow[%width, %outputs, %narrow, %format](%rows, %input, %weight, %out) : [index, index, index, index](view<1xi32>, buffer, buffer, buffer)
+  %wide_rows = index.constant 256 : index
+  %wide_columns = index.constant 128 : index
+  %ordinary, %complete = func.call pure @ggml_scaled_f16_split_schedule(%wide, %outputs, %wide_columns, %wide_rows) : (i32, index, index, index) -> (i32, i32)
+  command.launch @ggml_project_scaled_f16_store_indirect[%tile, %format, %contract, %width, %outputs, %ordinary](%rows, %input, %scales, %weight, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+  command.launch @ggml_project_scaled_f16_store_indirect[%wide_rows, %format, %contract, %width, %outputs, %complete](%rows, %input, %scales, %weight, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -208,17 +183,20 @@ kernel.def @swiglu_live(%rows: index, %outputs: index) {
 }
 
 command.def public @muse_gated(%tile: index, %format: index, %contract: i1, %width: index, %outputs: index, %schedule: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %out: buffer) {
-  %small, %shared, %wide = func.call pure @partition(%schedule) : (i32) -> (index, index, i32)
+  %narrow, %wide = func.call pure @partition(%schedule) : (i32) -> (index, i32)
   %bytes = index.constant 128 : offset
   %size = index.scale %outputs, %bytes : index, offset -> offset
   %g = buffer.alloca<global> align(256) %size : buffer
   %u = buffer.alloca<global> align(256) %size : buffer
   command.concurrent {
-    command.launch @project_narrow[%width, %outputs, %small, %shared, %format](%rows, %input, %gate, %g) : [index, index, index, index, index](view<1xi32>, buffer, buffer, buffer)
-    command.launch @project_narrow[%width, %outputs, %small, %shared, %format](%rows, %input, %up, %u) : [index, index, index, index, index](view<1xi32>, buffer, buffer, buffer)
+    command.launch @project_narrow[%width, %outputs, %narrow, %format](%rows, %input, %gate, %g) : [index, index, index, index](view<1xi32>, buffer, buffer, buffer)
+    command.launch @project_narrow[%width, %outputs, %narrow, %format](%rows, %input, %up, %u) : [index, index, index, index](view<1xi32>, buffer, buffer, buffer)
   }
-  %small_rows = index.add %small, %shared : index
-  kernel.launch @swiglu_live[%small_rows, %outputs](%outputs, %g, %u, %out) : [index, index](index, buffer, buffer, buffer)
-  command.launch @ggml_project_scaled_f16_swiglu_indirect[%tile, %format, %contract, %width, %outputs, %wide](%rows, %input, %scales, %gate, %up, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @swiglu_live[%narrow, %outputs](%outputs, %g, %u, %out) : [index, index](index, buffer, buffer, buffer)
+  %wide_rows = index.constant 256 : index
+  %wide_columns = index.constant 64 : index
+  %ordinary, %complete = func.call pure @ggml_scaled_f16_split_schedule(%wide, %outputs, %wide_columns, %wide_rows) : (i32, index, index, index) -> (i32, i32)
+  command.launch @ggml_project_scaled_f16_swiglu_indirect[%tile, %format, %contract, %width, %outputs, %ordinary](%rows, %input, %scales, %gate, %up, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+  command.launch @ggml_project_scaled_f16_swiglu_indirect[%wide_rows, %format, %contract, %width, %outputs, %complete](%rows, %input, %scales, %gate, %up, %out) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
   command.return
 }

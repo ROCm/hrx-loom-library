@@ -3,9 +3,13 @@
 
 func.decl pure @projection_softcap_f32(%sum: f32, %cap: f32) -> (f32)
 
+template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
+
+func.decl pure @schedule_grid_2d(%rows: index, %columns: index, %budget: index) -> (index, index)
+
 // The target sampler and trained selector both apply the checkpoint logit
-// scale and soft cap. Y is the live row, including when its count comes from
-// an epoch on the device. X traverses contiguous vocabulary columns.
+// scale and soft cap. Workers stride both rows and contiguous vocabulary
+// columns; the device count word also bounds the final row.
 kernel.def export("muse_shape_logits") @muse_shape_logits(%rows: index, %columns: index) {
   %count = index.assume %rows [range(%rows, 0, 16384)] : index
   %threads = index.constant 256 : index
@@ -14,16 +18,21 @@ kernel.def export("muse_shape_logits") @muse_shape_logits(%rows: index, %columns
   %tiles = index.div %rounded, %threads : index
   %units = target.execution.unit.count : index
   %per_unit = index.constant 4 : index
-  %limit = index.mul %units, %per_unit : index
-  %groups = index.min %tiles, %limit : index
+  %portable = index.constant 128 : index
+  %limit = index.constant 8192 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %per_unit, %portable) pure : (index, index, index) -> (index)
+  %budget = index.min %limit, %resident : index
+  %row_workers, %groups = func.call pure @schedule_grid_2d(%count, %tiles, %budget) : (index, index, index) -> (index, index)
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%groups, %count, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%columns: index, %logits: buffer) {
+  kernel.launch.config workgroups(%groups, %row_workers, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%live: view<1xi32>, %columns: index, %logits: buffer) {
   %origin = index.constant 0 : offset
   %scale = scalar.constant 0.1961161345243454 : f32
   %cap = scalar.constant 20.0 : f32
-  %row = kernel.workgroup.id<y> : index
-  %rows = kernel.workgroup.count<y> : index
+  %first_row = kernel.workgroup.id<y> : index
+  %row_stride = kernel.workgroup.count<y> : index
+  %amount = view.load %live[0] : view<1xi32> -> i32
+  %rows = index.cast %amount : i32 to index
   %scores = buffer.view %logits[%origin] : buffer -> view<[%rows]x[%columns]xf32>
   %lane = kernel.workitem.id<x> : index
   %threads = kernel.workgroup.size<x> : index
@@ -31,11 +40,13 @@ kernel.def export("muse_shape_logits") @muse_shape_logits(%rows: index, %columns
   %groups = kernel.workgroup.count<x> : index
   %first = index.madd %group, %threads, %lane : index
   %stride = index.mul %groups, %threads : index
-  scf.for %column = [%first to %columns step %stride] {
-    %score = view.load %scores[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
-    %scaled = scalar.mulf %score, %scale : f32
-    %value = func.call pure @projection_softcap_f32(%scaled, %cap) : (f32, f32) -> (f32)
-    view.store %value, %scores[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+  scf.for %row = [%first_row to %rows step %row_stride] {
+    scf.for %column = [%first to %columns step %stride] {
+      %score = view.load %scores[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
+      %scaled = scalar.mulf %score, %scale : f32
+      %value = func.call pure @projection_softcap_f32(%scaled, %cap) : (f32, f32) -> (f32)
+      view.store %value, %scores[%row, %column] : f32, view<[%rows]x[%columns]xf32>
+    }
   }
   kernel.return
 }
