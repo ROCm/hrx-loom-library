@@ -10,6 +10,12 @@ outside the pixel loop. Each caller reads the original pixel storage and supplie
 trained alpha background, white for Qwen and an 8-pixel checkerboard for Inkling.
 The same address calculation covers RGB and RGBA. [Pixel routines](pixels.loom)
 
+Inkling and Muse interpolate learned position tables at patch centers. The table
+stores consecutive channels for each spatial position. Inkling samples columns
+along the inner axis and reserves a separate class token. Muse resizes its
+table with patch rows as the inner extent before flattening. A rectangular
+image exposes this distinction. [Position sampling](position_grid.h)
+
 Qwen and Inkling group four spatial patches into each output cell. For an image
 six patches wide, the first cell takes raster positions 0, 1, 6, and 7.
 Qwen uses those coordinates for pixel reads, learned positions, and rotary

@@ -3,6 +3,7 @@
 
 #include "vision_geometry.h"
 #include "motif/vision/pixels.h"
+#include "motif/vision/position_grid.h"
 #include <stdfloat>
 
 namespace kernel = loom::kernel;
@@ -46,11 +47,6 @@ static kernel::configuration patch_rows(unsigned rows, unsigned units) {
   }
 }
 
-[[loom::inline]] static float position(unsigned patch, unsigned extent) {
-  float value = (float(patch) + 0.5f) * (32.0f / float(extent)) - 0.5f;
-  return value < 0.0f ? 0.0f : value > 31.0f ? 31.0f : value;
-}
-
 // The first row has its own learned class and position embeddings. Patch rows
 // interpolate the trained 32x32 position grid at their own pixel centers.
 [[loom::kernel(patch_rows)]] void inkling_vision_patch_position(const Byte* batch, const float* positions, const float* class_embedding, const float* class_position, float* output) {
@@ -62,16 +58,10 @@ static kernel::configuration patch_rows(unsigned rows, unsigned units) {
       for (unsigned channel = kernel::workitem::id.x; channel < 1024; channel += 128)
         output[channel] = class_embedding[channel] + class_position[channel];
     } else {
-      float x = position((row - 1) % columns, columns), y = position((row - 1) / columns, height);
-      unsigned x0 = unsigned(x), y0 = unsigned(y);
-      unsigned x1 = x0 < 31 ? x0 + 1 : x0, y1 = y0 < 31 ? y0 + 1 : y0;
-      float dx = x - float(x0), dy = y - float(y0);
-      for (unsigned channel = kernel::workitem::id.x; channel < 1024; channel += 128) {
-        const float* p = positions + channel;
-        float top = (1.0f - dx) * p[(y0 * 32 + x0) * 1024] + dx * p[(y0 * 32 + x1) * 1024];
-        float bottom = (1.0f - dx) * p[(y1 * 32 + x0) * 1024] + dx * p[(y1 * 32 + x1) * 1024];
-        output[row * 1024 + channel] += (1.0f - dy) * top + dy * bottom;
-      }
+      auto x = vision::position::axis((row - 1) % columns, columns, 32);
+      auto y = vision::position::axis((row - 1) / columns, height, 32);
+      for (unsigned channel = kernel::workitem::id.x; channel < 1024; channel += 128)
+        output[row * 1024 + channel] += vision::position::sample(positions + channel, 32, 1024, x, y);
     }
   }
 }
