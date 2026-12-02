@@ -4,6 +4,16 @@
 #pragma once
 
 namespace muse::vision {
+struct Grid {
+  // Merged patch columns, each covering 28 resized pixels.
+  unsigned columns;
+  // Merged patch rows, each covering 28 resized pixels.
+  unsigned rows;
+};
+
+// The chat marker and the projector use the same token budget and grid.
+[[loom::symbol("muse.vision.grid")]] Grid image_grid(unsigned width, unsigned height, unsigned budget);
+
 struct Window {
   // First patch in the contiguous attention window.
   unsigned first;

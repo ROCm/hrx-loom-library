@@ -1,20 +1,15 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-namespace {
-struct Grid {
-  // Merged patch columns, each covering 28 resized pixels.
-  unsigned columns;
-  // Merged patch rows, each covering 28 resized pixels.
-  unsigned rows;
-};
-}  // namespace
+#include "model/meta-models/Muse-Glimmer-30B/program/vision_geometry.h"
+
+namespace muse::vision {
 
 // Choose among the four integer neighbors of the continuous grid. Aspect
 // error is measured as height/width, as in the publisher's image processor.
 // Equal errors favor the higher-resolution grid. A panoramic input with a
 // one-cell short axis still fits the caller's token budget.
-[[loom::symbol("muse.vision.grid")]] Grid image_grid(unsigned width, unsigned height, unsigned budget) {
+Grid image_grid(unsigned width, unsigned height, unsigned budget) {
   double rows = double(height) / 28.0, columns = double(width) / 28.0;
   if (rows * columns > double(budget)) {
     const double aspect = double(width) / double(height);
@@ -42,3 +37,4 @@ struct Grid {
   if (best.columns) return best;
   return width >= height ? Grid{budget, 1} : Grid{1, budget};
 }
+}  // namespace muse::vision

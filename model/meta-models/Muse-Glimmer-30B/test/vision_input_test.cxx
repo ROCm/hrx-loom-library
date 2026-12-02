@@ -3,17 +3,10 @@
 
 #include <loomcxx/check.h>
 
-struct Grid {
-  // Width in merged patches.
-  unsigned columns;
-  // Height in merged patches.
-  unsigned rows;
-};
-
-[[loom::symbol("muse.vision.grid")]] Grid grid(unsigned width, unsigned height, unsigned budget);
+#include "model/meta-models/Muse-Glimmer-30B/program/vision_geometry.h"
 
 static bool selects(unsigned width, unsigned height, unsigned budget, unsigned columns, unsigned rows) {
-  Grid actual = grid(width, height, budget);
+  auto actual = muse::vision::image_grid(width, height, budget);
   return actual.columns == columns && actual.rows == rows;
 }
 
