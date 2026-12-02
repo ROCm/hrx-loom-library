@@ -20,6 +20,8 @@ Inkling and Qwen use `text.plan.reservation` to apply their own speculation
 policies. A continuation uses `text.plan.first_span` to recover its owner
 in the first plan. The same provider maps selected target outputs to packed hidden rows. A prompt scores its final row, and verification scores the anchor and each proposed row. Each primary draw retains its sampling owner and absolute prediction position. [Epoch plan helpers](plan.loom)
 
+A pooled decoder can use `text::epoch::Epoch` to read each resident's packed token and score ranges on the device. The target scores the last prompt row or the anchor and every proposed continuation. Publication walks those predictions in order and stops at the first disagreement or end token. The credit on each span bounds how many outputs reach that request. `text.epoch.output_capacity` selects the maximum verified outputs per resident, up to sixteen. The VM plan, device publisher, and host transfer all use that width to locate the next resident's feedback. [Packet layout](epoch.h) · [Verified-prefix publication](epoch_feedback.cxx)
+
 A text-only policy can pass its rendered UTF-8 and available positions directly
 to `text.input.encode`. An exact fit returns all IDs. An overflowing request
 returns the first count that exceeds capacity and an empty ID buffer. Short
