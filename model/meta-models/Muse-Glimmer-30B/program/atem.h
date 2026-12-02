@@ -15,5 +15,5 @@ struct ToolDefinitions {
 };
 
 [[loom::symbol("muse.atem.definitions")]] ToolDefinitions tool_definitions(Bytes schemas, Bytes descriptions);
-[[loom::symbol("muse.atem.call")]] Bytes render_call(Bytes name, Bytes args);
+[[loom::symbol("muse.atem.call")]] Bytes render_call(Bytes name, Bytes args, long long ordinal);
 }  // namespace muse

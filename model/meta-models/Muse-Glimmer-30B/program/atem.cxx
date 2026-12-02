@@ -120,10 +120,11 @@ void quote_text(Writer& out, Bytes value) { quote(out, value, {0, length(value)}
   return {body.finish(), recipients.finish()};
 }
 
-[[loom::symbol("muse.atem.call")]] Bytes render_call(Bytes name, Bytes args) {
+[[loom::symbol("muse.atem.call")]] Bytes render_call(Bytes name, Bytes args, long long ordinal) {
   Members fields = members(args, 0, length(args));
   require(fields.kind == kObject, STR("ATEM function arguments must be a JSON object"));
   Writer out = writer(length(args) + length(name) * 2 + 96);
+  if (ordinal) out.append(STR("<|eom|>"));
   out.append(STR("<|start|>assistant to=")); out.append(name);
   out.append(STR("<|message|><atem:function_calls>\n<atem:invoke name=\"")); out.append(name); out.append(STR("\">\n"));
   for (Size i = 0; i < fields.count; ++i) {

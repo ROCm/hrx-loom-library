@@ -1,6 +1,7 @@
 # Copyright 2026 AMD ROCm™ Software
 # SPDX-License-Identifier: MIT
 """ATEM transcripts and tool use through the released text service interface."""
+import base64
 import json
 from pathlib import Path
 import struct
@@ -28,7 +29,13 @@ class ChatRequestTest(unittest.TestCase):
         self.addCleanup(files.cleanup)
         self.files = Path(files.name)
         vocab = {chr(i): i for i in range(128)}
-        (self.files / "tokenizer.json").write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
+        markers = ["<|image_start|>", "<|patch|>", "<|image_end|>"]
+        specials = [{"id": 128 + i, "content": name, "special": True,
+                     "single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
+                    for i, name in enumerate(markers)]
+        vocab.update({row["content"]: row["id"] for row in specials})
+        (self.files / "tokenizer.json").write_text(json.dumps({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": specials}))
 
     def request(self, messages, *, tools=(), response=None, truncated=False, error=None, **options):
         body = {"model": "Muse-Glimmer-30B", "messages": messages, "tools": tools, **options}
@@ -82,6 +89,25 @@ class ChatRequestTest(unittest.TestCase):
                                {"role": "tool", "tool_call_id": calls[1]["id"], "content": "20 C"}], tools=[WEATHER])
         self.assertIn("<|start|>assistant" + first + SEP + second + "<|eot|>", replay["prompt"])
         self.assertIn('<|start|>tool weather.lookup<|message|><tool_output name="weather.lookup">\n20 C\n</tool_output><|eot|>', replay["prompt"])
+
+    def test_tool_replies_and_projected_media_share_the_same_history(self):
+        def photo(width):
+            header = f"P7\nWIDTH {width}\nHEIGHT 28\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\n".encode()
+            data = base64.b64encode(header + bytes([20, 80, 100]) * (width * 28)).decode()
+            return {"type": "image_url", "image_url": {"url": "data:image/x-portable-arbitrarymap;base64," + data}}
+
+        calls = [{"id": identity, "type": "function", "function": {"name": name, "arguments": "{}"}}
+                 for identity, name in [("a", "map.place"), ("b", NAME)]]
+        messages = [{"role": "user", "content": [{"type": "text", "text": "Literal <|patch|>"}, photo(28)]},
+                    {"role": "assistant", "tool_calls": calls, "reasoning_content": "Compare both."},
+                    {"role": "tool", "tool_call_id": "b", "content": [photo(56)]},
+                    {"role": "tool", "tool_call_id": "a", "content": "London"}]
+        state = self.request(messages)
+        self.assertIn('tool weather.lookup<|message|><tool_output name="weather.lookup">\n<|image_start|>', state["prompt"])
+        self.assertIn('tool map.place<|message|><tool_output name="map.place">\nLondon', state["prompt"])
+        starts = [i + 1 for i, token in enumerate(state["tokens"]) if token == 128]
+        self.assertEqual(state["media_spans"], [[0, starts[0], 1], [1, starts[1], 2]])
+        self.assertEqual(state["tokens"].count(129), 4)
 
     def test_truncated_and_mismatched_call(self):
         state = self.request([USER], tools=[WEATHER], response=CALL + END + SEP + CALL + '<atem:param', truncated=True)

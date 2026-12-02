@@ -11,6 +11,52 @@ using namespace text::json;
 [[loom::import("json", "format_f64")]] Bytes format_time(double value, int fractional_digits);
 
 namespace {
+// The publisher accepts four spellings of “effort” and treats an existing
+// strength directive case-insensitively. Other text retains its original bytes.
+bool system_content(Writer& out, Bytes value, Slice range) {
+  Size size = range.begin + range.length, copied = range.begin;
+  bool given = false;
+  for (Size p = range.begin; p + 16 <= size; ++p) {
+    Byte b = byte(value, p);
+    if (b != 'r' && b != 'R') continue;
+    Bytes match = STR("reasoning strength");
+    if (p + length(match) <= size) {
+      bool same = true;
+      for (Size j = 0; j < length(match); ++j) {
+        Byte c = byte(value, p + j);
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != byte(match, j)) { same = false; break; }
+      }
+      if (same) given = true;
+    }
+    Bytes replacement = STR("");
+    if (equals_range(value, {p, 16}, STR("Reasoning effort"))) replacement = STR("Reasoning strength");
+    else if (equals_range(value, {p, 16}, STR("Reasoning Effort"))) replacement = STR("Reasoning Strength");
+    else if (equals_range(value, {p, 16}, STR("reasoning effort"))) replacement = STR("reasoning strength");
+    else if (equals_range(value, {p, 16}, STR("REASONING EFFORT"))) replacement = STR("REASONING STRENGTH");
+    if (!length(replacement)) continue;
+    out.append(value, {copied, p - copied}); out.append(replacement);
+    copied = p + 16; p = copied - 1; given = true;
+  }
+  out.append(value, {copied, size - copied});
+  return given;
+}
+
+struct Envelope {
+  // Decoded assistant reasoning from this message, preceding its main channel.
+  Bytes reasoning;
+  // Storage for the role label and optional reasoning channel.
+  Bytes header;
+  // Leading bytes in header.
+  Slice prefix;
+  // Storage for the optional system directive and the turn terminator.
+  Bytes trailer;
+  // Default reasoning line used when an explicit system body omits its own.
+  Slice default_strength;
+  // Required trailing bytes, including schemas on system turns.
+  Slice suffix;
+};
+
 // Fill a run of visual markers with disjoint bulk copies.
 // Even the full 4096-row grid needs at most twelve copies after its seed.
 void repeat(Writer& out, Bytes token, unsigned rows) {
@@ -27,10 +73,27 @@ void repeat(Writer& out, Bytes token, unsigned rows) {
 }
 
 template <bool with_video>
-Fragment render(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes suffix, Size part_count, unsigned image_budget, unsigned video_budget) {
+Fragment render(Envelope envelope, Bytes content, Bytes parts, Bytes frames, Size part_count, unsigned image_budget, unsigned video_budget) {
   // Every still and every successive pair of video frames owns one record.
   // An odd final frame gets a one-plane record and the repeated-frame filter.
   const unsigned frame_count = unsigned(length(frames) / 16);
+  Size thought = length(envelope.reasoning);
+  Writer out = writer(envelope.prefix.length + length(content) + envelope.default_strength.length + envelope.suffix.length + thought);
+  if (thought) {
+    out.append(STR("<|start|>assistant to=self<|message|>"));
+    out.append(envelope.reasoning);
+    out.append(STR("<|eom|>"));
+  }
+  out.append(envelope.header, envelope.prefix);
+  if (!frame_count) {
+    bool has_strength = false;
+    if (envelope.default_strength.length) has_strength = system_content(out, content, {0, length(content)});
+    else out.append(content);
+    if (!has_strength) out.append(envelope.trailer, envelope.default_strength);
+    out.append(envelope.trailer, envelope.suffix);
+    return {out.finish(), STR(""), 0};
+  }
+  bool has_strength = false;
   unsigned groups = frame_count;
   if constexpr (with_video) {
     for (Size i = 0; i < part_count; ++i) {
@@ -40,13 +103,23 @@ Fragment render(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes su
   }
   Size metadata = Size(groups) * 28;
   Storage directory = storage(metadata + groups * 8);
-  Writer out = writer(length(prefix) + length(content) + length(suffix));
-  out.append(prefix);
   unsigned group = 0;
   for (Size i = 0; i < part_count; ++i) {
     auto part = loom::buffer::view<6>(loom::buffer::cast<const unsigned>(parts), at(i * 24), {});
     if (part[0] == 0) {
-      out.append(content, {part[1], part[2]});
+      Slice text = {part[1], part[2]};
+      if (envelope.default_strength.length) {
+        // A directive may span adjacent text parts. A real photo separates them.
+        while (i + 1 < part_count) {
+          auto next = loom::buffer::view<3>(loom::buffer::cast<const unsigned>(parts), at((i + 1) * 24), {});
+          if (next[0] != 0) break;
+          text.length += next[2];
+          ++i;
+        }
+        if (system_content(out, content, text)) has_strength = true;
+      } else {
+        out.append(content, text);
+      }
       continue;
     }
     bool video = part[0] == 2;
@@ -101,17 +174,27 @@ Fragment render(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes su
     }
     out.append(video ? STR("<|vid_end|>") : STR("<|image_end|>"));
   }
-  out.append(suffix);
+  if (!has_strength) out.append(envelope.trailer, envelope.default_strength);
+  out.append(envelope.trailer, envelope.suffix);
   return {out.finish(), read_only(directory), groups};
 }
 }  // namespace
 
 Fragment stills(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes suffix, Size part_count, unsigned budget) {
-  return render<false>(prefix, content, parts, frames, suffix, part_count, budget, 0);
+  Envelope framing = {STR(""), prefix, {0, length(prefix)}, suffix, {0, 0}, {0, length(suffix)}};
+  return render<false>(framing, content, parts, frames, part_count, budget, 0);
 }
 
-Fragment media(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes suffix, Size part_count, unsigned image_budget, unsigned video_budget) {
-  if (!video_budget) return stills(prefix, content, parts, frames, suffix, part_count, image_budget);
-  return render<true>(prefix, content, parts, frames, suffix, part_count, image_budget, video_budget);
+Fragment message(Bytes context, Size ordinal, Bytes content, Bytes parts, Bytes frames, Size part_count, Bytes reasoning, Bytes calls, Bytes role, unsigned image_budget, unsigned video_budget) {
+  auto cuts = message_bounds(loom::buffer::cast<const Size>(context), ordinal);
+  bool assistant = (length(reasoning) || length(calls)) && equal(role, STR("assistant"));
+  Envelope framing = {assistant ? reasoning : STR(""), context, {cuts[0], cuts[1] - cuts[0]},
+                      context, {cuts[1], cuts[2] - cuts[1]}, {cuts[2], cuts[3] - cuts[2]}};
+  if (assistant && length(calls)) {
+    if (length(frames)) return {STR("Muse omits the content of an assistant turn containing tool calls; put its media in a separate turn"), STR(""), -1};
+    content = calls;
+  }
+  if (!video_budget) return render<false>(framing, content, parts, frames, part_count, image_budget, 0);
+  return render<true>(framing, content, parts, frames, part_count, image_budget, video_budget);
 }
 }  // namespace muse::chat

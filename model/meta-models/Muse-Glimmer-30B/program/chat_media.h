@@ -21,8 +21,14 @@ struct Fragment {
 // A still-only registration has no video timestamp formatter in its VM closure.
 [[loom::symbol("muse.chat.stills")]] Fragment stills(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes suffix, Size part_count, unsigned budget);
 
-// Prefix and suffix come from the chat template. Parts address the decoded
-// content and native display-frame directory for this message. A zero video
-// budget selects a registration that accepts only still images.
-[[loom::symbol("muse.chat.media")]] Fragment media(Bytes prefix, Bytes content, Bytes parts, Bytes frames, Bytes suffix, Size part_count, unsigned image_budget, unsigned video_budget);
+// The request plan starts with four byte offsets per message. They delimit
+// the prefix, optional default reasoning line, and suffix in the same buffer.
+// Native message content and decoded frames are supplied separately.
+constexpr Size message_record_bytes = 4 * sizeof(Size);
+template <typename Word>
+[[loom::inline]] static auto message_bounds(loom::type::buffer<Word> storage, Size ordinal) {
+  return loom::buffer::view<4>(storage, text::json::at(ordinal * message_record_bytes), {});
+}
+
+[[loom::symbol("muse.chat.message")]] Fragment message(Bytes context, Size ordinal, Bytes content, Bytes parts, Bytes frames, Size part_count, Bytes reasoning, Bytes calls, Bytes role, unsigned image_budget, unsigned video_budget);
 }  // namespace muse::chat
