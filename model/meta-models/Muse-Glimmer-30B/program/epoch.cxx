@@ -27,8 +27,9 @@ void muse_epoch_unpack(Word capacity, const Epoch* epoch, const Address* directo
   const auto& span = epoch->span(owner);
   if (group == 0 && owner == 0 && lane == 0) {
     // Short packets use row projections. Matrix packets round to a 64-row tile.
-    rounded[0] = epoch->rows <= 8 ? epoch->rows : (epoch->rows + 63) / 64 * 64;
-    rounded[1] = epoch->scores <= 8 ? epoch->scores : (epoch->scores + 63) / 64 * 64;
+    rounded[0] = epoch->rows <= 32 ? epoch->rows : (epoch->rows + 63) / 64 * 64;
+    rounded[2] = (epoch->rows + 63) / 64 * 64;
+    rounded[1] = epoch->scores <= 32 ? epoch->scores : (epoch->scores + 63) / 64 * 64;
   }
   auto pages = sequence::resident::page_map(directory, span.resident);
   Word first_scored = span.length - span.scores();

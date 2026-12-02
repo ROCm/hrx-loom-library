@@ -1,0 +1,188 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @muse.capacity : index
+
+config.decl @muse.pool : index
+
+config.decl @muse.pages : index
+
+config.decl @muse.spans : index
+
+command.decl @muse_layers(%capacity: index, %slots: index, %pages: index) launch(%weights: buffer, %live: view<1xi32>, %padded: view<1xi32>, %tokens: buffer, %records: buffer, %directory: buffer, %destinations: buffer, %phases: buffer, %cache: buffer, %normalized: buffer)
+
+command.decl @muse_layers_with_features(%capacity: index, %slots: index, %pages: index) launch(%weights: buffer, %live: view<1xi32>, %padded: view<1xi32>, %tokens: buffer, %records: buffer, %directory: buffer, %destinations: buffer, %phases: buffer, %cache: buffer, %normalized: buffer, %features: buffer)
+
+kernel.decl @muse_epoch_unpack(%rows: i32, %spans: i32, %units: i32) launch(%capacity: i32, %epoch: buffer, %directory: buffer, %records: buffer, %destinations: buffer, %phases: buffer, %selections: buffer, %rounded: buffer)
+
+kernel.decl @muse_gather_scores(%rows: i32) launch(%selected: buffer, %normalized: buffer, %scores: buffer)
+
+kernel.decl @text_epoch_feedback(%spans: i32, %units: i32) launch(%epoch: buffer, %tokens: buffer, %predictions: buffer, %out: buffer)
+
+command.decl @muse_pack(%schedule: i32, %width: index) launch(%live: view<1xi32>, %input: buffer, %scales: buffer, %packed: buffer)
+
+command.decl @muse_project(%tile: index, %format: index, %contract: i1, %width: index, %columns: index, %grid: i32) launch(%rows: view<1xi32>, %packed: buffer, %scales: buffer, %weight: buffer, %logits: buffer)
+
+template.decl @sampling.categorical_f32(%cols: index, %logits: buffer, %origin: offset, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+kernel.decl @muse_shape_logits(%rows: index, %columns: index) launch(%columns_arg: index, %logits: buffer)
+
+kernel.def @muse_sample(%rows: i32) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %bounded = scalar.assume %rows [range(%rows, 0, 8192)] : i32
+  %active = index.cast %bounded : i32 to index
+  kernel.launch.config workgroups(%active, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%epoch: buffer, %selected: buffer, %logits: buffer, %predictions: buffer) {
+  %i = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : index
+  %entry = index.constant 8 : offset
+  %word = index.constant 4 : offset
+  %at = index.scale %i, %entry : index, offset -> offset
+  %selection = buffer.view %selected[%at] : buffer -> view<2xi32>
+  %raw_owner = view.load %selection[1] : view<2xi32> -> i32
+  %row = view.load %selection[0] : view<2xi32> -> i32
+  %owner = index.cast %raw_owner : i32 to index
+  %width = index.constant 72 : offset
+  %header = index.constant 40 : offset
+  %relative = index.scale %owner, %width : index, offset -> offset
+  %span = index.add %header, %relative : offset
+  %s = buffer.view %epoch[%span] : buffer -> view<18xi32>
+  %f = buffer.view %epoch[%span] : buffer -> view<18xf32>
+  %temp = view.load %f[12] : view<18xf32> -> f32
+  %p = view.load %f[13] : view<18xf32> -> f32
+  %k = view.load %s[14] : view<18xi32> -> i32
+  %low = view.load %s[16] : view<18xi32> -> i32
+  %high = view.load %s[17] : view<18xi32> -> i32
+  %lo = scalar.extui %low : i32 to i64
+  %hi = scalar.extui %high : i32 to i64
+  %shift = scalar.constant 32 : i64
+  %upper = scalar.shli %hi, %shift : i64
+  %seed = scalar.ori %upper, %lo : i64
+  %first = view.load %s[4] : view<18xi32> -> i32
+  %base = view.load %s[1] : view<18xi32> -> i32
+  %in_span = scalar.subi %row, %first : i32
+  %position = scalar.addi %base, %in_span : i32
+  %pos = scalar.extui %position : i32 to i64
+  %cols = index.constant 202048 : index
+  %stride = index.constant 808192 : offset
+  %origin = index.scale %i, %stride : index, offset -> offset
+  %id = template.apply<@sampling.categorical_f32>(%cols, %logits, %origin, %temp, %p, %k, %seed, %pos) : (index, buffer, offset, f32, f32, i32, i64, i64) -> (i32)
+  %writes = index.cmp eq, %lane, %zero : index
+  scf.if %writes {
+    %offset = index.scale %i, %word : index, offset -> offset
+    %out = buffer.view %predictions[%offset] : buffer -> view<1xi32>
+    view.store %id, %out[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+command.decl @muse_dflash_warm(%capacity: index, %slots: index, %first_plane: index, %live_rows: i32, %panel: i32, %schedule: i32) launch(%draft: buffer, %live: view<1xi32>, %padded: view<1xi32>, %scheduled: view<1xi32>, %features: buffer, %destinations: buffer, %phases: buffer, %cache: buffer)
+
+command.def @advance_target(%trained: i1) launch(%weights: buffer, %draft: buffer, %workspace: buffer, %epoch: buffer, %directory: buffer, %cache: buffer, %tokens: buffer, %result: buffer) {
+  %capacity = config.get @muse.capacity : index
+  %slots = config.get @muse.pool : index
+  %pages = config.get @muse.pages : index
+  %zero = index.constant 0 : offset
+  %score_at = index.constant 12 : offset
+  %count = buffer.view %epoch[%zero] : buffer -> view<1xi32>
+  %scores = buffer.view %epoch[%score_at] : buffer -> view<1xi32>
+  %meta = buffer.view %epoch[%zero] : buffer -> view<10xi32>
+  %live = view.load %count[0] : view<1xi32> -> i32
+  %spans = view.load %meta[2] : view<10xi32> -> i32
+  %n_scores = view.load %scores[0] : view<1xi32> -> i32
+  %tile = scalar.constant 64 : i32
+  %bias = scalar.constant 63 : i32
+  %score_ceil = scalar.addi %n_scores, %bias : i32
+  %score_tiles = scalar.divui %score_ceil, %tile : i32
+  %round_scores = scalar.muli %score_tiles, %tile : i32
+  %limit = scalar.constant 32 : i32
+  %few = scalar.cmpi ule, %n_scores, %limit : i32
+  %score_rows = scf.select %few, %n_scores, %round_scores : i32
+  %word = index.constant 4 : offset
+  %pair = index.constant 8 : offset
+  %record = index.constant 16 : offset
+  %angles = index.constant 512 : offset
+  %hidden = index.constant 26624 : offset
+  %packed_hidden = index.constant 13312 : offset
+  %vocabulary = index.constant 808192 : offset
+  %records_bytes = index.scale %capacity, %record : index, offset -> offset
+  %list_bytes = index.scale %capacity, %word : index, offset -> offset
+  %pair_bytes = index.scale %capacity, %pair : index, offset -> offset
+  %phase_bytes = index.scale %capacity, %angles : index, offset -> offset
+  %hidden_bytes = index.scale %capacity, %hidden : index, offset -> offset
+  %packed_bytes = index.scale %capacity, %packed_hidden : index, offset -> offset
+  %span_capacity = config.get @muse.spans : index
+  %max_scores = index.constant 16 : index
+  %small_cap = index.constant 32 : index
+  %tile_rows = index.constant 64 : index
+  %ceil_bias = index.constant 63 : index
+  %limit_scores = index.mul %span_capacity, %max_scores : index
+  %bounded_scores_capacity = index.min %capacity, %limit_scores : index
+  %use_dense = index.cmp ugt, %bounded_scores_capacity, %small_cap : index
+  %ceil_score_capacity = index.add %bounded_scores_capacity, %ceil_bias : index
+  %score_panels = index.div %ceil_score_capacity, %tile_rows : index
+  %dense_score_capacity = index.mul %score_panels, %tile_rows : index
+  %projection_capacity = scf.select %use_dense, %dense_score_capacity, %bounded_scores_capacity : index
+  %logit_bytes = index.scale %projection_capacity, %vocabulary : index, offset -> offset
+  %records = buffer.alloca<global> align(256) %records_bytes : buffer
+  %destinations = buffer.alloca<global> align(256) %list_bytes : buffer
+  %phases = buffer.alloca<global> align(256) %phase_bytes : buffer
+  %normalized = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %selection = buffer.alloca<global> align(256) %pair_bytes : buffer
+  %values = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+  %scales = buffer.alloca<global> align(256) %pair_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  %predictions = buffer.alloca<global> align(256) %list_bytes : buffer
+  %width = index.constant 6656 : index
+  %columns = index.constant 202048 : index
+  %format = index.constant 8 : index
+  %contract = scalar.constant true : i1
+  %units = target.execution.unit.count : index
+  %cu = index.cast %units : index to i32
+  %capacity32 = index.cast %capacity : index to i32
+  kernel.launch @muse_epoch_unpack[%live, %spans, %cu](%capacity32, %epoch, %directory, %records, %destinations, %phases, %selection, %workspace) : [i32, i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %rounded = buffer.view %workspace[%zero] : buffer -> view<1xi32>
+  scf.if %trained {
+    %feature_stride = index.constant 133120 : offset
+    %feature_bytes = index.scale %capacity, %feature_stride : index, offset -> offset
+    %features = buffer.alloca<global> align(256) %feature_bytes : buffer
+    %draft_tile_offset = index.constant 8 : offset
+    %draft_padded = buffer.view %workspace[%draft_tile_offset] : buffer -> view<1xi32>
+    command.launch @muse_layers_with_features[%capacity, %slots, %pages](%weights, %count, %rounded, %tokens, %records, %directory, %destinations, %phases, %cache, %normalized, %features) : [index, index, index](buffer, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    %draft_rows = view.load %draft_padded[0] : view<1xi32> -> i32
+    %first_plane = index.constant 26 : index
+    %warm_schedule = view.load %rounded[0] : view<1xi32> -> i32
+    command.launch @muse_dflash_warm[%capacity, %slots, %first_plane, %live, %draft_rows, %warm_schedule](%draft, %count, %draft_padded, %rounded, %features, %destinations, %phases, %cache) : [index, index, index, i32, i32, i32](buffer, view<1xi32>, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer)
+  } else {
+    command.launch @muse_layers[%capacity, %slots, %pages](%weights, %count, %rounded, %tokens, %records, %directory, %destinations, %phases, %cache, %normalized) : [index, index, index](buffer, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @muse_gather_scores[%n_scores](%selection, %normalized, %values) : [i32](buffer, buffer, buffer)
+  command.launch @muse_pack[%score_rows, %width](%scores, %values, %scales, %packed) : [i32, index](view<1xi32>, buffer, buffer, buffer)
+  %table = command.parameter %weights, "output.weight" : view<202048x7072xi8>
+  %weight = command.parameter.base %table : view<202048x7072xi8> -> buffer
+  %score_pad_at = index.constant 4 : offset
+  %score_count = buffer.view %workspace[%score_pad_at] : buffer -> view<1xi32>
+  %projection_tile = index.constant 64 : index
+  command.launch @muse_project[%projection_tile, %format, %contract, %width, %columns, %score_rows](%score_count, %packed, %scales, %weight, %logits) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+  %bounded_scores = scalar.assume %n_scores [range(%n_scores, 0, 8192)] : i32
+  %scored = index.cast %bounded_scores : i32 to index
+  kernel.launch @muse_shape_logits[%scored, %columns](%columns, %logits) : [index, index](index, buffer)
+  kernel.launch @muse_sample[%n_scores](%epoch, %selection, %logits, %predictions) : [i32](buffer, buffer, buffer, buffer)
+  kernel.launch @text_epoch_feedback[%spans, %cu](%epoch, %tokens, %predictions, %result) : [i32, i32](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @advance() launch(%weights: buffer, %workspace: buffer, %epoch: buffer, %directory: buffer, %cache: buffer, %tokens: buffer, %result: buffer) {
+  %trained = scalar.constant false : i1
+  command.launch @advance_target[%trained](%weights, %weights, %workspace, %epoch, %directory, %cache, %tokens, %result) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @advance_trained() launch(%weights: buffer, %draft: buffer, %workspace: buffer, %epoch: buffer, %directory: buffer, %cache: buffer, %tokens: buffer, %result: buffer) {
+  %trained = scalar.constant true : i1
+  command.launch @advance_target[%trained](%weights, %draft, %workspace, %epoch, %directory, %cache, %tokens, %result) : [i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -1,5 +1,7 @@
 # Muse Glimmer 30B
 
+The [user overview](OVERVIEW.md) describes the chat presets. Build the source and bytecode packages with `bazel build //model/meta-models/Muse-Glimmer-30B:source //model/meta-models/Muse-Glimmer-30B:archive`. Each package contains the service programs and a card that selects its tokenizer and checkpoints.
+
 The decoder uses the Muse Glimmer GGUF with Q8_0 attention and Q4_K feed-forward weights. Its 52 layers repeat a group of three sliding-window attention layers with rotary positions and one global attention layer without rotary positions. Each attention result is gated before output projection. Each residual branch has its own learned post-normalization. [Publisher model](https://huggingface.co/meta-models/Muse-Glimmer-30B) · [GGUF checkpoint](https://huggingface.co/ggml-org/Muse-Glimmer-30B-GGUF)
 
 The `muse_layers` command takes packed token IDs, a resident page directory, a persistent KV pool, and the GGUF parameter binding. One layer loop selects each weight by its checkpoint name and layer index, runs the local or global attention policy, and leaves normalized rows for the vocabulary projection. The caller owns the cache and can use different resident and page assignments on successive executions. [Decoder command](program/layers.loom)
