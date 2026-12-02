@@ -73,3 +73,18 @@ the 64-row schedule and 128 channels for the wider schedules. A fused tile
 covers 64 channels at every size. The output width must be a multiple of
 that channel count. The input width must be a multiple of 64 for Q8_0 or
 256 for the K-quant formats.
+
+### Dense floating-point projections
+
+Use `linear_panel_grid(rows, outputs, units)` in the launch configuration and
+`@linear.panel.project` in the kernel body. Activations have shape
+`[rows, inputs]`, weights have shape `[outputs, inputs]`, and an optional
+F32 bias has one entry per output channel. Both matrices are row-major. The
+input width must be a multiple of four and the output width a multiple of 128.
+
+One workgroup projects 64 rows onto 128 channels at a time. Groups reuse their
+weights across input rows and stride to further row tiles as the input grows.
+F32 or packed activations and weights feed F16 or BF16 products with F32
+accumulation and output. The caller selects the arithmetic independently of
+weight storage, so Inkling can read packed filters and Muse can read its
+original F32 patch filter through the same [projection](panel.loom).

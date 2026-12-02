@@ -15,7 +15,8 @@ static kernel::configuration patch_grid(unsigned columns, unsigned rows, unsigne
 // The checkpoint resizes its learned grid to [patch columns, patch rows] and
 // flattens it onto the row-major patch sequence. Height is consequently the
 // inner interpolation extent. A square image cannot distinguish these orders.
-[[loom::kernel(patch_grid)]] void muse_vision_patch_position(unsigned columns, unsigned rows, const float* positions, float* patches) {
+[[loom::kernel(patch_grid)]] void muse_vision_patch_position(const unsigned* grid, const float* positions, float* patches) {
+  unsigned columns = grid[0], rows = grid[1];
   for (unsigned row = kernel::workgroup::id.x; row < columns * rows; row += unsigned(kernel::workgroup::count.x)) {
     auto x = vision::position::axis(row % rows, rows, 32);
     auto y = vision::position::axis(row / rows, columns, 32);

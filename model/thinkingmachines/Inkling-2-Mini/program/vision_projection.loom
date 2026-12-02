@@ -1,4 +1,6 @@
-template.decl @tensor.matrix.linear_half_f32(%row_tile: index, %output_tile: index, %rows: index, %inputs: index, %output_columns: index, %input_f32: i1, %weight_f32: i1, %packed_weight_bf16: i1, %bf16: i1, %has_bias: i1, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+func.decl pure @linear_panel_grid(%count: i32, %outputs: index, %units: index) -> (index, index)
+
+template.decl @linear.panel.project(%rows: index, %inputs: index, %outputs: index, %input_f32: i1, %weight_f32: i1, %weight_bf16: i1, %product_bf16: i1, %has_bias: i1, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
 
 // A projected image row merges four patches. The encoder also prepends a
 // class token; the two final merger matrices operate on the merged rows.
@@ -19,52 +21,6 @@ func.def readonly inline @inkling_vision_projection_rows(%shape: buffer, %encode
   func.return %rows : index
 }
 
-// All projection kernels use the same distribution. Large inputs stride over
-// row tiles once four workgroups per compute unit (or one per output tile)
-// are present; physical dispatch size stays bounded as images grow.
-func.def pure inline @inkling_vision_row_tiles(%rows: index) -> (index) {
-  %tile = index.constant 64 : index
-  %mask = index.constant 63 : index
-  %rounded = index.add %rows, %mask : index
-  %row_tiles = index.div %rounded, %tile : index
-  func.return %row_tiles : index
-}
-
-func.def pure inline @inkling_vision_projection_grid(%count: i32, %outputs: index, %units: index) -> (index, index) {
-  %wide = scalar.extui %count : i32 to i64
-  %rows = index.cast %wide : i64 to index
-  %c1 = index.constant 1 : index
-  %c4 = index.constant 4 : index
-  %width = index.constant 128 : index
-  %row_tiles = func.call pure @inkling_vision_row_tiles(%rows) : (index) -> (index)
-  %column_tiles = index.div %outputs, %width : index
-  %capacity = index.mul %units, %c4 : index
-  %extra = index.sub %column_tiles, %c1 : index
-  %round_up = index.add %capacity, %extra : index
-  %row_capacity = index.div %round_up, %column_tiles : index
-  %fit = index.cmp ule, %row_tiles, %row_capacity : index
-  %groups = scf.select %fit, %row_tiles, %row_capacity : index
-  func.return %groups, %column_tiles : index, index
-}
-
-template.decl @inkling.vision.project(%rows: index, %inputs: index, %outputs: index, %patch_filter: i1, %has_bias: i1, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
-
-template.def<@inkling.vision.project> device @inkling_vision_project(%rows: index, %inputs: index, %outputs: index, %patch_filter: i1, %has_bias: i1, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
-  %row_tiles = func.call pure @inkling_vision_row_tiles(%rows) : (index) -> (index)
-  // The patch filter pairs F16 pixels with F32 weights. Every other linear
-  // pairs F32 activations with the stored BF16 weights.
-  %yes = scalar.constant true : i1
-  %dense = scalar.xori %patch_filter, %yes : i1
-  %f16_product = scalar.constant false : i1
-  %first = kernel.workgroup.id<x> : index
-  %step = kernel.workgroup.count<x> : index
-  %column_tile = kernel.workgroup.id<y> : index
-  scf.for %row_tile = [%first to %row_tiles step %step] {
-    template.apply<@tensor.matrix.linear_half_f32>(%row_tile, %column_tile, %rows, %inputs, %outputs, %dense, %patch_filter, %dense, %f16_product, %has_bias, %input, %weight, %bias, %output) : (index, index, index, index, index, i1, i1, i1, i1, i1, buffer, buffer, buffer, buffer)
-  }
-  template.return
-}
-
 // Each encoder matrix adds a learned bias. The two merger matrices publish
 // an unbiased product. Both read F32 activations and BF16 checkpoint weights.
 // Staging both as F16 retains three more significand bits in the activations,
@@ -73,15 +29,16 @@ kernel.def @inkling_vision_linear(%count: i32, %outputs: index) {
   %c1 = index.constant 1 : index
   %threads = index.constant 256 : index
   %units = target.execution.unit.count : index
-  %x, %y = func.call pure @inkling_vision_projection_grid(%count, %outputs, %units) : (i32, index, index) -> (index, index)
+  %x, %y = func.call pure @linear_panel_grid(%count, %outputs, %units) : (i32, index, index) -> (index, index)
   kernel.launch.config workgroups(%x, %y, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%shape: buffer, %encoder: i32, %inputs: index, %outputs: index, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
   %rows = func.call readonly @inkling_vision_projection_rows(%shape, %encoder) : (buffer, i32) -> (index)
   %c0_i32 = scalar.constant 0 : i32
   %has_bias = scalar.cmpi ne, %encoder, %c0_i32 : i32
-  %patch_filter = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
   %trained_inputs = index.assume %inputs [range(%inputs, 1024, 4096), multiple_of(%inputs, 1024)] : index
-  template.apply<@inkling.vision.project>(%rows, %trained_inputs, %outputs, %patch_filter, %has_bias, %activation, %weight, %bias, %output) : (index, index, index, i1, i1, buffer, buffer, buffer, buffer)
+  template.apply<@linear.panel.project>(%rows, %trained_inputs, %outputs, %yes, %no, %yes, %no, %has_bias, %activation, %weight, %bias, %output) : (index, index, index, i1, i1, i1, i1, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -93,7 +50,7 @@ kernel.def @inkling_vision_patch_linear(%count: i32) {
   %c1 = index.constant 1 : index
   %threads = index.constant 256 : index
   %units = target.execution.unit.count : index
-  %x, %y = func.call pure @inkling_vision_projection_grid(%count, %width, %units) : (i32, index, index) -> (index, index)
+  %x, %y = func.call pure @linear_panel_grid(%count, %width, %units) : (i32, index, index) -> (index, index)
   kernel.launch.config workgroups(%x, %y, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%shape: buffer, %patches: buffer, %filter: buffer, %output: buffer) {
   %encoder = scalar.constant 1 : i32
@@ -103,6 +60,6 @@ kernel.def @inkling_vision_patch_linear(%count: i32) {
   %no = scalar.constant false : i1
   %yes = scalar.constant true : i1
   %bias = buffer.null : buffer
-  template.apply<@inkling.vision.project>(%rows, %inputs, %outputs, %yes, %no, %patches, %filter, %bias, %output) : (index, index, index, i1, i1, buffer, buffer, buffer, buffer)
+  template.apply<@linear.panel.project>(%rows, %inputs, %outputs, %no, %yes, %no, %no, %no, %patches, %filter, %bias, %output) : (index, index, index, i1, i1, i1, i1, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
