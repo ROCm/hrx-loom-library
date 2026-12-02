@@ -5,9 +5,9 @@ func.decl pure @linear_panel_grid(%count: i32, %outputs: index, %units: index) -
 
 template.decl @linear.panel.project(%rows: index, %inputs: index, %outputs: index, %input_f32: i1, %weight_f32: i1, %weight_bf16: i1, %product_bf16: i1, %has_bias: i1, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
 
-// Each row is one 14x14 RGB patch in checkpoint [channel, y, x] order.
-// Filter coefficients stay F32 in the GGUF. The matrix stages both operands
-// as F16 and accumulates each of 1536 output channels in F32.
+// The GGUF filter sums the two learned time slices for a repeated frame.
+// A distinct pair uses the original BF16 matrix on [time, RGB, y, x] patches.
+// Each launch specializes its filter format before staging operands in F16.
 kernel.def @muse_vision_patch_linear(%rows: i32) {
   %outputs = index.constant 1536 : index
   %one = index.constant 1 : index
@@ -15,18 +15,21 @@ kernel.def @muse_vision_patch_linear(%rows: i32) {
   %units = target.execution.unit.count : index
   %x, %y = func.call pure @linear_panel_grid(%rows, %outputs, %units) : (i32, index, index) -> (index, index)
   kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%shape: view<2xi32>, %pixels: buffer, %filter: buffer, %patches: buffer) {
+} launch(%paired: i1, %shape: view<2xi32>, %pixels: buffer, %filter: buffer, %patches: buffer) {
   %columns = view.load %shape[0] : view<2xi32> -> i32
   %height = view.load %shape[1] : view<2xi32> -> i32
   %patches_i32 = scalar.muli %columns, %height : i32
   %count = scalar.assume %patches_i32 [range(%patches_i32, 4, 16384)] : i32
   %rows = index.cast %count : i32 to index
-  %inputs = index.constant 588 : index
+  %one_frame = index.constant 588 : index
+  %two_frames = index.constant 1176 : index
+  %inputs = scf.select %paired, %two_frames, %one_frame : index
   %outputs = index.constant 1536 : index
   %no = scalar.constant false : i1
   %yes = scalar.constant true : i1
+  %weight_f32 = scalar.xori %paired, %yes : i1
   %bias = buffer.null : buffer
-  template.apply<@linear.panel.project>(%rows, %inputs, %outputs, %no, %yes, %no, %no, %no, %pixels, %filter, %bias, %patches) : (index, index, index, i1, i1, i1, i1, i1, buffer, buffer, buffer, buffer)
+  template.apply<@linear.panel.project>(%rows, %inputs, %outputs, %no, %weight_f32, %paired, %no, %no, %pixels, %filter, %bias, %patches) : (index, index, index, i1, i1, i1, i1, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -80,13 +83,30 @@ kernel.def @muse_vision_adapter_linear(%count: i32, %outputs: index) {
 // The two grid words describe this frame's physical patch columns and rows.
 // Both kernels consume the same geometry. The trained position table and
 // filter can be shared by every frame, irrespective of its aspect ratio.
-command.def public @muse_vision_patch_features() launch(%shape: view<2xi32>, %pixels: buffer, %filter: buffer, %positions: buffer, %features: buffer) {
+command.def public @muse_vision_patch_features(%with_video: i1) launch(%shape: view<2xi32>, %frame_info: buffer, %pixels: buffer, %still_filter: buffer, %video_filter: buffer, %positions: buffer, %features: buffer) {
   %columns = view.load %shape[0] : view<2xi32> -> i32
   %height = view.load %shape[1] : view<2xi32> -> i32
   %count = scalar.muli %columns, %height : i32
   %available = target.execution.unit.count : index
   %units = index.cast %available : index to i32
-  kernel.launch @muse_vision_patch_linear[%count](%shape, %pixels, %filter, %features) : [i32](view<2xi32>, buffer, buffer, buffer)
+  %no = scalar.constant false : i1
+  scf.if %with_video {
+    %info_offset = index.constant 8 : offset
+    %info = buffer.view %frame_info[%info_offset] : buffer -> view<1xi32>
+    %frames = view.load %info[0] : view<1xi32> -> i32
+    %two = scalar.constant 2 : i32
+    %zero = scalar.constant 0 : i32
+    %yes = scalar.constant true : i1
+    %paired = scalar.cmpi eq, %frames, %two : i32
+    %still_rows = scf.select %paired, %zero, %count : i32
+    %video_rows = scf.select %paired, %count, %zero : i32
+    command.concurrent {
+      kernel.launch @muse_vision_patch_linear[%still_rows](%no, %shape, %pixels, %still_filter, %features) : [i32](i1, view<2xi32>, buffer, buffer, buffer)
+      kernel.launch @muse_vision_patch_linear[%video_rows](%yes, %shape, %pixels, %video_filter, %features) : [i32](i1, view<2xi32>, buffer, buffer, buffer)
+    }
+  } else {
+    kernel.launch @muse_vision_patch_linear[%count](%no, %shape, %pixels, %still_filter, %features) : [i32](i1, view<2xi32>, buffer, buffer, buffer)
+  }
   kernel.launch @muse_vision_patch_position[%columns, %height, %units](%shape, %positions, %features) : [i32, i32, i32](view<2xi32>, buffer, buffer)
   command.return
 }

@@ -3,11 +3,15 @@
 
 config.decl @muse.vision.image_tokens : index
 
+config.decl @muse.vision.video : i1
+
+func.decl pure @muse.vision.patch_plane_capacity(%capacity: index, %with_video: i1) -> (index)
+
 template.decl @vision.resize.workspace() -> (buffer, buffer)
 
-template.decl @vision.resize.bands(%fixed: i1, %patch_side: index, %tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer, %panel_buffer: buffer, %accumulator_buffer: buffer)
+template.decl @vision.resize.bands(%fixed: i1, %patch_side: index, %patch_frames: index, %tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer, %panel_buffer: buffer, %accumulator_buffer: buffer)
 
-command.decl @muse_vision_encode(%capacity: index) launch(%weights: buffer, %grid: view<2xi32>, %pixels: buffer, %features: buffer)
+command.decl @muse_vision_encode_group(%capacity: index, %with_video: i1) launch(%weights: buffer, %grid: view<2xi32>, %frame_info: buffer, %pixels: buffer, %features: buffer)
 
 // One prepared stage covers every admitted grid. The finite input starts
 // with the range of the requested image. Its group carries the two resized
@@ -19,7 +23,7 @@ kernel.def @muse_vision_pixels() {
   %threads = index.constant 256 : index
   %groups = index.mul %units, %four : index
   kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%threads, %one, %one) : index
-} launch(%input: buffer, %grid: view<2xi32>, %patches: buffer) {
+} launch(%with_video: i1, %input: buffer, %grid: view<3xi32>, %patches: buffer) {
   %origin = index.constant 0 : offset
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
@@ -33,6 +37,16 @@ kernel.def @muse_vision_pixels() {
   // The VM admits source axes through 4096 and aligns the resized axes to 28.
   %width = scalar.assume %raw_width [range(%raw_width, 28, 4116), multiple_of(%raw_width, 28)] : i32
   %height = scalar.assume %raw_height [range(%raw_height, 28, 4116), multiple_of(%raw_height, 28)] : i32
+  %frames = scf.if %with_video -> (index) {
+    %first_plane = view.load %descriptor[2] : view<4xi32> -> i32
+    %last_plane = view.load %descriptor[3] : view<4xi32> -> i32
+    %distinct = scalar.cmpi ne, %first_plane, %last_plane : i32
+    %two = index.constant 2 : index
+    %count = scf.select %distinct, %two, %one : index
+    scf.yield %count : index
+  } else {
+    scf.yield %one : index
+  }
   %group = kernel.workgroup.id<x> : index
   %lane = kernel.workitem.id<x> : index
   %first_group = index.cmp eq, %group, %zero : index
@@ -42,8 +56,10 @@ kernel.def @muse_vision_pixels() {
     %side = scalar.constant 14 : i32
     %columns = scalar.divui %width, %side : i32
     %rows = scalar.divui %height, %side : i32
-    view.store %columns, %grid[0] : i32, view<2xi32>
-    view.store %rows, %grid[1] : i32, view<2xi32>
+    %frame_word = index.cast %frames : index to i32
+    view.store %columns, %grid[0] : i32, view<3xi32>
+    view.store %rows, %grid[1] : i32, view<3xi32>
+    view.store %frame_word, %grid[2] : i32, view<3xi32>
   }
   %width_index = index.cast %width : i32 to index
   %height_index = index.cast %height : i32 to index
@@ -63,23 +79,28 @@ kernel.def @muse_vision_pixels() {
   scf.for %tile = [%group to %tiles step %groups] {
     %x = index.rem %tile, %x_tiles : index
     %y = index.div %tile, %x_tiles : index
-    template.apply<@vision.resize.bands>(%fixed, %patch_side, %x, %y, %one, %zero, %zero, %origin, %input, %patches, %panel, %sums) : (i1, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+    scf.for %frame = [%zero to %frames step %one] {
+      template.apply<@vision.resize.bands>(%fixed, %patch_side, %frames, %x, %y, %one, %zero, %frame, %origin, %input, %patches, %panel, %sums) : (i1, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+    }
   }
   kernel.return
 }
 
 // The filter writes directly into the projection's channel-major F16 patches.
-// Only the two-word grid and those patches survive into the encoder command.
+// The encoder reads the patch dimensions and temporal extent from the same grid.
 command.def public @muse_project_pixels() launch(%weights: buffer, %request: buffer, %features: buffer) {
   %capacity = config.get @muse.vision.image_tokens : index
   %origin = index.constant 0 : offset
-  %grid_bytes = index.constant 8 : offset
+  %with_video = config.get @muse.vision.video : i1
+  %grid_bytes = index.constant 12 : offset
+  %capacity_in_planes = func.call pure @muse.vision.patch_plane_capacity(%capacity, %with_video) : (index, i1) -> (index)
   %bytes_per_cell = index.constant 4704 : offset
-  %bytes = index.scale %capacity, %bytes_per_cell : index, offset -> offset
+  %bytes = index.scale %capacity_in_planes, %bytes_per_cell : index, offset -> offset
   %grid_buffer = buffer.alloca<global> align(8) %grid_bytes : buffer
   %grid = buffer.view %grid_buffer[%origin] : buffer -> view<2xi32>
+  %info = buffer.view %grid_buffer[%origin] : buffer -> view<3xi32>
   %patches = buffer.alloca<global> align(256) %bytes : buffer
-  kernel.launch @muse_vision_pixels(%request, %grid, %patches) : (buffer, view<2xi32>, buffer)
-  command.launch @muse_vision_encode[%capacity](%weights, %grid, %patches, %features) : [index](buffer, view<2xi32>, buffer, buffer)
+  kernel.launch @muse_vision_pixels(%with_video, %request, %info, %patches) : (i1, buffer, view<3xi32>, buffer)
+  command.launch @muse_vision_encode_group[%capacity, %with_video](%weights, %grid, %grid_buffer, %patches, %features) : [index, i1](buffer, view<2xi32>, buffer, buffer, buffer)
   command.return
 }
