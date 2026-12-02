@@ -1,0 +1,117 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @attention.draft_block_f16(%capacity: index, %begin: index, %block_length: index, %token: index, %head: index, %position: index, %absolute: index, %logical: index, %pool: index, %page: index, %map_origin: offset, %key_origin: offset, %rows: buffer, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer)
+
+template.decl @convolution.grouped_causal_f32(%blocks: index, %length: index, %channels: index, %group_width: index, %branches: index, %taps: index, %branch: index, %input: buffer, %dynamic: buffer, %base: buffer, %output: buffer)
+
+template.decl @convolution.grouped_causal_add_f32(%blocks: index, %length: index, %channels: index, %group_width: index, %branches: index, %taps: index, %branch: index, %input: buffer, %dynamic: buffer, %base: buffer, %residual: buffer)
+
+template.decl @ggml.q8_0.decode_row_packet(%width: index, %input: buffer, %row_origin: offset, %packet: index) -> (vector<[%width]xf32>)
+
+func.decl pure @sequence_resident_row(%rows: buffer, %resident: index) -> (view<5xi64>)
+
+func.decl readonly @sequence_resident_map_origin(%entry: view<5xi64>) -> (i64)
+
+// Decode the unnormalized target embedding for the anchor and each mask token.
+// The draft checkpoint applies its own learned normalization in every block.
+kernel.def @muse_dflash_embed(%rows: i32) {
+  %count = scalar.assume %rows [range(%rows, 0, 8192)] : i32
+  %x = index.cast %count : i32 to index
+  %one = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%x, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%ids: buffer, %table: buffer, %output: buffer) {
+  %row = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %stride = index.constant 7072 : offset
+  %packet = index.constant 4 : index
+  %packets = index.constant 1664 : index
+  %threads = index.constant 128 : index
+  %tokens = buffer.view %ids[%origin] : buffer -> view<[%rows]xi32>
+  %id = view.load %tokens[%row] : view<[%rows]xi32> -> i32
+  %ordinal = index.cast %id : i32 to index
+  %token = index.assume %ordinal [range(%ordinal, 0, 202047)] : index
+  %source = index.scale %token, %stride : index, offset -> offset
+  %values = buffer.view %output[%origin] : buffer -> view<[%rows]x1664x4xf32>
+  scf.for %i = [%lane to %packets step %threads] {
+    %v = template.apply<@ggml.q8_0.decode_row_packet>(%packet, %table, %source, %i) : (index, buffer, offset, index) -> (vector<[%packet]xf32>)
+    %fixed = vector.slice %v[0] : vector<[%packet]xf32> -> vector<4xf32>
+    vector.store %fixed, %values[%row, %i, %zero] : vector<4xf32>, view<[%rows]x1664x4xf32>
+  }
+  kernel.return
+}
+
+// Each resident sees its own valid proposal length. Padding a different
+// resident to a longer offer cannot introduce mask keys into this query.
+kernel.def @muse_dflash_attention(%owners: index, %width: index) {
+  %heads = index.constant 32 : index
+  %threads = index.constant 256 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%width, %heads, %owners) workgroup_size(%threads, %one, %one) : index
+} launch(%capacity: index, %logical: index, %pool: index, %key_origin: offset, %owners: buffer, %directory: buffer, %queries: buffer, %private: buffer, %cache: buffer, %output: buffer) {
+  %owner = kernel.workgroup.id<z> : index
+  %width = kernel.workgroup.count<x> : index
+  %owner_count = kernel.workgroup.count<z> : index
+  %relative = kernel.workgroup.id<x> : index
+  %head = kernel.workgroup.id<y> : index
+  %origin = index.constant 0 : offset
+  %page = index.constant 16 : index
+  %one = index.constant 1 : index
+  %entries = buffer.view %owners[%origin] : buffer -> view<[%owner_count]x4xi32>
+  %id = view.load %entries[%owner, 0] : view<[%owner_count]x4xi32> -> i32
+  %anchor = view.load %entries[%owner, 1] : view<[%owner_count]x4xi32> -> i32
+  %n = view.load %entries[%owner, 3] : view<[%owner_count]x4xi32> -> i32
+  %resident = index.cast %id : i32 to index
+  %position = index.cast %anchor : i32 to index
+  %size = index.cast %n : i32 to index
+  %length = index.assume %size [range(%size, 2, 16)] : index
+  %last = index.sub %length, %one : index
+  %active_relative = index.min %relative, %last : index
+  %absolute = index.add %position, %active_relative : index
+  %begin = index.mul %owner, %width : index
+  %row = index.add %begin, %relative : index
+  %token = index.assume %row [ge(%row, 0), lt(%row, %capacity)] : index
+  %entry = func.call pure @sequence_resident_row(%directory, %resident) : (buffer, index) -> (view<5xi64>)
+  %map = func.call readonly @sequence_resident_map_origin(%entry) : (view<5xi64>) -> (i64)
+  %map_origin = index.cast %map : i64 to offset
+  template.apply<@attention.draft_block_f16>(%capacity, %begin, %length, %token, %head, %position, %absolute, %logical, %pool, %page, %map_origin, %key_origin, %directory, %queries, %private, %cache, %output) : (index, index, index, index, index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @muse_dflash_conv_prepare(%blocks: index, %length: index) {
+  %tiles = index.constant 13 : index
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%tiles, %length, %blocks) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %dynamic: buffer, %base: buffer, %output: buffer) {
+  %blocks = kernel.workgroup.count<z> : index
+  %length = kernel.workgroup.count<y> : index
+  %channels = index.constant 6656 : index
+  %group = index.constant 16 : index
+  %sides = index.constant 2 : index
+  %taps = index.constant 2 : index
+  %side = index.constant 0 : index
+  template.apply<@convolution.grouped_causal_f32>(%blocks, %length, %channels, %group, %sides, %taps, %side, %input, %dynamic, %base, %output) : (index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @muse_dflash_conv_finish(%blocks: index, %length: index) {
+  %tiles = index.constant 13 : index
+  %threads = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%tiles, %length, %blocks) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %dynamic: buffer, %base: buffer, %output: buffer) {
+  %blocks = kernel.workgroup.count<z> : index
+  %length = kernel.workgroup.count<y> : index
+  %channels = index.constant 6656 : index
+  %group = index.constant 16 : index
+  %sides = index.constant 2 : index
+  %taps = index.constant 2 : index
+  %side = index.constant 1 : index
+  template.apply<@convolution.grouped_causal_add_f32>(%blocks, %length, %channels, %group, %sides, %taps, %side, %input, %dynamic, %base, %output) : (index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
