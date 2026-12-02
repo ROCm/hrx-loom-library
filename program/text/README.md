@@ -22,6 +22,8 @@ in the first plan. The same provider maps selected target outputs to packed hidd
 
 The shared proposal encoder reserves one anchor per drafting resident. `text.epoch.verification_rows` divides the remaining target rows among a fully drafting cohort. `text.epoch.mixed_verification_rows` budgets proposals when ordinary decode or prefill shares the epoch. A model can match both budgets to its target matrix tile. Each request still obeys its own reservation, output limit, and measured acceptance. [Epoch encoder](epoch.loom)
 
+A drafter that evaluates a block of positions together can set `text.epoch.proposal_block_size` to the number of positions including its anchor. In a cohort of drafting requests, the encoder spends each resident’s available share on that block while its target confirms a third guess often enough. A run of rejected guesses reduces the depth for that resident. Its periodic probe tries the block again. The default block size of one uses the resident’s learned depth.
+
 A pooled decoder can use `text::epoch::Epoch` to read each resident's packed token and score ranges on the device. The target scores the last prompt row or the anchor and every proposed continuation. Publication walks those predictions in order and stops at the first disagreement or end token. The credit on each span bounds how many outputs reach that request. `text.epoch.output_capacity` selects the maximum verified outputs per resident, up to sixteen. The VM plan, device publisher, and host transfer all use that width to locate the next resident's feedback. [Packet layout](epoch.h) · [Verified-prefix publication](epoch_feedback.cxx)
 
 A text-only policy can pass its rendered UTF-8 and available positions directly
