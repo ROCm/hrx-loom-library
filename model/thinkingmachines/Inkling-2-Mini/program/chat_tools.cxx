@@ -6,36 +6,20 @@
 #include <loomcxx/view.h>
 
 #include "motif/text/marker.h"
-#include "program/text/request_members.h"
+#include "program/text/tool_calls.h"
 
 namespace inkling {
 
-using Byte = unsigned char;
-using Bytes = loom::type::buffer<const Byte>;
-using Storage = loom::type::buffer<Byte>;
-using Size = long long;
-using Offset = loom::type::offset;
-using text::json::Field;
-using text::json::Members;
-using text::json::lookup;
-using text::json::members;
-using Slice = text::json::Range;
+using namespace text::json;
+using text::tools::remember;
+using text::tools::resolve_name;
 
-// Tags of the native json.members_range record.
-constexpr Size kString = 0;
-constexpr Size kNumber = 1;
-constexpr Size kObject = 2;
-constexpr Size kArray = 3;
-constexpr Size kNull = 6;
+#define LITERAL(text) loom::buffer::root(loom::buffer::constant(text))
 
-[[loom::import("json", "unescape")]] Size unescape(Bytes source, Size begin,
-                                                   Size length, Storage target,
-                                                   Size offset);
 [[loom::import("json", "parse_f64")]] double parse_number(Bytes source,
                                                           Size begin,
                                                           Size length);
 [[loom::symbol("text.format_fraction")]] Bytes format_fraction(double value);
-[[loom::symbol("text.json.string")]] Bytes decode_string(Bytes source, Size begin, Size length);
 
 struct Bounds {
   // First non-whitespace byte.
@@ -46,211 +30,6 @@ struct Bounds {
 [[loom::symbol("text.trim")]] Bounds trim(Bytes source);
 [[loom::import("input", "require")]] void require(int condition,
                                                   Bytes diagnostic);
-
-namespace {
-[[loom::inline]] static Size length(Bytes value) {
-  return static_cast<unsigned long long>(loom::buffer::length(value));
-}
-[[loom::inline]] static Offset at(Size value) {
-  loom::assume(value >= 0);
-  return Offset{static_cast<unsigned long long>(value)};
-}
-[[loom::inline]] static Storage storage(Size size) {
-  return loom::buffer::root(
-      loom::buffer::alloca<loom::memory_space::private_>(at(size)));
-}
-[[loom::inline]] static Bytes read_only(Storage value) {
-  return loom::buffer::cast<const Byte>(value);
-}
-
-#define LITERAL(text) loom::buffer::root(loom::buffer::constant(text))
-
-[[loom::inline]] static Byte byte(Bytes value, Size index) {
-  return loom::buffer::view<1>(value, at(index), {})[0];
-}
-
-int compare(Bytes left, Slice a, Bytes right, Slice b) {
-  Size common = a.length < b.length ? a.length : b.length;
-  int prefix = loom::buffer::compare::bytes(left, at(a.begin), right,
-                                            at(b.begin), at(common));
-  if (prefix) {
-    return prefix;
-  }
-  return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
-}
-
-[[loom::inline]] static bool equals_range(Bytes source, Slice range, Bytes name) {
-  return compare(source, range, name, {0, length(name)}) == 0;
-}
-[[loom::inline]] static bool equal(Bytes left, Bytes right) {
-  return equals_range(left, {0, length(left)}, right);
-}
-
-struct Writer {
-  // Growable UTF-8 storage for this rendering transaction.
-  Storage output;
-  // Number of bytes already written.
-  Size used;
-  // Number of bytes allocated.
-  Size capacity;
-
-  [[loom::inline]] void reserve(Size extra) {
-    Size total = used + extra;
-    if (total <= capacity) {
-      return;
-    }
-    Size next = capacity * 2;
-    if (next < total) {
-      next = total;
-    }
-    Storage allocation = storage(next);
-    loom::buffer::copy(output, at(0), allocation, at(0), at(used));
-    output = allocation;
-    capacity = next;
-  }
-  [[loom::inline]] void append(Bytes source, Slice range) {
-    reserve(range.length);
-    loom::buffer::copy(source, at(range.begin), output, at(used),
-                       at(range.length));
-    used += range.length;
-  }
-  [[loom::inline]] void append(Bytes source) {
-    append(source, {0, length(source)});
-  }
-  [[loom::inline]] void put(Byte value) {
-    reserve(1);
-    loom::buffer::view<1>(output, at(used), {})[0] = value;
-    ++used;
-  }
-  [[loom::inline]] Bytes finish() const {
-    Storage result = storage(used);
-    loom::buffer::copy(output, at(0), result, at(0), at(used));
-    return read_only(result);
-  }
-};
-
-[[loom::inline]] static Writer writer(Size capacity) {
-  return {storage(capacity), 0, capacity};
-}
-
-[[loom::inline]] static Bytes decoded(Bytes source, Slice raw) {
-  return decode_string(source, raw.begin, raw.length);
-}
-
-void quote(Writer& out, Bytes text, Slice range) {
-  const Bytes hex = LITERAL("0123456789abcdef");
-  out.put('"');
-  Size start = range.begin;
-  Size end = start + range.length;
-  for (Size i = start; i < end; ++i) {
-    Byte c = byte(text, i);
-    if (c >= 32 && c != '"' && c != '\\') {
-      continue;
-    }
-    out.append(text, {start, i - start});
-    out.put('\\');
-    if (c == '"' || c == '\\') {
-      out.put(c);
-    } else if (c == 8) {
-      out.put('b');
-    } else if (c == 9) {
-      out.put('t');
-    } else if (c == 10) {
-      out.put('n');
-    } else if (c == 12) {
-      out.put('f');
-    } else if (c == 13) {
-      out.put('r');
-    } else {
-      out.append(LITERAL("u00"));
-      out.put(byte(hex, c >> 4));
-      out.put(byte(hex, c & 15));
-    }
-    start = i + 1;
-  }
-  out.append(text, {start, end - start});
-  out.put('"');
-}
-
-// The work stack stores source ranges and punctuation. Container expansion
-// retains integer records only, so nested schemas need no recursive VM calls.
-void push(Writer& stack, Slice range, Size type) {
-  stack.reserve(24);
-  auto words = loom::buffer::view<3>(loom::buffer::cast<Size>(stack.output),
-                                     at(stack.used), {});
-  words[0] = range.begin;
-  words[1] = range.length;
-  words[2] = type;
-  stack.used += 24;
-}
-
-void canonical(Writer& out, Bytes source, Slice initial, Size initial_type,
-               bool sort_nested = true) {
-  Writer stack = writer(192);
-  push(stack, initial, initial_type);
-  while (stack.used) {
-    stack.used -= 24;
-    auto words = loom::buffer::view<3>(
-        loom::buffer::cast<const Size>(stack.output), at(stack.used), {});
-    Slice value{words[0], words[1]};
-    Size type = words[2];
-    if (type < 0) {
-      out.put(static_cast<Byte>(-type));
-      continue;
-    }
-    if (type == kString) {
-      Bytes text = decoded(source, value);
-      quote(out, text, {0, length(text)});
-      continue;
-    }
-    if (type != kObject && type != kArray) {
-      out.append(source, value);
-      continue;
-    }
-    Members entries = members(source, value.begin, value.length);
-    bool object = type == kObject;
-    out.put(object ? '{' : '[');
-    push(stack, {}, object ? -'}' : -']');
-    auto* order = loom::buffer::alloca<Size, loom::memory_space::private_>(
-        loom::type::index{entries.count * 3});
-    auto* offsets = order + entries.count;
-    auto* sizes = offsets + entries.count;
-    bool sorted = object && (sort_nested || value.begin == initial.begin);
-    Storage keys = storage(sorted ? value.length : 0);
-    Size key_end = 0;
-    for (Size i = 0; i < entries.count; ++i) {
-      Size insert = i;
-      if (sorted) {
-        Field f = entries[i];
-        offsets[i] = key_end;
-        sizes[i] = unescape(source, f.key.begin, f.key.length, keys, key_end);
-        key_end += sizes[i];
-        while (insert > 0) {
-          Size prior = order[insert - 1];
-          if (compare(read_only(keys), {offsets[prior], sizes[prior]},
-                      read_only(keys), {offsets[i], sizes[i]}) <= 0) {
-            break;
-          }
-          order[insert] = prior;
-          --insert;
-        }
-      }
-      order[insert] = i;
-    }
-    for (Size i = entries.count; i > 0; --i) {
-      Field child = entries[order[i - 1]];
-      push(stack, child.value, child.type);
-      if (object) {
-        push(stack, {}, -':');
-        push(stack, child.key, 0);
-      }
-      if (i > 1) {
-        push(stack, {}, -',');
-      }
-    }
-  }
-}
-}  // namespace
 
 static Bytes declare_tools(Bytes schemas) {
   Members tools = members(schemas, 0, length(schemas));
@@ -440,36 +219,6 @@ void envelope(Writer& out, Bytes role, Bytes name, Bytes channel,
   out.append(channel);
   out.append(content);
   out.append(LITERAL("<|end_message|>"));
-}
-
-// Only call IDs and names outlive their message. Offsets borrow the complete
-// request, whose lifetime covers this one formatting transaction.
-void remember(Writer& names, Field id, Field name) {
-  if (id.type != kString || !id.value.length) {
-    return;
-  }
-  names.reserve(32);
-  auto record = loom::buffer::view<4>(loom::buffer::cast<Size>(names.output),
-                                      at(names.used), {});
-  record[0] = id.value.begin;
-  record[1] = id.value.length;
-  record[2] = name.value.begin;
-  record[3] = name.value.length;
-  names.used += 32;
-}
-
-Bytes resolve_name(Bytes source, const Writer& names, Bytes id) {
-  Bytes name = LITERAL("");
-  Size cursor = names.used;
-  while (cursor && !length(name)) {
-    cursor -= 32;
-    auto record = loom::buffer::view<4>(
-        loom::buffer::cast<const Size>(names.output), at(cursor), {});
-    if (equal(decoded(source, {record[0], record[1]}), id)) {
-      name = decoded(source, {record[2], record[3]});
-    }
-  }
-  return name;
 }
 
 void text_parts(Writer& out, Bytes source, Field content, Bytes header,
