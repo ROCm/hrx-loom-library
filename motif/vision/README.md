@@ -12,9 +12,11 @@ The same address calculation covers RGB and RGBA. [Pixel routines](pixels.loom)
 
 Inkling and Muse interpolate learned position tables at patch centers. The table
 stores consecutive channels for each spatial position. Inkling samples columns
-along the inner axis and reserves a separate class token. Muse resizes its
-table with patch rows as the inner extent before flattening. A rectangular
-image exposes this distinction. [Position sampling](position_grid.h)
+along the inner axis, extends the border values, and reserves a separate class
+token. Muse uses patch rows as the inner extent before flattening and assigns
+zero to samples outside its trained grid. When an image has more patches than
+the trained grid, the first and last patch centers receive less than the full
+weight of the border entries. [Position sampling](position_grid.h)
 
 Qwen and Inkling group four spatial patches into each output cell. For an image
 six patches wide, the first cell takes raster positions 0, 1, 6, and 7.
