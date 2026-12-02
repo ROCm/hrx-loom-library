@@ -1,29 +1,19 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "motif/vision/activations.h"
 #include "motif/vision/patch_grid.h"
 #include "vision_geometry.h"
-#include <loomcxx/math.h>
 
 namespace kernel = loom::kernel;
 namespace image = inkling::vision;
-namespace approximate = loom::scalar::approximate;
 using image::element_grid;
 
 static kernel::configuration norm_grid(unsigned rows) { return {{rows, 1, 1}, {64, 1, 1}}; }
 
 [[loom::kernel(norm_grid)]] void inkling_vision_norm(const float* input, const float* gain, const float* bias, float* output) {
-  unsigned base = unsigned(kernel::workgroup::id.x) * 1024, lane = kernel::workitem::id.x;
-  float sum = 0.0f, squares = 0.0f;
-  for (unsigned channel = lane; channel < 1024; channel += 64) sum += input[base + channel];
-  float mean = kernel::workgroup::reduce::addf(sum) * (1.0f / 1024);
-  for (unsigned channel = lane; channel < 1024; channel += 64) {
-    float centered = input[base + channel] - mean;
-    squares += centered * centered;
-  }
-  float inverse = approximate::rsqrtf(kernel::workgroup::reduce::addf(squares) * (1.0f / 1024) + 1.e-5f);
-  for (unsigned channel = lane; channel < 1024; channel += 64)
-    output[base + channel] = (input[base + channel] - mean) * inverse * gain[channel] + bias[channel];
+  unsigned base = unsigned(kernel::workgroup::id.x) * 1024;
+  vision::activation::layer_norm<1024, 64>(input + base, gain, bias, 1.e-5f, output + base);
 }
 
 [[loom::kernel(element_grid)]] void inkling_vision_residual(const unsigned* merged_rows, float* hidden, const float* update, const float* gain) {
@@ -33,10 +23,8 @@ static kernel::configuration norm_grid(unsigned rows) { return {{rows, 1, 1}, {6
 
 [[loom::kernel(element_grid)]] void inkling_vision_gelu(const unsigned* merged_rows, unsigned encoder, float* activation) {
   unsigned rows = encoder ? image::encoder_rows(merged_rows) : merged_rows[0];
-  for (unsigned i = image::first_element(); i < rows * 4096; i += image::element_stride()) {
-    float x = activation[i];
-    activation[i] = 0.5f * x * (1.0f + approximate::erff(x * 0.7071067811865475f));
-  }
+  for (unsigned i = image::first_element(); i < rows * 4096; i += image::element_stride())
+    activation[i] = vision::activation::gelu_erf(activation[i]);
 }
 
 using FourChannels = float __attribute__((ext_vector_type(4)));

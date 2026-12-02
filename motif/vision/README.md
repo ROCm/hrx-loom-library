@@ -48,3 +48,5 @@ by patch rows and V by channel, then supplies a consecutive key range per
 query tile. A global layer passes the full image. A windowed layer places
 patches in window order and passes only the selected window. Both use F32
 online softmax and store only the final output for each live patch.
+
+Inkling and Muse also share the F32 layer normalization and erf-based GELU used between projections. Each workgroup normalizes a row using the caller's trained gain, bias, and epsilon. The caller supplies row addresses, which lets Muse change between raster and window order while it normalizes. [Row activations](activations.h)

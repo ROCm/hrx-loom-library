@@ -1,0 +1,124 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+command.decl @muse_vision_patch_features() launch(%grid: view<2xi32>, %pixels: buffer, %filter: buffer, %positions: buffer, %features: buffer)
+
+command.decl @muse_vision_attend(%patch_capacity: i32, %global: i32) launch(%grid: view<2xi32>, %query: buffer, %key: buffer, %value: buffer, %packed: buffer, %output: buffer)
+
+kernel.decl @muse_vision_norm(%rows: i32, %units: i32) launch(%grid: buffer, %order: i32, %input: buffer, %gain: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @muse_vision_linear(%rows: i32, %outputs$21: index) launch(%grid: view<2xi32>, %inputs: index, %outputs$25: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @muse_vision_adapter_linear(%rows: i32, %outputs$21: index) launch(%grid: view<2xi32>, %inputs: index, %outputs$25: index, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @muse_vision_residual(%elements: i32, %units: i32) launch(%grid: buffer, %hidden: buffer, %update: buffer)
+
+kernel.decl @muse_vision_gelu(%elements: i32, %units: i32) launch(%grid: buffer, %elements_per_patch: i32, %value: buffer)
+
+kernel.decl @muse_vision_merge(%elements: i32, %units: i32) launch(%grid: buffer, %input: buffer, %output: buffer)
+
+// Capacity counts merged image tokens. Live patch geometry comes from the
+// device. One set of activation buffers serves every layer and aspect ratio.
+command.def public @muse_vision_encode(%capacity: index) launch(%weights: buffer, %grid: view<2xi32>, %pixels: buffer, %features: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %fifteen = index.constant 15 : index
+  %last = index.constant 49 : index
+  %layers = index.constant 50 : index
+  %width = index.constant 1536 : index
+  %expansion = index.constant 8960 : index
+  %cell = index.constant 6144 : index
+  %middle = index.constant 4096 : index
+  %embedding = index.constant 6656 : index
+  %same = scalar.constant 0 : i32
+  %to_window = scalar.constant 1 : i32
+  %to_raster = scalar.constant 2 : i32
+  // Each four-patch cell contributes 4096 adapter activations.
+  %adapter_width_per_patch = scalar.constant 1024 : i32
+  %width_word = scalar.constant 1536 : i32
+  %wide_word = scalar.constant 8960 : i32
+  %middle_word = scalar.constant 4096 : i32
+  // Persistent workgroups stride over live rows in each shader. The capacity
+  // bounds the launch once for every frame that uses this command program.
+  %patch_capacity = index.mul %capacity, %four : index
+  %rows = index.cast %patch_capacity : index to i32
+  %merged = index.cast %capacity : index to i32
+  %elements = scalar.muli %rows, %width_word : i32
+  %ffn_elements = scalar.muli %rows, %wide_word : i32
+  %adapter_elements = scalar.muli %merged, %middle_word : i32
+  %cell_channels = scalar.muli %merged, %width_word : i32
+  %available = target.execution.unit.count : index
+  %units = index.cast %available : index to i32
+  %end = index.add %patch_capacity, %fifteen : index
+  %tiles = index.div %end, %sixteen : index
+  %padded = index.mul %tiles, %sixteen : index
+  %row_stride = index.constant 6144 : offset
+  %ffn_stride = index.constant 35840 : offset
+  %narrow_bytes = index.scale %patch_capacity, %row_stride : index, offset -> offset
+  %wide_bytes = index.scale %padded, %ffn_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %norm = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %q = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %k = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %v = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %wide = buffer.alloca<global> align(256) %wide_bytes : buffer
+  %filter = command.parameter %weights, "v.patch_embd.weight" : view<1536x3x14x14xf32>
+  %table = command.parameter %weights, "v.position_embd.weight" : view<1024x1536xf32>
+  command.launch @muse_vision_patch_features(%grid, %pixels, %filter, %table, %norm) : (view<2xi32>, buffer, view<1536x3x14x14xf32>, view<1024x1536xf32>, buffer)
+  %pre_gain = command.parameter %weights, "v.pre_ln.weight" : view<1536xf32>
+  %pre_bias = command.parameter %weights, "v.pre_ln.bias" : view<1536xf32>
+  kernel.launch @muse_vision_norm[%rows, %units](%grid, %to_window, %norm, %pre_gain, %pre_bias, %hidden) : [i32, i32](view<2xi32>, i32, buffer, view<1536xf32>, view<1536xf32>, buffer)
+
+  scf.for %layer = [%zero to %layers step %one] unroll {
+    %ln1_gain = command.parameter %weights, "v.blk.{}.ln1.weight"[%layer] : view<1536xf32>
+    %ln1_bias = command.parameter %weights, "v.blk.{}.ln1.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_norm[%rows, %units](%grid, %same, %hidden, %ln1_gain, %ln1_bias, %norm) : [i32, i32](view<2xi32>, i32, buffer, view<1536xf32>, view<1536xf32>, buffer)
+    %attn_q_w = command.parameter %weights, "v.blk.{}.attn_q.weight"[%layer] : view<1536x1536xbf16>
+    %attn_q_b = command.parameter %weights, "v.blk.{}.attn_q.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_linear[%rows, %width](%grid, %width, %width, %norm, %attn_q_w, %attn_q_b, %q) : [i32, index](view<2xi32>, index, index, buffer, view<1536x1536xbf16>, view<1536xf32>, buffer)
+    %attn_k_w = command.parameter %weights, "v.blk.{}.attn_k.weight"[%layer] : view<1536x1536xbf16>
+    %attn_k_b = command.parameter %weights, "v.blk.{}.attn_k.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_linear[%rows, %width](%grid, %width, %width, %norm, %attn_k_w, %attn_k_b, %k) : [i32, index](view<2xi32>, index, index, buffer, view<1536x1536xbf16>, view<1536xf32>, buffer)
+    %attn_v_w = command.parameter %weights, "v.blk.{}.attn_v.weight"[%layer] : view<1536x1536xbf16>
+    %attn_v_b = command.parameter %weights, "v.blk.{}.attn_v.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_linear[%rows, %width](%grid, %width, %width, %norm, %attn_v_w, %attn_v_b, %v) : [i32, index](view<2xi32>, index, index, buffer, view<1536x1536xbf16>, view<1536xf32>, buffer)
+    %next = index.add %layer, %one : index
+    %remainder = index.rem %next, %four : index
+    %fourth = index.cmp eq, %remainder, %zero : index
+    %final = index.cmp eq, %layer, %last : index
+    %global = scalar.ori %fourth, %final : i1
+    %flag = scalar.extui %global : i1 to i32
+    command.launch @muse_vision_attend[%rows, %flag](%grid, %q, %k, %v, %wide, %q) : [i32, i32](view<2xi32>, buffer, buffer, buffer, buffer, buffer)
+    %attn_out_w = command.parameter %weights, "v.blk.{}.attn_out.weight"[%layer] : view<1536x1536xbf16>
+    %attn_out_b = command.parameter %weights, "v.blk.{}.attn_out.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_linear[%rows, %width](%grid, %width, %width, %q, %attn_out_w, %attn_out_b, %norm) : [i32, index](view<2xi32>, index, index, buffer, view<1536x1536xbf16>, view<1536xf32>, buffer)
+    kernel.launch @muse_vision_residual[%elements, %units](%grid, %hidden, %norm) : [i32, i32](view<2xi32>, buffer, buffer)
+    %ln2_gain = command.parameter %weights, "v.blk.{}.ln2.weight"[%layer] : view<1536xf32>
+    %ln2_bias = command.parameter %weights, "v.blk.{}.ln2.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_norm[%rows, %units](%grid, %same, %hidden, %ln2_gain, %ln2_bias, %norm) : [i32, i32](view<2xi32>, i32, buffer, view<1536xf32>, view<1536xf32>, buffer)
+    %up_w = command.parameter %weights, "v.blk.{}.ffn_up.weight"[%layer] : view<8960x1536xbf16>
+    %up_b = command.parameter %weights, "v.blk.{}.ffn_up.bias"[%layer] : view<8960xf32>
+    kernel.launch @muse_vision_linear[%rows, %expansion](%grid, %width, %expansion, %norm, %up_w, %up_b, %wide) : [i32, index](view<2xi32>, index, index, buffer, view<8960x1536xbf16>, view<8960xf32>, buffer)
+    kernel.launch @muse_vision_gelu[%ffn_elements, %units](%grid, %wide_word, %wide) : [i32, i32](view<2xi32>, i32, buffer)
+    %down_w = command.parameter %weights, "v.blk.{}.ffn_down.weight"[%layer] : view<1536x8960xbf16>
+    %down_b = command.parameter %weights, "v.blk.{}.ffn_down.bias"[%layer] : view<1536xf32>
+    kernel.launch @muse_vision_linear[%rows, %width](%grid, %expansion, %width, %wide, %down_w, %down_b, %norm) : [i32, index](view<2xi32>, index, index, buffer, view<1536x8960xbf16>, view<1536xf32>, buffer)
+    kernel.launch @muse_vision_residual[%elements, %units](%grid, %hidden, %norm) : [i32, i32](view<2xi32>, buffer, buffer)
+  }
+
+  %post_gain = command.parameter %weights, "v.post_ln.weight" : view<1536xf32>
+  %post_bias = command.parameter %weights, "v.post_ln.bias" : view<1536xf32>
+  kernel.launch @muse_vision_norm[%rows, %units](%grid, %to_raster, %hidden, %post_gain, %post_bias, %norm) : [i32, i32](view<2xi32>, i32, buffer, view<1536xf32>, view<1536xf32>, buffer)
+  kernel.launch @muse_vision_merge[%cell_channels, %units](%grid, %norm, %wide) : [i32, i32](view<2xi32>, buffer, buffer)
+  %mm0_w = command.parameter %weights, "mm.0.weight" : view<4096x6144xbf16>
+  kernel.launch @muse_vision_adapter_linear[%merged, %middle](%grid, %cell, %middle, %wide, %mm0_w, %q) : [i32, index](view<2xi32>, index, index, buffer, view<4096x6144xbf16>, buffer)
+  kernel.launch @muse_vision_gelu[%adapter_elements, %units](%grid, %adapter_width_per_patch, %q) : [i32, i32](view<2xi32>, i32, buffer)
+  %mm1_w = command.parameter %weights, "mm.1.weight" : view<4096x4096xbf16>
+  kernel.launch @muse_vision_adapter_linear[%merged, %middle](%grid, %middle, %middle, %q, %mm1_w, %norm) : [i32, index](view<2xi32>, index, index, buffer, view<4096x4096xbf16>, buffer)
+  kernel.launch @muse_vision_gelu[%adapter_elements, %units](%grid, %adapter_width_per_patch, %norm) : [i32, i32](view<2xi32>, i32, buffer)
+  %mm2_w = command.parameter %weights, "mm.2.weight" : view<6656x4096xbf16>
+  kernel.launch @muse_vision_adapter_linear[%merged, %embedding](%grid, %middle, %embedding, %norm, %mm2_w, %features) : [i32, index](view<2xi32>, index, index, buffer, view<6656x4096xbf16>, buffer)
+  command.return
+}
