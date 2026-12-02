@@ -15,3 +15,13 @@ Chat defaults to high reasoning strength, temperature 1.0, top-p 0.95, and top-k
 The target runs the same program for a prompt, a single next token, or verification of several proposals. Each request keeps its own page map, history, and sampling settings. A second program proposes several tokens together using the trained five-layer network. The target scores the proposal in order and publishes the verified prefix plus its own next token. The model can combine these spans with ordinary prefill and token-reuse spans in the same epoch.
 
 The archive contains relocatable Loom bytecode. Both package forms read the original GGUFs directly. The drafter reuses the target token embedding and vocabulary matrix. Its additional download contains only the draft weights.
+
+The chat preset starts with four resident slots and admits more conversations as memory permits. With its 512-token prefill budget and seven trained proposals per anchor, at most 64 conversations can propose in one verification round. An application that serves up to sixteen sessions can bound the draft workspace further. Save this deployment beside the downloaded card and pass it to `loom-serve --model=serve-16.json --device=rdna`. [Deployment options](https://rocm.github.io/hrx-system/loom/serving/model-documents/#portable-model-cards)
+
+```json
+{
+  "name": "muse-glimmer-30b",
+  "model": {"path": "model.json", "preset": "chat"},
+  "definition": {"kind": "text", "max_sessions": 16}
+}
+```
