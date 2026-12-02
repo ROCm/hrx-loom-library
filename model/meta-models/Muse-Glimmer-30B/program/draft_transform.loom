@@ -1,0 +1,160 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @muse_dflash_embed(%rows: i32) launch(%ids: buffer, %table: buffer, %output: buffer)
+
+kernel.decl @muse_dflash_norm(%live: i32) launch(%input: buffer, %gain: buffer, %output: buffer)
+
+kernel.decl @muse_dflash_store_kv(%live: i32) launch(%slots: i32, %plane: i32, %destinations: buffer, %phases: buffer, %keys: buffer, %values: buffer, %gain: buffer, %cache: buffer)
+
+kernel.decl @muse_dflash_rotate_queries(%live: i32) launch(%phases: buffer, %queries: buffer, %gain: buffer, %output: buffer)
+
+kernel.decl @muse_dflash_attention(%owners$22: index, %width: index) launch(%capacity: index, %logical: index, %pool: index, %key_origin: offset, %owners$28: buffer, %directory: buffer, %queries: buffer, %private: buffer, %cache: buffer, %output: buffer)
+
+kernel.decl @muse_dflash_conv_prepare(%owners: index, %width: index) launch(%input: buffer, %dynamic: buffer, %base: buffer, %output: buffer)
+
+kernel.decl @muse_dflash_conv_finish(%owners: index, %width: index) launch(%input: buffer, %dynamic: buffer, %base: buffer, %residual: buffer)
+
+kernel.decl @ggml_pack_scaled_f16_prompt(%padded: i32) launch(%live: view<1xi32>, %width: index, %input: buffer, %scales: buffer, %packed: buffer)
+
+command.decl @ggml_project_scaled_f16_store_indirect(%tile: index, %format: index, %contract: i1, %inputs: index, %outputs: index, %padded: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
+
+command.decl @ggml_project_scaled_f16_swiglu_indirect(%tile: index, %format: index, %contract: i1, %inputs: index, %outputs: index, %padded: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+// Each block mixes retained, target-encoded K/V with its own noisy tokens.
+// Proposal K/V lives only until the next layer. The trained input and output
+// convolutions share one set of dynamic coefficients within each sublayer.
+command.def public @muse_dflash_transform(%capacity: index, %owners: index, %width: index, %logical: index, %pool: index, %first_plane: index, %rows: i32, %panel_rows: i32) launch(%embedding_source: buffer, %kv_source: buffer, %draft: buffer, %live: view<1xi32>, %padded: view<1xi32>, %ids: buffer, %destinations: buffer, %phases: buffer, %entries: buffer, %directory: buffer, %cache: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %layers = index.constant 5 : index
+  %tile = index.constant 64 : index
+  %kv_width = index.constant 1024 : index
+  %query_width = index.constant 4096 : index
+  %hidden = index.constant 6656 : index
+  %coefficients = index.constant 1664 : index
+  %ffn = index.constant 19968 : index
+  %q4 = index.constant 12 : index
+  %q6 = index.constant 14 : index
+  %contract = scalar.constant true : i1
+  %zero32 = scalar.constant 0 : i32
+  %storage = index.cast %capacity : index to i32
+  %plane_word = index.constant 2048 : offset
+  %plane_bytes = index.scale %pool, %plane_word : index, offset -> offset
+  %residual_stride = index.constant 26624 : offset
+  %residual_bytes = index.scale %capacity, %residual_stride : index, offset -> offset
+  %residual = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %normalized = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %convolved = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %projected = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %packed_stride = index.constant 39936 : offset
+  %packed_bytes = index.scale %capacity, %packed_stride : index, offset -> offset
+  %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+  %scales_stride = index.constant 8 : offset
+  %scales_bytes = index.scale %capacity, %scales_stride : index, offset -> offset
+  %scales = buffer.alloca<global> align(256) %scales_bytes : buffer
+  %dynamic_stride = index.constant 6656 : offset
+  %dynamic_bytes = index.scale %capacity, %dynamic_stride : index, offset -> offset
+  %dynamic = buffer.alloca<global> align(256) %dynamic_bytes : buffer
+  %gated_stride = index.constant 79872 : offset
+  %gated_bytes = index.scale %capacity, %gated_stride : index, offset -> offset
+  %gated = buffer.alloca<global> align(256) %gated_bytes : buffer
+  %queries_stride = index.constant 16384 : offset
+  %queries_bytes = index.scale %capacity, %queries_stride : index, offset -> offset
+  %queries = buffer.alloca<global> align(256) %queries_bytes : buffer
+  %rotated = buffer.alloca<global> align(256) %queries_bytes : buffer
+  %attended = buffer.alloca<global> align(256) %queries_bytes : buffer
+  %keys_stride = index.constant 4096 : offset
+  %keys_bytes = index.scale %capacity, %keys_stride : index, offset -> offset
+  %keys = buffer.alloca<global> align(256) %keys_bytes : buffer
+  %values = buffer.alloca<global> align(256) %keys_bytes : buffer
+  %private_kv = buffer.alloca<global> align(256) %keys_bytes : buffer
+  %embedding_view = command.parameter %embedding_source, "token_embd.weight" : view<202048x7072xi8>
+  %embedding = command.parameter.base %embedding_view : view<202048x7072xi8> -> buffer
+  kernel.launch @muse_dflash_embed[%rows](%ids, %embedding, %residual) : [i32](buffer, buffer, buffer)
+  scf.for %layer = [%zero to %layers step %one] unroll {
+    %third = index.cmp eq, %layer, %two : index
+    %fifth = index.cmp eq, %layer, %four : index
+    %mixed = scalar.ori %third, %fifth : i1
+    %mixed_format = scf.select %mixed, %q6, %q4 : index
+    %attn_gain_view = command.parameter %draft, "blk.{}.attn_norm.weight"[%layer] : view<6656xf32>
+    %attn_gain = command.parameter.base %attn_gain_view : view<6656xf32> -> buffer
+    %ffn_gain_view = command.parameter %draft, "blk.{}.ffn_norm.weight"[%layer] : view<6656xf32>
+    %ffn_gain = command.parameter.base %ffn_gain_view : view<6656xf32> -> buffer
+    %qgain_view = command.parameter %draft, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %qgain = command.parameter.base %qgain_view : view<128xf32> -> buffer
+    %abase_view = command.parameter %draft, "blk.{}.attn_conv_base"[%layer] : view<2x2x6656xf32>
+    %abase = command.parameter.base %abase_view : view<2x2x6656xf32> -> buffer
+    %aproj_view = command.parameter %draft, "blk.{}.attn_conv_proj.weight"[%layer] : view<1664x3744xi8>
+    %aproj = command.parameter.base %aproj_view : view<1664x3744xi8> -> buffer
+    %fbase_view = command.parameter %draft, "blk.{}.ffn_conv_base"[%layer] : view<2x2x6656xf32>
+    %fbase = command.parameter.base %fbase_view : view<2x2x6656xf32> -> buffer
+    %fproj_view = command.parameter %draft, "blk.{}.ffn_conv_proj.weight"[%layer] : view<1664x3744xi8>
+    %fproj = command.parameter.base %fproj_view : view<1664x3744xi8> -> buffer
+    %q_view = command.parameter %draft, "blk.{}.attn_q.weight"[%layer] : view<4096x3744xi8>
+    %q = command.parameter.base %q_view : view<4096x3744xi8> -> buffer
+    %k_view = command.parameter %kv_source, "blk.{}.attn_k.weight"[%layer] : view<1024x3744xi8>
+    %k = command.parameter.base %k_view : view<1024x3744xi8> -> buffer
+    %kgain_view = command.parameter %kv_source, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %kgain = command.parameter.base %kgain_view : view<128xf32> -> buffer
+    %o_view = command.parameter %draft, "blk.{}.attn_output.weight"[%layer] : view<6656x2304xi8>
+    %o = command.parameter.base %o_view : view<6656x2304xi8> -> buffer
+    %gate_view = command.parameter %draft, "blk.{}.ffn_gate.weight"[%layer] : view<19968x3744xi8>
+    %gate = command.parameter.base %gate_view : view<19968x3744xi8> -> buffer
+    %up_view = command.parameter %draft, "blk.{}.ffn_up.weight"[%layer] : view<19968x3744xi8>
+    %up = command.parameter.base %up_view : view<19968x3744xi8> -> buffer
+    %v = scf.if %mixed -> (buffer) {
+      %w = command.parameter %kv_source, "blk.{}.attn_v.weight"[%layer] : view<1024x5460xi8>
+      %base = command.parameter.base %w : view<1024x5460xi8> -> buffer
+      scf.yield %base : buffer
+    } else {
+      %w = command.parameter %kv_source, "blk.{}.attn_v.weight"[%layer] : view<1024x3744xi8>
+      %base = command.parameter.base %w : view<1024x3744xi8> -> buffer
+      scf.yield %base : buffer
+    }
+    %down = scf.if %mixed -> (buffer) {
+      %w = command.parameter %draft, "blk.{}.ffn_down.weight"[%layer] : view<6656x16380xi8>
+      %base = command.parameter.base %w : view<6656x16380xi8> -> buffer
+      scf.yield %base : buffer
+    } else {
+      %w = command.parameter %draft, "blk.{}.ffn_down.weight"[%layer] : view<6656x11232xi8>
+      %base = command.parameter.base %w : view<6656x11232xi8> -> buffer
+      scf.yield %base : buffer
+    }
+    kernel.launch @muse_dflash_norm[%rows](%residual, %attn_gain, %normalized) : [i32](buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %hidden, %normalized, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4, %contract, %hidden, %coefficients, %panel_rows](%padded, %packed, %scales, %aproj, %dynamic) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_dflash_conv_prepare[%owners, %width](%normalized, %dynamic, %abase, %convolved) : [index, index](buffer, buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %hidden, %convolved, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.concurrent {
+      command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4, %contract, %hidden, %query_width, %panel_rows](%padded, %packed, %scales, %q, %queries) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+      command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4, %contract, %hidden, %kv_width, %panel_rows](%padded, %packed, %scales, %k, %keys) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+      command.launch @ggml_project_scaled_f16_store_indirect[%tile, %mixed_format, %contract, %hidden, %kv_width, %panel_rows](%padded, %packed, %scales, %v, %values) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    }
+    command.concurrent {
+      kernel.launch @muse_dflash_store_kv[%rows](%storage, %zero32, %destinations, %phases, %keys, %values, %kgain, %private_kv) : [i32](i32, i32, buffer, buffer, buffer, buffer, buffer, buffer)
+      kernel.launch @muse_dflash_rotate_queries[%rows](%phases, %queries, %qgain, %rotated) : [i32](buffer, buffer, buffer, buffer)
+    }
+    %plane = index.madd %layer, %two, %first_plane : index
+    %origin = index.scale %plane, %plane_bytes : index, offset -> offset
+    kernel.launch @muse_dflash_attention[%owners, %width](%capacity, %logical, %pool, %origin, %entries, %directory, %rotated, %private_kv, %cache, %attended) : [index, index](index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %query_width, %attended, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4, %contract, %query_width, %hidden, %panel_rows](%padded, %packed, %scales, %o, %projected) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_dflash_conv_finish[%owners, %width](%projected, %dynamic, %abase, %residual) : [index, index](buffer, buffer, buffer, buffer)
+    kernel.launch @muse_dflash_norm[%rows](%residual, %ffn_gain, %normalized) : [i32](buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %hidden, %normalized, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4, %contract, %hidden, %coefficients, %panel_rows](%padded, %packed, %scales, %fproj, %dynamic) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_dflash_conv_prepare[%owners, %width](%normalized, %dynamic, %fbase, %convolved) : [index, index](buffer, buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %hidden, %convolved, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.launch @ggml_project_scaled_f16_swiglu_indirect[%tile, %q4, %contract, %hidden, %ffn, %panel_rows](%padded, %packed, %scales, %gate, %up, %gated) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @ggml_pack_scaled_f16_prompt[%panel_rows](%live, %ffn, %gated, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+    command.launch @ggml_project_scaled_f16_store_indirect[%tile, %mixed_format, %contract, %ffn, %hidden, %panel_rows](%padded, %packed, %scales, %down, %projected) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_dflash_conv_finish[%owners, %width](%projected, %dynamic, %fbase, %residual) : [index, index](buffer, buffer, buffer, buffer)
+  }
+  %final_gain_view = command.parameter %draft, "output_norm.weight" : view<6656xf32>
+  %final_gain = command.parameter.base %final_gain_view : view<6656xf32> -> buffer
+  kernel.launch @muse_dflash_norm[%rows](%residual, %final_gain, %output) : [i32](buffer, buffer, buffer)
+  command.return
+}
