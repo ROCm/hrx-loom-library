@@ -1,0 +1,81 @@
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+"""ATEM transcripts and tool use through the released text service interface."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CHECKER = Path(sys.argv.pop(1)).resolve()
+CARD = Path(sys.argv.pop(1)).absolute()
+NAME = "weather.lookup"
+PARAMETERS = {"type": "object", "properties": {
+    "city": {"type": ["string", "null"]}, "days": {"type": "integer"},
+    "units": {"oneOf": [{"type": "array"}, {"type": "object"}]}}}
+WEATHER = {"type": "function", "function": {"name": NAME, "description": "Weather.", "parameters": PARAMETERS}}
+USER = {"role": "user", "content": "Get the forecast."}
+SEP = "<|eom|><|start|>assistant"
+HEADER = " to=weather.lookup<|message|>"
+CALL = HEADER + '<atem:function_calls>\n<atem:invoke name="weather.lookup">\n'
+END = '</atem:invoke>\n</atem:function_calls>'
+
+class ChatRequestTest(unittest.TestCase):
+    def setUp(self):
+        files = tempfile.TemporaryDirectory()
+        self.addCleanup(files.cleanup)
+        self.files = Path(files.name)
+        vocab = {chr(i): i for i in range(128)}
+        (self.files / "tokenizer.json").write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
+
+    def request(self, messages, *, tools=(), response=None, truncated=False, error=None, **options):
+        body = {"model": "Muse-Glimmer-30B", "messages": messages, "tools": tools, **options}
+        (self.files / "request.json").write_text(json.dumps(body))
+        command = [str(CHECKER), f"--model={CARD}", f"--tokenizer={self.files}/tokenizer.json",
+                   f"--request={self.files}/request.json", "--capacity=16384", "--response_chunk_size=1"]
+        if response is not None:
+            (self.files / "response.txt").write_text(response)
+            command += [f"--response={self.files}/response.txt", f"--response_truncated={str(truncated).lower()}"]
+        proc = subprocess.run(command, text=True, capture_output=True)
+        if error:
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(error, proc.stderr)
+            return
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_system_and_recipient_channels(self):
+        state = self.request([USER], reasoning_effort="low", chat_template_kwargs={"current_date": "2026-11-30"},
+                             response=" to=self<|message|>working" + SEP + " to=user<|message|>fine")
+        self.assertEqual(state["prompt"], "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant."
+                         "\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-11-30.\n\nReasoning strength: low."
+                         '\n\n# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Get the forecast.<|eot|><|start|>assistant')
+        self.assertEqual((state["reasoning_content"], state["content"], state["tool_calls"]), ("working", "fine", []))
+
+    def test_schemas_typed_parallel_calls_and_replayed_results(self):
+        args = {"city": " 007 ", "days": 2, "units": ["C", "F"]}
+        first = CALL + '<atem:parameter name="city"> 007 </atem:parameter>\n<atem:parameter name="days">2</atem:parameter>\n<atem:parameter name="units">["C", "F"]</atem:parameter>\n' + END
+        second = CALL + END
+        state = self.request([{"role": "system", "content": "Reasoning effort: medium."}, USER],
+                             tools=[WEATHER], response=first + SEP + second + "<|eot|>")
+        self.assertIn("Reasoning strength: medium.\n\nIn this environment", state["prompt"])
+        self.assertIn('"parameters": ' + json.dumps(PARAMETERS) + '}', state["prompt"])
+        self.assertIn('# Valid recipients: "self", "weather.*", "user".', state["prompt"])
+        calls = state["tool_calls"]
+        self.assertEqual([(x["function"]["name"], json.loads(x["function"]["arguments"])) for x in calls],
+                         [(NAME, args), (NAME, {})])
+        self.assertNotEqual(calls[0]["id"], calls[1]["id"])
+        replay = self.request([USER, {"role": "assistant", "tool_calls": calls},
+                               {"role": "tool", "tool_call_id": calls[1]["id"], "content": "20 C"}], tools=[WEATHER])
+        self.assertIn("<|start|>assistant" + first + SEP + second + "<|eot|>", replay["prompt"])
+        self.assertIn('<|start|>tool weather.lookup<|message|><tool_output name="weather.lookup">\n20 C\n</tool_output><|eot|>', replay["prompt"])
+
+    def test_truncated_and_mismatched_call(self):
+        state = self.request([USER], tools=[WEATHER], response=CALL + END + SEP + CALL + '<atem:param', truncated=True)
+        self.assertEqual(len(state["tool_calls"]), 1)
+        self.request([USER], tools=[WEATHER], response=CALL.replace('name="weather.lookup"', 'name="bad"') + END,
+                     error="recipient and invoked function names differ")
+
+if __name__ == "__main__":
+    unittest.main()
