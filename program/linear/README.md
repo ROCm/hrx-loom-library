@@ -68,6 +68,14 @@ use three 128-row tiles. An empty prompt returns the requested tile and
 launches zero row groups. The same choice works for indirect dispatch when
 both device counts are padded to a multiple of the selected tile.
 
+When the scheduled extent comes from the device,
+`ggml_scaled_f16_panel_counts(scheduled, outputs, wide_columns)` routes it
+to one of three indirect launches in 64-, 128-, and 256-row order. An
+inactive launch receives zero. For example, at 384 rows and 192 output
+channels the plain store takes the 64-row path because its wider tiles
+write 128 channels. A fused gate at the same dimensions takes the 128-row
+path because its wider tiles write 64 channels.
+
 The maximum row extent is 8,192. Each plain tile covers 64 output channels for
 the 64-row schedule and 128 channels for the wider schedules. A fused tile
 covers 64 channels at every size. The output width must be a multiple of
