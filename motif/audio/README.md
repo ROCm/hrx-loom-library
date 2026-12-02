@@ -1,0 +1,18 @@
+# Audio
+
+`pcm.loom` owns the input geometry shared by speech encoders. A decoded
+recording supplies a buffer of complete interleaved F32 frames, its positive
+sample rate in Hz, and its positive channel count.
+
+| Function | Result |
+| --- | --- |
+| `audio.mono(samples, channels)` | One F32 sample per frame, averaged in channel order. A mono source retains its original buffer. |
+| `audio.rate_ratio(source_hz, destination_hz)` | The reduced pair of positive integers `(up, down)` giving output frames per input frame. |
+| `audio.resampled_frames(frames, up, down)` | The number of output positions strictly inside the input duration, rounded up for a partial last interval. Zero input frames gives zero output frames. |
+
+For example, a 48 kHz input uses `147/160` at 44.1 kHz and `1/2` at
+24 kHz. This geometry applies both when sizing storage at upload and when
+placing samples into it. Filter coefficients, accumulation precision, and
+codec padding belong to the consumer. Pocket TTS uses a Kaiser low-pass
+filter, trims at a pause, and pads to 1,920 samples. Fish DAC uses a Hann
+low-pass filter and pads to 2,048 samples.
