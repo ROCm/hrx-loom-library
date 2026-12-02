@@ -1,4 +1,4 @@
-## Muse Glimmer 30B text chat
+## Muse Glimmer 30B chat
 
 The `chat` preset serves the Q4_K_M checkpoint with its five-layer DFlash2 drafter on wave32 AMD RDNA GPUs. The `target` preset serves the same target weights on their own. Both accept streaming chat requests, expose the model’s reasoning and final answer separately, and can share physical attention pages across a retained conversation. [Target checkpoint](https://huggingface.co/ggml-org/Muse-Glimmer-30B-GGUF) · [DFlash2 checkpoint](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2-GGUF)
 
@@ -9,6 +9,17 @@ loom-serve --model="$HOME/models/muse-glimmer/model.json" --preset=chat --device
 ```
 
 The chat service renders the publisher’s ATEM transcript, including reasoning, tool declarations, parallel calls, and tool results. A call to `weather.lookup` returns an OpenAI-compatible `tool_calls` entry. Send the entry’s `id` back in the tool message’s `tool_call_id` to continue the conversation. The parameter schema distinguishes a literal string such as `007` from a numeric argument.
+
+For conversations with photos or sampled video, fetch and serve the `vision` preset. It adds the BF16 projector and uses the same trained drafter as `chat`. The `vision-target` preset uses the projector with the target decoder alone. The encoder runs when a request supplies pixels. A conversation can interleave several images, text, and tool results.
+
+```json
+{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}},
+  {"type": "text", "text": "Which instrument is the person holding?"}
+]}
+```
+
+The image budget defaults to the publisher’s 4,096 visual tokens per still. A deployment can lower `muse.vision.image_tokens` to reduce encoder scratch and leave more context for text. Each pair of sampled video frames occupies up to 144 tokens and carries its timestamp. The fetcher reads only the temporal patch weights it needs from the publisher’s safetensors shard.
 
 Chat defaults to high reasoning strength, temperature 1.0, top-p 0.95, and top-k 64. Requests can select `low`, `medium`, `high`, or `xhigh` with `reasoning_effort` and override each sampling setting independently. [Publisher’s inference settings](https://huggingface.co/meta-models/Muse-Glimmer-30B#best-practices)
 
