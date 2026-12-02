@@ -48,7 +48,7 @@ output, the image provider implements device submission and batch completion.
 The family selects compatible requests, picks its stage, and calls
 `text.image.dense_rows` with the number of requests, rows per request, and
 columns per row. The resulting plan maps each device row back to its input.
-The two Qwen models use their checkpoint feature widths. Inkling packs one image per finite job and returns 2,304 columns per row. Its request forecast uses `text.image.request_rows` to count retained rows across all images in a message. [Image provider](image.loom)
+The two Qwen models batch compatible images at their checkpoint feature widths. Inkling and Muse run each still as its own job. They supply the projector name, weight policy, workspace budget, feature width, and a function that reads the row count from their upload packet. The shared provider keeps one resident copy of the weights, forecasts retained rows across the whole request, and returns each image’s rows in message order. A square and a landscape image can therefore contribute different numbers of rows to the same prompt. [Image provider](image.loom) · [Single-image jobs](image_still.loom)
 
 The [sampling provider](sampling.loom) implements `text_request_defaults_v2`
 and `text_request_options_v2`. A text model can list `//program/text:sampling`
