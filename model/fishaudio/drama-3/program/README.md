@@ -1,0 +1,13 @@
+# Drama 3 waveform decoder
+
+An acoustic frame contains ten codes and expands into 2,048 mono samples at 44.1 kHz. The semantic book has 4,096 eight-dimensional embeddings. Each of the nine residual books has 1,024. The sampler's larger residual vocabulary is preserved when a take is used as dialogue history. The DAC saturates each lookup to the last entry of that book. Each book has its own learned projection to 1,024 channels. The decoder sums the ten projections, including their biases.
+
+Eight causal transformer layers refine that signal. Each uses sixteen heads of width 64, interleaved rotary pairs, and a window of 128 acoustic frames. Two stride-two convolutional stages precede four waveform upsampling stages with strides 8, 8, 4, and 2. Each waveform stage applies three Snake residual units with dilations 1, 3, and 9. The last convolution and tanh produce mono floating-point PCM.
+
+## Batching independent streams
+
+Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(4, 128), (1, 0)]` continues the stream in slot four and starts a new stream in slot one. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
+
+The convolutions keep only the input tail required by their receptive field. Attention retains the preceding 127 keys and values at each layer. Each read uses the request's absolute time to distinguish prior chunks, this chunk, and the zero-padded beginning of the utterance. History publication follows the corresponding reads. Several time workgroups may still need the old tail while a chunk is executing. Position zero makes old data in a reused row unreachable.
+
+Convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. All nine kernels accept runtime launch extents. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.

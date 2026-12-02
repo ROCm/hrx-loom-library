@@ -1,0 +1,213 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Causal Fish DAC, using frame-major, channel-contiguous activations. The
+// caller groups live requests for one chunk and supplies one (resident row,
+// absolute acoustic frame) pair per packed row. State belongs to the resident
+// row. Reusing one at frame zero does not require clearing its old contents.
+#include <loomcxx/kernel.h>
+#include <loomcxx/scalar.h>
+
+namespace kernel = loom::kernel;
+namespace math = loom::scalar;
+
+namespace {
+
+constexpr unsigned group_size = 64;
+constexpr unsigned channels = 1024;
+constexpr unsigned head_size = 64;
+constexpr unsigned window_history = 127;
+
+kernel::configuration configure(unsigned groups_x, unsigned groups_y, unsigned groups_z) {
+  return {{groups_x, groups_y, groups_z}, {group_size, 1, 1}};
+}
+
+[[loom::inline]] unsigned channel_id() {
+  return kernel::workgroup::id.x * group_size + kernel::workitem::id.x;
+}
+
+// The ring stores the preceding input frames. The read and publish operations
+// are separate dispatches because time workgroups may still read the old tail.
+template<bool Transpose, bool Depthwise>
+[[loom::inline]] void convolution(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate) {
+  unsigned channel = channel_id();
+  unsigned time = kernel::workgroup::id.y;
+  unsigned packed = kernel::workgroup::id.z;
+  if (channel >= outputs) return;
+  unsigned position = members[2 * packed + 1] * input_rate;
+  float sum = 0.0f;
+  for (unsigned tap = Transpose ? time % spacing : 0; tap < taps; tap += Transpose ? spacing : 1) {
+    int source = Transpose ? (int(time) - int(tap)) / int(spacing) : int(time) - int((taps - 1 - tap) * spacing);
+    if (source >= 0 || (retained && unsigned(-source) <= position)) {
+      const float* samples = source >= 0 ? input : history;
+      unsigned row = source >= 0 ? packed * frames + unsigned(source)
+                                 : members[2 * packed] * retained + (position - unsigned(-source)) % retained;
+      if (Depthwise) {
+        sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
+      } else {
+        for (unsigned k = 0; k < inputs; ++k) {
+          sum += samples[row * inputs + k] * float(weights[(tap * inputs + k) * outputs + channel]);
+        }
+      }
+    }
+  }
+  unsigned output_frames = Transpose ? frames * spacing : frames;
+  output[(packed * output_frames + time) * outputs + channel] = has_bias ? sum + bias[channel] : sum;
+}
+
+}  // namespace
+
+#define FISH_KERNEL extern "C" [[loom::kernel(configure), loom::fastmath]]
+
+// Packed weights are [tap, input, output], with the output channel contiguous
+// across lanes. The depthwise bank has one weight per tap and channel.
+#define FISH_CONVOLUTION(name, transpose, depthwise) \
+  FISH_KERNEL void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate) { \
+    convolution<transpose, depthwise>(input, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate); \
+  }
+FISH_CONVOLUTION(dac_conv, false, false)
+FISH_CONVOLUTION(dac_up, true, false)
+FISH_CONVOLUTION(dac_depthwise, false, true)
+#undef FISH_CONVOLUTION
+
+// Publish at most one full ring. Each destination is written by exactly one
+// invocation. The same operation maintains convolution tails and attention KV.
+FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float* history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate) {
+  unsigned channel = channel_id();
+  unsigned packed = kernel::workgroup::id.z;
+  if (channel >= width) return;
+  // Start at the newest input. The Y extent is min(frames, retained).
+  unsigned time = frames - 1 - kernel::workgroup::id.y;
+  unsigned first = members[2 * packed + 1] * input_rate;
+  unsigned row = members[2 * packed];
+  unsigned slot = (first + time) % retained;
+  history[(row * retained + slot) * width + channel] = input[(packed * frames + time) * width + channel];
+}
+
+enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
+
+FISH_KERNEL void dac_point(const float* input, const float* parameter, const float* residual, float* output, unsigned count, unsigned width, Activation op) {
+  unsigned i = channel_id();
+  if (i >= count) return;
+  float value = input[i];
+  switch (op) {
+    case Activation::snake: {
+      float alpha = parameter[i % width];
+      float sine = math::sinf(alpha * value);
+      output[i] = value + sine * sine / alpha;
+      break;
+    }
+    case Activation::add: output[i] = value + parameter[i]; break;
+    case Activation::layer_scale: output[i] = value * parameter[i % width] + residual[i]; break;
+    case Activation::gated_silu: output[i] = value / (1.0f + math::expf(-value)) * parameter[i]; break;
+    case Activation::gelu: output[i] = 0.5f * value * (1.0f + math::erff(value * 0.7071067811865475f)); break;
+    case Activation::tanh: output[i] = math::tanhf(value); break;
+  }
+}
+
+namespace {
+[[loom::inline]] float group_sum(float term, float* terms) {
+  unsigned lane = kernel::workitem::id.x;
+  terms[lane] = term;
+  kernel::workgroup::barrier();
+  for (unsigned step = group_size / 2; step; step >>= 1) {
+    if (lane < step) terms[lane] += terms[lane + step];
+    kernel::workgroup::barrier();
+  }
+  return terms[0];
+}
+}  // namespace
+
+// The transformer uses RMS normalization. The ConvNeXt layer first centers
+// the channels so that a common offset cannot cancel their variance.
+FISH_KERNEL void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
+  unsigned row = kernel::workgroup::id.y;
+  unsigned lane = kernel::workitem::id.x;
+  LOOM_WORKGROUP float terms[group_size];
+  float mean = 0.0f;
+  if (center) {
+    float sum = 0.0f;
+    for (unsigned k = lane; k < width; k += group_size) sum += input[row * width + k];
+    mean = group_sum(sum, terms) / float(width);
+    kernel::workgroup::barrier();
+  }
+  float squares = 0.0f;
+  for (unsigned k = lane; k < width; k += group_size) {
+    float delta = input[row * width + k] - mean;
+    squares += delta * delta;
+  }
+  float inv = math::rsqrtf(group_sum(squares, terms) / float(width) + (center ? 1.e-6f : 1.e-5f));
+  for (unsigned k = lane; k < width; k += group_size) {
+    float scaled = (input[row * width + k] - mean) * inv * gain[k];
+    output[row * width + k] = center ? scaled + bias[k] : scaled;
+  }
+}
+
+FISH_KERNEL void dac_rope(const float* input, const unsigned* members, float* output, unsigned frames) {
+  unsigned pair = channel_id();
+  if (pair >= channels / 2) return;
+  unsigned time = kernel::workgroup::id.y;
+  unsigned packed = kernel::workgroup::id.z;
+  unsigned i = ((packed * frames + time) * (channels / 2) + pair) * 2;
+  // Interleaved rotary pairs, theta = 10000 and head width = 64.
+  float angle = float(members[2 * packed + 1] + time) * math::expf(-0.2878231366242557f * float(pair % (head_size / 2)));
+  float cosine = math::cosf(angle), sine = math::sinf(angle);
+  float even = input[i], odd = input[i + 1];
+  output[i] = even * cosine - odd * sine;
+  output[i + 1] = even * sine + odd * cosine;
+}
+
+// One workgroup computes one query/head. The oldest 127 entries come from the
+// resident ring. Queries in the current chunk can also see its earlier keys.
+FISH_KERNEL void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames) {
+  unsigned head = kernel::workgroup::id.x, time = kernel::workgroup::id.y;
+  unsigned packed = kernel::workgroup::id.z, lane = kernel::workitem::id.x;
+  unsigned position = members[2 * packed + 1], resident = members[2 * packed];
+  unsigned end = position + time;
+  unsigned first = end > window_history ? end - window_history : 0;
+  unsigned row = (packed * frames + time) * channels + head * head_size;
+  LOOM_WORKGROUP float partial[head_size];
+  float maximum = -3.4e38f, denominator = 0.0f, numerator = 0.0f;
+  for (unsigned j = first; j <= end; ++j) {
+    bool past = j < position;
+    unsigned src = past ? resident * window_history + j % window_history : packed * frames + j - position;
+    unsigned i = src * channels + head * head_size + lane;
+    partial[lane] = query[row + lane] * (past ? past_keys[i] : keys[i]);
+    kernel::workgroup::barrier();
+    for (unsigned step = head_size / 2; step; step >>= 1) {
+      if (lane < step) partial[lane] += partial[lane + step];
+      kernel::workgroup::barrier();
+    }
+    float score = partial[0] * 0.125f;
+    kernel::workgroup::barrier();
+    float next = math::maxnumf(maximum, score);
+    float previous = math::expf(maximum - next), current = math::expf(score - next);
+    numerator = numerator * previous + (past ? past_values[i] : values[i]) * current;
+    denominator = denominator * previous + current;
+    maximum = next;
+  }
+  output[row + lane] = numerator / denominator;
+}
+
+// Semantic and residual embeddings have width eight. Each book projects to
+// 1024 channels separately, with its own bias, before the ten results are summed.
+FISH_KERNEL void dac_books(const unsigned short* codes, const float* embeddings, const float* weights, const float* bias, float* output, unsigned frames) {
+  unsigned c = channel_id();
+  unsigned row = kernel::workgroup::id.z * frames + kernel::workgroup::id.y;
+  float result = 0.0f;
+  for (unsigned book = 0; book < 10; ++book) {
+    unsigned start = book ? 4096 + (book - 1) * 1024 : 0;
+    // The tower emits 12-bit codes. Its residual vocabulary is larger than the
+    // DAC's. Only the waveform lookup saturates; prompt replay keeps the code.
+    unsigned last = book ? 1023 : 4095;
+    unsigned code = codes[row * 10 + book];
+    unsigned entry = start + (code < last ? code : last);
+    float sum = 0.0f;
+    for (unsigned d = 0; d < 8; ++d) {
+      sum += embeddings[entry * 8 + d] * weights[(book * 8 + d) * channels + c];
+    }
+    result += sum + bias[book * channels + c];
+  }
+  output[row * channels + c] = result;
+}
+#undef FISH_KERNEL
