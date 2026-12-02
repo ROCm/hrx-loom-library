@@ -51,9 +51,10 @@ it after the producer completes. Each projection can reuse that SSA value to
 size its grid. The kernel also receives the view that describes its input
 extent. Both counts may come from the same word. A zero grid leaves the
 output untouched. The indirect grid keeps a physical group for each scheduled
-row tile and shares the target's worker budget across output channels. Each
-group visits its remaining channel panels at grid stride. Activation, weight,
-and scale storage live for the group and are reused between panels.
+row tile and shares the target's worker budget across output channels. It
+budgets 16 groups per reported execution unit, or 256 groups when the count
+is unavailable. Each group visits its remaining channel panels at grid stride
+and reuses its activation, weight, and scale storage between panels.
 
 ```loom
 %panel_rows = view.load %grid_rows[0] : view<1xi32> -> i32
