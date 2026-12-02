@@ -7,6 +7,43 @@ template.decl @normalization.biased_mean_square_f32(%partial_width: index, %widt
 
 template.decl @embedding.publish_row_and_rms_f32(%rows: index, %packet_count: index, %packet_width: index, %row: index, %packet: index, %inverse_rms: f32, %values: vector<[%packet_width]xf32>, %weights: buffer, %raw: buffer, %weighted: buffer)
 
+config.def @muse.input.images = false : i1
+
+func.decl pure @text.epoch.feature_offset(%word: i32) -> (i1, offset)
+
+template.decl @muse.embedding.load(%projected: i1, %input: buffer, %source: offset) -> (vector<13x4xf32>, vector<4xf32>)
+
+// Vocabulary rows contain quantized codes. Projected rows carry the trained
+// adapter's F32 values. Both enter the same perception/embedding RMS.
+template.def<@muse.embedding.load> device @muse_embedding_load(%projected: i1, %input: buffer, %source: offset) -> (vector<13x4xf32>, vector<4xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %packet_width = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %rounds = index.constant 13 : index
+  %lane = kernel.workitem.id<x> : index
+  %empty = vector.splatf 0.0 : vector<13x4xf32>
+  %empty_channels = vector.splatf 0.0 : vector<4xf32>
+  %bank, %squares = scf.for %i = [%c0 to %rounds step %c1](%saved = %empty : vector<13x4xf32>, %sum = %empty_channels : vector<4xf32>) -> (vector<13x4xf32>, vector<4xf32>) unroll {
+    %packet = index.madd %i, %threads, %lane : index
+    %values = scf.if %projected -> (vector<4xf32>) {
+      %view = buffer.view %input[%source] : buffer -> view<6656xf32>
+      %channel = index.mul %packet, %packet_width : index
+      %features = vector.load %view[%channel] : view<6656xf32> -> vector<4xf32>
+      scf.yield %features : vector<4xf32>
+    } else {
+      %decoded = template.apply<@ggml.q8_0.decode_row_packet>(%packet_width, %input, %source, %packet) : (index, buffer, offset, index) -> (vector<[%packet_width]xf32>)
+      %codes = vector.slice %decoded[0] : vector<[%packet_width]xf32> -> vector<4xf32>
+      scf.yield %codes : vector<4xf32>
+    }
+    %next = vector.insert %values into %saved[%i] : vector<4xf32>, vector<13x4xf32>
+    %square = vector.mulf %values, %values : vector<4xf32>
+    %acc = vector.addf %sum, %square : vector<4xf32>
+    scf.yield %next, %acc : vector<13x4xf32>, vector<4xf32>
+  }
+  template.return %bank, %squares : vector<13x4xf32>, vector<4xf32>
+}
+
 // Muse normalizes the embedding before it becomes the first residual. The
 // first attention projection takes a second RMS normalization with a learned
 // gain. A workgroup keeps a complete row in registers while producing both.
@@ -34,24 +71,25 @@ kernel.def export("muse_embed_tokens") @muse_embed_tokens(%live_rows: i32) {
   %width = index.constant 6656 : index
   %unbiased = scalar.constant 0.0 : f32
   %epsilon = scalar.constant 1.0000000000000001e-05 : f32
-  %empty = vector.splatf 0.0 : vector<13x4xf32>
-  %empty_channels = vector.splatf 0.0 : vector<4xf32>
+  %images = config.get @muse.input.images : i1
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
   %first = kernel.workgroup.id<x> : index
   %stride = kernel.workgroup.count<x> : index
   %lane = kernel.workitem.id<x> : index
   scf.for %row = [%first to %rows step %stride] {
     %id = view.load %ids_view[%row] : view<[%rows]xi32> -> i32
-    %index = index.cast %id : i32 to index
-    %token = index.assume %index [range(%index, 0, 202047)] : index
-    %source = index.scale %token, %row_bytes : index, offset -> offset
-    %bank, %squares = scf.for %i = [%c0 to %rounds step %c1](%saved = %empty : vector<13x4xf32>, %sum = %empty_channels : vector<4xf32>) -> (vector<13x4xf32>, vector<4xf32>) unroll {
-      %packet = index.madd %i, %threads, %lane : index
-      %decoded = template.apply<@ggml.q8_0.decode_row_packet>(%packet_width, %table, %source, %packet) : (index, buffer, offset, index) -> (vector<[%packet_width]xf32>)
-      %values = vector.slice %decoded[0] : vector<[%packet_width]xf32> -> vector<4xf32>
-      %next = vector.insert %values into %saved[%i] : vector<4xf32>, vector<13x4xf32>
-      %square = vector.mulf %values, %values : vector<4xf32>
-      %acc = vector.addf %sum, %square : vector<4xf32>
-      scf.yield %next, %acc : vector<13x4xf32>, vector<4xf32>
+    %tagged, %bytes = func.call pure @text.epoch.feature_offset(%id) : (i32) -> (i1, offset)
+    %image = scalar.andi %images, %tagged : i1
+    %bank, %squares = scf.if %image -> (vector<13x4xf32>, vector<4xf32>) {
+      %values, %sum = template.apply<@muse.embedding.load>(%yes, %ids, %bytes) : (i1, buffer, offset) -> (vector<13x4xf32>, vector<4xf32>)
+      scf.yield %values, %sum : vector<13x4xf32>, vector<4xf32>
+    } else {
+      %index = index.cast %id : i32 to index
+      %token = index.assume %index [range(%index, 0, 202047)] : index
+      %source = index.scale %token, %row_bytes : index, offset -> offset
+      %values, %sum = template.apply<@muse.embedding.load>(%no, %table, %source) : (i1, buffer, offset) -> (vector<13x4xf32>, vector<4xf32>)
+      scf.yield %values, %sum : vector<13x4xf32>, vector<4xf32>
     }
     %mean = template.apply<@normalization.biased_mean_square_f32>(%packet_width, %width, %squares, %unbiased) : (index, index, vector<4xf32>, f32) -> (f32)
     %biased = scalar.addf %mean, %epsilon : f32
