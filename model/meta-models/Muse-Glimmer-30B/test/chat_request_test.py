@@ -3,6 +3,7 @@
 """ATEM transcripts and tool use through the released text service interface."""
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,17 @@ class ChatRequestTest(unittest.TestCase):
                          "\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-11-30.\n\nReasoning strength: low."
                          '\n\n# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Get the forecast.<|eot|><|start|>assistant')
         self.assertEqual((state["reasoning_content"], state["content"], state["tool_calls"]), ("working", "fine", []))
+
+    def test_sampling_defaults_and_request_override(self):
+        default = self.request([USER])
+        self.assertIn("Reasoning strength: high.", default["prompt"])
+        temperature, probability, choices = struct.unpack_from("<ffi", bytes(default["request_options"]))
+        self.assertEqual((temperature, choices), (1.0, 64))
+        self.assertAlmostEqual(probability, 0.95)
+        override = self.request([USER], temperature=0, top_k=1)
+        temperature, probability, choices = struct.unpack_from("<ffi", bytes(override["request_options"]))
+        self.assertEqual((temperature, choices), (0.0, 1))
+        self.assertAlmostEqual(probability, 0.95)
 
     def test_schemas_typed_parallel_calls_and_replayed_results(self):
         args = {"city": " 007 ", "days": 2, "units": ["C", "F"]}
