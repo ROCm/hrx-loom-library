@@ -10,6 +10,8 @@ using text::epoch::Epoch;
 using Word = unsigned;
 using Address = unsigned long long;
 
+[[loom::symbol("ggml_scaled_f16_panel_extent"), loom::pure]] Word panel_extent(Word padded_rows, Word capacity);
+
 // A span owns consecutive packed rows. Distribute its positions along X. A
 // decode-only epoch uses one group per resident, and a single long prompt can
 // use the whole device. No workgroup searches the other residents' records.
@@ -26,9 +28,11 @@ void muse_epoch_unpack(Word capacity, const Epoch* epoch, const Address* directo
   Word stride = kernel::workgroup::count.x, lane = kernel::workitem::id.x;
   const auto& span = epoch->span(owner);
   if (group == 0 && owner == 0 && lane == 0) {
-    // Short packets use row projections. Matrix packets round to a 64-row tile.
-    rounded[0] = epoch->rows <= 32 ? epoch->rows : (epoch->rows + 63) / 64 * 64;
-    rounded[2] = (epoch->rows + 63) / 64 * 64;
+    Word padded = (epoch->rows + 63) / 64 * 64;
+    // The target has several matrix tile sizes. The draft feature encoder
+    // uses a fixed 64-row tile. Both pack from the same live token rows.
+    rounded[0] = epoch->rows <= 32 ? epoch->rows : panel_extent(padded, capacity);
+    rounded[2] = padded;
     rounded[1] = epoch->scores <= 32 ? epoch->scores : (epoch->scores + 63) / 64 * 64;
   }
   auto pages = sequence::resident::page_map(directory, span.resident);

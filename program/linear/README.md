@@ -69,6 +69,13 @@ use three 128-row tiles. An empty prompt returns the requested tile and
 launches zero row groups. The same choice works for indirect dispatch when
 both device counts are padded to a multiple of the selected tile.
 
+A producer with spare row storage can call
+`ggml_scaled_f16_panel_extent(padded_rows, capacity)` before packing. Both
+arguments are row counts aligned to 64. For example, 432 tokens need at
+least 448 physical rows. With 512 rows of storage, the packer can zero the
+tail through row 511 and run two 256-row projections. A 448-row allocation
+uses seven 64-row tiles. The packer still takes 432 as its live count.
+
 When the scheduled extent comes from the device,
 `ggml_scaled_f16_panel_counts(scheduled, outputs, wide_columns)` routes it
 to one of three indirect launches in 64-, 128-, and 256-row order. An
