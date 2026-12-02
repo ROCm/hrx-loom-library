@@ -20,3 +20,8 @@ saturation point for a particular kernel. Its unresolved range must still
 include one unit. The portable argument is measured in workgroups and has
 no effect on the target's reported hardware properties. The kernel owns the
 grid axes, the useful amount of work, and the loop stride.
+
+`@schedule_grid_2d(rows, columns, budget)` returns the physical row and column
+counts for a two-dimensional grid. It fills rows first, then divides the
+remaining parallelism among columns. A zero logical dimension disables the
+launch. Each workgroup can use the two physical counts as loop strides.

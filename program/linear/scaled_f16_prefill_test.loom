@@ -27,7 +27,10 @@ func.def @set_prompt_counts(%mode: index, %rows: index, %record: buffer) {
   %none = index.constant 0 : index
   %first_indirect = index.constant 2 : index
   %partial = index.sub %rows, %tile : index
-  %direct = index.cmp ult, %mode, %first_indirect : index
+  %reuse_mode = index.constant 4 : index
+  %reuse = index.cmp eq, %mode, %reuse_mode : index
+  %single = index.cmp ult, %mode, %first_indirect : index
+  %direct = scalar.ori %single, %reuse : i1
   %two_tiles = index.cmp eq, %mode, %first_indirect : index
   %indirect_rows = scf.select %two_tiles, %partial, %none : index
   %launched = scf.select %direct, %rows, %indirect_rows : index
@@ -62,6 +65,39 @@ kernel.def @swiglu_rows_first(%tile: index, %rows: index) {
   kernel.return
 }
 
+template.decl @ggml.linear.scaled_f16.gated.panels(%row_tile: index, %output_tile: index, %panel_extent: index, %stride: index, %tile_rows: index, %format: index, %contract_weights: i1, %rows_arg: index, %k_arg: index, %outputs_arg: index, %input: buffer, %scales: buffer, %weight: buffer, %up: buffer, %output: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer)
+
+template.decl @ggml.linear.scaled_f16.store.panels(%row_tile: index, %output_tile: index, %extent: index, %stride: index, %tile: index, %format: index, %contract: i1, %rows: index, %inputs: index, %outputs: index, %input: buffer, %scales: buffer, %gate: buffer, %output: buffer)
+
+// A single column worker visits every logical panel using the same LDS.
+kernel.def @reused_panels(%rows: index) {
+  %tile = config.get @prefill_test.tile_rows : index
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %groups = index.div %rows, %tile : index
+  kernel.launch.config workgroups(%one, %groups, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %tile = config.get @prefill_test.tile_rows : index
+  %row = kernel.workgroup.id<y> : index
+  %first = index.constant 0 : index
+  %step = index.constant 1 : index
+  %size = index.constant 128 : index
+  %two = index.constant 2 : index
+  %format = index.constant 8 : index
+  %contract = scalar.constant true : i1
+  %fused = config.get @prefill_test.fused : i1
+  scf.if %fused {
+    %disabled = scalar.constant false : i1
+    %absent = buffer.null : buffer
+    template.apply<@ggml.linear.scaled_f16.gated.panels>(%row, %first, %two, %step, %tile, %format, %contract, %rows, %size, %size, %input, %scales, %gate, %up, %output, %disabled, %disabled, %absent) : (index, index, index, index, index, index, i1, index, index, index, buffer, buffer, buffer, buffer, buffer, i1, i1, buffer)
+  } else {
+    %columns = index.min %tile, %size : index
+    %panels = index.div %size, %columns : index
+    template.apply<@ggml.linear.scaled_f16.store.panels>(%row, %first, %panels, %step, %tile, %format, %contract, %rows, %size, %size, %input, %scales, %gate, %output) : (index, index, index, index, index, index, i1, index, index, index, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
 command.def @project_prompt(%mode: index) launch(%record: buffer, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer) {
   %fused = config.get @prefill_test.fused : i1
   %rows = func.call pure @prompt_rows() : () -> (index)
@@ -72,7 +108,10 @@ command.def @project_prompt(%mode: index) launch(%record: buffer, %input: buffer
   %format = index.constant 8 : index
   %contract = scalar.constant true : i1
   %first_indirect = index.constant 2 : index
-  %indirect = index.cmp uge, %mode, %first_indirect : index
+  %last_indirect = index.constant 3 : index
+  %after_direct = index.cmp uge, %mode, %first_indirect : index
+  %before_reuse = index.cmp ule, %mode, %last_indirect : index
+  %indirect = scalar.andi %after_direct, %before_reuse : i1
   scf.if %indirect {
     %grid_offset = index.constant 4 : offset
     %live_offset = index.constant 12 : offset
@@ -85,20 +124,24 @@ command.def @project_prompt(%mode: index) launch(%record: buffer, %input: buffer
       command.launch @ggml_project_scaled_f16_store_indirect[%tile, %format, %contract, %inputs, %outputs, %grid_rows](%live, %input, %scales, %gate, %output) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
     }
   } else {
-    %c1 = index.constant 1 : index
-    %rows_first = index.cmp eq, %mode, %c1 : index
-    scf.if %rows_first {
-      scf.if %fused {
-        kernel.launch @swiglu_rows_first[%tile, %rows](%tile, %rows, %input, %scales, %gate, %up, %output) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+    scf.if %before_reuse {
+      %c1 = index.constant 1 : index
+      %rows_first = index.cmp eq, %mode, %c1 : index
+      scf.if %rows_first {
+        scf.if %fused {
+          kernel.launch @swiglu_rows_first[%tile, %rows](%tile, %rows, %input, %scales, %gate, %up, %output) : [index, index](index, index, buffer, buffer, buffer, buffer, buffer)
+        } else {
+          command.launch @ggml_project_scaled_f16_store_rows_first[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
+        }
       } else {
-        command.launch @ggml_project_scaled_f16_store_rows_first[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
+        scf.if %fused {
+          command.launch @ggml_project_scaled_f16_swiglu[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %up, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer, buffer)
+        } else {
+          command.launch @ggml_project_scaled_f16_store[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
+        }
       }
     } else {
-      scf.if %fused {
-        command.launch @ggml_project_scaled_f16_swiglu[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %up, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer, buffer)
-      } else {
-        command.launch @ggml_project_scaled_f16_store[%tile, %format, %contract, %inputs, %outputs, %rows](%input, %scales, %gate, %output) : [index, index, i1, index, index, index](buffer, buffer, buffer, buffer)
-      }
+      kernel.launch @reused_panels[%rows](%rows, %input, %scales, %gate, %up, %output) : [index](index, buffer, buffer, buffer, buffer, buffer)
     }
   }
   command.return
@@ -136,7 +179,10 @@ func.def @reference_prompt(%record: buffer, %input: buffer, %scales: buffer, %ga
     %write = scalar.andi %live, %in_grid : i1
     scf.if %write {
       scf.for %channel = [%c0 to %channels step %c1] {
-        %parity = index.rem %channel, %c2 : index
+        %panel_width = index.constant 64 : index
+        %panel = index.div %channel, %panel_width : index
+        %sign_index = index.add %channel, %panel : index
+        %parity = index.rem %sign_index, %c2 : index
         %odd = index.cmp ne, %parity, %c0 : index
         %dot = scf.select %odd, %odd_dot, %even_dot : f32
         %gate = scalar.mulf %dot, %inverse : f32
@@ -162,7 +208,7 @@ check.case public @prompt_tile_limits {
   check.return
 }
 
-check.scenario public @wide_quantized_prefill configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+check.scenario public @wide_quantized_prefill configure[5](%configuration: index, %configuration_entropy: check.entropy) {
   check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %rows = check.generate<@prompt_rows>() : () -> (index)
