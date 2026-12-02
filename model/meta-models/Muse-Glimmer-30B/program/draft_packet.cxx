@@ -20,9 +20,9 @@ void muse_dflash_packet(const Epoch* epoch, const Word* tokens, Word* owners, Wo
     Word rows = epoch->draft_owners * width;
     Word scored = epoch->draft_owners * epoch->draft_depth;
     counts[0] = rows;
-    counts[1] = (rows + 63) / 64 * 64;
+    counts[1] = rows <= 32 ? rows : (rows + 63) / 64 * 64;
     counts[2] = scored;
-    counts[3] = (scored + 63) / 64 * 64;
+    counts[3] = scored <= 32 ? scored : (scored + 63) / 64 * 64;
   }
   const auto& span = epoch->span(ordinal);
   if (span.drafts()) {
