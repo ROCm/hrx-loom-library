@@ -1,11 +1,13 @@
-// Each workgroup traverses output columns of one routed Q4_K matrix. Gate and up
-// project the request activation shared by all eight winners. Down consumes
-// each winner's own SwiGLU result. Checkpoint weights stay packed in both cases.
+// Each subgroup contracts one output channel of the selected expert. Its lanes
+// own consecutive 16-value Q4_K packets and reduce the dot in registers. Gate
+// and up share the token activation; down reads the activation for this rank.
 func.decl @ggml_q4_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
 
 kernel.def @fish_routed_project(%active32: i32, %groups32: i32, %extent32: i32) {
   %one = index.constant 1 : index
-  %threads = index.constant 64 : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %waves, %width : index
   %wide = scalar.extui %active32 : i32 to i64
   %active = index.cast %wide : i64 to index
   %wide_x = scalar.extui %groups32 : i32 to i64
@@ -18,25 +20,32 @@ kernel.def @fish_routed_project(%active32: i32, %groups32: i32, %extent32: i32) 
   %live_plane = index.max %scaled, %one : index
   %budget = index.constant 4096 : index
   %per_plane = index.div %budget, %live_plane : index
-  %bounded = index.min %gx, %per_plane : index
+  %padding = index.constant 3 : index
+  %rounded = index.add %gx, %padding : index
+  %tiles = index.div %rounded, %waves : index
+  %bounded = index.min %tiles, %per_plane : index
   kernel.launch.config workgroups(%bounded, %extent, %active) workgroup_size(%threads, %one, %one) : index
 } launch(%input: buffer, %weights: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32, %row_stride32: i32, %rank_stride32: i32) {
   %zero = index.constant 0 : index
   %two = index.constant 2 : index
   %eight = index.constant 8 : index
   %sixteen = index.constant 16 : index
-  %threads = index.constant 64 : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
   %origin = index.constant 0 : offset
   %word = index.constant 4 : offset
   %record = index.constant 144 : offset
   %per_block = index.constant 256 : index
   %inputs = index.cast %inputs32 : i32 to index
   %outputs = index.cast %outputs32 : i32 to index
-  %first_column = kernel.workgroup.id<x> : index
-  %column_step = kernel.workgroup.count<x> : index
+  %column_group = kernel.workgroup.id<x> : index
+  %column_groups = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %first_column = index.madd %column_group, %waves, %wave : index
+  %column_step = index.mul %column_groups, %waves : index
   %rank = kernel.workgroup.id<y> : index
   %row = kernel.workgroup.id<z> : index
-  %lane = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
   %route = index.madd %row, %eight, %rank : index
   %id_at = index.scale %route, %word : index, offset -> offset
   %id_view = buffer.view %ids[%id_at] : buffer -> view<1xi32>
@@ -58,7 +67,7 @@ kernel.def @fish_routed_project(%active32: i32, %groups32: i32, %extent32: i32) 
     %bank_row = index.madd %id, %outputs, %column : index
     %base_block = index.mul %bank_row, %blocks : index
     %bank_at = index.scale %base_block, %record : index, offset -> offset
-    %acc = scf.for %packet = [%lane to %packets step %threads](%prior = %zeros : vector<16xf32>) -> (vector<16xf32>) {
+    %acc = scf.for %packet = [%lane to %packets step %width](%prior = %zeros : vector<16xf32>) -> (vector<16xf32>) {
       %block = index.div %packet, %sixteen : index
       %pair = index.div %packet, %two : index
       %group = index.rem %pair, %eight : index
@@ -71,11 +80,12 @@ kernel.def @fish_routed_project(%active32: i32, %groups32: i32, %extent32: i32) 
       %w = vector.subf %scaled, %m : vector<16xf32>
       %channel = index.mul %packet, %sixteen : index
       %v = vector.load %x[%channel] : view<[%inputs]xf32> -> vector<16xf32>
-      %next = vector.fmaf %v, %w, %prior : vector<16xf32>
+      %product = vector.mulf<contract> %v, %w : vector<16xf32>
+      %next = vector.addf<contract> %product, %prior : vector<16xf32>
       scf.yield %next : vector<16xf32>
     }
     %partial = vector.reduce<addf> %acc, %fzero : vector<16xf32>, f32
-    %sum = kernel.workgroup.reduce<addf> %partial : f32
+    %sum = kernel.subgroup.reduce<addf> %partial : f32
     scf.if %leader {
       %target = index.madd %route, %outputs, %column : index
       %at = index.scale %target, %word : index, offset -> offset
