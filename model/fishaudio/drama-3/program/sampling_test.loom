@@ -1,0 +1,96 @@
+kernel.decl @fish.sample.codebook(%rows$0: index) launch(%rows$1: index, %capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer)
+
+// Three concurrent synthesis requests. Slots 2 and 0 have eight equally likely
+// columns 2..9. With top-p 1/2 and top-k 4 the first four are eligible.
+// Slot 2 is fresh. Slot 0 repeats column 2 in its previous sixteen frames.
+// Slot 1 gives column zero almost all the mass.
+func.def @prepare_draw(%book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer) {
+  %origin = index.constant 0 : offset
+  %members = buffer.view %membership[%origin] : buffer -> view<3xi32>
+  %config = buffer.view %options[%origin] : buffer -> view<3x3xi32>
+  %positions = buffer.view %states[%origin] : buffer -> view<3x2xi64>
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %two32 = scalar.constant 2 : i32
+  view.store %two32, %members[0] : i32, view<3xi32>
+  view.store %zero32, %members[1] : i32, view<3xi32>
+  view.store %one32, %members[2] : i32, view<3xi32>
+  %continued = scalar.constant 16 : i64
+  %older = scalar.constant 19 : i64
+  view.store %continued, %positions[0, 1] : i64, view<3x2xi64>
+  view.store %older, %positions[1, 1] : i64, view<3x2xi64>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %begin = index.constant 2 : index
+  %end = index.constant 10 : index
+  %unit = scalar.constant 1.0 : f32
+  %half = scalar.constant 0.5 : f32
+  %temperature = scalar.bitcast %unit : f32 to i32
+  %top_p = scalar.bitcast %half : f32 to i32
+  %top_k = scalar.constant 4 : i32
+  %seed = scalar.constant 32 : i64
+  %codes = index.constant 4096 : index
+  %with_eos = index.constant 4097 : index
+  %semantic = index.cmp eq, %book, %zero : index
+  %cols = scf.select %semantic, %with_eos, %codes : index
+  %logits = buffer.view %scores[%origin] : buffer -> view<3x[%cols]xf32>
+  %flat = scalar.constant 0.0 : f32
+  scf.for %row = [%zero to %three step %one] {
+    view.store %temperature, %config[%row, 0] : i32, view<3x3xi32>
+    view.store %top_p, %config[%row, 1] : i32, view<3x3xi32>
+    view.store %top_k, %config[%row, 2] : i32, view<3x3xi32>
+    view.store %seed, %positions[%row, 0] : i64, view<3x2xi64>
+    scf.for %id = [%begin to %end step %one] {
+      view.store %flat, %logits[%row, %id] : f32, view<3x[%cols]xf32>
+    }
+  }
+  %peak = scalar.constant 9.0 : f32
+  view.store %peak, %logits[2, 0] : f32, view<3x[%cols]xf32>
+  func.return
+}
+
+// With equal scores, the largest Philox uniform among the eligible IDs
+// wins. These independent draws use counters 11*frame + (0, 1, 2..10).
+// At frame 16 the semantic redraw chooses from columns 2..8 with top-p
+// 0.95. The last member always chooses EOS or residual code zero.
+func.def @expected_draw(%rows: index, %capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer) {
+  %draws = buffer.constant bytes("0206040402050402040503050303040403030202") : buffer
+  %origin = index.constant 0 : offset
+  %table = buffer.view %draws[%origin] : buffer -> view<10x2xi8>
+  %chosen = buffer.view %output[%origin] : buffer -> view<3xi32>
+  %trial = index.assume %book [range(%book, 0, 9)] : index
+  %a = view.load %table[%trial, 0] : view<10x2xi8> -> i8
+  %b = view.load %table[%trial, 1] : view<10x2xi8> -> i8
+  %fresh = scalar.extui %a : i8 to i32
+  %continued = scalar.extui %b : i8 to i32
+  %zero = scalar.constant 0 : i32
+  view.store %fresh, %chosen[0] : i32, view<3xi32>
+  view.store %continued, %chosen[1] : i32, view<3xi32>
+  view.store %zero, %chosen[2] : i32, view<3xi32>
+  %semantic_book = index.constant 0 : index
+  %semantic = index.cmp eq, %book, %semantic_book : index
+  scf.if %semantic {
+    %history = buffer.view %recent[%origin] : buffer -> view<3x16xi32>
+    view.store %continued, %history[0, 0] : i32, view<3x16xi32>
+  }
+  func.return
+}
+
+check.scenario public @cast_order_reused_rows_and_all_ten_acoustic_books {
+  check.trial[10](%book: index, %entropy: check.entropy) {
+    %rows = check.literal value(3) : index
+    %membership = check.generate.fill value(0) : tensor<3xi32>
+    %options = check.generate.fill value(0) : tensor<3x3xi32>
+    %states = check.generate.fill value(0) : tensor<3x2xi64>
+    %scores = check.generate.fill value(-100.0) : tensor<12291xf32>
+    %history = check.generate.fill value(2) : tensor<3x16xi32>
+    %choices = check.generate.fill value(-1) : tensor<3xi32>
+    check.generate<@prepare_draw>(%book, %membership, %options, %states, %scores) : (index, tensor<3xi32>, tensor<3x3xi32>, tensor<3x2xi64>, tensor<12291xf32>) -> ()
+    check.compare<@fish.sample.codebook, @expected_draw>[%rows](%rows, %rows, %book, %membership, %options, %states, %scores, %history, %choices) : [index](index, index, index, tensor<3xi32>, tensor<3x3xi32>, tensor<3x2xi64>, tensor<12291xf32>, tensor<3x16xi32>, tensor<3xi32>) -> () {
+      check.expect.bitwise actual(%choices) expected(%choices) : tensor<3xi32>
+      check.expect.bitwise actual(%history) expected(%history) : tensor<3x16xi32>
+    }
+  }
+  check.return
+}

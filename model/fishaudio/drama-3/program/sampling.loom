@@ -1,0 +1,100 @@
+template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+// Sample one acoustic book for each live request. Book zero has 4,097
+// candidates (EOS, then the 4,096 semantic codes). The other nine books each
+// have 4,096 candidates, including acoustic code zero. Output is the chosen
+// column in this book. Only a non-EOS semantic choice advances its ring.
+// Each request owns its Philox seed, absolute frame, and 16-column history.
+// Seeds and absolute positions stay independent of packing and scheduling.
+kernel.def @fish.sample.codebook(%rows: index) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%rows, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%rows: index, %capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %row = index.assume %group [lt(%group, %rows)] : index
+  %members = buffer.view %membership[%origin] : buffer -> view<[%rows]xi32>
+  %slot32 = view.load %members[%row] : view<[%rows]xi32> -> i32
+  %slot_index = index.cast %slot32 : i32 to index
+  %slot = index.assume %slot_index [ge(%slot_index, 0), lt(%slot_index, %capacity)] : index
+  %control = buffer.view %options[%origin] : buffer -> view<[%capacity]x3xi32>
+  %temperature_bits = view.load %control[%slot, 0] : view<[%capacity]x3xi32> -> i32
+  %probability_bits = view.load %control[%slot, 1] : view<[%capacity]x3xi32> -> i32
+  %temperature = scalar.bitcast %temperature_bits : i32 to f32
+  %top_p = scalar.bitcast %probability_bits : i32 to f32
+  %top_k = view.load %control[%slot, 2] : view<[%capacity]x3xi32> -> i32
+  %request = buffer.view %states[%origin] : buffer -> view<[%capacity]x2xi64>
+  %seed = view.load %request[%slot, 0] : view<[%capacity]x2xi64> -> i64
+  %frame = view.load %request[%slot, 1] : view<[%capacity]x2xi64> -> i64
+  %draws_per_frame = scalar.constant 11 : i64
+  %base = scalar.muli %frame, %draws_per_frame : i64
+  %semantic = index.cmp eq, %book, %zero : index
+  %residual_draw = index.add %book, %one : index
+  %draw = scf.select %semantic, %zero, %residual_draw : index
+  %draw64 = index.cast %draw : index to i64
+  %position = scalar.addi %base, %draw64 : i64
+  %codes = index.constant 4096 : index
+  %with_eos = index.constant 4097 : index
+  %columns = scf.select %semantic, %with_eos, %codes : index
+  %word = index.constant 4 : offset
+  %row_bytes = index.scale %columns, %word : index, offset -> offset
+  %scores_at = index.scale %row, %row_bytes : index, offset -> offset
+  %none = scalar.constant -1 : i32
+  %f32_storage = scalar.constant false : i1
+  %primary = template.apply<@sampling.categorical_full_nucleus>(%f32_storage, %columns, %scores, %scores_at, %none, %temperature, %top_p, %top_k, %seed, %position) : (i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  %ring = buffer.view %recent[%origin] : buffer -> view<[%capacity]x16xi32>
+  %thread = kernel.workitem.id<x> : index
+  %stop = scalar.constant 0 : i32
+  %audible = scalar.cmpi ne, %primary, %stop : i32
+  %semantic_code = scalar.andi %semantic, %audible : i1
+  %repeat = scf.if %semantic_code -> (i1) {
+    %sixteen = scalar.constant 16 : i64
+    %count64 = scalar.minui %frame, %sixteen : i64
+    %count = index.cast %count64 : i64 to index
+    %live = index.cmp ult, %thread, %count : index
+    %vote = scf.if %live -> (i32) {
+      %slot_lane = index.assume %thread [range(%thread, 0, 15)] : index
+      %previous = view.load %ring[%slot, %slot_lane] : view<[%capacity]x16xi32> -> i32
+      %equal = scalar.cmpi eq, %previous, %primary : i32
+      %v = scalar.extui %equal : i1 to i32
+      scf.yield %v : i32
+    } else {
+      %v = scalar.constant 0 : i32
+      scf.yield %v : i32
+    }
+    %votes = kernel.workgroup.reduce<maxui> %vote : i32
+    %found = scalar.cmpi ne, %votes, %stop : i32
+    scf.yield %found : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  %chosen = scf.if %repeat -> (i32) {
+    %one64 = scalar.constant 1 : i64
+    %redraw = scalar.addi %base, %one64 : i64
+    %unit = scalar.constant 1.0 : f32
+    %p = scalar.constant 0.94999999999999996 : f32
+    %k = scalar.constant 30 : i32
+    %alternate = template.apply<@sampling.categorical_full_nucleus>(%f32_storage, %columns, %scores, %scores_at, %none, %unit, %p, %k, %seed, %redraw) : (i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+    scf.yield %alternate : i32
+  } else {
+    scf.yield %primary : i32
+  }
+  %publish = index.cmp eq, %thread, %zero : index
+  scf.if %publish {
+    %result = buffer.view %output[%origin] : buffer -> view<[%rows]xi32>
+    view.store %chosen, %result[%row] : i32, view<[%rows]xi32>
+    %speech = scalar.cmpi ne, %chosen, %stop : i32
+    %remember = scalar.andi %semantic, %speech : i1
+    scf.if %remember {
+      %mask = scalar.constant 15 : i64
+      %ordinal = scalar.andi %frame, %mask : i64
+      %i = index.cast %ordinal : i64 to index
+      view.store %chosen, %ring[%slot, %i] : i32, view<[%capacity]x16xi32>
+    }
+  }
+  kernel.return
+}

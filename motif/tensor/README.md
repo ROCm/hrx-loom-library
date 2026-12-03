@@ -23,6 +23,14 @@ It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
 across their token loop and own loading, output scaling, and publication.
 
+The categorical sampler shares rank selection and a counter-based draw across
+text and audio. `sampling.categorical_f32` computes nucleus mass among the
+top-k candidates and includes the candidate that reaches the threshold.
+`sampling.categorical_full_nucleus` measures mass across the full vocabulary
+and intersects the rank cap with the candidates within that probability budget.
+Both retain the highest-ranked candidate. A seed and an absolute position
+identify each draw independently of its row in a batch.
+
 The [test package](test/) owns independent oracles and bounded workloads.
 [Component authoring](../../docs/component-authoring.md) covers dependencies,
 source/test separation, and the shared verification workflow.

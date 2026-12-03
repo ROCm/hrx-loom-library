@@ -7,13 +7,19 @@
 
 template.decl @random.philox4x32(%counter0: i32, %counter1: i32, %counter2: i32, %counter3: i32, %seed0: i32, %seed1: i32) -> (i32, i32, i32, i32)
 
-template.decl @sampling.cutoff(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %minimum: i64, %maximum: i64, %target: f32, %weighted: i1, %maximum_logit: f32, %temperature: f32) -> (i64)
+template.decl @sampling.cutoff(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %minimum: i64, %maximum: i64, %target: f32, %weighted: i1, %drop_crossing: i1, %maximum_logit: f32, %temperature: f32) -> (i64)
 
 template.decl @sampling.categorical_f32(%columns: index, %logits: buffer, %logits_origin: offset, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 template.decl @sampling.categorical_excluding_f32(%columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 template.decl @sampling.categorical_excluding(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+// Intersect the rank cap with a cumulative probability ceiling measured
+// over all permitted scores. The highest-ranked candidate always survives.
+template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+template.decl @sampling.categorical_policy(%full_nucleus: i1, %bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 template.decl @sampling.reduce_key(%key: i64, %minimum: i1) -> (i64)
 
@@ -124,7 +130,7 @@ template.def<@sampling.reduce_key> device @sampling_reduce_key(%key: i64, %minim
 // containing the requested rank or cumulative probability. Retaining actual
 // extrema skips empty key ranges; strict progress bounds the loop by 64 bits.
 // One 256-thread workgroup owns a row. All threads receive the same result.
-template.def<@sampling.cutoff> device @sampling_cutoff(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %minimum: i64, %maximum: i64, %target: f32, %weighted: i1, %maximum_logit: f32, %temperature: f32) -> (i64) {
+template.def<@sampling.cutoff> device @sampling_cutoff(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %minimum: i64, %maximum: i64, %target: f32, %weighted: i1, %drop_crossing: i1, %maximum_logit: f32, %temperature: f32) -> (i64) {
   %columns = index.assume %columns_value [range(%columns_value, 1, 16777216)] : index
   %origin = index.constant 0 : offset
   %begin = index.constant 0 : index
@@ -193,14 +199,23 @@ template.def<@sampling.cutoff> device @sampling_cutoff(%bf16_storage: i1, %colum
     %umax = template.apply<@sampling.reduce_key>(%upper_max, %false) : (i64, i1) -> (i64)
     %lmin = template.apply<@sampling.reduce_key>(%lower_min, %true) : (i64, i1) -> (i64)
     %lmax = template.apply<@sampling.reduce_key>(%lower_max, %false) : (i64, i1) -> (i64)
-    %take_upper = scalar.cmpf oge, %mass, %remaining : f32
+    // A mass ceiling finds the first candidate that goes over budget. The
+    // ordinary nucleus keeps the candidate that first reaches the budget.
+    %reached = scalar.cmpf oge, %mass, %remaining : f32
+    %exceeded = scalar.cmpf ogt, %mass, %remaining : f32
+    %take_upper = scf.select %drop_crossing, %exceeded, %reached : i1
     %next_low = scf.select %take_upper, %umin, %lmin : i64
     %next_high = scf.select %take_upper, %umax, %lmax : i64
     %rest = scalar.subf %remaining, %mass : f32
     %next_target = scf.select %take_upper, %remaining, %rest : f32
     scf.yield %next_low, %next_high, %next_target : i64, i64, f32
   }
-  template.return %cutoff : i64
+  // Key order is total. Incrementing the boundary key selects just the
+  // candidates above it. The highest-ranked candidate always survives.
+  %after = scalar.addi %cutoff, %one64 : i64
+  %exclusive = scalar.minui %after, %maximum : i64
+  %bound = scf.select %drop_crossing, %exclusive, %cutoff : i64
+  template.return %bound : i64
 }
 
 // Temperature -> top-k -> nucleus -> categorical selection. top_k=0 keeps
@@ -225,6 +240,18 @@ template.def<@sampling.categorical_excluding_f32> device @sampling_categorical_e
 }
 
 template.def<@sampling.categorical_excluding> device @sampling_categorical_excluding(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+  %full = scalar.constant false : i1
+  %chosen = template.apply<@sampling.categorical_policy>(%full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  template.return %chosen : i32
+}
+
+template.def<@sampling.categorical_full_nucleus> device @sampling_categorical_full_nucleus(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+  %full = scalar.constant true : i1
+  %chosen = template.apply<@sampling.categorical_policy>(%full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  template.return %chosen : i32
+}
+
+template.def<@sampling.categorical_policy> device @sampling_categorical_policy(%full_nucleus: i1, %bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
   %columns = index.assume %columns_value [range(%columns_value, 1, 16777216)] : index
   %origin = index.constant 0 : offset
   %begin = index.constant 0 : index
@@ -272,21 +299,24 @@ template.def<@sampling.categorical_excluding> device @sampling_categorical_exclu
     %id = scalar.xori %inverse, %all_bits : i32
     scf.yield %id : i32
   } else {
-    %bounded = scalar.cmpi ne, %top_k, %zero32 : i32
+    %cap_requested = scalar.cmpi ne, %top_k, %zero32 : i32
     %vocabulary = index.cast %columns : index to i32
     %has_exclusion = scalar.cmpi ult, %excluded_id, %vocabulary : i32
     %excluded_count = scalar.extui %has_exclusion : i1 to i32
     %eligible_count = scalar.subi %vocabulary, %excluded_count : i32
     %effective_k = scalar.minui %top_k, %eligible_count : i32
+    %cap_filters = scalar.cmpi ult, %effective_k, %eligible_count : i32
+    %bounded = scalar.andi %cap_requested, %cap_filters : i1
     %rank = scalar.uitofp %effective_k : i32 to f32
     %topk_cutoff = scf.if %bounded -> (i64) {
-      %cutoff = template.apply<@sampling.cutoff>(%bf16_storage, %columns, %logits, %logits_origin, %excluded_id, %minimum, %maximum, %rank, %false, %maximum_logit, %temperature) : (i1, index, buffer, offset, i32, i64, i64, f32, i1, f32, f32) -> (i64)
+      %cutoff = template.apply<@sampling.cutoff>(%bf16_storage, %columns, %logits, %logits_origin, %excluded_id, %minimum, %maximum, %rank, %false, %false, %maximum_logit, %temperature) : (i1, index, buffer, offset, i32, i64, i64, f32, i1, i1, f32, f32) -> (i64)
       scf.yield %cutoff : i64
     } else {
       scf.yield %minimum : i64
     }
     %nucleus = scalar.cmpf olt, %top_p, %c1 : f32
     %cutoff = scf.if %nucleus -> (i64) {
+      %mass_lower = scf.select %full_nucleus, %minimum, %topk_cutoff : i64
       %local_mass = scf.for %base = [%begin to %columns step %threads](%mass = %c0 : f32) -> (f32) {
         %candidate = index.add %base, %thread : index
         %live = index.cmp ult, %candidate, %columns : index
@@ -295,7 +325,7 @@ template.def<@sampling.categorical_excluding> device @sampling_categorical_exclu
         %value = func.call @sampling_load_logit(%bf16_storage, %columns, %column, %logits, %logits_origin) : (i1, index, index, buffer, offset) -> (f32)
         %id = index.cast %column : index to i32
         %key = func.call @sampling_key(%value, %id) : (f32, i32) -> (i64)
-        %included = scalar.cmpi uge, %key, %topk_cutoff : i64
+        %included = scalar.cmpi uge, %key, %mass_lower : i64
         %permitted = scalar.cmpi ne, %id, %excluded_id : i32
         %present = scalar.andi %live, %permitted : i1
         %eligible = scalar.andi %included, %present : i1
@@ -308,7 +338,11 @@ template.def<@sampling.categorical_excluding> device @sampling_categorical_exclu
       }
       %mass = kernel.workgroup.reduce<addf> %local_mass : f32
       %target = scalar.mulf %mass, %top_p : f32
-      %cutoff = template.apply<@sampling.cutoff>(%bf16_storage, %columns, %logits, %logits_origin, %excluded_id, %topk_cutoff, %maximum, %target, %true, %maximum_logit, %temperature) : (i1, index, buffer, offset, i32, i64, i64, f32, i1, f32, f32) -> (i64)
+      %mass_cutoff = template.apply<@sampling.cutoff>(%bf16_storage, %columns, %logits, %logits_origin, %excluded_id, %mass_lower, %maximum, %target, %true, %full_nucleus, %maximum_logit, %temperature) : (i1, index, buffer, offset, i32, i64, i64, f32, i1, i1, f32, f32) -> (i64)
+      %rounded_full = scalar.cmpf oge, %target, %mass : f32
+      %intersect = scalar.maxui %topk_cutoff, %mass_cutoff : i64
+      %full_cutoff = scf.select %rounded_full, %topk_cutoff, %intersect : i64
+      %cutoff = scf.select %full_nucleus, %full_cutoff, %mass_cutoff : i64
       scf.yield %cutoff : i64
     } else {
       scf.yield %topk_cutoff : i64
