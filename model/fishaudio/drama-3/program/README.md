@@ -22,6 +22,12 @@ The temporal convolutions keep only the input tail required by their receptive f
 
 Temporal convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. Launch grids follow the live cohort and the number of frames. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
 
+## Registered voices
+
+Registration tokenizes the first reference and runs as many complete 16-row attention tiles as fit in one prompt submission. The acoustic predictor consumes the next label, so the last reference row stays available to join a different second request, prior turn, or line. Attention starts a tile at each request's span in a packed batch. The sum for one request then uses the same reduction order when another joins.
+
+Each saved row contributes 2,048 KV bytes in each of 23 attention layers. The 30 recurrent layers also retain 65,863,680 bytes of matrices and convolution history. The voice bank holds four slots with room for 384 rows each. Only the occupied prefix is transferred. On a new line the model restores that state into its private request slot, then prefills the remaining rows and starts the sampler and waveform decoder for that performance. Voice removal honors requests already admitted by the speech service. The portable take contains the codes and transcript needed to reproduce the prompt on a fresh server.
+
 ## Reusing an accepted take
 
 A take pairs the directed line and its speaker with the sampled code grid. The portable audio payload stores twenty bytes per acoustic frame, about 431 bytes per second. `fish.take.capture` writes a chunk into a caller-supplied view. `fish.take.inspect` checks external payload geometry and vocabulary before admission. `fish.take.replay` writes prompt rows directly into their destination after that line's text. For example, a frame beginning with semantic code 17 has prompt token `semantic_begin + 17`, followed by all ten original codes. The same accepted take can condition several subsequent performances without decoding or re-encoding audio.

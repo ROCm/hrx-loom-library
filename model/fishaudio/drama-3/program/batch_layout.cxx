@@ -26,3 +26,9 @@ namespace batch = fish::batch;
 [[loom::inline]] t::offset fish_successor_offset(t::index capacity) {
   return fish_current_offset(capacity) + loom::index::scale(capacity, t::offset{batch::label_bytes});
 }
+
+[[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
+[[loom::inline]] unsigned long long fish_voice_capacity() { return fish::state::voice_capacity; }
+[[loom::inline]] unsigned long long fish_conditioning_bytes() {
+  return fish::state::voice_capacity * fish::state::voice_stride;
+}
