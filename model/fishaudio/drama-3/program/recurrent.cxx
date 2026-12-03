@@ -1,0 +1,92 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include <loomcxx/kernel.h>
+#include <loomcxx/scalar.h>
+
+namespace k = loom::kernel;
+namespace m = loom::scalar;
+namespace a = loom::scalar::approximate;
+
+namespace {
+constexpr unsigned threads = 64;
+constexpr unsigned width = 128;
+constexpr unsigned value_heads = 32;
+constexpr unsigned value_width = value_heads * width;
+constexpr unsigned channels = 8192;
+constexpr unsigned layers = 30;
+
+k::configuration launch(unsigned x, unsigned y, unsigned z) {
+  return {{x, y, z}, {threads, 1, 1}};
+}
+}
+#define FISH_KERNEL extern "C" [[loom::kernel(launch), loom::fastmath]]
+
+// Compact rows belonging to a request are contiguous. Each row carries slot,
+// absolute position, time within this offered span, and span length. The input
+// tail and matrix stay indexed by resident slot across scheduler repacking.
+FISH_KERNEL void fish_gdn_convolve(const unsigned* rows, const float* qkv, const _Float16* taps,
+    const float* history, float* result, unsigned layer) {
+  unsigned head = k::workgroup::id.x;
+  unsigned row = k::workgroup::id.y;
+  unsigned lane = k::workitem::id.x;
+  unsigned slot = rows[row * 4];
+  unsigned pos = rows[row * 4 + 1];
+  unsigned within = rows[row * 4 + 2];
+  float values[2];
+  float square = 0.0f;
+  [[loom::unroll]] for (unsigned i = 0; i < 2; ++i) {
+    unsigned c = head * width + lane + i * threads;
+    float sum = 0.0f;
+    [[loom::unroll]] for (unsigned delay = 0; delay < 4; ++delay) {
+      if (delay <= pos) {
+        float x = delay <= within ? qkv[(row - delay) * channels + c]
+             : history[(((slot * layers + layer) * 3 + (pos - delay) % 3) * channels) + c];
+        sum += x * float(taps[4 * c + 3 - delay]);
+      }
+    }
+    values[i] = a::siluf(sum);
+    square += values[i] * values[i];
+  }
+  float scale = 1.0f;
+  if (head < 32) {
+    float norm = k::workgroup::reduce::addf(square);
+    scale = a::rsqrtf(m::maximumf(norm, 1.0e-12f));
+    if (head < 16) scale *= 0.08838834764831845f;
+  }
+  [[loom::unroll]] for (unsigned i = 0; i < 2; ++i)
+    result[row * channels + head * width + lane + i * threads] = values[i] * scale;
+}
+
+FISH_KERNEL void fish_gdn_publish_tail(const unsigned* rows, const float* qkv, float* history, unsigned layer) {
+  unsigned c = k::workgroup::id.x * threads + k::workitem::id.x;
+  unsigned row = k::workgroup::id.y;
+  if (rows[row * 4 + 2] + 3 >= rows[row * 4 + 3]) {
+    unsigned slot = rows[row * 4], pos = rows[row * 4 + 1];
+    history[(((slot * layers + layer) * 3 + pos % 3) * channels) + c] = qkv[row * channels + c];
+  }
+}
+
+FISH_KERNEL void fish_gdn_gates(const float* alpha, const float* beta, const float* a_log,
+    const float* bias, float* gates) {
+  unsigned head = k::workitem::id.x;
+  unsigned row = k::workgroup::id.y;
+  if (head < value_heads) {
+    unsigned at = row * value_heads + head;
+    gates[2 * at] = a::expf(-a::softplusf(alpha[at] + bias[head]) * a::expf(a_log[head]));
+    gates[2 * at + 1] = a::logisticf(beta[at]);
+  }
+}
+
+FISH_KERNEL void fish_gdn_output(const float* answer, const float* z, const float* gamma, float* output) {
+  unsigned head = k::workgroup::id.x;
+  unsigned row = k::workgroup::id.y;
+  unsigned lane = k::workitem::id.x;
+  unsigned base = row * value_width + head * width;
+  float x = answer[base + lane], y = answer[base + lane + threads];
+  float square = k::workgroup::reduce::addf(x * x + y * y);
+  float inverse = a::rsqrtf(square / float(width) + 1.0e-6f);
+  output[base + lane] = (x * inverse * gamma[lane]) * a::siluf(z[base + lane]);
+  output[base + lane + threads] = (y * inverse * gamma[lane + threads]) * a::siluf(z[base + lane + threads]);
+}
+#undef FISH_KERNEL

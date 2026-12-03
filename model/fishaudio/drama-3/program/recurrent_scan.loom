@@ -1,0 +1,89 @@
+// Each four-lane cluster holds the full 128-key vector for one value column.
+// Multiple prompt rows traverse it in registers. The first continuation row
+// reads the matrix once; only the last row publishes it back to the slot.
+template.decl @gated_delta.update_128(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
+
+kernel.def export("fish_gdn_scan") @fish_gdn_scan(%sequences: i32) {
+  %x = index.constant 256 : index
+  %y = index.cast %sequences : i32 to index
+  %one = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%x, %y, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%spans: buffer, %qkv: buffer, %gates: buffer, %matrix: buffer, %result: buffer, %layer32: i32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %thirty = index.constant 30 : index
+  %heads = index.constant 32 : index
+  %width = index.constant 128 : index
+  %flat_width = index.constant 4096 : index
+  %origin = index.constant 0 : offset
+  %float_bytes = index.constant 4 : offset
+  %span_bytes = index.constant 16 : offset
+  %seq = kernel.workgroup.id<y> : index
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %span_at = index.scale %seq, %span_bytes : index, offset -> offset
+  %span = buffer.view %spans[%span_at] : buffer -> view<4xi32>
+  %slot32 = view.load %span[0] : view<4xi32> -> i32
+  %start32 = view.load %span[1] : view<4xi32> -> i32
+  %row32 = view.load %span[2] : view<4xi32> -> i32
+  %length32 = view.load %span[3] : view<4xi32> -> i32
+  %slot = index.cast %slot32 : i32 to index
+  %layer = index.cast %layer32 : i32 to index
+  %begin = index.cast %row32 : i32 to index
+  %length = index.cast %length32 : i32 to index
+  %end = index.add %begin, %length : index
+  %cluster = index.div %lane, %four : index
+  %column = index.madd %group, %sixteen, %cluster : index
+  %head = index.div %column, %width : index
+  %qhead = index.div %head, %two : index
+  %part = index.rem %lane, %four : index
+  %key_channel = index.mul %part, %heads : index
+  %q_at = index.madd %qhead, %width, %key_channel : index
+  %k_start = index.constant 2048 : index
+  %k_at = index.add %q_at, %k_start : index
+  %v_at = index.add %flat_width, %column : index
+  %slot_layer = index.madd %slot, %thirty, %layer : index
+  %state_column = index.madd %slot_layer, %flat_width, %column : index
+  %state_index = index.madd %state_column, %width, %key_channel : index
+  %state_at = index.scale %state_index, %float_bytes : index, offset -> offset
+  %state = buffer.view %matrix[%state_at] : buffer -> view<32xf32>
+  %zero32 = scalar.constant 0 : i32
+  %continuing = scalar.cmpi ne, %start32, %zero32 : i32
+  %initial = scf.if %continuing -> (vector<32xf32>) {
+    %v = vector.load %state[0] : view<32xf32> -> vector<32xf32>
+    scf.yield %v : vector<32xf32>
+  } else {
+    %z = vector.splatf 0.0 : vector<32xf32>
+    scf.yield %z : vector<32xf32>
+  }
+  %input_stride = index.constant 32768 : offset
+  %gate_stride = index.constant 256 : offset
+  %answer_stride = index.constant 16384 : offset
+  %gate_channel = index.mul %head, %two : index
+  %beta_channel = index.add %gate_channel, %one : index
+  %leader = index.cmp eq, %part, %zero : index
+  %last = scf.for %row = [%begin to %end step %one](%prior = %initial : vector<32xf32>) -> (vector<32xf32>) {
+    %row_at = index.scale %row, %input_stride : index, offset -> offset
+    %control_at = index.scale %row, %gate_stride : index, offset -> offset
+    %answer_at = index.scale %row, %answer_stride : index, offset -> offset
+    %input = buffer.view %qkv[%row_at] : buffer -> view<8192xf32>
+    %control = buffer.view %gates[%control_at] : buffer -> view<64xf32>
+    %answer = buffer.view %result[%answer_at] : buffer -> view<4096xf32>
+    %query = vector.load %input[%q_at] : view<8192xf32> -> vector<32xf32>
+    %key = vector.load %input[%k_at] : view<8192xf32> -> vector<32xf32>
+    %value = view.load %input[%v_at] : view<8192xf32> -> f32
+    %decay = view.load %control[%gate_channel] : view<64xf32> -> f32
+    %beta = view.load %control[%beta_channel] : view<64xf32> -> f32
+    %next, %out = template.apply<@gated_delta.update_128>(%prior, %query, %key, %value, %decay, %beta) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32)
+    scf.if %leader {
+      view.store %out, %answer[%column] : f32, view<4096xf32>
+    }
+    scf.yield %next : vector<32xf32>
+  }
+  vector.store %last, %state[0] : vector<32xf32>, view<32xf32>
+  kernel.return
+}
