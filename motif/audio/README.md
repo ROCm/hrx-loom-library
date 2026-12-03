@@ -16,3 +16,9 @@ placing samples into it. Filter coefficients, accumulation precision, and
 codec padding belong to the consumer. Pocket TTS uses a Kaiser low-pass
 filter, trims at a pause, and pads to 1,920 samples. Fish DAC uses a Hann
 low-pass filter and pads to 2,048 samples.
+
+## Causal multi-channel convolution
+
+`audio.causal_convolution.f16_tile` computes 16 consecutive frames by 16 output channels. The caller supplies an F16 input panel `[row, frames + (taps - 1) * dilation, inputs]`, with the causal prefix followed by the new frames. A single `[taps, inputs, outputs]` F16 filter bank serves every row. Input width is a positive multiple of 32. The tile accumulates in F32 across all input channels and taps before writing its result. This lets a streaming decoder gather the short input history once per chunk, independent of the number of output channels.
+
+The launchable `audio_causal_convolution_f16` accepts whole tiles and a workgroup budget. Its subgroups advance by grid stride across rows, time, and channels. Both cohort size and chunk length can vary between launches. For a two-tap polyphase upsampler the output columns can encode all phases side by side. The caller supplies the phase-packed coefficients and interprets those adjacent columns at the higher sample rate.

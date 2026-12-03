@@ -11,6 +11,7 @@ algorithm bodies live under `motif/` and are linked into these launch surfaces.
 | --- | --- |
 | [`ggml/`](ggml/) | Compatibility kernels matching GGML operation semantics and execution contracts. |
 | [`sequence/`](sequence/) | Model-family acceptance, proposal, and continuation control. |
+| [`audio/`](audio/) | Causal multi-channel audio filtering over streaming cohorts. |
 | `attention/` | Native launchable attention kernels. |
 | `gemm/` | Native launchable matrix kernels. |
 
