@@ -15,11 +15,11 @@ bazel build --config=amdgpu \
   //model/kyutai/pocket-tts:archive
 ```
 
-`source` retains Loom text and `archive` uses bytecode. Both expose speech ABI 2
+`source` retains Loom text and `archive` uses bytecode. Both expose speech ABI 3
 and remain inputs to runtime linking and JIT specialization. The numerical
 phases share the scoped `model` checkpoint;
 the tokenizer identity is `text`. CPU Loom prepares audio and initializes
-rotary tables once, while the native service owns reusable voice slots.
+rotary tables once. Both variants support uploading and reusing named voices.
 
 Each target produces a selected `model.json`, a deployment `serve.json`, its
 program closure, and declarations for original reference recordings.

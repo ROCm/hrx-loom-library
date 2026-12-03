@@ -1,6 +1,6 @@
 # Pocket speech programs
 
-The host providers implement speech ABI 2. Preparation opens the `model`
+The host providers implement speech ABI 3. Preparation opens the `model`
 parameter scope once and shares that source across the registered stages. The
 `text` tokenizer is an explicit runtime identity.
 The weight policy preserves original BF16 and F32 tensors without repacking.
