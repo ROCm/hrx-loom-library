@@ -29,6 +29,9 @@ namespace batch = fish::batch;
 
 [[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
 [[loom::inline]] unsigned long long fish_voice_capacity() { return fish::state::voice_capacity; }
+[[loom::inline]] unsigned long long fish_voice_origin_v3(unsigned long long ordinal) {
+  return ordinal * fish::state::voice_stride;
+}
 [[loom::inline]] unsigned long long fish_conditioning_bytes() {
   return fish::state::voice_capacity * fish::state::voice_stride;
 }

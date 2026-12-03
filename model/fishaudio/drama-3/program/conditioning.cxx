@@ -5,6 +5,7 @@
 #include "cohort.h"
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
+#include <loomcxx/predicate.h>
 #include <loomcxx/template.h>
 
 using Index = loom::type::index;
@@ -41,11 +42,13 @@ namespace {
 }
 }  // namespace
 
-extern "C" [[loom::kernel(fish::rows_xy)]] void fish_voice_prefix(Buffer stream, Buffer voices, const unsigned* spans) {
-  unsigned span = k::workgroup::id.y * 4;
-  Offset stream_at = loom::index::scale(Index{spans[span]}, Offset{state::stream_bytes});
-  Offset voice_at = loom::index::scale(Index{spans[span + 1]}, Offset{state::voice_stride});
+extern "C" [[loom::kernel(fish::rows_xy)]] void fish_voice_prefix(Buffer stream, Buffer voices, const fish::batch::VoiceTransfer* transfers) {
+  const auto& transfer_row = transfers[k::workgroup::id.y];
+  Offset stream_at = loom::index::scale(Index{transfer_row.stream_row}, Offset{state::stream_bytes});
+  auto origin = transfer_row.voice_offset;
+  loom::assume(loom::predicate::range(origin, 0ULL, 0x7fffffffffffffffULL));
+  Offset voice_at{origin};
   unsigned worker = 64 * k::workgroup::id.x + k::workitem::id.x;
-  transfer(Index{worker}, Index{64u * k::workgroup::count.x}, spans[span + 3],
-           stream_at, voice_at, stream, voices, spans[span + 2] != 0);
+  transfer(Index{worker}, Index{64u * k::workgroup::count.x}, transfer_row.prefix_rows,
+           stream_at, voice_at, stream, voices, transfer_row.save != 0);
 }

@@ -27,8 +27,8 @@ namespace {
 constexpr unsigned context = fish::state::context;
 enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice };
 constexpr unsigned transfer_stage = 5;
-// The prepared voice and its borrowers carry the same ordinal and split row.
-constexpr unsigned voice_slot_at = 40;
+// The prepared voice and its borrowers carry its arena origin and split row.
+constexpr unsigned voice_offset_at = 56;
 constexpr unsigned prefix_rows_at = 44;
 constexpr unsigned label_count_at = 48;
 constexpr unsigned capacity = fish::batch::slots;
@@ -199,7 +199,7 @@ unsigned voice_codes_at(Read state) {
 }
 }  // namespace
 
-Bytes fish_open_voice(Read transcript, Size samples, unsigned slot) {
+Bytes fish_open_voice(Read transcript, Size samples, Size voice_offset) {
   check(size(transcript) && size(transcript) <= 65536 && fish_valid_line(transcript),
         literal("Fish voice preparation requires the directed transcript of the recording"));
   check(samples && samples <= Size(audio_limit) * 2048,
@@ -230,7 +230,7 @@ Bytes fish_open_voice(Read transcript, Size samples, unsigned slot) {
   store<unsigned>(state, 20, unsigned(size(transcript)));
   store<unsigned>(state, 32, 0);
   store<unsigned>(state, 36, 0);
-  store<unsigned>(state, voice_slot_at, slot);
+  store<Size>(state, voice_offset_at, voice_offset);
   store<unsigned>(state, prefix_rows_at, prefix);
   store<unsigned>(state, label_count_at, labels);
   copy(transcript, 0, state, codes_at + frames * frame_bytes, size(transcript));
@@ -282,7 +282,7 @@ Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float 
     unsigned labels = load<unsigned>(voice, label_count_at);
     check(labels < context, literal("Fish voice transcript and codes exceed the acoustic context capacity"));
     prefix = load<unsigned>(voice, prefix_rows_at);
-    store<unsigned>(state, voice_slot_at, load<unsigned>(voice, voice_slot_at));
+    store<Size>(state, voice_offset_at, load<Size>(voice, voice_offset_at));
     store<unsigned>(state, prefix_rows_at, prefix);
     unsigned tail_at = header + prefix * row_bytes;
     copy(voice, tail_at, state, tail_at, (labels - prefix) * row_bytes);
@@ -319,9 +319,9 @@ Bytes fish_offer(Read state) {
     auto offer = make(24);
     store<unsigned>(offer, 0, transfer_stage);
     store<unsigned>(offer, 4, 1);
-    store<unsigned>(offer, 8, load<unsigned>(state, voice_slot_at));
-    store<unsigned>(offer, 12, load<unsigned>(state, prefix_rows_at));
-    store<unsigned>(offer, 16, unsigned(kind == saving_prefix));
+    store<Size>(offer, 8, load<Size>(state, voice_offset_at));
+    store<unsigned>(offer, 16, load<unsigned>(state, prefix_rows_at));
+    store<unsigned>(offer, 20, unsigned(kind == saving_prefix));
     return offer;
   }
   if (kind == preparing_prefix) end = load<unsigned>(state, prefix_rows_at) + 1;
@@ -365,16 +365,19 @@ Bytes fish_cohort(Read ranges, Read offers) {
     unsigned slot = bounded<capacity>(unsigned(load<Size>(ranges, s * 24)));
     Size off = load<Size>(ranges, s * 24 + 8);
     unsigned count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
-    unsigned absolute = load<unsigned>(offers, off + 8), frame = load<unsigned>(offers, off + 12);
     unsigned span = fish::batch::spans_at + bounded<capacity>(s) * 16;
-    store<unsigned>(work, span, slot);
-    store<unsigned>(work, span + 4, absolute);
     if (phase == transfer_stage) {
-      store<unsigned>(work, span + 8, load<unsigned>(offers, off + 16));
-      store<unsigned>(work, span + 12, frame);
+      using Transfer = fish::batch::VoiceTransfer;
+      store<Size>(work, span + __builtin_offsetof(Transfer, voice_offset), load<Size>(offers, off + 8));
+      store<unsigned short>(work, span + __builtin_offsetof(Transfer, stream_row), slot);
+      store<unsigned short>(work, span + __builtin_offsetof(Transfer, save), load<unsigned>(offers, off + 20));
+      store<unsigned>(work, span + __builtin_offsetof(Transfer, prefix_rows), load<unsigned>(offers, off + 16));
       ++row;
       continue;
     }
+    unsigned absolute = load<unsigned>(offers, off + 8), frame = load<unsigned>(offers, off + 12);
+    store<unsigned>(work, span, slot);
+    store<unsigned>(work, span + 4, absolute);
     if (phase == 3 || phase == 4) {
       unsigned width = phase == 3 ? 1 : quantum;
       // Causal decoding makes padded final frames invisible to the client.

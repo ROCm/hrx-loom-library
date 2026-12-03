@@ -18,6 +18,19 @@ constexpr unsigned frames_per_chunk = 4;
 constexpr unsigned code_bytes = 20;
 
 constexpr unsigned spans_at = 64;
+// A prefix transfer shares the 16-byte span record used by the other stages.
+// Each active stream addresses its own checkpoint in the bound arena.
+struct VoiceTransfer {
+  // Byte origin of the checkpoint in the voice arena.
+  unsigned long long voice_offset;
+  // Resident stream row containing the full recurrent and KV state.
+  unsigned short stream_row;
+  // Nonzero copies from the stream into its checkpoint.
+  unsigned short save;
+  // Number of populated rows in each packed KV plane.
+  unsigned prefix_rows;
+};
+static_assert(sizeof(VoiceTransfer) == 16);
 constexpr unsigned members_at = spans_at + 64;
 constexpr unsigned options_at = members_at + 64;
 constexpr unsigned seeds_at = options_at + 64;
