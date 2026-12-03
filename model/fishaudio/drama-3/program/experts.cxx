@@ -12,11 +12,11 @@ constexpr unsigned experts = 256;
 constexpr unsigned selected = 8;
 constexpr unsigned hidden = 2048;
 }  // namespace
-#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
+#define FISH_KERNEL(grid) extern "C" [[loom::kernel(fish::grid), loom::fastmath]]
 
 // Softmax is monotonic. Selecting on logits first and normalizing only the
 // winners gives Fish's renormalized top eight without exposing middle rows.
-FISH_KERNEL void fish_route(const float* logits, int* ids, float* weights) {
+FISH_KERNEL(rows_xy) void fish_route(const float* logits, int* ids, float* weights) {
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
   float values[experts / threads];
@@ -45,14 +45,16 @@ FISH_KERNEL void fish_route(const float* logits, int* ids, float* weights) {
   if (lane < selected) weights[row * selected + lane] = mine / mass;
 }
 
-FISH_KERNEL void fish_expert_mix(const float* residual, const float* routed, const float* weights,
+FISH_KERNEL(row_panels) void fish_expert_mix(const float* residual, const float* routed, const float* weights,
     const float* shared, const float* shared_gate, float* output) {
   unsigned row = k::workgroup::id.y;
-  unsigned c = k::workgroup::id.x * threads + k::workitem::id.x;
-  unsigned at = row * hidden + c;
-  float sum = 0.0f;
-  [[loom::unroll]] for (unsigned rank = 0; rank < selected; ++rank)
-    sum += weights[row * selected + rank] * routed[(row * selected + rank) * hidden + c];
-  output[at] = residual[at] + (sum + m::approximate::logisticf(shared_gate[row]) * shared[at]);
+  unsigned first = k::workgroup::id.x * threads + k::workitem::id.x;
+  for (unsigned c = first; c < hidden; c += k::workgroup::count.x * threads) {
+    unsigned at = row * hidden + c;
+    float sum = 0.0f;
+    [[loom::unroll]] for (unsigned rank = 0; rank < selected; ++rank)
+      sum += weights[row * selected + rank] * routed[(row * selected + rank) * hidden + c];
+    output[at] = residual[at] + (sum + m::approximate::logisticf(shared_gate[row]) * shared[at]);
+  }
 }
 #undef FISH_KERNEL

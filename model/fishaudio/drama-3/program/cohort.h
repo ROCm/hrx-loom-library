@@ -18,6 +18,12 @@ using Configuration = loom::kernel::configuration;
 static inline Configuration rows_xy(unsigned rows, unsigned columns, unsigned work_per_row) {
   return {{columns, rows * work_per_row, 1}, {64, 1, 1}};
 }
+// A workgroup walks channel panels within one logical row. Routed operations
+// contribute one logical row per selected expert.
+static inline Configuration row_panels(unsigned rows, unsigned columns, unsigned entries_per_row) {
+  unsigned entries = rows * entries_per_row;
+  return {{bounded(columns, entries), entries, 1}, {64, 1, 1}};
+}
 static inline Configuration frames_xyz(unsigned rows, unsigned columns, unsigned frames) {
   return {{columns, frames, rows}, {64, 1, 1}};
 }
