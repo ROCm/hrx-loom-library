@@ -1,0 +1,401 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include <loomcxx/buffer.h>
+#include <loomcxx/index.h>
+#include <loomcxx/predicate.h>
+#include <loomcxx/view.h>
+
+// The scheduler may move any request between packed rows. Offers carry actual
+// prompt rows or acoustic codes, while the persistent position is per slot.
+// Publishing a waveform and sampling the next code advance different cursors.
+namespace b = loom::buffer;
+namespace t = loom::type;
+using Bytes = t::buffer<unsigned char>;
+using Read = t::buffer<const unsigned char>;
+using Size = unsigned long long;
+
+[[loom::import("input", "require")]] void fish_require(unsigned accepted, Read message);
+int fish_prompt_tokens(Read piece, Bytes target, int start, int limit);
+int fish_valid_line(Read line);
+Size fish_open_record(Read records, Size origin, Size length);
+Bytes fish_seal(Read text, Read acoustic);
+
+namespace {
+constexpr unsigned context = 2048;
+constexpr unsigned capacity = 4;
+constexpr unsigned max_rows = 32;
+constexpr unsigned row_bytes = 44;
+constexpr unsigned header = 64;
+constexpr unsigned capture_at = header + context * row_bytes;
+constexpr unsigned audio_limit = 1024;
+constexpr unsigned quantum = 4;
+constexpr unsigned frame_bytes = 20;
+constexpr unsigned accepted_at = capture_at + quantum * frame_bytes;
+constexpr unsigned text_at = accepted_at + audio_limit * frame_bytes;
+constexpr unsigned queued_codes = 3712;
+constexpr unsigned work_bytes = queued_codes + capacity * quantum * frame_bytes;
+constexpr unsigned rows_at = 64, spans_at = 576, current_at = 640, next_at = 2048;
+constexpr unsigned members_at = 3456, options_at = 3520, seeds_at = 3584, dac_members_at = 3648;
+
+constexpr unsigned semantic = 248099, eos = 248046;
+
+template <class B>
+Read ro(B buffer) {
+  return b::cast<const unsigned char>(buffer);
+}
+template <unsigned Limit>
+[[loom::inline]] unsigned bounded(unsigned n) {
+  loom::assume(loom::predicate::range(n, 0u, Limit - 1));
+  return n;
+}
+[[loom::inline]] t::offset extent(Size n) {
+  loom::assume(loom::predicate::range(n, 0ULL, 0x7fffffffffffffffULL));
+  return t::offset{n};
+}
+Bytes make(Size bytes) { return b::root(b::alloca<loom::memory_space::private_, 8>(extent(bytes))); }
+Size size(Read x) { return static_cast<Size>(b::length(x)); }
+#define literal(text) b::root(b::constant(text))
+template <class T, class B>
+T load(B src, Size at) {
+  return b::view<1>(b::cast<const T>(src), extent(at), {})[0];
+}
+template <class T>
+void store(Bytes dst, Size at, T val) {
+  b::view<1>(b::cast<T>(dst), extent(at), {})[0] = val;
+}
+template <class B>
+void copy(B src, Size off, Bytes dst, Size dest, Size count) {
+  b::copy(src, extent(off), dst, extent(dest), extent(count));
+}
+Bytes slice(Read x, Size pos, Size count) {
+  auto y = make(count);
+  copy(x, pos, y, 0, count);
+  return y;
+}
+Read join(Read x, Read y) {
+  auto a = size(x), z = size(y);
+  auto out = make(a + z);
+  copy(x, 0, out, 0, a);
+  copy(y, 0, out, a, z);
+  return ro(out);
+}
+void check(bool ok, Read diagnostic) { fish_require(ok ? 1u : 0u, diagnostic); }
+bool starts(Read text, Size at, Read prefix) {
+  return at <= size(text) && size(prefix) <= size(text) - at &&
+         b::compare::bytes(text, extent(at), prefix, extent(0), extent(size(prefix))) == 0;
+}
+unsigned whitespace(Read text, unsigned at) {
+  // A directed line has already passed UTF-8 validation. Match the same Unicode
+  // White_Space scalars used by the tokenizer and Drama's speaker convention.
+  unsigned c = load<unsigned char>(text, at);
+  if (c == 32 || (c >= 9 && c <= 13)) return 1;
+  if (c < 0xc0) return 0;
+  if (c == 0xc2) {
+    unsigned d = load<unsigned char>(text, at + 1);
+    return d == 0x85 || d == 0xa0 ? 2 : 0;
+  }
+  if (c == 0xe1 || c == 0xe2 || c == 0xe3) {
+    unsigned d = load<unsigned char>(text, at + 1), e = load<unsigned char>(text, at + 2);
+    if ((c == 0xe1 && d == 0x9a && e == 0x80) ||
+        (c == 0xe2 && d == 0x80 && ((e >= 0x80 && e <= 0x8a) || e == 0xa8 || e == 0xa9 || e == 0xaf)) ||
+        (c == 0xe2 && d == 0x81 && e == 0x9f) || (c == 0xe3 && d == 0x80 && e == 0x80))
+      return 3;
+  }
+  return 0;
+}
+Read tagged(Read text, unsigned speaker, bool reference) {
+  unsigned initial = 0;
+  while (initial < size(text)) {
+    unsigned w = whitespace(text, initial);
+    if (!w) break;
+    initial += w;
+  }
+  if (starts(text, initial, literal("<|speaker:"))) {
+    if (!reference || !initial) return text;
+    unsigned end = initial + 10;
+    while (load<unsigned char>(text, end) != '>') ++end;
+    ++end;
+    return join(ro(slice(text, initial, end - initial)),
+                join(ro(slice(text, 0, initial)), ro(slice(text, end, size(text) - end))));
+  }
+  Bytes tag = make(speaker < 10 ? 14 : 15);
+  copy(literal("<|speaker:"), 0, tag, 0, 10);
+  unsigned at = 10;
+  if (speaker >= 10) {
+    store<unsigned char>(tag, at, '1');
+    ++at;
+  }
+  store<unsigned char>(tag, at, '0' + speaker % 10);
+  copy(literal("|> "), 0, tag, at + 1, 3);
+  return join(ro(tag), text);
+}
+int append(Bytes state, int row, Read text) { return fish_prompt_tokens(text, state, row, context - 1); }
+int user(Bytes state, int row, Read text) {
+  row = append(state, row, literal("<|im_start|>user\n"));
+  row = append(state, row, tagged(text, 0, false));
+  row = append(state, row, literal("<|im_end|>\n"));
+  return append(state, row, literal("<|im_start|>assistant\n<|voice|>"));
+}
+int records(Bytes dst, int row, Read packed, bool is_reference) {
+  Size pos = 0;
+  unsigned which = 0;
+  while (pos < size(packed)) {
+    check(size(packed) - pos >= 8, literal("incomplete Fish take length"));
+    Size len = load<Size>(packed, pos);
+    pos += 8;
+    check(len <= size(packed) - pos, literal("truncated Fish take"));
+    Size txt = fish_open_record(packed, pos, len);
+    Read line = ro(slice(packed, txt, pos + len - txt));
+    if (is_reference) {
+      check(which < 16, literal("Drama accepts at most sixteen ordered voice references"));
+      unsigned number = which + 1;
+      auto digits = make(number < 10 ? 1 : 2);
+      if (number >= 10) store<unsigned char>(digits, 0, '1');
+      store<unsigned char>(digits, number < 10 ? 0 : 1, '0' + number % 10);
+      auto ref = join(join(literal("\n\n[Reference "), ro(digits)), literal("]\nText: "));
+      row = append(dst, row, join(join(ref, tagged(line, which, true)), literal("\nSpeech: ")));
+    } else
+      row = user(dst, row, line);
+    unsigned frames = unsigned((txt - pos - 16) / 20);
+    check(frames <= context - 1 - unsigned(row), literal("Fish prompt exceeds acoustic context capacity"));
+    for (unsigned j = 0; j < frames; ++j) {
+      unsigned target = header + (unsigned(row) + j) * row_bytes;
+      for (unsigned book = 0; book < 10; ++book) {
+        unsigned code = load<unsigned short>(packed, pos + 16 + j * 20 + book * 2);
+        store<unsigned>(dst, target + 4 + book * 4, code);
+        if (!book) store<unsigned>(dst, target, semantic + code);
+      }
+    }
+    row += int(frames);
+    ++which;
+    pos += len;
+    if (!is_reference) row = append(dst, row, literal("<|im_end|>\n"));
+  }
+  return row;
+}
+}  // namespace
+
+// A registered voice is published only after its final code quantum. At that
+// point the immutable state holds the directed transcript and ten codes per
+// acoustic frame. The recording travels in a separate, short-lived payload.
+Bytes fish_open_voice(Read transcript, Size samples) {
+  check(size(transcript) && size(transcript) <= 65536 && fish_valid_line(transcript),
+        literal("Fish voice preparation requires the directed transcript of the recording"));
+  check(samples && samples <= Size(audio_limit) * 2048,
+        literal("Fish references must contain 1 through 2097152 samples at 44100 Hz"));
+  unsigned frames = unsigned((samples + 2047) / 2048);
+  auto state = make(header + frames * 20 + size(transcript));
+  store<unsigned>(state, 0, frames);
+  store<unsigned>(state, 4, 0);
+  store<unsigned>(state, 8, 0);
+  store<unsigned>(state, 12, 2);
+  store<unsigned>(state, 16, unsigned(samples));
+  store<unsigned>(state, 20, unsigned(size(transcript)));
+  copy(transcript, 0, state, header + frames * 20, size(transcript));
+  return state;
+}
+Bytes fish_reference(Read state) {
+  unsigned bytes = load<unsigned>(state, 0) * 20;
+  return fish_seal(ro(slice(state, header + bytes, load<unsigned>(state, 20))), ro(slice(state, header, bytes)));
+}
+
+Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float speed, Read references, Read history,
+                        unsigned capture) {
+  check(speed == 1.0f, literal("Fish Drama uses its native speaking rate; direct tempo in the line"));
+  if (size(voice)) {
+    auto record = fish_reference(voice);
+    auto first = make(8 + size(ro(record)) + size(references));
+    store<Size>(first, 0, size(ro(record)));
+    copy(record, 0, first, 8, size(ro(record)));
+    copy(references, 0, first, 8 + size(ro(record)), size(references));
+    references = ro(first);
+  }
+  check(fish_valid_line(text), literal("invalid directed Fish line or reserved prompt token"));
+  if (size(direction)) {
+    check(fish_valid_line(direction), literal("invalid Fish stage direction"));
+    auto cue = join(join(literal("["), direction), literal("] "));
+    unsigned begin = 0;
+    while (begin < size(text)) {
+      unsigned step = whitespace(text, begin);
+      if (!step) break;
+      begin += step;
+    }
+    if (starts(text, begin, literal("<|speaker:"))) {
+      unsigned end = begin + 10;
+      while (load<unsigned char>(text, end) != '>') ++end;
+      ++end;
+      unsigned body = end;
+      if (body < size(text)) body += whitespace(text, body);
+      text =
+          join(join(ro(slice(text, 0, end)), literal(" ")), join(cue, ro(slice(text, body, size(text) - body))));
+    } else {
+      text = join(cue, text);
+    }
+  }
+  check(size(text) <= 65536, literal("directed Fish line exceeds 65536 bytes"));
+  auto state = make(capture ? text_at + size(text) : accepted_at);
+  if (capture) copy(text, 0, state, text_at, size(text));
+  store<unsigned>(state, 32, 0);
+  store<unsigned>(state, 36, 0);
+  store<Size>(state, 16, seed);
+  store<unsigned>(state, 24, capture);
+  store<unsigned>(state, 28, unsigned(size(text)));
+  store<unsigned>(state, 4, 0);
+  store<unsigned>(state, 8, 0);
+  store<unsigned>(state, 12, 0);
+  int row = append(state, 0, literal("<|im_start|>system\n"));
+  row = append(state, row,
+               size(references) ? literal("convert the provided text to speech reference to the following:")
+                          : literal("convert the provided text to speech"));
+  row = records(state, row, references, true);
+  row = append(state, row, literal("<|im_end|>\n"));
+  row = records(state, row, history, false);
+  row = user(state, row, text);
+  store<unsigned>(state, 0, unsigned(row));
+  return state;
+}
+
+// An offer contains progress and actual token rows only. A generation offer
+// consists of the last prompt row or the last emitted frame.
+Bytes fish_offer(Read state) {
+  unsigned end = load<unsigned>(state, 0), at = load<unsigned>(state, 4), frame = load<unsigned>(state, 8);
+  if (load<unsigned>(state, 12) == 2) {
+    auto offer = make(24);
+    store<unsigned>(offer, 0, 2);
+    store<unsigned>(offer, 4, 1);
+    store<unsigned>(offer, 8, at);
+    store<unsigned>(offer, 12, load<unsigned>(state, 16));
+    store<unsigned>(offer, 16, end - at < 16 ? end - at : 16);
+    return offer;
+  }
+  // Send one frame promptly. Thereafter four code frames share one waveform
+  // dispatch. A shorter final quantum publishes only its original samples.
+  unsigned published = load<unsigned>(state, 32);
+  unsigned pending = frame - published;
+  bool terminal = load<unsigned>(state, 36) != 0;
+  if (pending && (!published || pending == quantum || terminal)) {
+    unsigned width = published ? quantum : 1;
+    auto offer = make(24 + pending * frame_bytes);
+    store<unsigned>(offer, 0, width == 1 ? 3 : 4);
+    store<unsigned>(offer, 4, 1);
+    store<unsigned>(offer, 8, published);
+    store<unsigned>(offer, 12, pending);
+    copy(state, capture_at, offer, 24, pending * frame_bytes);
+    return offer;
+  }
+  bool prefill = at + 1 < end;
+  unsigned remaining = prefill ? end - at - 1 : 0;
+  unsigned count = prefill ? (remaining < 32 ? remaining : 32) : 1;
+  auto offer = make(24 + (prefill ? count + 1 : 1) * row_bytes);
+  store<unsigned>(offer, 0, prefill ? 0 : 1);
+  store<unsigned>(offer, 4, count);
+  store<unsigned>(offer, 8, prefill ? at : end - 1 + frame);
+  store<unsigned>(offer, 12, frame);
+  store<Size>(offer, 16, load<Size>(state, 16));
+  copy(state, header + (prefill ? at : end - 1) * row_bytes, offer, 24, (prefill ? count + 1 : 1) * row_bytes);
+  return offer;
+}
+Bytes fish_cohort(Read ranges, Read offers) {
+  unsigned sequences = bounded<capacity + 1>(unsigned(size(ranges) / 24)), row = 0;
+  auto work = make(work_bytes);
+  for (unsigned s = 0; s < sequences; ++s) {
+    unsigned slot = bounded<capacity>(unsigned(load<Size>(ranges, s * 24)));
+    Size off = load<Size>(ranges, s * 24 + 8);
+    unsigned phase = load<unsigned>(offers, off), count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
+    unsigned absolute = load<unsigned>(offers, off + 8), frame = load<unsigned>(offers, off + 12);
+    store<unsigned>(work, 8, phase);
+    unsigned span = spans_at + bounded<capacity>(s) * 16;
+    store<unsigned>(work, span, slot);
+    store<unsigned>(work, span + 4, absolute);
+    if (phase == 3 || phase == 4) {
+      unsigned width = phase == 3 ? 1 : quantum;
+      // Causal decoding makes padded final frames invisible to the client.
+      unsigned target = queued_codes + s * width * frame_bytes;
+      copy(offers, off + 24, work, target, frame * frame_bytes);
+      for (unsigned j = frame; j < width; ++j)
+        copy(offers, off + 24 + (frame - 1) * frame_bytes, work, target + j * frame_bytes, frame_bytes);
+      store<unsigned>(work, span + 12, frame);
+      store<unsigned>(work, dac_members_at + s * 8, slot);
+      store<unsigned>(work, dac_members_at + s * 8 + 4, absolute);
+      ++row;
+      continue;
+    }
+    if (phase == 2) {
+      store<unsigned>(work, span + 8, frame);
+      store<unsigned>(work, span + 12, load<unsigned>(offers, off + 16));
+      store<unsigned>(work, dac_members_at + s * 8, slot);
+      store<unsigned>(work, dac_members_at + s * 8 + 4, absolute);
+      ++row;
+      continue;
+    }
+    store<unsigned>(work, span + 8, row);
+    store<unsigned>(work, span + 12, count);
+    copy(offers, off + 24, work, current_at + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+    if (!phase)
+      copy(offers, off + 24 + row_bytes, work, next_at + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+    for (unsigned j = 0; j < count; ++j) {
+      unsigned addr = rows_at + bounded<max_rows>(row + j) * 16;
+      store<unsigned>(work, addr, slot);
+      store<unsigned>(work, addr + 4, absolute + j);
+      store<unsigned>(work, addr + 8, j);
+      store<unsigned>(work, addr + 12, count);
+    }
+    store<unsigned>(work, members_at + s * 4, slot);
+    store<float>(work, options_at + slot * 12, 0.7f);
+    store<float>(work, options_at + slot * 12 + 4, 0.8f);
+    store<unsigned>(work, options_at + slot * 12 + 8, 30);
+    store<Size>(work, seeds_at + slot * 16, load<Size>(offers, off + 16));
+    store<Size>(work, seeds_at + slot * 16 + 8, frame);
+    store<unsigned>(work, dac_members_at + s * 8, slot);
+    store<unsigned>(work, dac_members_at + s * 8 + 4, frame);
+    row += count;
+  }
+  store<unsigned>(work, 0, row);
+  store<unsigned>(work, 4, sequences);
+  return work;
+}
+unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
+  unsigned count = load<unsigned>(work, spans_at + 16 * ordinal + 12);
+  unsigned phase = load<unsigned>(work, 8);
+  if (phase == 3 || phase == 4) {
+    unsigned published = load<unsigned>(state, 32) + count;
+    store<unsigned>(state, 32, published);
+    bool final = load<unsigned>(state, 36) != 0 && published == load<unsigned>(state, 8);
+    return (count << 1) | unsigned(final);
+  }
+  if (phase == 2) {
+    unsigned start = load<unsigned>(state, 4);
+    copy(result, ordinal * 16 * 20, state, header + start * 20, count * 20);
+    store<unsigned>(state, 4, start + count);
+    return unsigned(start + count == load<unsigned>(state, 0));
+  }
+  if (!load<unsigned>(work, 8)) {
+    store<unsigned>(state, 4, load<unsigned>(state, 4) + count);
+    return 0;
+  }
+  unsigned src = ordinal * row_bytes;
+  if (load<unsigned>(result, src) == eos) {
+    store<unsigned>(state, 36, 1);
+    return unsigned(load<unsigned>(state, 8) == load<unsigned>(state, 32));
+  }
+  unsigned end = load<unsigned>(state, 0), frame = load<unsigned>(state, 8);
+  copy(result, src, state, header + (end - 1) * row_bytes, row_bytes);
+  unsigned pending = frame - load<unsigned>(state, 32);
+  for (unsigned book = 0; book < 10; ++book) {
+    auto code = static_cast<unsigned short>(load<unsigned>(result, src + 4 + book * 4));
+    store<unsigned short>(state, capture_at + pending * frame_bytes + book * 2, code);
+    if (load<unsigned>(state, 24))
+      store<unsigned short>(state, accepted_at + frame * frame_bytes + book * 2, code);
+  }
+  ++frame;
+  store<unsigned>(state, 8, frame);
+  if (frame == audio_limit || end + frame >= context) store<unsigned>(state, 36, 1);
+  return 0;
+}
+Bytes fish_completed_take(Read state) {
+  if (load<unsigned>(state, 12) == 2) return fish_reference(state);
+  auto text = ro(slice(state, text_at, load<unsigned>(state, 28)));
+  auto codes = ro(slice(state, accepted_at, load<unsigned>(state, 8) * 20));
+  return fish_seal(text, codes);
+}
