@@ -14,7 +14,6 @@ constexpr unsigned width = 128;
 constexpr unsigned value_heads = 32;
 constexpr unsigned value_width = value_heads * width;
 constexpr unsigned channels = 8192;
-constexpr unsigned layers = 30;
 
 k::configuration launch(unsigned x, unsigned y, unsigned z) {
   return {{x, y, z}, {threads, 1, 1}};
@@ -24,9 +23,10 @@ k::configuration launch(unsigned x, unsigned y, unsigned z) {
 
 // Compact rows belonging to a request are contiguous. Each row carries slot,
 // absolute position, time within this offered span, and span length. The input
-// tail and matrix stay indexed by resident slot across scheduler repacking.
+// tail stays indexed by resident slot across repacking. slot_stride counts F32
+// elements between the starts of two independently backed slots.
 FISH_KERNEL void fish_gdn_convolve(const unsigned* rows, const float* qkv, const _Float16* taps,
-    const float* history, float* result, unsigned layer) {
+    const float* history, float* result, unsigned layer, unsigned slot_stride) {
   unsigned head = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
@@ -41,7 +41,7 @@ FISH_KERNEL void fish_gdn_convolve(const unsigned* rows, const float* qkv, const
     [[loom::unroll]] for (unsigned delay = 0; delay < 4; ++delay) {
       if (delay <= pos) {
         float x = delay <= within ? qkv[(row - delay) * channels + c]
-             : history[(((slot * layers + layer) * 3 + (pos - delay) % 3) * channels) + c];
+             : history[slot * slot_stride + (layer * 3 + (pos - delay) % 3) * channels + c];
         sum += x * float(taps[4 * c + 3 - delay]);
       }
     }
@@ -58,12 +58,12 @@ FISH_KERNEL void fish_gdn_convolve(const unsigned* rows, const float* qkv, const
     result[row * channels + head * width + lane + i * threads] = values[i] * scale;
 }
 
-FISH_KERNEL void fish_gdn_publish_tail(const unsigned* rows, const float* qkv, float* history, unsigned layer) {
+FISH_KERNEL void fish_gdn_publish_tail(const unsigned* rows, const float* qkv, float* history, unsigned layer, unsigned slot_stride) {
   unsigned c = k::workgroup::id.x * threads + k::workitem::id.x;
   unsigned row = k::workgroup::id.y;
   if (rows[row * 4 + 2] + 3 >= rows[row * 4 + 3]) {
     unsigned slot = rows[row * 4], pos = rows[row * 4 + 1];
-    history[(((slot * layers + layer) * 3 + pos % 3) * channels) + c] = qkv[row * channels + c];
+    history[slot * slot_stride + (layer * 3 + pos % 3) * channels + c] = qkv[row * channels + c];
   }
 }
 

@@ -28,8 +28,9 @@ kernel::configuration configure(unsigned groups_x, unsigned groups_y, unsigned g
 
 // The ring stores the preceding input frames. The read and publish operations
 // are separate dispatches because time workgroups may still read the old tail.
+// slot_stride is the resident spacing in F32 elements, including other state.
 template<bool Transpose, bool Depthwise>
-[[loom::inline]] void convolution(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate) {
+[[loom::inline]] void convolution(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) {
   unsigned channel = channel_id();
   unsigned time = kernel::workgroup::id.y;
   unsigned packed = kernel::workgroup::id.z;
@@ -39,9 +40,9 @@ template<bool Transpose, bool Depthwise>
   for (unsigned tap = Transpose ? time % spacing : 0; tap < taps; tap += Transpose ? spacing : 1) {
     int source = Transpose ? (int(time) - int(tap)) / int(spacing) : int(time) - int((taps - 1 - tap) * spacing);
     if (source >= 0 || (retained && unsigned(-source) <= position)) {
-      const float* samples = source >= 0 ? input : history;
+      const float* samples = source >= 0 ? input : history + members[2 * packed] * slot_stride;
       unsigned row = source >= 0 ? packed * frames + unsigned(source)
-                                 : members[2 * packed] * retained + (position - unsigned(-source)) % retained;
+                                 : (position - unsigned(-source)) % retained;
       if (Depthwise) {
         sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
       } else {
@@ -62,8 +63,8 @@ template<bool Transpose, bool Depthwise>
 // Packed weights are [tap, input, output], with the output channel contiguous
 // across lanes. The depthwise bank has one weight per tap and channel.
 #define FISH_CONVOLUTION(name, transpose, depthwise) \
-  FISH_KERNEL void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate) { \
-    convolution<transpose, depthwise>(input, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate); \
+  FISH_KERNEL void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) { \
+    convolution<transpose, depthwise>(input, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate, slot_stride); \
   }
 FISH_CONVOLUTION(dac_conv, false, false)
 FISH_CONVOLUTION(dac_up, true, false)
@@ -72,7 +73,7 @@ FISH_CONVOLUTION(dac_depthwise, false, true)
 
 // Publish at most one full ring. Each destination is written by exactly one
 // invocation. The same operation maintains convolution tails and attention KV.
-FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float* history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate) {
+FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float* history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate, unsigned slot_stride) {
   unsigned channel = channel_id();
   unsigned packed = kernel::workgroup::id.z;
   if (channel >= width) return;
@@ -81,7 +82,7 @@ FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float
   unsigned first = members[2 * packed + 1] * input_rate;
   unsigned row = members[2 * packed];
   unsigned slot = (first + time) % retained;
-  history[(row * retained + slot) * width + channel] = input[(packed * frames + time) * width + channel];
+  history[row * slot_stride + slot * width + channel] = input[(packed * frames + time) * width + channel];
 }
 
 enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
@@ -159,7 +160,7 @@ FISH_KERNEL void dac_rope(const float* input, const unsigned* members, float* ou
 
 // One workgroup computes one query/head. The oldest 127 entries come from the
 // resident ring. Queries in the current chunk can also see its earlier keys.
-FISH_KERNEL void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames) {
+FISH_KERNEL void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames, unsigned slot_stride) {
   unsigned head = kernel::workgroup::id.x, time = kernel::workgroup::id.y;
   unsigned packed = kernel::workgroup::id.z, lane = kernel::workitem::id.x;
   unsigned position = members[2 * packed + 1], resident = members[2 * packed];
@@ -170,9 +171,9 @@ FISH_KERNEL void dac_attention(const float* query, const float* keys, const floa
   float maximum = -3.4e38f, denominator = 0.0f, numerator = 0.0f;
   for (unsigned j = first; j <= end; ++j) {
     bool past = j < position;
-    unsigned src = past ? resident * window_history + j % window_history : packed * frames + j - position;
+    unsigned src = past ? j % window_history : packed * frames + j - position;
     unsigned i = src * channels + head * head_size + lane;
-    partial[lane] = query[row + lane] * (past ? past_keys[i] : keys[i]);
+    partial[lane] = query[row + lane] * (past ? past_keys[resident * slot_stride + i] : keys[i]);
     kernel::workgroup::barrier();
     for (unsigned step = head_size / 2; step; step >>= 1) {
       if (lane < step) partial[lane] += partial[lane + step];
@@ -182,7 +183,7 @@ FISH_KERNEL void dac_attention(const float* query, const float* keys, const floa
     kernel::workgroup::barrier();
     float next = math::maxnumf(maximum, score);
     float previous = math::expf(maximum - next), current = math::expf(score - next);
-    numerator = numerator * previous + (past ? past_values[i] : values[i]) * current;
+    numerator = numerator * previous + (past ? past_values[resident * slot_stride + i] : values[i]) * current;
     denominator = denominator * previous + current;
     maximum = next;
   }

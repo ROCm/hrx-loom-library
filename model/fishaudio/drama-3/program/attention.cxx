@@ -39,11 +39,12 @@ k::configuration launch(unsigned x, unsigned rows, unsigned z) {
 // The Qwen projection interleaves Q and gate per head. The acoustic tower groups
 // all queries before all gates. Publish Q and K after normalization and rotary,
 // V as supplied, and preserve the gate for the attention output. Each attention
-// layer owns a slice of the shared KV store. The first two row fields are slot and absolute position.
+// layer owns a slice of the shared KV store. The first two row fields are slot
+// and absolute position. slot_stride counts F16 elements between resident slots.
 FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* k_projection,
     const float* v_projection, const float* q_scale, const float* k_scale,
     const unsigned* rows, float* queries_and_gate, _Float16* cache,
-    unsigned context, unsigned layers, unsigned layer, unsigned acoustic) {
+    unsigned context, unsigned slot_stride, unsigned layer, unsigned acoustic) {
   unsigned head = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
@@ -66,7 +67,7 @@ FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* 
       queries_and_gate[target] = value;
       queries_and_gate[target + query_width] = q_projection[q_at + (acoustic ? query_width : dim) + d];
     } else {
-      unsigned target = ((slot * layers + layer) * context + position) * (2 * kv_width) + h * dim + d;
+      unsigned target = slot * slot_stride + (layer * context + position) * (2 * kv_width) + h * dim + d;
       cache[target] = _Float16(value);
       unsigned v_at = acoustic ? key_at + kv_width : key_at;
       cache[target + kv_width] = _Float16(v_projection[v_at + d]);
@@ -77,13 +78,13 @@ FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* 
 // One group owns a complete head. The online log-sum-exp visits each visible
 // key once, works across restored request slots, and uses constant scratch.
 FISH_KERNEL void fish_attention_apply(const unsigned* rows, const float* queries_and_gate,
-    const _Float16* cache, float* output, unsigned context, unsigned layers, unsigned layer) {
+    const _Float16* cache, float* output, unsigned context, unsigned slot_stride, unsigned layer) {
   unsigned head = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
   unsigned position = rows[4 * row + 1];
   unsigned kv_head = head / (queries / groups);
-  unsigned cache_base = (rows[4 * row] * layers + layer) * context * (2 * kv_width) + kv_head * dim;
+  unsigned cache_base = rows[4 * row] * slot_stride + layer * context * (2 * kv_width) + kv_head * dim;
   unsigned q_at = row * (2 * query_width) + head * dim + lane;
   float q[4], acc[4] = {};
   [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) q[i] = queries_and_gate[q_at + i * threads];

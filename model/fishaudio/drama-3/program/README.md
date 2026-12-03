@@ -8,6 +8,8 @@ Eight causal transformer layers refine that signal. Each uses sixteen heads of w
 
 Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(4, 128), (1, 0)]` continues the stream in slot four and starts a new stream in slot one. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
 
+The service backs each resident slot independently. The command passes a stride spanning that slot’s attention, recurrence, sampler, and waveform state. Compact input and output tensors use the packed row. A late arrival can therefore use slot three while slots one and two have no backing.
+
 The convolutions keep only the input tail required by their receptive field. Attention retains the preceding 127 keys and values at each layer. Each read uses the request's absolute time to distinguish prior chunks, this chunk, and the zero-padded beginning of the utterance. History publication follows the corresponding reads. Several time workgroups may still need the old tail while a chunk is executing. Position zero makes old data in a reused row unreachable.
 
 Convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. All nine kernels accept runtime launch extents. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
