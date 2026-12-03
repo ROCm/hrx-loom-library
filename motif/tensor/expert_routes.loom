@@ -1,0 +1,120 @@
+// Group top-k selections once for every contraction in a routing epoch.
+// One workgroup with one thread per expert transforms ids[token, rank] into
+// expert-major records [expert, live, route...]. Each route is token*k+rank,
+// so consumers can gather the source token and scatter to the original rank.
+// The first i32 is the record count. Unused fields of partial records are zero.
+// Route order within an expert is free. The following dispatch observes the
+// complete table. Callers provide disjoint storage for IDs, one i32 rank per
+// route, and the table sized by expert_routes_extent. tokens may be zero.
+
+// A table has at most one record per route and at most one partial record
+// per expert in addition to floor(routes/rows) complete records. This bound
+// keeps large tiles compact even when expert populations are highly skewed.
+// Allocation, production, and consumption share the same logical extent.
+func.def public pure inline @expert_routes_extent(%capacity: index, %routes_per_token: index, %experts: index, %record_rows: index) -> (index, index, offset) {
+  %header_fields = index.constant 2 : index
+  %word_bytes = index.constant 4 : offset
+  %routes = index.mul %capacity, %routes_per_token : index
+  %full_records = index.div %routes, %record_rows : index
+  %population_bound = index.add %full_records, %experts : index
+  %route_bound_is_smaller = index.cmp ult, %routes, %population_bound : index
+  %records = scf.select %route_bound_is_smaller, %routes, %population_bound : index
+  %fields = index.add %record_rows, %header_fields : index
+  %record_bytes = index.scale %fields, %word_bytes : index, offset -> offset
+  %table_bytes = index.scale %records, %record_bytes : index, offset -> offset
+  %bytes = index.add %table_bytes, %word_bytes : offset
+  func.return %records, %fields, %bytes : index, index, offset
+}
+
+func.def public inline @expert_routes_group(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %record_rows: index, %ids: buffer, %ranks: buffer, %tasks: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %record_capacity, %record_fields, %record_bytes = func.call pure @expert_routes_extent(%capacity, %routes_per_token, %expert_count, %record_rows) : (index, index, index, index) -> (index, index, offset)
+  %last_expert = index.sub %expert_count, %c1 : index
+  %origin = index.constant 0 : offset
+  %record_origin = index.constant 4 : offset
+  %local_bytes = index.scale %expert_count, %record_origin : index, offset -> offset
+  %c0_word = scalar.constant 0 : i32
+  %c1_word = scalar.constant 1 : i32
+  %padding = index.sub %record_rows, %c1 : index
+  %padding_word = index.cast %padding : index to i32
+  %rows_word = index.cast %record_rows : index to i32
+  %thread = kernel.workitem.id<x> : index
+  %route_capacity = index.mul %capacity, %routes_per_token : index
+  %last_route = index.sub %route_capacity, %c1 : index
+  %routes = index.mul %tokens, %routes_per_token : index
+  %selections = buffer.view %ids[%origin] : buffer -> view<[%route_capacity]xi32>
+  %rank_view = buffer.view %ranks[%origin] : buffer -> view<[%route_capacity]xi32>
+  %records = buffer.view %tasks[%record_origin] : buffer -> view<[%record_capacity]x[%record_fields]xi32>
+  %header = buffer.view %tasks[%origin] : buffer -> view<1xi32>
+  %counter_storage = buffer.alloca<workgroup> align(16) %local_bytes : buffer
+  %offset_storage = buffer.alloca<workgroup> align(16) %local_bytes : buffer
+  %counters = buffer.view %counter_storage[%origin] : buffer -> view<[%expert_count]xi32>
+  %offsets = buffer.view %offset_storage[%origin] : buffer -> view<[%expert_count]xi32>
+  view.store %c0_word, %counters[%thread] : i32, view<[%expert_count]xi32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  // Rank tickets are private to the route that reserves them. Re-reading a
+  // ticket in the same invocation requires no cross-thread global fence.
+  scf.for %route = [%thread to %routes step %expert_count] {
+    %expert_word = view.load %selections[%route] : view<[%route_capacity]xi32> -> i32
+    %expert_value = index.cast %expert_word : i32 to index
+    %expert = index.assume %expert_value [range(%expert_value, 0, %last_expert)] : index
+    %rank = view.atomic.rmw<addi> %c1_word, %counters[%expert] {ordering = relaxed, scope = workgroup} : i32, view<[%expert_count]xi32> -> i32
+    view.store %rank, %rank_view[%route] : i32, view<[%route_capacity]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+  %population_word = view.load %counters[%thread] : view<[%expert_count]xi32> -> i32
+  %rounded = scalar.addi %population_word, %padding_word : i32
+  %tile_word = scalar.divui %rounded, %rows_word : i32
+  %first_word = kernel.workgroup.scan<addi> %tile_word {direction = forward, mode = exclusive} : i32
+  view.store %first_word, %offsets[%thread] : i32, view<[%expert_count]xi32>
+  %last = index.cmp eq, %thread, %last_expert : index
+  scf.if %last {
+    %total = scalar.addi %first_word, %tile_word : i32
+    view.store %total, %header[0] : i32, view<1xi32>
+  }
+  %tiles = index.cast %tile_word : i32 to index
+  %first = index.cast %first_word : i32 to index
+  %population = index.cast %population_word : i32 to index
+  %expert_word = index.cast %thread : index to i32
+  scf.for %tile = [%c0 to %tiles step %c1] {
+    %task_value = index.add %first, %tile : index
+    %task = index.assume %task_value [ge(%task_value, 0), lt(%task_value, %record_capacity)] : index
+    %consumed = index.mul %tile, %record_rows : index
+    %remaining = index.sub %population, %consumed : index
+    %partial = index.cmp ult, %remaining, %record_rows : index
+    %live_value = scf.select %partial, %remaining, %record_rows : index
+    %live = index.assume %live_value [range(%live_value, 1, %record_rows)] : index
+    %live_word = index.cast %live : index to i32
+    view.store %expert_word, %records[%task, 0] : i32, view<[%record_capacity]x[%record_fields]xi32>
+    view.store %live_word, %records[%task, 1] : i32, view<[%record_capacity]x[%record_fields]xi32>
+    // Only tail fields are initialized. Scatter owns the disjoint live fields.
+    scf.for %ordinal = [%live to %record_rows step %c1] {
+      %field = index.add %ordinal, %c2 : index
+      view.store %c0_word, %records[%task, %field] : i32, view<[%record_capacity]x[%record_fields]xi32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.for %route = [%thread to %routes step %expert_count] {
+    %expert_word = view.load %selections[%route] : view<[%route_capacity]xi32> -> i32
+    %expert_value = index.cast %expert_word : i32 to index
+    %expert = index.assume %expert_value [range(%expert_value, 0, %last_expert)] : index
+    %rank_word = view.load %rank_view[%route] : view<[%route_capacity]xi32> -> i32
+    %rank_value = index.cast %rank_word : i32 to index
+    %rank = index.assume %rank_value [range(%rank_value, 0, %last_route)] : index
+    %first_word = view.load %offsets[%expert] : view<[%expert_count]xi32> -> i32
+    %first = index.cast %first_word : i32 to index
+    %tile = index.div %rank, %record_rows : index
+    %ordinal_value = index.rem %rank, %record_rows : index
+    %ordinal = index.assume %ordinal_value [ge(%ordinal_value, 0), lt(%ordinal_value, %record_rows)] : index
+    %field = index.add %ordinal, %c2 : index
+    %task_value = index.add %first, %tile : index
+    %task = index.assume %task_value [ge(%task_value, 0), lt(%task_value, %record_capacity)] : index
+    %route_word = index.cast %route : index to i32
+    view.store %route_word, %records[%task, %field] : i32, view<[%record_capacity]x[%record_fields]xi32>
+  }
+  func.return
+}

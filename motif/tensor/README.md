@@ -42,3 +42,9 @@ identify each draw independently of its row in a batch.
 The [test package](test/) owns independent oracles and bounded workloads.
 [Component authoring](../../docs/component-authoring.md) covers dependencies,
 source/test separation, and the shared verification workflow.
+
+Routed experts use a compact table shared by the gate, up, and down
+contractions. One workgroup ranks each token's selected experts and publishes
+one or more records per occupied expert. A record retains the original token
+and rank for every row, including the last partial tile. Callers choose the
+tile height and allocate the table from the same bound used by its producer.
