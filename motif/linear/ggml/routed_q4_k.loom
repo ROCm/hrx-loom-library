@@ -1,0 +1,129 @@
+// Routed Q4_K contractions over F32 activations. Gate and up share a token
+// row and publish SiLU(gate)*up to its original route. Down reads that route
+// and publishes a single projection. Each input weight row has K/256 original
+// 144-byte blocks. Callers choose a 256-thread workgroup, the compact record
+// height, and the grid size. The grid can be smaller than the useful tiles.
+// The generic subgroup dot also serves tiny batches directly from selected IDs.
+// The RDNA3 specialization uses eight wave32 matrix groups per workgroup with
+// K divisible by 256, record height divisible by 32, and N divisible by 128.
+
+func.decl @ggml_q4_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
+
+func.decl pure @expert_routes_extent(%capacity: index, %selected: index, %experts: index, %rows: index) -> (index, index, offset)
+
+func.decl @ggml_routed_q4k_matrix_f32(%down: i1, %capacity: index, %selected: index, %experts: index, %rows: index, %inputs: index, %outputs: index, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+target.decl @tensor_matrix_rdna3
+
+func.def public inline @ggml_q4k_f32_subgroup_dot(%inputs: index, %input: buffer, %input_at: offset, %weights: buffer, %bank_at: offset) -> (f32) {
+  %two = index.constant 2 : index
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %width = target.subgroup.size : index
+  %lane = kernel.subgroup.lane.id : index
+  %x = buffer.view %input[%input_at] : buffer -> view<[%inputs]xf32>
+  %packets = index.div %inputs, %sixteen : index
+  %zeros = vector.splatf 0.0 : vector<16xf32>
+  %fzero = scalar.constant 0.0 : f32
+  %acc = scf.for %packet = [%lane to %packets step %width](%prior = %zeros : vector<16xf32>) -> (vector<16xf32>) {
+    %block = index.div %packet, %sixteen : index
+    %pair = index.div %packet, %two : index
+    %group = index.rem %pair, %eight : index
+    %half = index.rem %packet, %two : index
+    %codes, %scale, %minimum = func.call @ggml_q4_k_load_chunk16(%weights, %bank_at, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+    %wide = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+    %d = vector.splat %scale : vector<16xf32>
+    %m = vector.splat %minimum : vector<16xf32>
+    %scaled = vector.mulf %wide, %d : vector<16xf32>
+    %w = vector.subf %scaled, %m : vector<16xf32>
+    %channel = index.mul %packet, %sixteen : index
+    %v = vector.load %x[%channel] : view<[%inputs]xf32> -> vector<16xf32>
+    %product = vector.mulf<contract> %v, %w : vector<16xf32>
+    %next = vector.addf<contract> %product, %prior : vector<16xf32>
+    scf.yield %next : vector<16xf32>
+  }
+  %partial = vector.reduce<addf> %acc, %fzero : vector<16xf32>, f32
+  %sum = kernel.subgroup.reduce<addf> %partial : f32
+  func.return %sum : f32
+}
+
+template.decl @ggml.routed.q4k_f32(%subgroup: index, %down: i1, %capacity: index, %selected: index, %experts: index, %rows: index, %inputs: index, %outputs: index, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+// The native layout is selected in the consuming kernel, where its device is known.
+template.def<@ggml.routed.q4k_f32> target(@tensor_matrix_rdna3) priority(1) @ggml_routed_q4k_f32_matrix(%subgroup: index, %down: i1, %capacity: index, %selected: index, %experts: index, %rows: index, %inputs: index, %outputs: index, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer) where [eq(%subgroup, 32), multiple_of(%rows, 32), multiple_of(%outputs, 128)] {
+  func.call @ggml_routed_q4k_matrix_f32(%down, %capacity, %selected, %experts, %rows, %inputs, %outputs, %input, %tasks, %weight, %up, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+// Each subgroup owns an output column. Every live row in the expert's record
+// uses that same packed weight row, including partial records and channel tiles.
+template.def<@ggml.routed.q4k_f32> device @ggml_routed_q4k_f32_subgroups(%subgroup: index, %down: i1, %capacity: index, %selected: index, %experts: index, %rows: index, %inputs: index, %outputs: index, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %block_width = index.constant 256 : index
+  %word = index.constant 4 : offset
+  %origin = index.constant 0 : offset
+  %block_bytes = index.constant 144 : offset
+  %workers = kernel.workgroup.count<x> : index
+  %worker = kernel.workgroup.id<x> : index
+  %threads = kernel.workgroup.size<x> : index
+  %waves = index.div %threads, %subgroup : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %leader = index.cmp eq, %lane, %zero : index
+  %routes = index.mul %capacity, %selected : index
+  %bound, %fields, %bytes = func.call pure @expert_routes_extent(%capacity, %selected, %experts, %rows) : (index, index, index, index) -> (index, index, offset)
+  %header = buffer.view %tasks[%origin] : buffer -> view<1xi32>
+  %records = buffer.view %tasks[%word] : buffer -> view<[%bound]x[%fields]xi32>
+  %count_word = view.load %header[0] : view<1xi32> -> i32
+  %count_value = index.cast %count_word : i32 to index
+  %count = index.assume %count_value [range(%count_value, 0, %bound)] : index
+  %padding = index.sub %waves, %one : index
+  %rounded = index.add %outputs, %padding : index
+  %groups = index.div %rounded, %waves : index
+  %end = index.mul %count, %groups : index
+  %blocks = index.div %inputs, %block_width : index
+  %stride = index.scale %blocks, %block_bytes : index, offset -> offset
+  %activation_stride = index.scale %inputs, %word : index, offset -> offset
+  %result = buffer.view %output[%origin] : buffer -> view<[%routes]x[%outputs]xf32>
+  scf.for %work = [%worker to %end step %workers] {
+    %task_value = index.div %work, %groups : index
+    %task = index.assume %task_value [ge(%task_value, 0), lt(%task_value, %bound)] : index
+    %group = index.rem %work, %groups : index
+    %column = index.madd %group, %waves, %wave : index
+    %has_column = index.cmp ult, %column, %outputs : index
+    scf.if %has_column {
+      %id = view.load %records[%task, 0] : view<[%bound]x[%fields]xi32> -> i32
+      %expert_value = index.cast %id : i32 to index
+      %expert = index.assume %expert_value [ge(%expert_value, 0), lt(%expert_value, %experts)] : index
+      %bank_row = index.madd %expert, %outputs, %column : index
+      %bank = index.scale %bank_row, %stride : index, offset -> offset
+      %live_word = view.load %records[%task, 1] : view<[%bound]x[%fields]xi32> -> i32
+      %live_value = index.cast %live_word : i32 to index
+      %live = index.assume %live_value [range(%live_value, 1, %rows)] : index
+      scf.for %row = [%zero to %live step %one] {
+        %field = index.add %row, %two : index
+        %rid = view.load %records[%task, %field] : view<[%bound]x[%fields]xi32> -> i32
+        %route_value = index.cast %rid : i32 to index
+        %route = index.assume %route_value [ge(%route_value, 0), lt(%route_value, %routes)] : index
+        %token = index.div %route, %selected : index
+        %source = scf.select %down, %route, %token : index
+        %at = index.scale %source, %activation_stride : index, offset -> offset
+        %v = func.call @ggml_q4k_f32_subgroup_dot(%inputs, %input, %at, %weight, %bank) : (index, buffer, offset, buffer, offset) -> (f32)
+        %value = scf.if %down -> (f32) {
+          scf.yield %v : f32
+        } else {
+          %u = func.call @ggml_q4k_f32_subgroup_dot(%inputs, %input, %at, %up, %bank) : (index, buffer, offset, buffer, offset) -> (f32)
+          %gate = scalar.siluf<afn> %v : f32
+          %product = scalar.mulf %gate, %u : f32
+          scf.yield %product : f32
+        }
+        scf.if %leader {
+          view.store %value, %result[%route, %column] : f32, view<[%routes]x[%outputs]xf32>
+        }
+      }
+    }
+  }
+  template.return
+}

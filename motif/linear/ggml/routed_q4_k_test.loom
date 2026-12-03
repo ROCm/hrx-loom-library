@@ -1,0 +1,161 @@
+// Thirty-five tokens select a common expert and one of three other experts.
+// Independent sparse rows select a different activation for each weight column.
+// This covers full and partial records, inactive capacity, original route order,
+// both projections, and a persistent grid smaller than the record/channel count.
+amdgpu.target<gfx11-generic> @tensor_matrix_rdna3
+
+func.decl @expert_routes_group(%capacity: index, %tokens: index, %selected: index, %experts: index, %rows: index, %ids: buffer, %ranks: buffer, %tasks: buffer)
+
+template.decl @ggml.routed.q4k_f32(%subgroup: index, %down: i1, %capacity: index, %selected: index, %experts: index, %rows: index, %inputs: index, %outputs: index, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+kernel.def @group() {
+  %one = index.constant 1 : index
+  %experts = index.constant 32 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%experts, %one, %one) : index
+} launch(%ids: buffer, %ranks: buffer, %tasks: buffer) {
+  %capacity = index.constant 64 : index
+  %live = index.constant 35 : index
+  %selected = index.constant 2 : index
+  %rows = index.constant 32 : index
+  func.call @expert_routes_group(%capacity, %live, %selected, %rows, %rows, %ids, %ranks, %tasks) : (index, index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @project() {
+  %one = index.constant 1 : index
+  %workers = index.constant 3 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%workers, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %tasks: buffer, %gate: buffer, %up: buffer, %gated: buffer, %down_output: buffer) {
+  %capacity = index.constant 64 : index
+  %selected = index.constant 2 : index
+  %rows = index.constant 32 : index
+  %inputs = index.constant 256 : index
+  %outputs = index.constant 128 : index
+  %pair = scalar.constant false : i1
+  %work_wave = target.subgroup.size : index
+  template.apply<@ggml.routed.q4k_f32>(%work_wave, %pair, %capacity, %selected, %rows, %rows, %inputs, %outputs, %input, %tasks, %gate, %up, %gated) : (index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %down = scalar.constant true : i1
+  template.apply<@ggml.routed.q4k_f32>(%work_wave, %down, %capacity, %selected, %rows, %rows, %inputs, %outputs, %input, %tasks, %gate, %gate, %down_output) : (index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+command.def @dispatch() launch(%ids: buffer, %input: buffer, %gate: buffer, %up: buffer, %gated: buffer, %down: buffer) {
+  %rank_bytes = index.constant 512 : offset
+  %record_bytes = index.constant 4900 : offset
+  %ranks = buffer.alloca<global> align(64) %rank_bytes : buffer
+  %records = buffer.alloca<global> align(64) %record_bytes : buffer
+  kernel.launch @group(%ids, %ranks, %records) : (buffer, buffer, buffer)
+  kernel.launch @project(%input, %records, %gate, %up, %gated, %down) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @populate(%ids: buffer, %gate: buffer, %up: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %three = index.constant 3 : index
+  %five = index.constant 5 : index
+  %span = index.constant 32 : index
+  %payload = index.constant 16 : index
+  %outputs = index.constant 128 : index
+  %weight_rows = index.constant 512 : index
+  %block_bytes = index.constant 144 : offset
+  %scale = scalar.constant 1.0 : f16
+  %unit = scalar.constant 1 : i8
+  %ids_view = buffer.view %ids[%origin] : buffer -> view<128xi32>
+  scf.for %route = [%zero to %outputs step %one] {
+    %rank = index.rem %route, %two : index
+    %token = index.div %route, %two : index
+    %rotating = index.rem %token, %three : index
+    %other = index.add %rotating, %one : index
+    %first = index.cmp eq, %rank, %zero : index
+    %id = scf.select %first, %zero, %other : index
+    %word = index.cast %id : index to i32
+    view.store %word, %ids_view[%route] : i32, view<128xi32>
+  }
+  scf.for %row = [%zero to %weight_rows step %one] {
+    %at = index.scale %row, %block_bytes : index, offset -> offset
+    %gscale = buffer.view %gate[%at] : buffer -> view<1xf16>
+    %uscale = buffer.view %up[%at] : buffer -> view<1xf16>
+    view.store %scale, %gscale[0] : f16, view<1xf16>
+    view.store %scale, %uscale[0] : f16, view<1xf16>
+    %gb = buffer.view %gate[%at] : buffer -> view<144xi8>
+    %ub = buffer.view %up[%at] : buffer -> view<144xi8>
+    view.store %unit, %gb[4] : i8, view<144xi8>
+    view.store %unit, %ub[4] : i8, view<144xi8>
+    %expert = index.div %row, %outputs : index
+    %a = index.add %expert, %one : index
+    %b = index.sub %five, %expert : index
+    %aw = index.cast %a : index to i32
+    %bw = index.cast %b : index to i32
+    %ac = scalar.trunci %aw : i32 to i8
+    %bc = scalar.trunci %bw : i32 to i8
+    %x = index.rem %row, %span : index
+    %next = index.add %row, %one : index
+    %y = index.rem %next, %span : index
+    %gx = index.add %payload, %x : index
+    %ux = index.add %payload, %y : index
+    view.store %ac, %gb[%gx] : i8, view<144xi8>
+    view.store %bc, %ub[%ux] : i8, view<144xi8>
+  }
+  func.return
+}
+
+func.def @expected(%ids: buffer, %input: buffer, %gate: buffer, %up: buffer, %gated: buffer, %down: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %five = scalar.constant 5.0 : f32
+  %unit = scalar.constant 1.0 : f32
+  %live_routes = index.constant 70 : index
+  %outputs = index.constant 128 : index
+  %span = index.constant 32 : index
+  %choices = buffer.view %ids[%origin] : buffer -> view<128xi32>
+  %x = buffer.view %input[%origin] : buffer -> view<128x256xf32>
+  %y = buffer.view %gated[%origin] : buffer -> view<128x128xf32>
+  %z = buffer.view %down[%origin] : buffer -> view<128x128xf32>
+  scf.for %route = [%zero to %live_routes step %one] {
+    %token = index.div %route, %two : index
+    %id = view.load %choices[%route] : view<128xi32> -> i32
+    %e = scalar.uitofp %id : i32 to f32
+    %a = scalar.addf %unit, %e : f32
+    %b = scalar.subf %five, %e : f32
+    scf.for %column = [%zero to %outputs step %one] {
+      %gx = index.rem %column, %span : index
+      %next = index.add %column, %one : index
+      %ux = index.rem %next, %span : index
+      %g = view.load %x[%token, %gx] : view<128x256xf32> -> f32
+      %u = view.load %x[%token, %ux] : view<128x256xf32> -> f32
+      %d = view.load %x[%route, %gx] : view<128x256xf32> -> f32
+      %v = scalar.mulf %g, %a : f32
+      %silu = scalar.siluf %v : f32
+      %up_value = scalar.mulf %u, %b : f32
+      %product = scalar.mulf %silu, %up_value : f32
+      %down_value = scalar.mulf %d, %a : f32
+      view.store %product, %y[%route, %column] : f32, view<128x128xf32>
+      view.store %down_value, %z[%route, %column] : f32, view<128x128xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @mixed_experts_and_tail {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %ids = check.generate.fill value(0) : tensor<128xi32>
+    %input = check.generate.iota offset(-0.75) step(0.0078125) period(181) : tensor<128x256xf32>
+    %gate = check.generate.fill value(0) : tensor<589824xi8>
+    %up = check.generate.fill value(0) : tensor<589824xi8>
+    check.generate<@populate>(%ids, %gate, %up) : (tensor<128xi32>, tensor<589824xi8>, tensor<589824xi8>) -> ()
+    %gated = check.generate.fill value(-17.0) : tensor<128x128xf32>
+    %down = check.generate.fill value(-17.0) : tensor<128x128xf32>
+    check.compare<@dispatch, @expected>(%ids, %input, %gate, %up, %gated, %down) : (tensor<128xi32>, tensor<128x256xf32>, tensor<589824xi8>, tensor<589824xi8>, tensor<128x128xf32>, tensor<128x128xf32>) -> () {
+      check.expect.approximate actual(%gated) expected(%gated) atol(1.0000000000000001e-05) rtol(1.0000000000000001e-05) nan(different) : tensor<128x128xf32>, tensor<128x128xf32>
+      check.expect.approximate actual(%down) expected(%down) atol(1.1999999999999999e-07) rtol(1.1999999999999999e-07) nan(different) : tensor<128x128xf32>, tensor<128x128xf32>
+    }
+  }
+  check.return
+}
