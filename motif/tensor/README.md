@@ -23,6 +23,14 @@ It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
 across their token loop and own loading, output scaling, and publication.
 
+`attention.decode_256_f16` attends one query to a nonempty prefix of F16 keys
+and values. Sixteen partitions consume different positions, then combine their
+weighted sums in a common softmax scale. A 256-thread workgroup returns one
+F32 output channel per thread using 16 KiB of scratch. Callers supply the
+head offsets and independent key and value pitches, so they can share KV
+heads or interleave the two planes. Gating and output layout belong to the
+caller.
+
 The categorical sampler shares rank selection and a counter-based draw across
 text and audio. `sampling.categorical_f32` computes nucleus mass among the
 top-k candidates and includes the candidate that reaches the threshold.

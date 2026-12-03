@@ -71,38 +71,4 @@ FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* 
   }
 }
 
-// One group owns a complete head. The online log-sum-exp visits each visible
-// key once, works across restored request slots, and uses constant scratch.
-FISH_KERNEL void fish_attention_apply(const unsigned* rows, const float* queries_and_gate,
-    const _Float16* cache, float* output, unsigned context, unsigned slot_stride, unsigned layer) {
-  unsigned head = k::workgroup::id.x;
-  unsigned row = k::workgroup::id.y;
-  unsigned lane = k::workitem::id.x;
-  unsigned position = rows[4 * row + 1];
-  unsigned kv_head = head / (queries / groups);
-  unsigned cache_base = rows[4 * row] * slot_stride + layer * context * (2 * kv_width) + kv_head * dim;
-  unsigned q_at = row * (2 * query_width) + head * dim + lane;
-  float q[4], acc[4] = {};
-  [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) q[i] = queries_and_gate[q_at + i * threads];
-  float maximum = -__builtin_inff();
-  float mass = 0.0f;
-  for (unsigned time = 0; time <= position; ++time) {
-    unsigned at = cache_base + time * (2 * kv_width) + lane;
-    float partial = 0.0f;
-    [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) partial += q[i] * float(cache[at + i * threads]);
-    float score = k::workgroup::reduce::addf(partial) * 0.0625f;
-    float next = m::maximumf(maximum, score);
-    float rescale = m::approximate::expf(maximum - next);
-    float weight = m::approximate::expf(score - next);
-    [[loom::unroll]] for (unsigned i = 0; i < 4; ++i)
-      acc[i] = acc[i] * rescale + weight * float(cache[at + kv_width + i * threads]);
-    mass = mass * rescale + weight;
-    maximum = next;
-  }
-  [[loom::unroll]] for (unsigned i = 0; i < 4; ++i) {
-    unsigned d = i * threads;
-    output[row * query_width + head * dim + lane + d] =
-        acc[i] / mass * m::approximate::logisticf(queries_and_gate[q_at + query_width + d]);
-  }
-}
 #undef FISH_KERNEL
