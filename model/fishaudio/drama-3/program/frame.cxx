@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <stdfloat>
 #include <loomcxx/scalar.h>
 
@@ -15,14 +15,11 @@ constexpr unsigned vocab = 4096;
 constexpr unsigned speech_start = 248099;
 constexpr unsigned threads = 64;
 
-k::configuration launch(unsigned x, unsigned rows, unsigned z) {
-  return {{x, rows, z}, {threads, 1, 1}};
-}
 [[loom::inline]] unsigned channel() {
   return k::workgroup::id.x * threads + k::workitem::id.x;
 }
 }
-#define FISH_KERNEL extern "C" [[loom::kernel(launch), loom::fastmath]]
+#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
 
 // Prompt rows contain the tokenizer ID and all ten acoustic labels. The
 // backbone hears book one immediately. The acoustic tower receives books two

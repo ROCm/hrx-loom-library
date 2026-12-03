@@ -1,17 +1,13 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <stdfloat>
 
 namespace k = loom::kernel;
 
 namespace {
 constexpr unsigned threads = 64;
-k::configuration launch(unsigned outputs, unsigned panels, unsigned z) {
-  unsigned budget = 4096 / (panels ? panels : 1);
-  return {{outputs < budget ? outputs : budget, panels, z}, {threads, 1, 1}};
-}
 
 struct BlockQ8 {
   _Float16 scale;
@@ -62,9 +58,9 @@ template<class W>
 }
 
 #define FISH_PROJECTION(name, type) \
-  extern "C" [[loom::kernel(launch), loom::fastmath]] void name(const float* input, const type* weight, \
-      float* output, unsigned rows, unsigned inputs, unsigned outputs, unsigned first, unsigned gap) { \
-    panels(input, weight, output, rows, inputs, outputs, first, gap); \
+  extern "C" [[loom::kernel(fish::projection_grid), loom::fastmath]] void name(const float* input, const type* weight, \
+      float* output, const unsigned* cohort, unsigned inputs, unsigned outputs, unsigned first, unsigned gap) { \
+    panels(input, weight, output, cohort[0], inputs, outputs, first, gap); \
   }
 
 FISH_PROJECTION(fish_project_f16, _Float16)

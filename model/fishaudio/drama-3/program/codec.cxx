@@ -5,7 +5,7 @@
 // caller groups live requests for one chunk and supplies one (resident row,
 // absolute acoustic frame) pair per packed row. State belongs to the resident
 // row. Reusing one at frame zero does not require clearing its old contents.
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <loomcxx/scalar.h>
 
 namespace kernel = loom::kernel;
@@ -16,11 +16,6 @@ namespace {
 constexpr unsigned group_size = 64;
 constexpr unsigned channels = 1024;
 constexpr unsigned head_size = 64;
-constexpr unsigned window_history = 127;
-
-kernel::configuration configure(unsigned groups_x, unsigned groups_y, unsigned groups_z) {
-  return {{groups_x, groups_y, groups_z}, {group_size, 1, 1}};
-}
 
 [[loom::inline]] unsigned channel_id() {
   return kernel::workgroup::id.x * group_size + kernel::workitem::id.x;
@@ -59,7 +54,7 @@ template<bool Transpose, bool Depthwise>
 
 }  // namespace
 
-#define FISH_KERNEL extern "C" [[loom::kernel(configure), loom::fastmath]]
+#define FISH_KERNEL extern "C" [[loom::kernel(fish::filter_grid), loom::fastmath]]
 
 // Packed weights are [tap, input, output], with the output channel contiguous
 // across lanes. The depthwise bank has one weight per tap and channel.
@@ -90,7 +85,8 @@ FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float
 
 enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
 
-FISH_KERNEL void dac_point(const float* input, const float* parameter, const float* residual, float* output, unsigned count, unsigned width, Activation op) {
+extern "C" [[loom::kernel(fish::linear_grid), loom::fastmath]] void dac_point(const float* input, const float* parameter, const float* residual, float* output, const unsigned* cohort, unsigned elements_per_row, unsigned width, Activation op) {
+  unsigned count = cohort[0] * elements_per_row;
   for (unsigned i = channel_id(); i < count; i += group_size * kernel::workgroup::count.x) {
     float value = input[i];
     switch (op) {
@@ -124,7 +120,7 @@ namespace {
 
 // The transformer uses RMS normalization. The ConvNeXt layer first centers
 // the channels so that a common offset cannot cancel their variance.
-FISH_KERNEL void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
+extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
   unsigned row = kernel::workgroup::id.y;
   unsigned lane = kernel::workitem::id.x;
   LOOM_WORKGROUP float terms[group_size];
@@ -147,14 +143,14 @@ FISH_KERNEL void dac_norm(const float* input, const float* gain, const float* bi
   }
 }
 
-FISH_KERNEL void dac_rope(const float* input, const unsigned* members, float* output, unsigned frames) {
+extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_rope(const float* input, const unsigned* members, float* output, unsigned frames, unsigned rate) {
   unsigned pair = channel_id();
   if (pair >= channels / 2) return;
   unsigned time = kernel::workgroup::id.y;
   unsigned packed = kernel::workgroup::id.z;
   unsigned i = ((packed * frames + time) * (channels / 2) + pair) * 2;
   // Interleaved rotary pairs, theta = 10000 and head width = 64.
-  float angle = float(members[2 * packed + 1] + time) * math::expf(-0.2878231366242557f * float(pair % (head_size / 2)));
+  float angle = float(members[2 * packed + 1] * rate + time) * math::expf(-0.2878231366242557f * float(pair % (head_size / 2)));
   float cosine = math::cosf(angle), sine = math::sinf(angle);
   float even = input[i], odd = input[i + 1];
   output[i] = even * cosine - odd * sine;
@@ -163,12 +159,12 @@ FISH_KERNEL void dac_rope(const float* input, const unsigned* members, float* ou
 
 // One workgroup computes one query/head. The oldest 127 entries come from the
 // resident ring. Queries in the current chunk can also see its earlier keys.
-FISH_KERNEL void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames, unsigned slot_stride) {
+extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames, unsigned slot_stride, unsigned window_history, unsigned rate) {
   unsigned head = kernel::workgroup::id.x, time = kernel::workgroup::id.y;
   unsigned packed = kernel::workgroup::id.z, lane = kernel::workitem::id.x;
-  unsigned position = members[2 * packed + 1], resident = members[2 * packed];
+  unsigned position = members[2 * packed + 1] * rate, resident = members[2 * packed];
   unsigned end = position + time;
-  unsigned first = end > window_history ? end - window_history : 0;
+  unsigned first = end - (end < window_history ? end : window_history);
   unsigned row = (packed * frames + time) * channels + head * head_size;
   LOOM_WORKGROUP float partial[head_size];
   float maximum = -3.4e38f, denominator = 0.0f, numerator = 0.0f;
@@ -195,7 +191,7 @@ FISH_KERNEL void dac_attention(const float* query, const float* keys, const floa
 
 // Semantic and residual embeddings have width eight. Each book projects to
 // 1024 channels separately, with its own bias, before the ten results are summed.
-FISH_KERNEL void dac_books(const unsigned short* codes, const float* embeddings, const float* weights, const float* bias, float* output, unsigned frames) {
+extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_books(const unsigned short* codes, const float* embeddings, const float* weights, const float* bias, float* output, unsigned frames) {
   unsigned c = channel_id();
   unsigned row = kernel::workgroup::id.z * frames + kernel::workgroup::id.y;
   float result = 0.0f;

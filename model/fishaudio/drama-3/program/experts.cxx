@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <loomcxx/scalar.h>
 
 namespace k = loom::kernel;
@@ -11,11 +11,8 @@ constexpr unsigned threads = 64;
 constexpr unsigned experts = 256;
 constexpr unsigned selected = 8;
 constexpr unsigned hidden = 2048;
-k::configuration launch(unsigned x, unsigned rows, unsigned z) {
-  return {{x, rows, z}, {threads, 1, 1}};
-}
-}
-#define FISH_KERNEL extern "C" [[loom::kernel(launch), loom::fastmath]]
+}  // namespace
+#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
 
 // Softmax is monotonic. Selecting on logits first and normalizing only the
 // winners gives Fish's renormalized top eight without exposing middle rows.

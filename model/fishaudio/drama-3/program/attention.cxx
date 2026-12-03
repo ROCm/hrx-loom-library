@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <loomcxx/scalar.h>
 
 namespace k = loom::kernel;
@@ -14,10 +14,6 @@ constexpr unsigned queries = 16;
 constexpr unsigned groups = 2;
 constexpr unsigned query_width = queries * dim;
 constexpr unsigned kv_width = groups * dim;
-
-k::configuration launch(unsigned x, unsigned rows, unsigned z) {
-  return {{x, rows, z}, {threads, 1, 1}};
-}
 
 // Both networks rotate the first 64 components. Qwen pairs its two halves.
 // The acoustic transformer pairs neighbors. The remaining 192 lanes pass through.
@@ -34,7 +30,7 @@ k::configuration launch(unsigned x, unsigned rows, unsigned z) {
 }
 }
 
-#define FISH_KERNEL extern "C" [[loom::kernel(launch), loom::fastmath]]
+#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
 
 // The Qwen projection interleaves Q and gate per head. The acoustic tower groups
 // all queries before all gates. Publish Q and K after normalization and rotary,

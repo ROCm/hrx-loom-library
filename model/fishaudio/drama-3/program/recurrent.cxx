@@ -1,7 +1,7 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/kernel.h>
+#include "cohort.h"
 #include <loomcxx/scalar.h>
 
 namespace k = loom::kernel;
@@ -14,12 +14,8 @@ constexpr unsigned width = 128;
 constexpr unsigned value_heads = 32;
 constexpr unsigned value_width = value_heads * width;
 constexpr unsigned channels = 8192;
-
-k::configuration launch(unsigned x, unsigned y, unsigned z) {
-  return {{x, y, z}, {threads, 1, 1}};
-}
-}
-#define FISH_KERNEL extern "C" [[loom::kernel(launch), loom::fastmath]]
+}  // namespace
+#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
 
 // Compact rows belonging to a request are contiguous. Each row carries slot,
 // absolute position, time within this offered span, and span length. The input
