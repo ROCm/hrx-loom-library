@@ -13,7 +13,7 @@ constexpr unsigned books = 10;
 
 // A new upload can occupy any resident slot. Only the samples in the actual
 // recording are present. The last acoustic frame uses a zero-padded suffix.
-static fish::Configuration input_grid(fish::Cohort, unsigned groups, unsigned) { return {{groups, 1, 1}, {64, 1, 1}}; }
+static fish::Configuration input_grid(unsigned groups) { return {{groups, 1, 1}, {64, 1, 1}}; }
 
 extern "C" [[loom::kernel(input_grid)]] void fish_voice_read(const float* request, const unsigned* spans, const unsigned* cohort, float* pcm, unsigned frames, unsigned row_stride) {
   for (unsigned i = k::workgroup::id.x * 64 + k::workitem::id.x; i < cohort[0] * frames; i += 64 * k::workgroup::count.x) {
