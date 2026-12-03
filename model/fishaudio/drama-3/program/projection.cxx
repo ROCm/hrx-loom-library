@@ -9,22 +9,6 @@ namespace k = loom::kernel;
 namespace {
 constexpr unsigned threads = 64;
 
-struct BlockQ8 {
-  _Float16 scale;
-  signed char codes[32];
-};
-static_assert(sizeof(BlockQ8) == 34);
-
-template<class W>
-[[loom::inline]] float coefficient(const W* weight, unsigned index) {
-  return float(weight[index]);
-}
-
-[[loom::inline]] float coefficient(const BlockQ8* weight, unsigned index) {
-  const BlockQ8& block = weight[index / 32];
-  return float(block.scale) * float(block.codes[index % 32]);
-}
-
 // Four prompt or decode rows reuse each weight in registers. The last panel
 // masks missing rows. A single-row call has one accumulator and no tail.
 template<unsigned Rows, class W>
@@ -36,7 +20,7 @@ template<unsigned Rows, class W>
     unsigned weight = (first + column + (column ? gap : 0)) * inputs;
     float sum[Rows] = {};
     for (unsigned d = lane; d < inputs; d += threads) {
-      float w = coefficient(weights, weight + d);
+      float w = float(weights[weight + d]);
       [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
         if (Rows == 1 || row + j < rows) sum[j] += w * x[(row + j) * inputs + d];
       }
@@ -66,5 +50,4 @@ template<class W>
 FISH_PROJECTION(fish_project_f16, _Float16)
 FISH_PROJECTION(fish_project_bf16, std::bfloat16_t)
 FISH_PROJECTION(fish_project_f32, float)
-FISH_PROJECTION(fish_project_q8, BlockQ8)
 #undef FISH_PROJECTION
