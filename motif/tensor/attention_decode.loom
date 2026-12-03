@@ -5,13 +5,15 @@
 // finite F16 key/value rows. Byte offsets select each head. Pitches count F16
 // elements between positions and may differ for keys and values. Thread x
 // returns normalized channel x. The caller owns masking by prefix length,
-// gating, and publication. Sixteen partitions share 16 KiB of workgroup memory.
+// gating, and publication. Eight lanes form each dot product so the workgroup
+// visits 32 independent cache positions per iteration.
 template.decl @attention.decode_256_f16(%length: index, %key_pitch: index, %value_pitch: index, %query_offset: offset, %key_offset: offset, %value_offset: offset, %scale: f32, %query: buffer, %key: buffer, %value: buffer) -> (f32)
 
 template.def<@attention.decode_256_f16> device @attention_decode_256_f16(%length: index, %key_pitch: index, %value_pitch: index, %query_offset: offset, %key_offset: offset, %value_offset: offset, %scale: f32, %query: buffer, %key: buffer, %value: buffer) -> (f32) {
   %zero = index.constant 0 : index
   %one = index.constant 1 : index
-  %sixteen = index.constant 16 : index
+  %dot_lanes = index.constant 8 : index
+  %positions = index.constant 32 : index
   %origin = index.constant 0 : offset
   %storage_bytes = index.constant 16384 : offset
   %work = buffer.alloca<workgroup> align(16) %storage_bytes : buffer
@@ -22,39 +24,41 @@ template.def<@attention.decode_256_f16> device @attention_decode_256_f16(%length
   %keys = buffer.view %key[%key_offset] : buffer -> view<[%length]x256xf16, %key_layout>
   %values = buffer.view %value[%value_offset] : buffer -> view<[%length]x256xf16, %value_layout>
   %worker = kernel.workitem.id<x> : index
-  %lane = index.rem %worker, %sixteen : index
-  %partition = index.div %worker, %sixteen : index
+  %lane = index.rem %worker, %dot_lanes : index
+  %partition = index.div %worker, %dot_lanes : index
   %width = target.subgroup.size : index
-  %cluster_fits = index.cmp uge, %width, %sixteen : index
+  %cluster_fits = index.cmp uge, %width, %dot_lanes : index
   %zero_f = scalar.constant 0.0 : f32
   %lowest = scalar.constant -3.4028234663852886e+38 : f32
-  %empty = vector.splatf 0.0 : vector<16xf32>
-  // A partition covers a full head. Each lane reads sixteen adjacent channels.
-  %channel = index.mul %lane, %sixteen : index
-  %q = vector.load %query_view[%channel] : view<256xf32> -> vector<16xf32>
+  %empty = vector.splatf 0.0 : vector<32xf32>
+  // Each of the eight lanes reads 32 adjacent channels of the head.
+  %channels_per_lane = index.constant 32 : index
+  %channel = index.mul %lane, %channels_per_lane : index
+  %q = vector.load %query_view[%channel] : view<256xf32> -> vector<32xf32>
 
   // Interleave positions across partitions. Clamping the last read preserves
-  // the collective's participation; only a live key contributes softmax mass.
+  // the collective's participation. Only a live key contributes softmax mass.
   %last = index.sub %length, %one : index
-  %maximum, %mass, %numerator = scf.for %first = [%zero to %length step %sixteen](%peak = %lowest : f32, %sum = %zero_f : f32, %outputs = %empty : vector<16xf32>) -> (f32, f32, vector<16xf32>) {
+  %maximum, %mass, %numerator = scf.for %first = [%zero to %length step %positions](%peak = %lowest : f32, %sum = %zero_f : f32, %outputs = %empty : vector<32xf32>) -> (f32, f32, vector<32xf32>) {
     %position = index.add %first, %partition : index
     %live = index.cmp ult, %position, %length : index
     %clamped = index.min %position, %last : index
     %at = index.assume %clamped [ge(%clamped, 0), lt(%clamped, %length)] : index
-    %key_packet = vector.load %keys[%at, %channel] : view<[%length]x256xf16, %key_layout> -> vector<16xf16>
-    %wide_key = vector.extf %key_packet : vector<16xf16> to vector<16xf32>
-    %products = vector.mulf<contract> %wide_key, %q : vector<16xf32>
-    %partial = vector.reduce<addf> %products, %zero_f : vector<16xf32>, f32
+    %key_packet = vector.load %keys[%at, %channel] : view<[%length]x256xf16, %key_layout> -> vector<32xf16>
+    %wide_key = vector.extf %key_packet : vector<32xf16> to vector<32xf32>
+    %products = vector.mulf<contract> %wide_key, %q : vector<32xf32>
+    %partial = vector.reduce<addf> %products, %zero_f : vector<32xf32>, f32
     %dot = scf.if %cluster_fits -> (f32) {
-      %whole = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+      %whole = kernel.subgroup.reduce<addf> %partial {cluster_size = 8} : f32
       scf.yield %whole : f32
     } else {
-      // A logical partition can span several narrow subgroups. Reuse its
-      // eventual output storage until the last position has been consumed.
-      view.store %partial, %partials[%partition, %lane] : f32, view<16x256xf32>
+      // Narrow subgroups combine eight partial dot products in scratch. This
+      // storage is available until the output reduction begins.
+      %dot_partials = buffer.view %work[%origin] : buffer -> view<32x8xf32>
+      view.store %partial, %dot_partials[%partition, %lane] : f32, view<32x8xf32>
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-      %whole = scf.for %i = [%zero to %sixteen step %one](%total = %zero_f : f32) -> (f32) unroll schedule(linear) {
-        %term = view.load %partials[%partition, %i] : view<16x256xf32> -> f32
+      %whole = scf.for %i = [%zero to %dot_lanes step %one](%total = %zero_f : f32) -> (f32) unroll schedule(linear) {
+        %term = view.load %dot_partials[%partition, %i] : view<32x8xf32> -> f32
         %next = scalar.addf %total, %term : f32
         scf.yield %next : f32
       }
@@ -71,17 +75,17 @@ template.def<@attention.decode_256_f16> device @attention_decode_256_f16(%length
     %weight = scf.select %live, %next_weight, %zero_f : f32
     %old_mass = scalar.mulf<contract> %sum, %old_scale : f32
     %next_sum = scalar.addf<contract> %old_mass, %weight : f32
-    %value_packet = vector.load %values[%at, %channel] : view<[%length]x256xf16, %value_layout> -> vector<16xf16>
-    %wide_value = vector.extf %value_packet : vector<16xf16> to vector<16xf32>
-    %weight_vector = vector.splat %weight : vector<16xf32>
-    %scale_vector = vector.splat %old_scale : vector<16xf32>
-    %weighted = vector.mulf %wide_value, %weight_vector : vector<16xf32>
-    %old_value = vector.mulf<contract> %outputs, %scale_vector : vector<16xf32>
-    %next_outputs = vector.addf<contract> %old_value, %weighted : vector<16xf32>
-    scf.yield %next_peak, %next_sum, %next_outputs : f32, f32, vector<16xf32>
+    %value_packet = vector.load %values[%at, %channel] : view<[%length]x256xf16, %value_layout> -> vector<32xf16>
+    %wide_value = vector.extf %value_packet : vector<32xf16> to vector<32xf32>
+    %weight_vector = vector.splat %weight : vector<32xf32>
+    %scale_vector = vector.splat %old_scale : vector<32xf32>
+    %weighted = vector.mulf %wide_value, %weight_vector : vector<32xf32>
+    %old_value = vector.mulf<contract> %outputs, %scale_vector : vector<32xf32>
+    %next_outputs = vector.addf<contract> %old_value, %weighted : vector<32xf32>
+    scf.yield %next_peak, %next_sum, %next_outputs : f32, f32, vector<32xf32>
   }
 
-  // Move the sixteen partial states into a common softmax scale. Each
+  // Move the partial states into a common softmax scale. Each
   // partition contributes its mass once. One thread finishes each channel.
   %peak = kernel.workgroup.reduce<maximumf> %maximum : f32
   %delta = scalar.subf %maximum, %peak : f32
@@ -90,14 +94,30 @@ template.def<@attention.decode_256_f16> device @attention_decode_256_f16(%length
   %leader = index.cmp eq, %lane, %zero : index
   %once = scf.select %leader, %scaled_mass, %zero_f : f32
   %total_mass = kernel.workgroup.reduce<addf> %once : f32
-  %corrections = vector.splat %correction : vector<16xf32>
-  %scaled = vector.mulf %numerator, %corrections : vector<16xf32>
-  vector.store %scaled, %partials[%partition, %channel] : vector<16xf32>, view<16x256xf32>
-  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-  %total_value = scf.for %i = [%zero to %sixteen step %one](%sum = %zero_f : f32) -> (f32) unroll schedule(linear) {
-    %term = view.load %partials[%i, %worker] : view<16x256xf32> -> f32
-    %next = scalar.addf %sum, %term : f32
-    scf.yield %next : f32
+  %corrections = vector.splat %correction : vector<32xf32>
+  %scaled = vector.mulf %numerator, %corrections : vector<32xf32>
+  // The 32 normalized partials occupy 32 KiB. Publish 16 at a time
+  // so both rounds share the same 16 KiB scratch buffer.
+  %rounds = index.constant 2 : index
+  %scratch_rows = index.constant 16 : index
+  %writer_round = index.div %partition, %scratch_rows : index
+  %scratch_row = index.rem %partition, %scratch_rows : index
+  %total_value = scf.for %turn = [%zero to %rounds step %one](%acc = %zero_f : f32) -> (f32) unroll schedule(linear) {
+    %reusing_scratch = index.cmp ne, %turn, %zero : index
+    scf.if %reusing_scratch {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    %writes = index.cmp eq, %turn, %writer_round : index
+    scf.if %writes {
+      vector.store %scaled, %partials[%scratch_row, %channel] : vector<32xf32>, view<16x256xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %next_sum = scf.for %i = [%zero to %scratch_rows step %one](%sum = %acc : f32) -> (f32) unroll schedule(linear) {
+      %term = view.load %partials[%i, %worker] : view<16x256xf32> -> f32
+      %next = scalar.addf %sum, %term : f32
+      scf.yield %next : f32
+    }
+    scf.yield %next_sum : f32
   }
   %result = scalar.divf %total_value, %total_mass : f32
   template.return %result : f32
