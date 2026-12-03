@@ -1,0 +1,105 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Prompt queries share a matrix tile only while they belong to the same
+// request. Packed rows describe the remaining extent of each request's span.
+// Crossing a span boundary starts a new causal history in the same group.
+template.decl @attention.causal_prefill_256_f16(%query_tile: index, %token_count: index, %position_base: index, %query_width: index, %output_width: index, %query_column: index, %gate_column: index, %output_column: index, %query_origin_bytes: offset, %output_origin_bytes: offset, %gate_logits: i1, %logical_capacity: index, %pool_capacity: index, %cache_width: index, %key_column: index, %value_column: index, %key_cache_origin: offset, %value_cache_origin: offset, %map_origin: offset, %query: buffer, %gate: buffer, %output: buffer, %key_cache: buffer, %value_cache: buffer, %map: buffer)
+
+func.decl pure @fish_batch_slots() -> (index)
+
+kernel.decl @fish_attention_apply(%packed_rows: i32, %heads: i32, %rows_per_request: i32) launch(%rows: buffer, %query: buffer, %cache: buffer, %output: buffer, %context: i32, %stride: i32, %layer: i32)
+
+kernel.def @fish_attention_prompt(%active: i32) {
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %heads = index.constant 16 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %four, %wave : index
+  %width = scalar.constant 16 : i32
+  %padding = scalar.constant 15 : i32
+  %rounded = scalar.addi %active, %padding : i32
+  %count = scalar.divui %rounded, %width : i32
+  %wide = scalar.extui %count : i32 to i64
+  %tiles = index.cast %wide : i64 to index
+  kernel.launch.config workgroups(%tiles, %heads, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%dimensions: buffer, %rows: buffer, %query: buffer, %cache: buffer, %output: buffer, %context32: i32, %stride32: i32, %layer32: i32) {
+  %zero = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %eight = index.constant 8 : index
+  %sixteen = index.constant 16 : index
+  %head_width = index.constant 256 : index
+  %plane = index.constant 512 : index
+  %pitch = index.constant 1024 : index
+  %hidden = index.constant 4096 : index
+  %query_width = index.constant 8192 : index
+  %query_bytes = index.constant 32768 : offset
+  %out_bytes = index.constant 16384 : offset
+  %half_bytes = index.constant 2 : offset
+  %logits = scalar.constant true : i1
+  %id = kernel.workgroup.id<y> : index
+  %head = index.assume %id [range(%id, 0, 15)] : index
+  %slots = func.call pure @fish_batch_slots() : () -> (index)
+  %tile = kernel.workgroup.id<x> : index
+  %first = index.mul %tile, %sixteen : index
+  %header = buffer.view %dimensions[%origin] : buffer -> view<4xi32>
+  %count32 = view.load %header[0] : view<4xi32> -> i32
+  %active = index.cast %count32 : i32 to index
+  %limit = index.add %first, %sixteen : index
+  %end = index.min %active, %limit : index
+  %fields = buffer.view %rows[%origin] : buffer -> view<[%active]x4xi32>
+  %context = index.cast %context32 : i32 to index
+  %stride = index.cast %stride32 : i32 to index
+  %layer = index.cast %layer32 : i32 to index
+  %layer_row = index.mul %layer, %context : index
+  %layer_start = index.mul %layer_row, %pitch : index
+  %column = index.mul %head, %head_width : index
+  %gate_column = index.add %column, %hidden : index
+  %kv = index.div %head, %eight : index
+  %key_column = index.mul %kv, %head_width : index
+  %value_column = index.add %key_column, %plane : index
+  %done = scf.while(%start = %first : index) -> (index) {
+    %live = index.cmp ult, %start, %end : index
+    scf.condition %live, %start : i1, index
+  } do(%start: index) {
+    %row = index.assume %start [ge(%start, 0), lt(%start, %active)] : index
+    %slot32 = view.load %fields[%row, 0] : view<[%active]x4xi32> -> i32
+    %position32 = view.load %fields[%row, 1] : view<[%active]x4xi32> -> i32
+    %within = view.load %fields[%row, 2] : view<[%active]x4xi32> -> i32
+    %length = view.load %fields[%row, 3] : view<[%active]x4xi32> -> i32
+    %remaining32 = scalar.subi %length, %within : i32
+    %remaining = index.cast %remaining32 : i32 to index
+    %tile_rows = index.sub %end, %start : index
+    %count0 = index.min %remaining, %tile_rows : index
+    %count = index.assume %count0 [range(%count0, 1, 16)] : index
+    %slot0 = index.cast %slot32 : i32 to index
+    %slot = index.assume %slot0 [ge(%slot0, 0), lt(%slot0, %slots)] : index
+    %position0 = index.cast %position32 : i32 to index
+    %position = index.assume %position0 [ge(%position0, 0), lt(%position0, %context)] : index
+    %cache_start = index.madd %slot, %stride, %layer_start : index
+    %cache_origin = index.scale %cache_start, %half_bytes : index, offset -> offset
+    %query_origin = index.scale %start, %query_bytes : index, offset -> offset
+    %out_origin = index.scale %start, %out_bytes : index, offset -> offset
+    template.apply<@attention.causal_prefill_256_f16>(%zero, %count, %position, %query_width, %hidden, %column, %gate_column, %column, %query_origin, %out_origin, %logits, %context, %zero, %pitch, %key_column, %value_column, %cache_origin, %cache_origin, %origin, %query, %query, %output, %cache, %cache, %rows) : (index, index, index, index, index, index, index, index, offset, offset, i1, index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
+    %next = index.add %start, %count : index
+    %another = index.cmp ult, %next, %end : index
+    scf.if %another {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    scf.yield %next : index
+  }
+  kernel.return
+}
+
+command.def public @fish_causal_attention(%row_capacity: index, %packed_rows: i32, %context: i32, %stride: i32, %layer: i32) launch(%dimensions: buffer, %rows: buffer, %query: buffer, %cache: buffer, %output: buffer) {
+  %slots = func.call pure @fish_batch_slots() : () -> (index)
+  %prompt = index.cmp ugt, %row_capacity, %slots : index
+  scf.if %prompt {
+    kernel.launch @fish_attention_prompt[%packed_rows](%dimensions, %rows, %query, %cache, %output, %context, %stride, %layer) : [i32](buffer, buffer, buffer, buffer, buffer, i32, i32, i32)
+  } else {
+    %heads = scalar.constant 16 : i32
+    %one = scalar.constant 1 : i32
+    kernel.launch @fish_attention_apply[%packed_rows, %heads, %one](%rows, %query, %cache, %output, %context, %stride, %layer) : [i32, i32, i32](buffer, buffer, buffer, buffer, i32, i32, i32)
+  }
+  command.return
+}
