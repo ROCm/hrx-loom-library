@@ -9,7 +9,8 @@ namespace fish::batch {
 // Prompt rows follow it as three contiguous arrays. A prediction omits the
 // successor array, and the codec phases transfer only the fixed prefix.
 constexpr unsigned slots = 4;
-constexpr unsigned prompt_rows = 128;
+// All live requests share one prompt workspace and submission budget.
+constexpr unsigned prompt_rows = 384;
 constexpr unsigned row_bytes = 16;
 constexpr unsigned words_per_label = 11;
 constexpr unsigned label_bytes = words_per_label * 4;
