@@ -203,7 +203,14 @@ the same acoustic codes or latents to the reference and the Loom provider.
 Compare the waveform for the whole input and when a chunk boundary splits
 it. This isolates filter history and end-of-stream handling from sampling.
 
-Then render seeded lines through the installed service, first alone and then
+The `speech_model_test` rule runs a checker against a built source or bytecode
+card and the checkpoint supplied in `LOOM_MODEL_ASSETS`. Model checkers use
+`loom_serve_testing.speech_check` for real server lifetimes, cohort replay,
+cancellation, and verifying every streamed PCM block. Fish uses the optional
+take callback to replay a dialogue after restart. Each model supplies its
+voice inputs, independent reference, and expected audio geometry.
+
+For timing, render seeded lines through the installed service, first alone and then
 while other speakers join, leave, or change rows. With Pocket running on
 port 8080, a four-variant audition measures first audio and compares each
 variant's PCM with its isolated render.

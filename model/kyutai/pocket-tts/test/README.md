@@ -17,8 +17,8 @@ The explicit `speech_*_test` targets exercise both voice variants in source
 and archive form. Each test starts the real native server with built
 providers and a separately provisioned installation. Sequential requests
 establish each voice's PCM; concurrent requests must reproduce those bytes
-while rows and active cohorts change. Changing the seed must change the output.
-A paragraph longer than one text chunk replays exactly, and a disconnected
+while rows and active cohorts change. Streamed PCM must also match the raw PCM response. Changing the seed must change the output.
+A paragraph longer than one text chunk replays exactly across an elastic server and a fresh server with fixed backing. A disconnected
 response must retire with an incremented cancellation counter before its row
 can be reused. Invalid voices, empty input, unsupported speed/instructions,
 and excessive input fail with HTTP diagnostics.

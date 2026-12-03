@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# Copyright 2026 AMD ROCm™ Software
+# SPDX-License-Identifier: MIT
+
+"""Check voice enrollment, concurrent synthesis, and conditioning on a built model."""
+
+import base64
+import io
+import json
+import struct
+import wave
+from urllib.request import Request, urlopen
+
+from loom_serve_testing import speech_check as playback
+
+
+def reference_audio():
+    # A deterministic triangle wave crosses the encoder's final frame boundary.
+    samples = bytearray()
+    for i in range(3 * 2048 + 17):
+        samples.extend(struct.pack("<h", (abs(i % 128 - 64) - 32) * 128))
+    storage = io.BytesIO()
+    with wave.open(storage, "wb") as wav:
+        wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+        wav.writeframes(samples)
+    return storage.getvalue()
+
+
+def enroll(address, model):
+    # No external recordings are needed. Keep exactly what a client can save.
+    boundary = "loom-fish-reference"
+    parts = [
+        f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}'.encode()
+        for name, value in (
+            ("model", model),
+            ("id", "guide"),
+            ("transcript", "Hello."),
+            ("return_take", "true"),
+        )
+    ]
+    parts.append(
+        b'Content-Disposition: form-data; name="file"; filename="guide.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+        + reference_audio()
+    )
+    separator = b"--" + boundary.encode()
+    body = (
+        b"".join(separator + b"\r\n" + part + b"\r\n" for part in parts)
+        + separator
+        + b"--\r\n"
+    )
+    request = Request(
+        address.geturl() + "/v1/audio/voices",
+        body,
+        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    with urlopen(request) as response:
+        take = json.load(response)["take"]
+    data = base64.b64decode(take, validate=True)
+    if (
+        data[:8] != b"FISHD3T1"
+        or struct.unpack_from("<Q", data, 8)[0] != 4 * 20
+        or data[16 + 4 * 20 :] != b"Hello."
+    ):
+        raise AssertionError(
+            "enrollment lost the partial reference frame or transcript"
+        )
+    # audio.cpp b913f2e4, the card's pinned GGUF, and the same PCM fixture.
+    # Each row contains the semantic id followed by nine residual book ids.
+    expected = [
+        (1349, 116, 698, 266, 884, 930, 229, 564, 794, 229),
+        (3254, 658, 951, 216, 431, 498, 229, 1011, 46, 708),
+        (3254, 658, 572, 176, 431, 498, 600, 40, 776, 843),
+        (1231, 993, 870, 429, 393, 260, 887, 624, 91, 517),
+    ]
+    actual = list(struct.iter_unpack("<10H", data[16 : 16 + 4 * 20]))
+    if actual != expected:
+        raise AssertionError(f"reference encoder disagrees with audio.cpp: {actual}")
+    return take
+
+
+def qualify(start, document, output):
+    """Deliver identical PCM and codes by name, across cohorts, and after restart."""
+    model = document["model"]["id"]
+    request = {
+        "model": model,
+        "voice": "guide",
+        "input": "Good evening.",
+        "seed": 7,
+        "return_take": True,
+    }
+    with start("fish") as address:
+        reference = enroll(address, model)
+        # With no performance on the server, reconstruct the prefix from the
+        # client's take. The named path can reuse its device checkpoint.
+        portable = dict(request, references=[reference])
+        del portable["voice"]
+        control = playback.render(address, portable)
+        requests = [
+            request,
+            dict(request, input="The lantern is still burning.", seed=29),
+        ]
+        first, second = playback.check_cohort(address, requests, clients=4)
+        if first != control or first["take_sha256"] == second["take_sha256"]:
+            raise AssertionError(
+                "named and portable conditioning or request isolation changed"
+            )
+        for result in (first, second):
+            blocks = result["block_frames"]
+            if (
+                (result["rate"], result["channels"]) != (44100, 1)
+                or blocks[0] != 2048
+                or any(count != 8192 for count in blocks[1:-1])
+                or blocks[-1] not in (2048, 4096, 6144, 8192)
+            ):
+                raise AssertionError(f"invalid Fish playback geometry: {result}")
+        if all(r["block_frames"][-1] == 8192 for r in (first, second)):
+            raise AssertionError(
+                "neither directed performance exercised a short final block"
+            )
+        accepted = []
+        if playback.render(address, request, on_take=accepted.append) != first:
+            raise AssertionError("warm replay changed the accepted line")
+        continuation = dict(
+            portable,
+            input="Come inside.",
+            history=[base64.b64encode(accepted[0]).decode("ascii")],
+        )
+        expected_continuation = playback.render(address, continuation)
+        playback.check_cancel(
+            address,
+            dict(
+                request,
+                input="The fire was burning in the hearth, and the rain was falling outside.",
+            ),
+            request,
+            first,
+        )
+    with start("fish-restarted", "--pool_backing=fixed") as address:
+        if (
+            playback.render(address, portable) != first
+            or playback.render(address, continuation) != expected_continuation
+        ):
+            raise AssertionError(
+                "saved references and synthesis history did not survive a server restart"
+            )
+    return {"line": first, "second": second, "continuation": expected_continuation}
+
+
+if __name__ == "__main__":
+    playback.installed(qualify)
