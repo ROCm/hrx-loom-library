@@ -61,6 +61,7 @@ constexpr unsigned kv_pitch = context * kv_row_bytes;
 constexpr unsigned recurrent_at = kv_planes * kv_pitch;
 constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
 constexpr unsigned stream_bytes = 171192640;
-constexpr unsigned voice_capacity = 4;
-constexpr unsigned voice_stride = recurrent_bytes + kv_planes * batch::prompt_rows * kv_row_bytes;
+constexpr unsigned voice_bytes(unsigned prefix_rows) {
+  return prefix_rows ? recurrent_bytes + kv_planes * prefix_rows * kv_row_bytes : 0;
+}
 }  // namespace fish::state

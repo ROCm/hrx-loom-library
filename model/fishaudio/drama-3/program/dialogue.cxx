@@ -27,7 +27,6 @@ namespace {
 constexpr unsigned context = fish::state::context;
 enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice };
 constexpr unsigned transfer_stage = 5;
-// The prepared voice and its borrowers carry its arena origin and split row.
 constexpr unsigned voice_offset_at = 56;
 constexpr unsigned prefix_rows_at = 44;
 constexpr unsigned label_count_at = 48;
@@ -199,7 +198,7 @@ unsigned voice_codes_at(Read state) {
 }
 }  // namespace
 
-Bytes fish_open_voice(Read transcript, Size samples, Size voice_offset) {
+Bytes fish_open_voice(Read transcript, Size samples) {
   check(size(transcript) && size(transcript) <= 65536 && fish_valid_line(transcript),
         literal("Fish voice preparation requires the directed transcript of the recording"));
   check(samples && samples <= Size(audio_limit) * 2048,
@@ -230,12 +229,27 @@ Bytes fish_open_voice(Read transcript, Size samples, Size voice_offset) {
   store<unsigned>(state, 20, unsigned(size(transcript)));
   store<unsigned>(state, 32, 0);
   store<unsigned>(state, 36, 0);
-  store<Size>(state, voice_offset_at, voice_offset);
   store<unsigned>(state, prefix_rows_at, prefix);
   store<unsigned>(state, label_count_at, labels);
   copy(transcript, 0, state, codes_at + frames * frame_bytes, size(transcript));
   return state;
 }
+Size fish_checkpoint_bytes(Read state) {
+  return fish::state::voice_bytes(load<unsigned>(state, prefix_rows_at));
+}
+
+Bytes fish_bind_voice(Bytes state, Read voice, Size offset, unsigned access) {
+  constexpr unsigned save = 1, restore = 2;
+  store<Size>(state, voice_offset_at, offset);
+  if (access != restore) {
+    unsigned prefix = load<unsigned>(voice, prefix_rows_at);
+    copy(voice, header, state, header, prefix * row_bytes);
+    store<unsigned>(state, 4, 0);
+    store<unsigned>(state, 12, access == save ? preparing_prefix : synthesis);
+  }
+  return state;
+}
+
 Bytes fish_reference(Read state) {
   unsigned bytes = load<unsigned>(state, 0) * frame_bytes;
   unsigned at = voice_codes_at(state);
@@ -282,7 +296,6 @@ Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float 
     unsigned labels = load<unsigned>(voice, label_count_at);
     check(labels < context, literal("Fish voice transcript and codes exceed the acoustic context capacity"));
     prefix = load<unsigned>(voice, prefix_rows_at);
-    store<Size>(state, voice_offset_at, load<Size>(voice, voice_offset_at));
     store<unsigned>(state, prefix_rows_at, prefix);
     unsigned tail_at = header + prefix * row_bytes;
     copy(voice, tail_at, state, tail_at, (labels - prefix) * row_bytes);
@@ -439,9 +452,8 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
     return (count << 1) | unsigned(final);
   }
   if (phase == transfer_stage) {
-    bool saved = load<unsigned>(state, 12) == saving_prefix;
-    store<unsigned>(state, 12, saved ? ready_voice : synthesis);
-    return unsigned(saved);
+    store<unsigned>(state, 12, synthesis);
+    return 0;
   }
   if (phase == 2) {
     unsigned at = load<unsigned>(state, 4), frames = load<unsigned>(state, 0);
@@ -450,10 +462,9 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
     copy(result, source, state, voice_codes_at(ro(state)) + at * frame_bytes, count * frame_bytes);
     if (labels < context) acoustic_rows(result, source, state, labels - frames + at, count);
     bool encoded = at + count == frames;
-    bool prepare = encoded && load<unsigned>(state, prefix_rows_at) != 0;
-    store<unsigned>(state, 4, prepare ? 0 : at + count);
-    if (encoded) store<unsigned>(state, 12, prepare ? preparing_prefix : ready_voice);
-    return unsigned(encoded && !prepare);
+    store<unsigned>(state, 4, at + count);
+    if (encoded) store<unsigned>(state, 12, ready_voice);
+    return unsigned(encoded);
   }
   if (phase == 0) {
     unsigned consumed = load<unsigned>(state, 4) + count;
