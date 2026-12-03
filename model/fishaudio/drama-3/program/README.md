@@ -6,9 +6,11 @@ Eight causal transformer layers refine that signal. Each uses sixteen heads of w
 
 ## Batching independent streams
 
-Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(4, 128), (1, 0)]` continues the stream in slot four and starts a new stream in slot one. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
+Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(3, 128), (0, 0)]` continues the stream in slot three and starts a new stream in slot zero. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
 
 Each command reads the packed row count at entry. The recurrent scan also needs the number of requests. Two requests contributing prompt fragments of 24 tokens and one token give 25 packed rows and two spans. Kernels receive those counts as launch workload values. This lets Loom prepare the grids together while numerical kernels still receive the views they need for membership, positions, and state.
+
+Prompt prefill packs up to 128 rows across those spans. Dense Q8 and F16 projections use the same tiled matrix contraction as the text models. A workgroup shares its weight panel across 64 Q8 or 128 F16 input rows. The last tile masks unused rows. The recurrent scan still advances each stream in order, and each packet carries one extra acoustic label for the last row’s prediction target. Generation carries one row per live stream. Reference encoding and waveform decoding need only the fixed membership prefix.
 
 The service backs each resident slot independently. The command passes a stride spanning that slot’s attention, recurrence, sampler, and waveform state. Compact input and output tensors use the packed row. A late arrival can therefore use slot three while slots one and two have no backing.
 

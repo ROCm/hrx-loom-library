@@ -1,6 +1,8 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "batch_layout.h"
+
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
 #include <loomcxx/predicate.h>
@@ -23,20 +25,16 @@ Bytes fish_seal(Read text, Read acoustic);
 
 namespace {
 constexpr unsigned context = 2048;
-constexpr unsigned capacity = 4;
-constexpr unsigned max_rows = 32;
-constexpr unsigned row_bytes = 44;
+constexpr unsigned capacity = fish::batch::slots;
+constexpr unsigned max_rows = fish::batch::prompt_rows;
+constexpr unsigned row_bytes = fish::batch::label_bytes;
 constexpr unsigned header = 64;
 constexpr unsigned capture_at = header + context * row_bytes;
 constexpr unsigned audio_limit = 1024;
-constexpr unsigned quantum = 4;
-constexpr unsigned frame_bytes = 20;
+constexpr unsigned quantum = fish::batch::frames_per_chunk;
+constexpr unsigned frame_bytes = fish::batch::code_bytes;
 constexpr unsigned accepted_at = capture_at + quantum * frame_bytes;
 constexpr unsigned text_at = accepted_at + audio_limit * frame_bytes;
-constexpr unsigned queued_codes = 3712;
-constexpr unsigned work_bytes = queued_codes + capacity * quantum * frame_bytes;
-constexpr unsigned rows_at = 64, spans_at = 576, current_at = 640, next_at = 2048;
-constexpr unsigned members_at = 3456, options_at = 3520, seeds_at = 3584, dac_members_at = 3648;
 
 constexpr unsigned semantic = 248099, eos = 248046;
 
@@ -286,7 +284,7 @@ Bytes fish_offer(Read state) {
   }
   bool prefill = at + 1 < end;
   unsigned remaining = prefill ? end - at - 1 : 0;
-  unsigned count = prefill ? (remaining < 32 ? remaining : 32) : 1;
+  unsigned count = prefill ? (remaining < max_rows ? remaining : max_rows) : 1;
   auto offer = make(24 + (prefill ? count + 1 : 1) * row_bytes);
   store<unsigned>(offer, 0, prefill ? 0 : 1);
   store<unsigned>(offer, 4, count);
@@ -298,57 +296,61 @@ Bytes fish_offer(Read state) {
 }
 Bytes fish_cohort(Read ranges, Read offers) {
   unsigned sequences = bounded<capacity + 1>(unsigned(size(ranges) / 24)), row = 0;
-  auto work = make(work_bytes);
+  // All offers selected by the service have the same stage tag.
+  unsigned phase = load<unsigned>(offers, load<Size>(ranges, 8));
+  unsigned rows = phase == 0 ? max_rows : capacity;
+  auto work = make(phase == 0 ? fish::batch::prompt_bytes :
+                   phase == 1 ? fish::batch::prediction_bytes : fish::batch::rows_at);
+  store<unsigned>(work, 8, phase);
   for (unsigned s = 0; s < sequences; ++s) {
     unsigned slot = bounded<capacity>(unsigned(load<Size>(ranges, s * 24)));
     Size off = load<Size>(ranges, s * 24 + 8);
-    unsigned phase = load<unsigned>(offers, off), count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
+    unsigned count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
     unsigned absolute = load<unsigned>(offers, off + 8), frame = load<unsigned>(offers, off + 12);
-    store<unsigned>(work, 8, phase);
-    unsigned span = spans_at + bounded<capacity>(s) * 16;
+    unsigned span = fish::batch::spans_at + bounded<capacity>(s) * 16;
     store<unsigned>(work, span, slot);
     store<unsigned>(work, span + 4, absolute);
     if (phase == 3 || phase == 4) {
       unsigned width = phase == 3 ? 1 : quantum;
       // Causal decoding makes padded final frames invisible to the client.
-      unsigned target = queued_codes + s * width * frame_bytes;
+      unsigned target = fish::batch::queued_codes + s * width * frame_bytes;
       copy(offers, off + 24, work, target, frame * frame_bytes);
       for (unsigned j = frame; j < width; ++j)
         copy(offers, off + 24 + (frame - 1) * frame_bytes, work, target + j * frame_bytes, frame_bytes);
       store<unsigned>(work, span + 12, frame);
-      store<unsigned>(work, dac_members_at + s * 8, slot);
-      store<unsigned>(work, dac_members_at + s * 8 + 4, absolute);
+      store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
+      store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, absolute);
       ++row;
       continue;
     }
     if (phase == 2) {
       store<unsigned>(work, span + 8, frame);
       store<unsigned>(work, span + 12, load<unsigned>(offers, off + 16));
-      store<unsigned>(work, dac_members_at + s * 8, slot);
-      store<unsigned>(work, dac_members_at + s * 8 + 4, absolute);
+      store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
+      store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, absolute);
       ++row;
       continue;
     }
     store<unsigned>(work, span + 8, row);
     store<unsigned>(work, span + 12, count);
-    copy(offers, off + 24, work, current_at + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+    copy(offers, off + 24, work, fish::batch::current_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
     if (!phase)
-      copy(offers, off + 24 + row_bytes, work, next_at + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+      copy(offers, off + 24 + row_bytes, work, fish::batch::next_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
     for (unsigned j = 0; j < count; ++j) {
-      unsigned addr = rows_at + bounded<max_rows>(row + j) * 16;
+      unsigned addr = fish::batch::rows_at + bounded<max_rows>(row + j) * fish::batch::row_bytes;
       store<unsigned>(work, addr, slot);
       store<unsigned>(work, addr + 4, absolute + j);
       store<unsigned>(work, addr + 8, j);
       store<unsigned>(work, addr + 12, count);
     }
-    store<unsigned>(work, members_at + s * 4, slot);
-    store<float>(work, options_at + slot * 12, 0.7f);
-    store<float>(work, options_at + slot * 12 + 4, 0.8f);
-    store<unsigned>(work, options_at + slot * 12 + 8, 30);
-    store<Size>(work, seeds_at + slot * 16, load<Size>(offers, off + 16));
-    store<Size>(work, seeds_at + slot * 16 + 8, frame);
-    store<unsigned>(work, dac_members_at + s * 8, slot);
-    store<unsigned>(work, dac_members_at + s * 8 + 4, frame);
+    store<unsigned>(work, fish::batch::members_at + s * 4, slot);
+    store<float>(work, fish::batch::options_at + slot * 12, 0.7f);
+    store<float>(work, fish::batch::options_at + slot * 12 + 4, 0.8f);
+    store<unsigned>(work, fish::batch::options_at + slot * 12 + 8, 30);
+    store<Size>(work, fish::batch::seeds_at + slot * 16, load<Size>(offers, off + 16));
+    store<Size>(work, fish::batch::seeds_at + slot * 16 + 8, frame);
+    store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
+    store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, frame);
     row += count;
   }
   store<unsigned>(work, 0, row);
@@ -356,7 +358,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   return work;
 }
 unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
-  unsigned count = load<unsigned>(work, spans_at + 16 * ordinal + 12);
+  unsigned count = load<unsigned>(work, fish::batch::spans_at + 16 * ordinal + 12);
   unsigned phase = load<unsigned>(work, 8);
   if (phase == 3 || phase == 4) {
     unsigned published = load<unsigned>(state, 32) + count;
