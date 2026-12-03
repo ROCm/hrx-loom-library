@@ -196,6 +196,34 @@ with different asset bytes, while `--offline` requires local or cached inputs. T
 explains these controls. The [live-development guide](https://rocm.github.io/hrx-system/loom/serving/workflows/live-model-development/)
 covers compatible program replacement on a running server.
 
+### Qualify streaming speech
+
+Start with a reference for the model's numerics. For a codec decoder, feed
+the same acoustic codes or latents to the reference and the Loom provider.
+Compare the waveform for the whole input and when a chunk boundary splits
+it. This isolates filter history and end-of-stream handling from sampling.
+
+Then render seeded lines through the installed service, first alone and then
+while other speakers join, leave, or change rows. With Pocket running on
+port 8080, a four-variant audition measures first audio and compares each
+variant's PCM with its isolated render.
+
+```sh
+bazelisk run @hrx//loom/src/loom/serve/testing/loom_serve_testing:speech_benchmark -- \
+  --server=http://127.0.0.1:8080 --model=kyutai/pocket-tts --voice=alba \
+  --scenario=audition --verify-solo
+```
+
+To exercise a model's text-chunk counter, send enough text to cross a chunk
+boundary **in one request**. Compare its first render with a warm voice and
+with a run under `--pool_backing=fixed`, where the provider rebuilds its
+prefix. The `reader` and `seek` scenarios send paragraphs as separate
+requests and measure gaps at the playback cursor. For a model that exports
+portable takes, `--return-take` also compares the performance codes. A
+separate continuation can then use the saved take after a server restart.
+[Pocket package checks](../model/kyutai/pocket-tts/test/README.md) ·
+[Fish voice and dialogue requests](../model/fishaudio/drama-3/OVERVIEW.md)
+
 ## Document and publish
 
 Write `OVERVIEW.md` so it works without the surrounding repository: introduce

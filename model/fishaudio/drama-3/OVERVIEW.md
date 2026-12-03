@@ -11,7 +11,7 @@ loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --output=./dram
 loom-serve --model=./drama-3/model.json --device=rdna://0 --workers=12 --listen=127.0.0.1:8080
 ```
 
-Register a reference recording and the exact words heard in it. The model resamples and encodes the recording once. It also prepares the shared start of the prompt, so later lines can start speaking sooner. A new line can add different speakers and prior dialogue. Save the returned `take` to use the same voice after restarting the service.
+Register a reference recording and the exact words heard in it. The model resamples and encodes the recording once. The first line spoken with that voice can cache the shared start of the prompt on the device. If memory pressure evicts it, the next line can rebuild it from the registered voice. A new line can add different speakers and prior dialogue. Save the returned `take` to use the same voice after restarting the service.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8080/v1/audio/voices \
