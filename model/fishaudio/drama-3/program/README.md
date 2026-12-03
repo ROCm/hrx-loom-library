@@ -14,9 +14,11 @@ Prompt prefill packs up to 128 rows across those spans. Dense Q8 and F16 project
 
 The service backs each resident slot independently. The command passes a stride spanning that slot’s attention, recurrence, sampler, and waveform state. Compact input and output tensors use the packed row. A late arrival can therefore use slot three while slots one and two have no backing.
 
-The convolutions keep only the input tail required by their receptive field. Attention retains the preceding 127 keys and values at each layer. Each read uses the request's absolute time to distinguish prior chunks, this chunk, and the zero-padded beginning of the utterance. History publication follows the corresponding reads. Several time workgroups may still need the old tail while a chunk is executing. Position zero makes old data in a reused row unreachable.
+The waveform transformer and the single-tap ConvNeXt projections use the same F16 panel as the acoustic predictor. Each packed request supplies one row per frame. A subgroup reuses the original weight packet across those rows, and the biased entry adds the channel bias as it writes the result. The resident bank keeps these matrices in checkpoint order.
 
-Convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. All nine kernels accept runtime launch extents. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
+The temporal convolutions keep only the input tail required by their receptive field. Attention retains the preceding 127 keys and values at each layer. Each read uses the request's absolute time to distinguish prior chunks, this chunk, and the zero-padded beginning of the utterance. History publication follows the corresponding reads. Several time workgroups may still need the old tail while a chunk is executing. Position zero makes old data in a reused row unreachable.
+
+Temporal convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. Launch grids follow the live cohort and the number of frames. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
 
 ## Reusing an accepted take
 

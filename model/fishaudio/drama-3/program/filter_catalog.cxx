@@ -6,7 +6,7 @@
 #include <loomcxx/scalar.h>
 
 namespace {
-enum Layout : unsigned { convolution, transpose, widen, widen_transpose, polyphase, centroid };
+enum Layout : unsigned { convolution, transpose, widen, widen_transpose, polyphase, centroid, matrix };
 // Each row maps an original GGUF tensor slice to its resident filter layout.
 struct Filter {
   // Length of the corresponding UTF-8 name in the concatenated name table.
@@ -85,11 +85,9 @@ template <unsigned N>
   const auto* input = reinterpret_cast<const _Float16*>(staging + f.input_offset);
   void* output = resident + f.output_offset;
   for (unsigned i = k::workgroup::id.x * 64 + k::workitem::id.x; i < inputs * outputs * taps; i += k::workgroup::count.x * 64) {
-    unsigned co = i % outputs;
-    unsigned ci = i / outputs % inputs;
-    unsigned tap = i / outputs / inputs;
-    unsigned from = layout == transpose ? (ci * outputs + co) * taps + tap : (co * inputs + ci) * taps + tap;
-    if (layout == centroid) {
+    if (layout == matrix) {
+      static_cast<_Float16*>(output)[i] = input[i];
+    } else if (layout == centroid) {
       unsigned row = i / 8 * 8;
       double squares = 0.0;
       for (unsigned j = 0; j < 8; ++j) {
@@ -99,16 +97,22 @@ template <unsigned N>
       float inv = squares > 0.0 ? float(1.0 / loom::scalar::sqrtf(squares)) : 0.0f;
       static_cast<_Float16*>(output)[i] = static_cast<_Float16>(float(input[i]) * inv);
     } else if (layout == polyphase) {
+      unsigned co = i % outputs;
       unsigned phases = taps / 2;
       unsigned filter_tap = i / (inputs * outputs * phases);
       unsigned phase = (i / outputs) % phases;
       unsigned input_channel = (i / (outputs * phases)) % inputs;
       unsigned source = (input_channel * outputs + co) * taps + (1 - filter_tap) * phases + phase;
       static_cast<_Float16*>(output)[i] = input[source];
-    } else if (layout == convolution || layout == transpose) {
-      static_cast<_Float16*>(output)[i] = input[from];
+    } else if (layout == widen) {
+      static_cast<float*>(output)[i] = float(input[i]);
     } else {
-      static_cast<float*>(output)[i] = float(input[layout == widen ? i : from]);
+      unsigned co = i % outputs;
+      unsigned ci = i / outputs % inputs;
+      unsigned tap = i / outputs / inputs;
+      unsigned from = layout == transpose ? (ci * outputs + co) * taps + tap : (co * inputs + ci) * taps + tap;
+      if (layout == widen_transpose) static_cast<float*>(output)[i] = float(input[from]);
+      else static_cast<_Float16*>(output)[i] = input[from];
     }
   }
 }

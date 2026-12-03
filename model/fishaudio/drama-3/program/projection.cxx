@@ -47,7 +47,6 @@ template<class W>
     panels(input, weight, output, cohort[0], inputs, outputs, first, gap); \
   }
 
-FISH_PROJECTION(fish_project_f16, _Float16)
 FISH_PROJECTION(fish_project_bf16, std::bfloat16_t)
 FISH_PROJECTION(fish_project_f32, float)
 #undef FISH_PROJECTION
