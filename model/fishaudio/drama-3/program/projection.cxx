@@ -9,7 +9,8 @@ namespace k = loom::kernel;
 namespace {
 constexpr unsigned threads = 64;
 k::configuration launch(unsigned outputs, unsigned panels, unsigned z) {
-  return {{outputs, panels, z}, {threads, 1, 1}};
+  unsigned budget = 4096 / (panels ? panels : 1);
+  return {{outputs < budget ? outputs : budget, panels, z}, {threads, 1, 1}};
 }
 
 struct BlockQ8 {
@@ -33,21 +34,22 @@ template<class W>
 template<unsigned Rows, class W>
 [[loom::inline]] void project(const float* x, const W* weights, float* y, unsigned rows,
                               unsigned inputs, unsigned outputs, unsigned first, unsigned gap) {
-  unsigned column = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y * Rows;
   unsigned lane = k::workitem::id.x;
-  unsigned weight = (first + column + (column ? gap : 0)) * inputs;
-  float sum[Rows] = {};
-  for (unsigned d = lane; d < inputs; d += threads) {
-    float w = coefficient(weights, weight + d);
-    [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
-      if (Rows == 1 || row + j < rows) sum[j] += w * x[(row + j) * inputs + d];
+  for (unsigned column = k::workgroup::id.x; column < outputs; column += k::workgroup::count.x) {
+    unsigned weight = (first + column + (column ? gap : 0)) * inputs;
+    float sum[Rows] = {};
+    for (unsigned d = lane; d < inputs; d += threads) {
+      float w = coefficient(weights, weight + d);
+      [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
+        if (Rows == 1 || row + j < rows) sum[j] += w * x[(row + j) * inputs + d];
+      }
     }
-  }
-  [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
-    float result = k::workgroup::reduce::addf(sum[j]);
-    if (lane == 0 && (Rows == 1 || row + j < rows))
-      y[(row + j) * outputs + column] = result;
+    [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
+      float result = k::workgroup::reduce::addf(sum[j]);
+      if (lane == 0 && (Rows == 1 || row + j < rows))
+        y[(row + j) * outputs + column] = result;
+    }
   }
 }
 

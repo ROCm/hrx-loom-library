@@ -1,4 +1,4 @@
-// One workgroup selects one row of one routed Q4_K expert matrix. Gate and up
+// Each workgroup traverses output columns of one routed Q4_K matrix. Gate and up
 // project the request activation shared by all eight winners. Down consumes
 // each winner's own SwiGLU result. Checkpoint weights stay packed in both cases.
 func.decl @ggml_q4_k_load_chunk16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %half: index) -> (vector<16xi8>, f32, f32)
@@ -9,7 +9,13 @@ kernel.def export("fish_routed_project") @fish_routed_project(%outputs32: i32, %
   %eight = index.constant 8 : index
   %threads = index.constant 64 : index
   %one = index.constant 1 : index
-  kernel.launch.config workgroups(%outputs, %eight, %rows) workgroup_size(%threads, %one, %one) : index
+  %budget = index.constant 4096 : index
+  %routes = index.mul %rows, %eight : index
+  %active_routes = index.max %routes, %one : index
+  %per_route = index.div %budget, %active_routes : index
+  %at_least_one = index.max %per_route, %one : index
+  %groups = index.min %outputs, %at_least_one : index
+  kernel.launch.config workgroups(%groups, %eight, %rows) workgroup_size(%threads, %one, %one) : index
 } launch(%input: buffer, %weights: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32, %row_stride32: i32, %rank_stride32: i32) {
   %zero = index.constant 0 : index
   %two = index.constant 2 : index
@@ -22,7 +28,8 @@ kernel.def export("fish_routed_project") @fish_routed_project(%outputs32: i32, %
   %per_block = index.constant 256 : index
   %inputs = index.cast %inputs32 : i32 to index
   %outputs = index.cast %outputs32 : i32 to index
-  %column = kernel.workgroup.id<x> : index
+  %first_column = kernel.workgroup.id<x> : index
+  %column_step = kernel.workgroup.count<x> : index
   %rank = kernel.workgroup.id<y> : index
   %row = kernel.workgroup.id<z> : index
   %lane = kernel.workitem.id<x> : index
@@ -38,37 +45,39 @@ kernel.def export("fish_routed_project") @fish_routed_project(%outputs32: i32, %
   %input_base = index.madd %rank, %rank_stride, %row_base : index
   %input_at = index.scale %input_base, %word : index, offset -> offset
   %x = buffer.view %input[%input_at] : buffer -> view<[%inputs]xf32>
-  %bank_row = index.madd %id, %outputs, %column : index
   %blocks = index.div %inputs, %per_block : index
-  %base_block = index.mul %bank_row, %blocks : index
-  %bank_at = index.scale %base_block, %record : index, offset -> offset
   %packets = index.div %inputs, %sixteen : index
   %zeros = vector.splatf 0.0 : vector<16xf32>
-  %acc = scf.for %packet = [%lane to %packets step %threads](%prior = %zeros : vector<16xf32>) -> (vector<16xf32>) {
-    %block = index.div %packet, %sixteen : index
-    %pair = index.div %packet, %two : index
-    %group = index.rem %pair, %eight : index
-    %half = index.rem %packet, %two : index
-    %codes, %scale, %minimum = func.call @ggml_q4_k_load_chunk16(%weights, %bank_at, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
-    %wide = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
-    %d = vector.splat %scale : vector<16xf32>
-    %m = vector.splat %minimum : vector<16xf32>
-    %scaled = vector.mulf %wide, %d : vector<16xf32>
-    %w = vector.subf %scaled, %m : vector<16xf32>
-    %channel = index.mul %packet, %sixteen : index
-    %v = vector.load %x[%channel] : view<[%inputs]xf32> -> vector<16xf32>
-    %next = vector.fmaf %v, %w, %prior : vector<16xf32>
-    scf.yield %next : vector<16xf32>
-  }
   %fzero = scalar.constant 0.0 : f32
-  %partial = vector.reduce<addf> %acc, %fzero : vector<16xf32>, f32
-  %sum = kernel.workgroup.reduce<addf> %partial : f32
   %leader = index.cmp eq, %lane, %zero : index
-  scf.if %leader {
-    %target = index.madd %route, %outputs, %column : index
-    %at = index.scale %target, %word : index, offset -> offset
-    %y = buffer.view %output[%at] : buffer -> view<1xf32>
-    view.store %sum, %y[0] : f32, view<1xf32>
+  scf.for %column = [%first_column to %outputs step %column_step] {
+    %bank_row = index.madd %id, %outputs, %column : index
+    %base_block = index.mul %bank_row, %blocks : index
+    %bank_at = index.scale %base_block, %record : index, offset -> offset
+    %acc = scf.for %packet = [%lane to %packets step %threads](%prior = %zeros : vector<16xf32>) -> (vector<16xf32>) {
+      %block = index.div %packet, %sixteen : index
+      %pair = index.div %packet, %two : index
+      %group = index.rem %pair, %eight : index
+      %half = index.rem %packet, %two : index
+      %codes, %scale, %minimum = func.call @ggml_q4_k_load_chunk16(%weights, %bank_at, %block, %group, %half) : (buffer, offset, index, index, index) -> (vector<16xi8>, f32, f32)
+      %wide = vector.uitofp %codes : vector<16xi8> to vector<16xf32>
+      %d = vector.splat %scale : vector<16xf32>
+      %m = vector.splat %minimum : vector<16xf32>
+      %scaled = vector.mulf %wide, %d : vector<16xf32>
+      %w = vector.subf %scaled, %m : vector<16xf32>
+      %channel = index.mul %packet, %sixteen : index
+      %v = vector.load %x[%channel] : view<[%inputs]xf32> -> vector<16xf32>
+      %next = vector.fmaf %v, %w, %prior : vector<16xf32>
+      scf.yield %next : vector<16xf32>
+    }
+    %partial = vector.reduce<addf> %acc, %fzero : vector<16xf32>, f32
+    %sum = kernel.workgroup.reduce<addf> %partial : f32
+    scf.if %leader {
+      %target = index.madd %route, %outputs, %column : index
+      %at = index.scale %target, %word : index, offset -> offset
+      %y = buffer.view %output[%at] : buffer -> view<1xf32>
+      view.store %sum, %y[0] : f32, view<1xf32>
+    }
   }
   kernel.return
 }

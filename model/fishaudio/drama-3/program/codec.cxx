@@ -32,28 +32,29 @@ kernel::configuration configure(unsigned groups_x, unsigned groups_y, unsigned g
 template<bool Transpose, bool Depthwise>
 [[loom::inline]] void convolution(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) {
   unsigned channel = channel_id();
-  unsigned time = kernel::workgroup::id.y;
   unsigned packed = kernel::workgroup::id.z;
   if (channel >= outputs) return;
   unsigned position = members[2 * packed + 1] * input_rate;
-  float sum = 0.0f;
-  for (unsigned tap = Transpose ? time % spacing : 0; tap < taps; tap += Transpose ? spacing : 1) {
-    int source = Transpose ? (int(time) - int(tap)) / int(spacing) : int(time) - int((taps - 1 - tap) * spacing);
-    if (source >= 0 || (retained && unsigned(-source) <= position)) {
-      const float* samples = source >= 0 ? input : history + members[2 * packed] * slot_stride;
-      unsigned row = source >= 0 ? packed * frames + unsigned(source)
-                                 : (position - unsigned(-source)) % retained;
-      if (Depthwise) {
-        sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
-      } else {
-        for (unsigned k = 0; k < inputs; ++k) {
-          sum += samples[row * inputs + k] * float(weights[(tap * inputs + k) * outputs + channel]);
+  unsigned output_frames = Transpose ? frames * spacing : frames;
+  for (unsigned time = kernel::workgroup::id.y; time < output_frames; time += kernel::workgroup::count.y) {
+    float sum = 0.0f;
+    for (unsigned tap = Transpose ? time % spacing : 0; tap < taps; tap += Transpose ? spacing : 1) {
+      int source = Transpose ? (int(time) - int(tap)) / int(spacing) : int(time) - int((taps - 1 - tap) * spacing);
+      if (source >= 0 || (retained && unsigned(-source) <= position)) {
+        const float* samples = source >= 0 ? input : history + members[2 * packed] * slot_stride;
+        unsigned row = source >= 0 ? packed * frames + unsigned(source)
+                                   : (position - unsigned(-source)) % retained;
+        if (Depthwise) {
+          sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
+        } else {
+          for (unsigned k = 0; k < inputs; ++k) {
+            sum += samples[row * inputs + k] * float(weights[(tap * inputs + k) * outputs + channel]);
+          }
         }
       }
     }
+    output[(packed * output_frames + time) * outputs + channel] = has_bias ? sum + bias[channel] : sum;
   }
-  unsigned output_frames = Transpose ? frames * spacing : frames;
-  output[(packed * output_frames + time) * outputs + channel] = has_bias ? sum + bias[channel] : sum;
 }
 
 }  // namespace
@@ -77,32 +78,34 @@ FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float
   unsigned channel = channel_id();
   unsigned packed = kernel::workgroup::id.z;
   if (channel >= width) return;
-  // Start at the newest input. The Y extent is min(frames, retained).
-  unsigned time = frames - 1 - kernel::workgroup::id.y;
   unsigned first = members[2 * packed + 1] * input_rate;
   unsigned row = members[2 * packed];
-  unsigned slot = (first + time) % retained;
-  history[row * slot_stride + slot * width + channel] = input[(packed * frames + time) * width + channel];
+  unsigned useful = frames < retained ? frames : retained;
+  for (unsigned back = kernel::workgroup::id.y; back < useful; back += kernel::workgroup::count.y) {
+    unsigned time = frames - 1 - back;
+    unsigned slot = (first + time) % retained;
+    history[row * slot_stride + slot * width + channel] = input[(packed * frames + time) * width + channel];
+  }
 }
 
 enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
 
 FISH_KERNEL void dac_point(const float* input, const float* parameter, const float* residual, float* output, unsigned count, unsigned width, Activation op) {
-  unsigned i = channel_id();
-  if (i >= count) return;
-  float value = input[i];
-  switch (op) {
-    case Activation::snake: {
-      float alpha = parameter[i % width];
-      float sine = math::sinf(alpha * value);
-      output[i] = value + sine * sine / alpha;
-      break;
+  for (unsigned i = channel_id(); i < count; i += group_size * kernel::workgroup::count.x) {
+    float value = input[i];
+    switch (op) {
+      case Activation::snake: {
+        float alpha = parameter[i % width];
+        float sine = math::sinf(alpha * value);
+        output[i] = value + sine * sine / alpha;
+        break;
+      }
+      case Activation::add: output[i] = value + parameter[i]; break;
+      case Activation::layer_scale: output[i] = value * parameter[i % width] + residual[i]; break;
+      case Activation::gated_silu: output[i] = value / (1.0f + math::expf(-value)) * parameter[i]; break;
+      case Activation::gelu: output[i] = 0.5f * value * (1.0f + math::erff(value * 0.7071067811865475f)); break;
+      case Activation::tanh: output[i] = math::tanhf(value); break;
     }
-    case Activation::add: output[i] = value + parameter[i]; break;
-    case Activation::layer_scale: output[i] = value * parameter[i % width] + residual[i]; break;
-    case Activation::gated_silu: output[i] = value / (1.0f + math::expf(-value)) * parameter[i]; break;
-    case Activation::gelu: output[i] = 0.5f * value * (1.0f + math::erff(value * 0.7071067811865475f)); break;
-    case Activation::tanh: output[i] = math::tanhf(value); break;
   }
 }
 
