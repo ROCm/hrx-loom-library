@@ -48,3 +48,5 @@ contractions. One workgroup ranks each token's selected experts and publishes
 one or more records per occupied expert. A record retains the original token
 and rank for every row, including the last partial tile. Callers choose the
 tile height and allocate the table from the same bound used by its producer.
+
+Causal prompt attention processes sixteen queries from one packed span together. Q, gate, output, key, and value can occupy separate matrices or separate columns of the same row. Each model locates its heads and spans. The shared tile owns causal masking, online normalization, and matrix accumulation. A gated model supplies either raw logits or evaluated gate factors. [F16 prompt attention](attention_prefill.loom)
