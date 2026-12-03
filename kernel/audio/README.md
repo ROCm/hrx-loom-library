@@ -1,3 +1,7 @@
 # Audio kernels
 
-The causal F16 convolution evaluates groups of 16 frames and 16 output channels with F32 accumulation. The caller supplies the filter geometry, input frame step, and a workgroup budget. Each subgroup walks its assigned panels across the live rows. A scalar F64 oracle covers different input steps and a dilated multi-tap filter. [Kernel](causal_convolution.loom) · [Numerical checks](causal_convolution_test.loom)
+The standalone F16 causal convolution compiles for a filter bank with fixed input channels, output channels, and input frame step. Set `audio.causal_convolution.inputs`, `audio.causal_convolution.outputs`, and `audio.causal_convolution.input_step` when compiling it. The defaults select a 64-channel input and output at the same frame rate. Input channels are a positive multiple of 32 and output channels a positive multiple of 16.
+
+Each launch supplies the current rows and frames, the tap count and dilation, a workgroup budget, and the packed buffers. A row contains a positive multiple of 16 output frames. The same binary can process a different number of speakers or a different chunk length at each launch. The scalar F64 checks cover three input rates, multiple speakers, and a dilated filter. [Kernel](causal_convolution.loom) · [Numerical checks](causal_convolution_test.loom)
+
+A model with multiple filter banks can pass each bank's dimensions directly to the panel template in its own launch adapter. Fish uses this form to schedule both encoding and synthesis from its live request table. [Audio motifs](../../motif/audio/README.md)
