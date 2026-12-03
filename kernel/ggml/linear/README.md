@@ -13,12 +13,14 @@ Each source documents its layouts, rounding, aliasing, and target requirements.
 A concrete fragment implementation cannot be made portable merely by changing
 its target flag.
 
-The Q8_0/F32 panel consumes the original 34-byte weight blocks and contiguous
-F32 activations. Its count buffer gives the number of live rows. A subgroup
-owns one output channel, with eight consecutive K values per lane. Up to four
-rows reuse each decoded packet and scale. A lone row keeps one accumulator.
-The caller supplies a workgroup budget. Both axes stride when the number of
-channels or row panels exceeds the grid.
+The F16 and Q8_0 panels contract contiguous F32 activations against the
+original output-major weights and publish F32 results. A subgroup owns one
+output channel. Each lane reads eight adjacent coefficients and reuses them
+across up to four live rows. A lone row keeps one accumulator. Q8_0 applies
+the scale in each original 34-byte weight block. F16 can add an F32 bias per
+output channel as it publishes. Its row span lets one count describe several
+frames per stream. Both grid axes can stride within the caller's workgroup
+budget.
 
 The small Q5_K/F16 entries fix a physical 16- or 32-row F32 input bank.
 Configuration supplies an enabled bit, K/N, and channel interleaving; execution

@@ -1,0 +1,149 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// One subgroup contracts eight coefficients per lane against a bank of F32
+// rows. The weight representation and bias epilogue specialize at the call.
+// Original Q8_0 blocks contribute an F16 scale after each packet dot. Plain
+// F16 weights widen directly. Both formats accumulate and publish in F32.
+// The input width is a multiple of 32 for Q8_0 and of eight for F16.
+
+func.decl @ggml_q8_0_load_chunk8(%weight: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<8xi8>, f32)
+
+func.def inline @ggml_f32_panel_column(%quantized: i1, %biased: i1, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %packet_in_block_bits = index.constant 2 : index
+  %packet_in_block_mask = index.constant 3 : index
+  %packet_bits = index.constant 3 : index
+  %block_bits = index.constant 5 : index
+  %block_bytes = index.constant 34 : offset
+  %scale_bytes = index.constant 2 : offset
+  %code_bytes = index.constant 8 : offset
+  %blocks = index.shrui %inputs, %block_bits : index
+  %weight_row = index.mul %column, %blocks : index
+  %packets = index.shrui %inputs, %packet_bits : index
+  %lane = kernel.subgroup.lane.id : index
+  %width = target.subgroup.size : index
+  %single = index.cmp eq, %bank, %one : index
+  %fzero = scalar.constant 0.0 : f32
+  %seed = vector.splatf 0.0 : vector<[%bank]xf32>
+  %x = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x8xf32>
+  %result = scf.for %packet = [%lane to %packets step %width](%prior = %seed : vector<[%bank]xf32>) -> (vector<[%bank]xf32>) {
+    %weights, %scale = scf.if %quantized -> (vector<8xf32>, f32) {
+      %block = index.shrui %packet, %packet_in_block_bits : index
+      %piece = index.andi %packet, %packet_in_block_mask : index
+      %record = index.add %weight_row, %block : index
+      %scale_at = index.scale %record, %block_bytes : index, offset -> offset
+      %piece_at = index.scale %piece, %code_bytes : index, offset -> offset
+      %payload = index.add %scale_at, %scale_bytes : offset
+      %codes_at = index.add %payload, %piece_at : offset
+      %codes, %block_scale = func.call @ggml_q8_0_load_chunk8(%weight, %scale_at, %codes_at) : (buffer, offset, offset) -> (vector<8xi8>, f32)
+      %unpacked = vector.sitofp %codes : vector<8xi8> to vector<8xf32>
+      scf.yield %unpacked, %block_scale : vector<8xf32>, f32
+    } else {
+      %w = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%packets]x8xf16>
+      %half = vector.load %w[%column, %packet, 0] : view<[%outputs]x[%packets]x8xf16> -> vector<8xf16>
+      %plain = vector.extf %half : vector<8xf16> to vector<8xf32>
+      %unit = scalar.constant 1.0 : f32
+      scf.yield %plain, %unit : vector<8xf32>, f32
+    }
+    %next = scf.for %slot = [%zero to %bank step %one](%values = %prior : vector<[%bank]xf32>) -> (vector<[%bank]xf32>) unroll schedule(linear) {
+      %row = index.add %first_row, %slot : index
+      %valid = index.cmp ult, %row, %live : index
+      %read = scalar.ori %single, %valid : i1
+      %updated = scf.if %read -> (vector<[%bank]xf32>) {
+        %active_row = index.assume %row [ge(%row, 0), lt(%row, %live)] : index
+        %activation = vector.load %x[%active_row, %packet, 0] : view<[%live]x[%packets]x8xf32> -> vector<8xf32>
+        %products = vector.mulf<contract> %activation, %weights : vector<8xf32>
+        %dot = vector.reduce<addf> %products, %fzero : vector<8xf32>, f32
+        %partial = scf.if %quantized -> (f32) {
+          %scaled = scalar.mulf<contract> %dot, %scale : f32
+          scf.yield %scaled : f32
+        } else {
+          scf.yield %dot : f32
+        }
+        %sum = vector.extract %values[%slot] : vector<[%bank]xf32> -> f32
+        %value = scalar.addf<contract> %partial, %sum : f32
+        %inserted = vector.insert %value into %values[%slot] : f32, vector<[%bank]xf32>
+        scf.yield %inserted : vector<[%bank]xf32>
+      } else {
+        scf.yield %values : vector<[%bank]xf32>
+      }
+      scf.yield %updated : vector<[%bank]xf32>
+    }
+    scf.yield %next : vector<[%bank]xf32>
+  }
+  %y = buffer.view %output[%origin] : buffer -> view<[%live]x[%outputs]xf32>
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.for %slot = [%zero to %bank step %one] unroll schedule(linear) {
+    %row = index.add %first_row, %slot : index
+    %partial = vector.extract %result[%slot] : vector<[%bank]xf32> -> f32
+    %sum = kernel.subgroup.reduce<addf> %partial : f32
+    %valid = index.cmp ult, %row, %live : index
+    %write = scalar.andi %leader, %valid : i1
+    scf.if %write {
+      %value = scf.if %biased -> (f32) {
+        %bias_row = buffer.view %bias[%origin] : buffer -> view<[%outputs]xf32>
+        %delta = view.load %bias_row[%column] : view<[%outputs]xf32> -> f32
+        %shifted = scalar.addf %sum, %delta : f32
+        scf.yield %shifted : f32
+      } else {
+        scf.yield %sum : f32
+      }
+      view.store %value, %y[%row, %column] : f32, view<[%live]x[%outputs]xf32>
+    }
+  }
+  func.return
+}
+
+// The count buffer starts with the live entry count. Each entry supplies the
+// same number of consecutive rows. Both grid axes can stride when bounded.
+func.def public inline @ggml_f32_panel_rows(%quantized: i1, %biased: i1, %count: buffer, %rows_per_entry: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %one = index.constant 1 : index
+  %four = index.constant 4 : index
+  %header = buffer.view %count[%origin] : buffer -> view<1xi32>
+  %count32 = view.load %header[0] : view<1xi32> -> i32
+  %entries = index.cast %count32 : i32 to index
+  %live = index.mul %entries, %rows_per_entry : index
+  %first_column = kernel.workgroup.id<x> : index
+  %column_step = kernel.workgroup.count<x> : index
+  %panel = kernel.workgroup.id<y> : index
+  %panels = kernel.workgroup.count<y> : index
+  %first = index.mul %panel, %four : index
+  %step = index.mul %panels, %four : index
+  scf.for %row = [%first to %live step %step] {
+    %remaining = index.sub %live, %row : index
+    %single = index.cmp eq, %remaining, %one : index
+    scf.for %column = [%first_column to %outputs step %column_step] {
+      scf.if %single {
+        func.call @ggml_f32_panel_column(%quantized, %biased, %one, %row, %live, %inputs, %outputs, %column, %input, %weight, %bias, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      } else {
+        func.call @ggml_f32_panel_column(%quantized, %biased, %four, %row, %live, %inputs, %outputs, %column, %input, %weight, %bias, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      }
+    }
+  }
+  func.return
+}
+
+func.def public pure inline @ggml_f32_panel_grid(%entries: i32, %channels: i32, %rows_per_entry: i32, %budget: i32) -> (index, index) {
+  %one = scalar.constant 1 : i32
+  %three = scalar.constant 3 : i64
+  %four = scalar.constant 4 : i64
+  %entry_count = scalar.extui %entries : i32 to i64
+  %span = scalar.extui %rows_per_entry : i32 to i64
+  %limit = scalar.extui %budget : i32 to i64
+  %rows = scalar.muli %entry_count, %span : i64
+  %rounded = scalar.addi %rows, %three : i64
+  %panels = scalar.divui %rounded, %four : i64
+  %wide_y = scalar.minui %panels, %limit : i64
+  %y = scalar.trunci %wide_y : i64 to i32
+  %divisor = scalar.maxui %y, %one : i32
+  %available = scalar.divui %budget, %divisor : i32
+  %x = scalar.minui %channels, %available : i32
+  %wide_x = scalar.extui %x : i32 to i64
+  %columns = index.cast %wide_x : i64 to index
+  %cohorts = index.cast %wide_y : i64 to index
+  func.return %columns, %cohorts : index, index
+}

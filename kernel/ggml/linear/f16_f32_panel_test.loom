@@ -1,0 +1,104 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// 35 packets cross a wave32 boundary. Nine live rows can run on one subgroup
+// and span two full register banks plus a lone tail. Unused rows keep sentinels.
+kernel.decl @ggml_linear_f16_f32_panel(%entries: i32, %channels: i32, %span: i32, %budget: i32) launch(%count: buffer, %frames: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @ggml_linear_f16_f32_panel_bias(%entries: i32, %channels: i32, %span: i32, %budget: i32) launch(%count: buffer, %frames: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+func.def @set_count(%setting: index, %trial: index, %count: buffer) {
+  %origin = index.constant 0 : offset
+  %entries = index.cast %trial : index to i32
+  %header = buffer.view %count[%origin] : buffer -> view<2xi32>
+  view.store %entries, %header[0] : i32, view<2xi32>
+  %zero = index.constant 0 : index
+  %one = scalar.constant 1 : i32
+  %three = scalar.constant 3 : i32
+  %short = index.cmp eq, %setting, %zero : index
+  %span = scf.select %short, %one, %three : i32
+  view.store %span, %header[1] : i32, view<2xi32>
+  func.return
+}
+
+command.def @dispatch(%setting: index) launch(%count: buffer, %input: buffer, %weight: buffer, %bias: buffer, %plain: buffer, %biased: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %three = index.constant 3 : index
+  %inputs = index.constant 280 : index
+  %outputs = index.constant 5 : index
+  %channels = scalar.constant 5 : i32
+  %full = scalar.constant 64 : i32
+  %single = scalar.constant 1 : i32
+  %short = index.cmp eq, %setting, %zero : index
+  %span = scf.select %short, %one, %three : index
+  %span32 = index.cast %span : index to i32
+  %budget = scf.select %short, %full, %single : i32
+  %header = buffer.view %count[%origin] : buffer -> view<2xi32>
+  %entries = view.load %header[0] : view<2xi32> -> i32
+  kernel.launch @ggml_linear_f16_f32_panel[%entries, %channels, %span32, %budget](%count, %span, %inputs, %outputs, %input, %weight, %plain) : [i32, i32, i32, i32](buffer, index, index, index, buffer, buffer, buffer)
+  kernel.launch @ggml_linear_f16_f32_panel_bias[%entries, %channels, %span32, %budget](%count, %span, %inputs, %outputs, %input, %weight, %bias, %biased) : [i32, i32, i32, i32](buffer, index, index, index, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @reference(%count: buffer, %input: buffer, %weight: buffer, %bias: buffer, %plain: buffer, %biased: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %inputs = index.constant 280 : index
+  %outputs = index.constant 5 : index
+  %seed = scalar.constant 0.0 : f64
+  %header = buffer.view %count[%origin] : buffer -> view<2xi32>
+  %word = view.load %header[0] : view<2xi32> -> i32
+  %entries = index.cast %word : i32 to index
+  %span32 = view.load %header[1] : view<2xi32> -> i32
+  %span = index.cast %span32 : i32 to index
+  %length = index.mul %entries, %span : index
+  %rows = index.assume %length [range(%length, 0, 9)] : index
+  %x = buffer.view %input[%origin] : buffer -> view<9x280xf32>
+  %w = buffer.view %weight[%origin] : buffer -> view<5x280xf16>
+  %b = buffer.view %bias[%origin] : buffer -> view<5xf32>
+  %y = buffer.view %plain[%origin] : buffer -> view<9x5xf32>
+  %z = buffer.view %biased[%origin] : buffer -> view<9x5xf32>
+  scf.for %row = [%zero to %rows step %one] {
+    scf.for %channel = [%zero to %outputs step %one] {
+      %sum = scf.for %k = [%zero to %inputs step %one](%prior = %seed : f64) -> (f64) {
+        %value = view.load %x[%row, %k] : view<9x280xf32> -> f32
+        %weight_value = view.load %w[%channel, %k] : view<5x280xf16> -> f16
+        %a = scalar.extf %value : f32 to f64
+        %c = scalar.extf %weight_value : f16 to f64
+        %term = scalar.mulf %a, %c : f64
+        %next = scalar.addf %prior, %term : f64
+        scf.yield %next : f64
+      }
+      %value = scalar.fptrunc %sum : f64 to f32
+      %delta = view.load %b[%channel] : view<5xf32> -> f32
+      %shifted = scalar.addf %value, %delta : f32
+      view.store %value, %y[%row, %channel] : f32, view<9x5xf32>
+      view.store %shifted, %z[%row, %channel] : f32, view<9x5xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @half_rows configure[2](%setting: index, %settings: check.entropy) {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %xs = check.entropy.read %entropy[0] : check.entropy -> i64
+    %ws = check.entropy.read %entropy[1] : check.entropy -> i64
+    %count = check.generate.fill value(0) : tensor<2xi32>
+    check.generate<@set_count>(%setting, %trial, %count) : (index, index, tensor<2xi32>) -> ()
+    %x = check.generate.random.uniform seed(%xs) range(-1.0 to 1.0) : tensor<9x280xf32>
+    %w = check.generate.random.uniform seed(%ws) range(-1.0 to 1.0) : tensor<5x280xf16>
+    %b = check.generate.iota offset(-2.0) step(1.5) : tensor<5xf32>
+    %y = check.generate.fill value(-77.0) : tensor<9x5xf32>
+    %z = check.generate.fill value(44.0) : tensor<9x5xf32>
+    check.compare<@dispatch, @reference>[%setting](%count, %x, %w, %b, %y, %z) : [index](tensor<2xi32>, tensor<9x280xf32>, tensor<5x280xf16>, tensor<5xf32>, tensor<9x5xf32>, tensor<9x5xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(5.0000000000000004e-06) rtol(9.9999999999999995e-07) nan(different) : tensor<9x5xf32>, tensor<9x5xf32>
+      check.expect.approximate actual(%z) expected(%z) atol(5.0000000000000004e-06) rtol(9.9999999999999995e-07) nan(different) : tensor<9x5xf32>, tensor<9x5xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@half_rows> @f16_f32_panel_rows
