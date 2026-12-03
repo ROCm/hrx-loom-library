@@ -1,12 +1,14 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// Prompt queries share a matrix tile only while they belong to the same
-// request. Packed rows describe the remaining extent of each request's span.
-// Crossing a span boundary starts a new causal history in the same group.
+// Each 16-query tile begins in one request's span. Keeping its reduction order
+// independent of neighboring requests gives a seeded line the same acoustic
+// codes when the serving scheduler changes its place in the batch.
 template.decl @attention.causal_prefill_256_f16(%query_tile: index, %token_count: index, %position_base: index, %query_width: index, %output_width: index, %query_column: index, %gate_column: index, %output_column: index, %query_origin_bytes: offset, %output_origin_bytes: offset, %gate_logits: i1, %logical_capacity: index, %pool_capacity: index, %cache_width: index, %key_column: index, %value_column: index, %key_cache_origin: offset, %value_cache_origin: offset, %map_origin: offset, %query: buffer, %gate: buffer, %output: buffer, %key_cache: buffer, %value_cache: buffer, %map: buffer)
 
 func.decl pure @fish_batch_slots() -> (index)
+
+func.decl pure @fish_query_tiles_offset() -> (offset)
 
 kernel.decl @fish_attention_apply(%packed_rows: i32, %heads: i32, %rows_per_request: i32) launch(%rows: buffer, %query: buffer, %cache: buffer, %output: buffer, %context: i32, %stride: i32, %layer: i32)
 
@@ -21,7 +23,10 @@ kernel.def @fish_attention_prompt(%active: i32) {
   %rounded = scalar.addi %active, %padding : i32
   %count = scalar.divui %rounded, %width : i32
   %wide = scalar.extui %count : i32 to i64
-  %tiles = index.cast %wide : i64 to index
+  %whole = index.cast %wide : i64 to index
+  %slots = func.call pure @fish_batch_slots() : () -> (index)
+  %extra = index.sub %slots, %one : index
+  %tiles = index.add %whole, %extra : index
   kernel.launch.config workgroups(%tiles, %heads, %one) workgroup_size(%threads, %one, %one) : index
 } launch(%dimensions: buffer, %rows: buffer, %query: buffer, %cache: buffer, %output: buffer, %context32: i32, %stride32: i32, %layer32: i32) {
   %zero = index.constant 0 : index
@@ -41,12 +46,9 @@ kernel.def @fish_attention_prompt(%active: i32) {
   %head = index.assume %id [range(%id, 0, 15)] : index
   %slots = func.call pure @fish_batch_slots() : () -> (index)
   %tile = kernel.workgroup.id<x> : index
-  %first = index.mul %tile, %sixteen : index
   %header = buffer.view %dimensions[%origin] : buffer -> view<4xi32>
   %count32 = view.load %header[0] : view<4xi32> -> i32
   %active = index.cast %count32 : i32 to index
-  %limit = index.add %first, %sixteen : index
-  %end = index.min %active, %limit : index
   %fields = buffer.view %rows[%origin] : buffer -> view<[%active]x4xi32>
   %context = index.cast %context32 : i32 to index
   %stride = index.cast %stride32 : i32 to index
@@ -58,19 +60,23 @@ kernel.def @fish_attention_prompt(%active: i32) {
   %kv = index.div %head, %eight : index
   %key_column = index.mul %kv, %head_width : index
   %value_column = index.add %key_column, %plane : index
-  %done = scf.while(%start = %first : index) -> (index) {
-    %live = index.cmp ult, %start, %end : index
-    scf.condition %live, %start : i1, index
-  } do(%start: index) {
-    %row = index.assume %start [ge(%start, 0), lt(%start, %active)] : index
+  %count_tiles = view.load %header[3] : view<4xi32> -> i32
+  %tiles = index.cast %count_tiles : i32 to index
+  %live = index.cmp ult, %tile, %tiles : index
+  scf.if %live {
+    %at = func.call pure @fish_query_tiles_offset() : () -> (offset)
+    %table = buffer.view %dimensions[%at] : buffer -> view<[%tiles]xi32>
+    %ordinal = index.assume %tile [ge(%tile, 0), lt(%tile, %tiles)] : index
+    %entry = view.load %table[%ordinal] : view<[%tiles]xi32> -> i32
+    %first = index.cast %entry : i32 to index
+    %row = index.assume %first [ge(%first, 0), lt(%first, %active)] : index
     %slot32 = view.load %fields[%row, 0] : view<[%active]x4xi32> -> i32
     %position32 = view.load %fields[%row, 1] : view<[%active]x4xi32> -> i32
     %within = view.load %fields[%row, 2] : view<[%active]x4xi32> -> i32
     %length = view.load %fields[%row, 3] : view<[%active]x4xi32> -> i32
     %remaining32 = scalar.subi %length, %within : i32
     %remaining = index.cast %remaining32 : i32 to index
-    %tile_rows = index.sub %end, %start : index
-    %count0 = index.min %remaining, %tile_rows : index
+    %count0 = index.min %remaining, %sixteen : index
     %count = index.assume %count0 [range(%count0, 1, 16)] : index
     %slot0 = index.cast %slot32 : i32 to index
     %slot = index.assume %slot0 [ge(%slot0, 0), lt(%slot0, %slots)] : index
@@ -78,15 +84,9 @@ kernel.def @fish_attention_prompt(%active: i32) {
     %position = index.assume %position0 [ge(%position0, 0), lt(%position0, %context)] : index
     %cache_start = index.madd %slot, %stride, %layer_start : index
     %cache_origin = index.scale %cache_start, %half_bytes : index, offset -> offset
-    %query_origin = index.scale %start, %query_bytes : index, offset -> offset
-    %out_origin = index.scale %start, %out_bytes : index, offset -> offset
+    %query_origin = index.scale %row, %query_bytes : index, offset -> offset
+    %out_origin = index.scale %row, %out_bytes : index, offset -> offset
     template.apply<@attention.causal_prefill_256_f16>(%zero, %count, %position, %query_width, %hidden, %column, %gate_column, %column, %query_origin, %out_origin, %logits, %context, %zero, %pitch, %key_column, %value_column, %cache_origin, %cache_origin, %origin, %query, %query, %output, %cache, %cache, %rows) : (index, index, index, index, index, index, index, index, offset, offset, i1, index, index, index, index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer)
-    %next = index.add %start, %count : index
-    %another = index.cmp ult, %next, %end : index
-    scf.if %another {
-      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    }
-    scf.yield %next : index
   }
   kernel.return
 }

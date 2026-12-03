@@ -299,6 +299,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   // All offers selected by the service have the same stage tag.
   unsigned phase = load<unsigned>(offers, load<Size>(ranges, 8));
   unsigned rows = phase == 0 ? max_rows : capacity;
+  unsigned tiles = 0;
   auto work = make(phase == 0 ? fish::batch::prompt_bytes :
                    phase == 1 ? fish::batch::prediction_bytes : fish::batch::rows_at);
   store<unsigned>(work, 8, phase);
@@ -334,8 +335,11 @@ Bytes fish_cohort(Read ranges, Read offers) {
     store<unsigned>(work, span + 8, row);
     store<unsigned>(work, span + 12, count);
     copy(offers, off + 24, work, fish::batch::current_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
-    if (!phase)
+    if (!phase) {
       copy(offers, off + 24 + row_bytes, work, fish::batch::next_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+      for (unsigned j = 0; j < count; j += fish::batch::query_tile_rows)
+        store<unsigned>(work, fish::batch::query_tiles_at + 4 * tiles++, row + j);
+    }
     for (unsigned j = 0; j < count; ++j) {
       unsigned addr = fish::batch::rows_at + bounded<max_rows>(row + j) * fish::batch::row_bytes;
       store<unsigned>(work, addr, slot);
@@ -355,6 +359,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   }
   store<unsigned>(work, 0, row);
   store<unsigned>(work, 4, sequences);
+  store<unsigned>(work, 12, tiles);
   return work;
 }
 unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {

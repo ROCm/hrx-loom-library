@@ -17,6 +17,7 @@ namespace batch = fish::batch;
 [[loom::inline]] t::offset fish_options_offset() { return t::offset{batch::options_at}; }
 [[loom::inline]] t::offset fish_sampler_offset() { return t::offset{batch::seeds_at}; }
 [[loom::inline]] t::offset fish_codec_member_offset() { return t::offset{batch::dac_members_at}; }
+[[loom::inline]] t::offset fish_query_tiles_offset() { return t::offset{batch::query_tiles_at}; }
 [[loom::inline]] t::offset fish_codes_offset() { return t::offset{batch::queued_codes}; }
 [[loom::inline]] t::offset fish_row_offset() { return t::offset{batch::rows_at}; }
 [[loom::inline]] t::offset fish_current_offset(t::index capacity) {

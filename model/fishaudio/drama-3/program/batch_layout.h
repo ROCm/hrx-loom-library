@@ -23,6 +23,13 @@ constexpr unsigned options_at = members_at + 64;
 constexpr unsigned seeds_at = options_at + 64;
 constexpr unsigned dac_members_at = seeds_at + 64;
 constexpr unsigned queued_codes = dac_members_at + 64;
+// PCM and prompt are different stages. A prompt uses the queued-code area
+// for the first packed row of each 16-query attention tile. Starting a tile
+// at each span boundary keeps attention reductions independent of its peers.
+constexpr unsigned query_tile_rows = 16;
+constexpr unsigned query_tiles = (prompt_rows + query_tile_rows - 1) / query_tile_rows + slots - 1;
+constexpr unsigned query_tiles_at = queued_codes;
+static_assert(query_tiles * sizeof(unsigned) <= slots * frames_per_chunk * code_bytes);
 constexpr unsigned rows_at = queued_codes + slots * frames_per_chunk * code_bytes;
 constexpr unsigned current_at(unsigned rows) { return rows_at + rows * row_bytes; }
 constexpr unsigned next_at(unsigned rows) { return current_at(rows) + rows * label_bytes; }
