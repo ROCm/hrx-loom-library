@@ -1,0 +1,36 @@
+# Fish Audio Drama 3
+
+Drama 3 turns stage-directed dialogue into mono speech at 44,100 Hz. A reference recording sets the voice, and previously synthesized speech can condition a later request. Each 2,048 samples correspond to one semantic code and nine residual acoustic codes. The service streams the first frame as soon as it is decoded and groups up to four frames in later deliveries.
+
+## Synthesize speech
+
+Use a Loom SDK with speech service version 3. From this checkout, fetch the streaming preset and start the service.
+
+```sh
+loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --output=./drama-3
+loom-serve --model=./drama-3/model.json --device=rdna://0 --workers=12 --listen=127.0.0.1:8080
+```
+
+Register a reference recording and the exact words heard in it. The model resamples the recording and encodes it once. Save the returned `take` to use the same voice after restarting the service.
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/v1/audio/voices \
+  -F model=fishaudio/drama-3 -F id=guide -F return_take=true \
+  -F 'transcript=Thank you for joining us.' -F 'file=@guide.wav;type=audio/wav'
+```
+
+Request a directed line with native PCM delivery. Each `speech.audio.delta` event carries base64 PCM16LE. With `return_take` enabled, the final `speech.audio.done` also carries a base64 take containing the acoustic codes and performed text.
+
+```sh
+curl -N --fail-with-body http://127.0.0.1:8080/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"fishaudio/drama-3","voice":"guide","input":"[warmly] Good evening. Come in.","seed":7,"stream_format":"sse","response_format":"pcm_native","return_take":true}'
+```
+
+A client can save a completed take and pass it in `history` on a later request, including after a server restart. The `references` list supplies portable speaker references in order. A registered voice ID belongs to its running service instance. Concurrent requests own their own RNG, acoustic state, and waveform filter history. A short performance can finish while a longer one continues.
+
+## Implementation
+
+The service owns request admission, output credit, and stream delivery. The model supplies the prompt and acoustic programs, source-specified launch sizes, and persistent state for four live performances. A shared recurrent and attention backbone processes packed prompt rows and generates one new acoustic frame per active performance. The learned waveform decoder and reference encoder use the library's temporal filters. Sampling, gated-delta updates, quantized matrix tiles, PCM channel mixing, and sample-rate conversion also come from library components.
+
+The preset pins the text tokenizer and a GGUF with Q8 dense backbone projections, routed Q4_K experts, and F16 acoustic weights. The acquisition lock records both asset identities. The original model and this GGUF carry the Fish Audio Community License 1.0. [Model card](https://huggingface.co/fishaudio/drama-3) · [Checkpoint](https://huggingface.co/Jmica/Drama-3-GGUF)

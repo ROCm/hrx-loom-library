@@ -1,0 +1,96 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Two neighboring column tiles have opposite signs. Only the first 19 prompt
+// rows are live, and every output column selects a different input coordinate.
+kernel.decl @fish_matrix_q8(%cohort: view<4xi32>, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
+
+kernel.decl @fish_matrix_f16(%cohort: view<4xi32>, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
+
+command.def @project() launch(%cohort: buffer, %input: buffer, %q8: buffer, %f16: buffer, %from_q8: buffer, %from_f16: buffer) {
+  %zero = index.constant 0 : offset
+  %rows = buffer.view %cohort[%zero] : buffer -> view<4xi32>
+  %width = scalar.constant 32 : i32
+  %columns = scalar.constant 128 : i32
+  kernel.launch @fish_matrix_q8[%rows, %columns](%input, %q8, %from_q8, %cohort, %width, %columns) : [view<4xi32>, i32](buffer, buffer, buffer, buffer, i32, i32)
+  kernel.launch @fish_matrix_f16[%rows, %columns](%input, %f16, %from_f16, %cohort, %width, %columns) : [view<4xi32>, i32](buffer, buffer, buffer, buffer, i32, i32)
+  command.return
+}
+
+func.def @fill_projection_weights(%plain: buffer, %packed: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %width = index.constant 32 : index
+  %tile = index.constant 64 : index
+  %columns = index.constant 128 : index
+  %record = index.constant 34 : offset
+  %scale_bytes = index.constant 2 : offset
+  %scale = scalar.constant 0.5 : f16
+  %low = scalar.constant -4 : i8
+  %high = scalar.constant 2 : i8
+  %negative = scalar.constant -2.0 : f16
+  %positive = scalar.constant 1.0 : f16
+  %coefficients = buffer.view %plain[%origin] : buffer -> view<128x32xf16>
+  scf.for %channel = [%zero to %columns step %one] {
+    %block = index.scale %channel, %record : index, offset -> offset
+    %payload = index.add %block, %scale_bytes : offset
+    %scales = buffer.view %packed[%block] : buffer -> view<1xf16>
+    %codes = buffer.view %packed[%payload] : buffer -> view<32xi8>
+    %coordinate = index.rem %channel, %width : index
+    %first = index.cmp ult, %channel, %tile : index
+    %code = scf.select %first, %low, %high : i8
+    %value = scf.select %first, %negative, %positive : f16
+    view.store %scale, %scales[0] : f16, view<1xf16>
+    view.store %code, %codes[%coordinate] : i8, view<32xi8>
+    view.store %value, %coefficients[%channel, %coordinate] : f16, view<128x32xf16>
+  }
+  func.return
+}
+
+func.def @select_coordinates(%cohort: buffer, %input: buffer, %q8: buffer, %f16: buffer, %from_q8: buffer, %from_f16: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %rows = index.constant 32 : index
+  %tile = index.constant 64 : index
+  %columns = index.constant 128 : index
+  %live = index.constant 19 : index
+  %negative = scalar.constant -2.0 : f32
+  %positive = scalar.constant 1.0 : f32
+  %quiet = scalar.constant 0.0 : f32
+  %input_view = buffer.view %input[%origin] : buffer -> view<32x32xf32>
+  %q8_output = buffer.view %from_q8[%origin] : buffer -> view<32x128xf32>
+  %f16_output = buffer.view %from_f16[%origin] : buffer -> view<32x128xf32>
+  scf.for %row = [%zero to %rows step %one] {
+    %active = index.cmp ult, %row, %live : index
+    scf.for %column = [%zero to %columns step %one] {
+      %coordinate = index.rem %column, %rows : index
+      %first = index.cmp ult, %column, %tile : index
+      %coefficient = scf.select %first, %negative, %positive : f32
+      %source = view.load %input_view[%row, %coordinate] : view<32x32xf32> -> f32
+      %value = scalar.mulf %source, %coefficient : f32
+      %result = scf.select %active, %value, %quiet : f32
+      view.store %result, %q8_output[%row, %column] : f32, view<32x128xf32>
+      view.store %result, %f16_output[%row, %column] : f32, view<32x128xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @partially_filled_prompt {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %cohort = check.generate.fill value(19) : tensor<4xi32>
+    %input = check.generate.iota offset(1.0) step(1.0) : tensor<32x32xf32>
+    %q8 = check.generate.fill value(0) : tensor<128x34xi8>
+    %f16 = check.generate.fill value(0.0) : tensor<128x32xf16>
+    check.generate<@fill_projection_weights>(%f16, %q8) : (tensor<128x32xf16>, tensor<128x34xi8>) -> ()
+    %from_q8 = check.generate.fill value(11.0) : tensor<32x128xf32>
+    %from_f16 = check.generate.fill value(11.0) : tensor<32x128xf32>
+    check.compare<@project, @select_coordinates>(%cohort, %input, %q8, %f16, %from_q8, %from_f16) : (tensor<4xi32>, tensor<32x32xf32>, tensor<128x34xi8>, tensor<128x32xf16>, tensor<32x128xf32>, tensor<32x128xf32>) -> () {
+      check.expect.approximate actual(%from_q8) expected(%from_q8) atol(0.0) rtol(0.0) nan(different) : tensor<32x128xf32>, tensor<32x128xf32>
+      check.expect.approximate actual(%from_f16) expected(%from_f16) atol(0.0) rtol(0.0) nan(different) : tensor<32x128xf32>, tensor<32x128xf32>
+    }
+  }
+  check.return
+}

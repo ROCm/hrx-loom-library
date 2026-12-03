@@ -1,0 +1,105 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Prompt scratch reserves a full 32-row panel. Zeroing inactive inputs lets the
+// four waves publish complete disjoint F32 fragments, including the last group
+// of prompt rows. Downstream stages consume the active prefix. The model uses
+// this entry for 64-byte-aligned outputs with width divisible by 64 and inputs
+// with width divisible by 32. Single-frame prediction and narrow gates use
+// the scalar dot.
+template.decl @ggml.f16.contract(%f32_input: i1, %f16_weights: i1, %operand_elements: index, %accumulator_elements: index, %capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x[%accumulator_elements]xf32>)
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+template.decl @fish.prompt_projection(%plain_f16: i1, %input: buffer, %weight: buffer, %output: buffer, %cohort: buffer, %inputs32: i32, %outputs32: i32)
+
+template.def<@fish.prompt_projection> device @fish_prompt_projection(%plain_f16: i1, %input: buffer, %weight: buffer, %output: buffer, %cohort: buffer, %inputs32: i32, %outputs32: i32) {
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %four = index.constant 4 : index
+  %sixteen = index.constant 16 : index
+  %rows = index.constant 32 : index
+  %columns = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %inputs = index.cast %inputs32 : i32 to index
+  %outputs = index.cast %outputs32 : i32 to index
+  %dimensions = buffer.view %cohort[%origin] : buffer -> view<4xi32>
+  %active32 = view.load %dimensions[0] : view<4xi32> -> i32
+  %active_index = index.cast %active32 : i32 to index
+  %active = index.assume %active_index [range(%active_index, 1, 32)] : index
+  %group = kernel.workgroup.id<x> : index
+  %column = index.mul %group, %columns : index
+  %blocks = index.div %inputs, %rows : index
+  %q8_bytes = index.constant 34 : offset
+  %half_bytes = index.constant 2 : offset
+  %q8_row = index.scale %blocks, %q8_bytes : index, offset -> offset
+  %plain_row = index.scale %inputs, %half_bytes : index, offset -> offset
+  %stride = scf.select %plain_f16, %plain_row, %q8_row : offset
+  %interleaved = scalar.constant false : i1
+  %f32_input = scalar.constant true : i1
+  %subgroup = target.subgroup.size : index
+  %tile_size = index.constant 256 : index
+  %fragment_elements = index.div %tile_size, %subgroup : index
+  %operand_elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %tile = template.apply<@ggml.f16.contract>(%f32_input, %plain_f16, %operand_elements, %fragment_elements, %rows, %inputs, %outputs, %one, %rows, %columns, %one, %four, %one, %two, %zero, %active, %column, %interleaved, %stride, %origin, %input, %weight) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%two]x[%fragment_elements]xf32>)
+  %wave = kernel.subgroup.id : index
+  %wave_column = index.madd %wave, %sixteen, %column : index
+  %last_column = index.sub %outputs, %sixteen : index
+  %start = index.assume %wave_column [ge(%wave_column, 0), le(%wave_column, %last_column)] : index
+  %aligned = buffer.assume.alignment %output {minimum_alignment = 64} : buffer
+  %destination = buffer.view %aligned[%origin] : buffer -> view<32x[%outputs]xf32>
+  scf.for %i = [%zero to %two step %one] unroll schedule(linear) {
+    %row = index.mul %i, %sixteen : index
+    %values = vector.extract %tile[%i] : vector<[%two]x[%fragment_elements]xf32> -> vector<[%fragment_elements]xf32>
+    %result = vector.fragment<result> %values shape [%sixteen, %sixteen] : vector<[%fragment_elements]xf32>
+    vector.fragment.store<result> %result, %destination[%row, %start] shape [%sixteen, %sixteen] : vector<[%fragment_elements]xf32>, view<32x[%outputs]xf32>
+  }
+  template.return
+}
+
+template.decl pure @fish.prompt_columns(%outputs: i32) -> (index)
+
+template.def<@fish.prompt_columns> pure @fish_prompt_columns(%outputs: i32) -> (index) {
+  %width = scalar.constant 64 : i32
+  %groups = scalar.divui %outputs, %width : i32
+  %wide = scalar.extui %groups : i32 to i64
+  %columns = index.cast %wide : i64 to index
+  template.return %columns : index
+}
+
+kernel.def @fish_matrix_q8(%cohort: view<4xi32>, %outputs: i32) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %subgroup = target.subgroup.size : index
+  %threads = index.mul %subgroup, %waves : index
+  %active = view.load %cohort[0] : view<4xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %live = scalar.cmpi ne, %active, %zero : i32
+  %live64 = scalar.extui %live : i1 to i64
+  %row = index.cast %live64 : i64 to index
+  %columns = template.apply<@fish.prompt_columns>(%outputs) pure : (i32) -> (index)
+  kernel.launch.config workgroups(%columns, %row, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32) {
+  %plain = scalar.constant false : i1
+  template.apply<@fish.prompt_projection>(%plain, %input, %weight, %output, %dimensions, %width, %columns) : (i1, buffer, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def @fish_matrix_f16(%cohort: view<4xi32>, %outputs: i32) {
+  %one = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %subgroup = target.subgroup.size : index
+  %threads = index.mul %subgroup, %waves : index
+  %active = view.load %cohort[0] : view<4xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %live = scalar.cmpi ne, %active, %zero : i32
+  %live64 = scalar.extui %live : i1 to i64
+  %row = index.cast %live64 : i64 to index
+  %columns = template.apply<@fish.prompt_columns>(%outputs) pure : (i32) -> (index)
+  kernel.launch.config workgroups(%columns, %row, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32) {
+  %plain = scalar.constant true : i1
+  template.apply<@fish.prompt_projection>(%plain, %input, %weight, %output, %dimensions, %width, %columns) : (i1, buffer, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
