@@ -1,10 +1,7 @@
-// One-time upload preparation. The native service supplies decoded finite
-// interleaved F32 PCM and a reserved slot. Only this request retains the
-// processed waveform; the published voice contains slot and prefix geometry.
+// Enroll a recording into one 32-float Mimi latent per 80 ms. The waveform
+// lives only for the upload. The cast retains the final compact speaker.
 
 template.decl pure @pocket.conditioning_size(%voice_frames: index) -> (offset)
-
-template.decl pure @pocket.rotary_size(%capacity: index) -> (offset)
 
 func.decl @pocket.check(%condition: i1, %diagnostic: buffer)
 
@@ -20,14 +17,14 @@ global.rodata.def @pocket.audio_capacity_error = bytes("506f636b657420766f696365
 // Pocket processed voice must contain 1..voice_frame_capacity blocks
 global.rodata.def @pocket.voice_frames_error = bytes("506f636b65742070726f63657373656420766f696365206d75737420636f6e7461696e20312e2e766f6963655f6672616d655f636170616369747920626c6f636b73")
 
-func.def public @speech_prepare_voice_v3(%model: buffer, %slot: i64, %samples: buffer, %sample_rate: i64, %channels: i64, %transcript: buffer) -> (buffer, buffer, buffer) {
+func.def public @speech_prepare_voice_v3(%model: buffer, %samples: buffer, %sample_rate: i64, %channels: i64, %transcript: buffer) -> (buffer, buffer, i64) {
   %origin = index.constant 0 : offset
   %transcript_bytes = buffer.length %transcript
   %audio_only = index.cmp eq, %transcript_bytes, %origin : offset
   %transcript_error = buffer.constant utf8("Pocket conditions on audio alone and requires an empty transcript") : buffer
   func.call @pocket.check(%audio_only, %transcript_error) : (i1, buffer)
-  %model_header = buffer.view %model[%origin] : buffer -> view<12xi32>
-  %audio_capacity32 = view.load %model_header[9] : view<12xi32> -> i32
+  %model_header = buffer.view %model[%origin] : buffer -> view<9xi32>
+  %audio_capacity32 = view.load %model_header[8] : view<9xi32> -> i32
   %audio_capacity = scalar.extui %audio_capacity32 : i32 to i64
   %bytes = buffer.length %samples
   %bytes64 = index.cast %bytes : offset to i64
@@ -51,40 +48,48 @@ func.def public @speech_prepare_voice_v3(%model: buffer, %slot: i64, %samples: b
   %capacity_error = global.load @pocket.audio_capacity_error : buffer
   func.call @pocket.check(%fits, %capacity_error) : (i1, buffer)
   %processed, %blocks = func.call @pocket.prepare_audio(%samples, %sample_rate, %channels) : (buffer, i64, i64) -> (buffer, i32)
-  %maximum = view.load %model_header[8] : view<12xi32> -> i32
+  %maximum = view.load %model_header[7] : view<9xi32> -> i32
   %c0 = scalar.constant 0 : i32
   %nonempty = scalar.cmpi ugt, %blocks, %c0 : i32
   %bounded = scalar.cmpi ule, %blocks, %maximum : i32
   %valid = scalar.andi %nonempty, %bounded : i1
   %frames_error = global.load @pocket.voice_frames_error : buffer
   func.call @pocket.check(%valid, %frames_error) : (i1, buffer)
-  %rotary32 = view.load %model_header[1] : view<12xi32> -> i32
-  %rotary = index.cast %rotary32 : i32 to index
-  %global_bytes = template.apply<@pocket.rotary_size>(%rotary) pure : (index) -> (offset)
-  %maximum_index = index.cast %maximum : i32 to index
-  %stride = template.apply<@pocket.conditioning_size>(%maximum_index) pure : (index) -> (offset)
-  %ordinal = index.cast %slot : i64 to index
-  %relative = index.scale %ordinal, %stride : index, offset -> offset
-  %address = index.add %global_bytes, %relative : offset
-  %address64 = index.cast %address : offset to i64
-  %voice_bytes = index.constant 16 : offset
-  %voice = buffer.alloca<private> align(8) %voice_bytes : buffer
-  %voice_header = buffer.view %voice[%origin] : buffer -> view<4xi32>
-  %voice_address = buffer.view %voice[%origin] : buffer -> view<2xi64>
-  view.store %blocks, %voice_header[0] : i32, view<4xi32>
-  view.store %address64, %voice_address[1] : i64, view<2xi64>
+  %count = index.cast %blocks : i32 to index
+  %checkpoint = template.apply<@pocket.conditioning_size>(%count) pure : (index) -> (offset)
+  %checkpoint_bytes = index.cast %checkpoint : offset to i64
   %header_bytes = index.constant 48 : offset
+  %latent_stride = index.constant 128 : offset
+  %latent_bytes = index.scale %count, %latent_stride : index, offset -> offset
   %processed_bytes = buffer.length %processed
-  %state_bytes = index.add %header_bytes, %processed_bytes : offset
+  %latent_start = index.add %header_bytes, %processed_bytes : offset
+  %state_bytes = index.add %latent_start, %latent_bytes : offset
   %state = buffer.alloca<private> align(8) %state_bytes : buffer
   buffer.fill %c0, %state[%origin], %header_bytes : i32
   buffer.copy %processed[%origin], %state[%header_bytes], %processed_bytes
   %header = buffer.view %state[%origin] : buffer -> view<8xi32>
-  %addresses = buffer.view %state[%origin] : buffer -> view<6xi64>
-  view.store %address64, %addresses[5] : i64, view<6xi64>
   view.store %blocks, %header[3] : i32, view<8xi32>
   %payload_bytes = index.constant 16 : offset
   %payload = buffer.alloca<private> align(8) %payload_bytes : buffer
   buffer.fill %c0, %payload[%origin], %payload_bytes : i32
-  func.return %voice, %state, %payload : buffer, buffer, buffer
+  func.return %state, %payload, %checkpoint_bytes : buffer, buffer, i64
+}
+
+// Called once, after the encoder's last block has retired.
+func.def public @speech_publish_voice_v3(%model: buffer, %state: buffer) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %state[%origin] : buffer -> view<8xi32>
+  %frames = view.load %header[3] : view<8xi32> -> i32
+  %count = index.cast %frames : i32 to index
+  %stride = index.constant 128 : offset
+  %size = index.scale %count, %stride : index, offset -> offset
+  %extent = buffer.length %state
+  %start = index.sub %extent, %size : offset
+  %word = index.constant 4 : offset
+  %bytes = index.add %word, %size : offset
+  %voice = buffer.alloca<private> align(4) %bytes : buffer
+  %length = buffer.view %voice[%origin] : buffer -> view<1xi32>
+  view.store %frames, %length[0] : i32, view<1xi32>
+  buffer.copy %state[%start], %voice[%word], %size
+  func.return %voice : buffer
 }

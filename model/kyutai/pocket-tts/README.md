@@ -141,12 +141,14 @@ To register a recording on every load, add it to the selected service variant's
 }
 ```
 
-The canonical preset reserves eight voices and 192 encoded blocks per voice.
-References exceeding its audio or frame capacities fail explicitly. Larger
-capacities must satisfy the context and rotary relationships in the card.
-Uploaded voices last until removal or model unloading; the original recordings
-in a card are registered again at startup. Recording licenses apply separately
-from the model checkpoint.
+The canonical preset accepts up to 192 encoded blocks per recording. A
+registered voice retains 32 floats per 80 ms of audio. Its first performance
+can populate a device checkpoint, and subsequent performances can share it
+until memory pressure reclaims it. The four execution rows can serve any
+number of registered names. Longer recordings need matching context and
+rotary capacities. Uploaded voices last until removal or model unloading.
+Recordings listed in the card are registered again at startup. Recording
+licenses apply separately from the model checkpoint.
 
 After changing published assets, replace the asset lock with exactly the
 compatible variants. Program edits require no lock update:
