@@ -68,3 +68,124 @@ func.def public @audio.resampled_frames(%frames: i64, %up: i64, %down: i64) -> (
   %count = scalar.divui %rounded, %down : i64
   func.return %count : i64
 }
+
+// Finite, zero-extended mono recording. Each reduced phase reuses one small
+// tap row across the clip. Scratch has two filter half-widths plus one entry,
+// independent of the input duration and the number of rational phases.
+// Rates and lobes are positive, and rolloff lies in (0, 1]. The recording
+// owner bounds the resampled byte count before scheduling its preparation.
+func.def public @audio.resample.sinc_hann(%samples: buffer, %source_rate: i64, %target_rate: i64, %lobes: i64, %rolloff: f64) -> (buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = buffer.length %samples
+  %empty = index.cmp eq, %bytes, %origin : offset
+  %same = scalar.cmpi eq, %source_rate, %target_rate : i64
+  %identity = scalar.ori %empty, %same : i1
+  %result = scf.if %identity -> (buffer) {
+    scf.yield %samples : buffer
+  } else {
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %c0_f64 = scalar.constant 0.0 : f64
+    %c1_f64 = scalar.constant 1.0 : f64
+    %half = scalar.constant 0.5 : f64
+    %pi = scalar.constant 3.1415926535897931 : f64
+    %word = index.constant 4 : offset
+    %word64 = scalar.constant 4 : i64
+    %up, %down = func.call @audio.rate_ratio(%source_rate, %target_rate) : (i64, i64) -> (i64, i64)
+    %byte_count = index.cast %bytes : offset to i64
+    %frames = scalar.divui %byte_count, %word64 : i64
+    %count = func.call @audio.resampled_frames(%frames, %up, %down) : (i64, i64, i64) -> (i64)
+    %inputs = index.cast %frames : i64 to index
+    %outputs = index.cast %count : i64 to index
+    %period = index.cast %up : i64 to index
+    %up_i = index.assume %period [ge(%period, 1)] : index
+    %down_i = index.cast %down : i64 to index
+    %phases = index.min %up_i, %outputs : index
+    %cut_rate = index.min %up_i, %down_i : index
+    %cut64 = index.cast %cut_rate : index to i64
+    %cutf = scalar.uitofp %cut64 : i64 to f64
+    %downf = scalar.uitofp %down : i64 to f64
+    %upf = scalar.uitofp %up : i64 to f64
+    %base = scalar.mulf %cutf, %rolloff : f64
+    %cutoff = scalar.divf %base, %downf : f64
+    %radius = scalar.uitofp %lobes : i64 to f64
+    %half_width = scalar.divf %radius, %cutoff : f64
+    %rounded = scalar.ceilf %half_width : f64
+    %radius64 = scalar.fptoui %rounded : f64 to i64
+    %width = index.cast %radius64 : i64 to index
+    %span = index.add %width, %width : index
+    %taps = index.add %span, %c1 : index
+    %scratch_bytes = index.scale %taps, %word : index, offset -> offset
+    %scratch = buffer.alloca<private> align(16) %scratch_bytes : buffer
+    %coefficient = buffer.view %scratch[%origin] : buffer -> view<[%taps]xf32>
+    %output_bytes = index.scale %outputs, %word : index, offset -> offset
+    %resampled = buffer.alloca<private> align(16) %output_bytes : buffer
+    %source = buffer.view %samples[%origin] : buffer -> view<[%inputs]xf32>
+    %target = buffer.view %resampled[%origin] : buffer -> view<[%outputs]xf32>
+    scf.for %phase = [%c0 to %phases step %c1] {
+      %phase64 = index.cast %phase : index to i64
+      %numerator = scalar.muli %phase64, %down : i64
+      %whole = scalar.divui %numerator, %up : i64
+      %remainder = scalar.remui %numerator, %up : i64
+      %first = index.cast %whole : i64 to index
+      %remaining = scalar.uitofp %remainder : i64 to f64
+      %fraction = scalar.divf %remaining, %upf : f64
+      scf.for %tap = [%c0 to %taps step %c1] {
+        %relative = index.sub %tap, %width : index
+        %signed = index.cast %relative : index to i64
+        %position = scalar.sitofp %signed : i64 to f64
+        %displacement = scalar.subf %position, %fraction : f64
+        %x = scalar.mulf %displacement, %cutoff : f64
+        %magnitude = scalar.absf %x : f64
+        %inside = scalar.cmpf olt, %magnitude, %radius : f64
+        %value = scf.if %inside -> (f64) {
+          %angle = scalar.mulf %x, %pi : f64
+          %scale = scalar.divf %half, %radius : f64
+          %window_angle = scalar.mulf %angle, %scale : f64
+          %window = scalar.cosf %window_angle : f64
+          %weight = scalar.mulf %window, %window : f64
+          %center = scalar.cmpf oeq, %angle, %c0_f64 : f64
+          %sinc = scf.if %center -> (f64) {
+            scf.yield %c1_f64 : f64
+          } else {
+            %sine = scalar.sinf %angle : f64
+            %ratio = scalar.divf %sine, %angle : f64
+            scf.yield %ratio : f64
+          }
+          %filtered = scalar.mulf %sinc, %weight : f64
+          %gain = scalar.mulf %filtered, %cutoff : f64
+          scf.yield %gain : f64
+        } else {
+          scf.yield %c0_f64 : f64
+        }
+        %stored = scalar.fptrunc %value : f64 to f32
+        view.store %stored, %coefficient[%tap] : f32, view<[%taps]xf32>
+      }
+      %unused = scf.for %out = [%phase to %outputs step %up_i](%center = %first : index) -> (index) {
+        %start = index.sub %center, %width : index
+        %negative = index.sub %c0, %start : index
+        %begin = index.max %negative, %c0 : index
+        %available = index.sub %inputs, %start : index
+        %end = index.min %taps, %available : index
+        %sum = scf.for %tap = [%begin to %end step %c1](%sum = %c0_f64 : f64) -> (f64) {
+          %position = index.add %start, %tap : index
+          %at = index.assume %position [ge(%position, 0), lt(%position, %inputs)] : index
+          %sample = view.load %source[%at] : view<[%inputs]xf32> -> f32
+          %tap_index = index.assume %tap [ge(%tap, 0), lt(%tap, %taps)] : index
+          %filter = view.load %coefficient[%tap_index] : view<[%taps]xf32> -> f32
+          %input64 = scalar.extf %sample : f32 to f64
+          %coefficient64 = scalar.extf %filter : f32 to f64
+          %product = scalar.mulf %input64, %coefficient64 : f64
+          %total = scalar.addf %sum, %product : f64
+          scf.yield %total : f64
+        }
+        %pcm = scalar.fptrunc %sum : f64 to f32
+        view.store %pcm, %target[%out] : f32, view<[%outputs]xf32>
+        %next = index.add %center, %down_i : index
+        scf.yield %next : index
+      }
+    }
+    scf.yield %resampled : buffer
+  }
+  func.return %result : buffer
+}
