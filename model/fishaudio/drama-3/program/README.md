@@ -2,7 +2,7 @@
 
 An acoustic frame contains ten codes and expands into 2,048 mono samples at 44.1 kHz. The semantic book has 4,096 eight-dimensional embeddings. Each of the nine residual books has 1,024. The sampler's larger residual vocabulary is preserved when a take is used as dialogue history. The DAC saturates each lookup to the last entry of that book. Each book has its own learned projection to 1,024 channels. The decoder sums the ten projections, including their biases.
 
-Eight causal transformer layers refine that signal. Each uses sixteen heads of width 64, interleaved rotary pairs, and a window of 128 acoustic frames. Two stride-two convolutional stages precede four waveform upsampling stages with strides 8, 8, 4, and 2. Each waveform stage applies three Snake residual units with dilations 1, 3, and 9. The last convolution and tanh produce mono floating-point PCM.
+Eight causal transformer layers refine that signal. Each uses sixteen heads of width 64, interleaved rotary pairs, and a window of 128 acoustic frames. Two stride-two convolutional stages precede four waveform upsampling stages with strides 8, 8, 4, and 2. Each waveform stage applies three Snake residual units with dilations 1, 3, and 9. The last convolution shares six overlapping input frames between neighboring output times. Each lane writes a complete mono sample, including the final tanh, directly into the playback buffer.
 
 The semantic output head loads the end token and the 4,096 acoustic rows directly from the original BF16 checkpoint tensor. They occupy consecutive score columns in that order. The separate input embedding serves the full text vocabulary.
 

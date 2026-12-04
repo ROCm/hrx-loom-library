@@ -92,7 +92,64 @@ FISH_KERNEL void dac_remember(Buffer input, const unsigned* members, Buffer hist
                   Index{width}, Index{channel}, Index{first_slot}, input, input_origin, history, history_origin);
 }
 
-enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
+// The waveform head maps consecutive times to neighboring lanes. A workgroup
+// reads each 96-channel input frame once for seven overlapping output windows.
+// Padding the shared row by one float places adjacent times in different banks.
+namespace {
+constexpr unsigned pcm_channels = 96;
+constexpr unsigned pcm_taps = 7;
+constexpr unsigned pcm_history = pcm_taps - 1;
+constexpr unsigned pcm_pitch = pcm_channels + 1;
+
+static inline fish::Configuration pcm_grid(unsigned rows, unsigned frames) {
+  return {{fish::bounded((frames + group_size - 1) / group_size, rows), rows, 1}, {group_size, 1, 1}};
+}
+
+[[loom::inline]] float pcm_sample(const float* window, const _Float16* weights, unsigned first_tap) {
+  float sum = 0.0f;
+  for (unsigned tap = first_tap; tap < pcm_taps; ++tap) {
+    for (unsigned channel = 0; channel < pcm_channels; ++channel) {
+      sum += window[tap * pcm_pitch + channel] * float(weights[tap * pcm_channels + channel]);
+    }
+  }
+  return sum;
+}
+}  // namespace
+
+extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned input_rate, unsigned slot_stride) {
+  LOOM_WORKGROUP float window[(group_size + pcm_history) * pcm_pitch];
+  unsigned row = kernel::workgroup::id.y;
+  unsigned lane = kernel::workitem::id.x;
+  unsigned position = members[2 * row + 1] * input_rate;
+  unsigned slot = members[2 * row];
+  for (unsigned first = kernel::workgroup::id.x * group_size; first < frames; first += kernel::workgroup::count.x * group_size) {
+    unsigned count = frames - first < group_size ? frames - first : group_size;
+    for (unsigned t = 0; t < group_size + pcm_history; ++t) {
+      if (t >= count + pcm_history) break;
+      unsigned source = first + t;
+      for (unsigned c = lane; c < pcm_channels; c += group_size) {
+        float value = 0.0f;
+        if (source >= pcm_history) {
+          value = input[(row * frames + source - pcm_history) * pcm_channels + c];
+        } else if (position >= pcm_history - source) {
+          unsigned previous = (position - (pcm_history - source)) % pcm_history;
+          value = history[slot * slot_stride + previous * pcm_channels + c];
+        }
+        window[t * pcm_pitch + c] = value;
+      }
+    }
+    kernel::workgroup::barrier();
+    if (lane < count) {
+      unsigned available = position + first + lane;
+      unsigned first_tap = available < pcm_history ? pcm_history - available : 0;
+      float sample = pcm_sample(window + lane * pcm_pitch, weights, first_tap);
+      output[row * frames + first + lane] = math::tanhf(sample + bias[0]);
+    }
+    kernel::workgroup::barrier();
+  }
+}
+
+enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu };
 
 extern "C" [[loom::kernel(fish::linear_grid), loom::fastmath]] void dac_point(const float* input, const float* parameter, const float* residual, float* output, const unsigned* cohort, unsigned elements_per_row, unsigned width, Activation op) {
   unsigned count = cohort[0] * elements_per_row;
@@ -109,7 +166,6 @@ extern "C" [[loom::kernel(fish::linear_grid), loom::fastmath]] void dac_point(co
       case Activation::layer_scale: output[i] = value * parameter[i % width] + residual[i]; break;
       case Activation::gated_silu: output[i] = value / (1.0f + math::expf(-value)) * parameter[i]; break;
       case Activation::gelu: output[i] = 0.5f * value * (1.0f + math::erff(value * 0.7071067811865475f)); break;
-      case Activation::tanh: output[i] = math::tanhf(value); break;
     }
   }
 }
