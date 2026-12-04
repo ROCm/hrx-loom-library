@@ -21,6 +21,8 @@ constexpr unsigned threads = 64;
 
 // The checkpoint stores gamma minus one. Each workgroup owns a row or half-row.
 // Lanes read neighboring channels and retain their values across the reduction.
+// The learned scale and writable activation have distinct bindings, so gain
+// loads can overlap the reduction and output stores.
 template<class Read>
 [[loom::inline, loom::fastmath]] void normalize_row(const float* scale, float* output, Read read) {
   constexpr unsigned channels_per_lane = hidden / threads;
@@ -68,7 +70,7 @@ FISH_KERNEL(row_panels) void fish_frame_input(const int* frames, const std::bflo
 // Labels come from the prompt or from the previously sampled books. The
 // embedding occupies the first half of each [embedding, hidden] input row.
 FISH_KERNEL(rows_xy) void fish_tower_embedding_norm(const int* labels, const _Float16* embedding,
-    const float* side, const float* scale, float* output, unsigned book, unsigned first) {
+    const float* side, [[loom::noalias]] const float* scale, [[loom::noalias]] float* output, unsigned book, unsigned first) {
   unsigned row = k::workgroup::id.y;
   const int* frame = labels + row * (books + 1);
   bool speech = unsigned(frame[0]) - speech_start < vocab;
@@ -79,7 +81,7 @@ FISH_KERNEL(rows_xy) void fish_tower_embedding_norm(const int* labels, const _Fl
   });
 }
 
-FISH_KERNEL(rows_xy) void fish_rms(const float* input, const float* scale, float* output,
+FISH_KERNEL(rows_xy) void fish_rms(const float* input, [[loom::noalias]] const float* scale, [[loom::noalias]] float* output,
     unsigned stride, unsigned offset) {
   unsigned row = k::workgroup::id.y;
   normalize_row(scale, output + row * stride + offset,
