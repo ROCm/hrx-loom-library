@@ -9,6 +9,7 @@ import io
 import json
 import struct
 import wave
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from loom_serve_testing import speech_check as playback
@@ -53,8 +54,14 @@ def enroll(address, model):
         body,
         {"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
-    with urlopen(request) as response:
-        take = json.load(response)["take"]
+    try:
+        with urlopen(request) as response:
+            take = json.load(response)["take"]
+    except HTTPError as error:
+        with error, urlopen(address.geturl() + "/v1/status") as status:
+            raise RuntimeError(
+                f"enrollment failed: {error.read()!r}. Model status: {json.load(status)['data']}"
+            ) from error
     data = base64.b64decode(take, validate=True)
     if (
         data[:8] != b"FISHD3T1"

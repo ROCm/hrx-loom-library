@@ -6,10 +6,20 @@
 // absolute acoustic frame) pair per packed row. State belongs to the resident
 // row. Reusing one at frame zero does not require clearing its old contents.
 #include "cohort.h"
+#include <loomcxx/buffer.h>
+#include <loomcxx/index.h>
 #include <loomcxx/scalar.h>
+#include <loomcxx/template.h>
 
 namespace kernel = loom::kernel;
 namespace math = loom::scalar;
+using Buffer = loom::type::buffer<unsigned char>;
+using Index = loom::type::index;
+using Offset = loom::type::offset;
+
+LOOM_TEMPLATE_DECL("audio.publish_history")
+void publish_history(Index worker, Index workers, Index frames, Index capacity, Index lanes, Index lane,
+                     Index first_slot, Buffer input, Offset input_origin, Buffer history, Offset history_origin);
 
 namespace {
 
@@ -69,18 +79,17 @@ FISH_CONVOLUTION(dac_depthwise, false, true)
 
 // Publish at most one full ring. Each destination is written by exactly one
 // invocation. The same operation maintains convolution tails and attention KV.
-FISH_KERNEL void dac_remember(const float* input, const unsigned* members, float* history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate, unsigned slot_stride) {
+FISH_KERNEL void dac_remember(Buffer input, const unsigned* members, Buffer history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate, unsigned slot_stride) {
   unsigned channel = channel_id();
+  if (channel >= width || !retained) return;
   unsigned packed = kernel::workgroup::id.z;
-  if (channel >= width) return;
-  unsigned first = members[2 * packed + 1] * input_rate;
-  unsigned row = members[2 * packed];
-  unsigned useful = frames < retained ? frames : retained;
-  for (unsigned back = kernel::workgroup::id.y; back < useful; back += kernel::workgroup::count.y) {
-    unsigned time = frames - 1 - back;
-    unsigned slot = (first + time) % retained;
-    history[row * slot_stride + slot * width + channel] = input[(packed * frames + time) * width + channel];
-  }
+  unsigned position = members[2 * packed + 1] * input_rate;
+  unsigned count = frames < retained ? frames : retained;
+  unsigned first_slot = (position + (frames - count)) % retained;
+  Offset input_origin{packed * frames * width * sizeof(float)};
+  Offset history_origin{members[2 * packed] * slot_stride * sizeof(float)};
+  publish_history(Index{unsigned(kernel::workgroup::id.y)}, Index{unsigned(kernel::workgroup::count.y)}, Index{frames}, Index{retained},
+                  Index{width}, Index{channel}, Index{first_slot}, input, input_origin, history, history_origin);
 }
 
 enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu, tanh };
