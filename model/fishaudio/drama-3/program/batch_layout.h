@@ -12,11 +12,24 @@ constexpr unsigned slots = 4;
 // All live requests share one prompt workspace and submission budget.
 constexpr unsigned prompt_rows = 384;
 constexpr unsigned row_bytes = 16;
-constexpr unsigned words_per_label = 11;
+constexpr unsigned books = 10;
+constexpr unsigned words_per_label = 1 + books;
 constexpr unsigned label_bytes = words_per_label * 4;
 constexpr unsigned frames_per_chunk = 4;
-constexpr unsigned code_bytes = 20;
+constexpr unsigned code_bytes = books * sizeof(unsigned short);
 
+// The VM plan and the initially uploaded GPU packet share this header.
+// The GPU alone advances step and compacts its active row count.
+constexpr unsigned steps_at = 16;
+constexpr unsigned step_at = 20;
+constexpr unsigned original_rows_at = 24;
+// Each original request keeps its step limit as completed rows leave the batch.
+constexpr unsigned limits_at = 32;
+// Each GPU prediction first writes full labels. The following feedback table
+// holds ten compact codes per original request and prediction step.
+constexpr unsigned feedback_at = slots * label_bytes;
+constexpr unsigned short end_code = 0xffff;
+constexpr unsigned end_token = 248046;
 constexpr unsigned spans_at = 64;
 // A prefix transfer shares the 16-byte span record used by the other stages.
 // Each active stream addresses its own checkpoint in the bound arena.

@@ -1,0 +1,55 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include "batch_layout.h"
+#include <loomcxx/kernel.h>
+
+namespace batch = fish::batch;
+
+// One work item owns at most four rows. Stable compaction only writes at or
+// before the row being read. The predictor continues to address resident KV,
+// recurrent state, and RNG by slot; feedback preserves the original ordinals.
+extern "C" [[loom::kernel, loom::workgroup_count(1, 1, 1), loom::workgroup_size(1, 1, 1)]]
+void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned short* feedback) {
+  unsigned step = work[batch::step_at / 4];
+  unsigned original = work[batch::original_rows_at / 4];
+  unsigned input = 0, survivors = 0;
+  bool continuing = step + 1 < work[batch::steps_at / 4];
+  for (unsigned ordinal = 0; ordinal < original; ++ordinal) {
+    unsigned record = (step * original + ordinal) * batch::books;
+    unsigned limit = work[batch::limits_at / 4 + ordinal];
+    bool was_live = step < limit && (!step || feedback[record - original * batch::books] != batch::end_code);
+    const unsigned* label = labels + input * batch::words_per_label;
+    bool live = was_live && label[0] != batch::end_token;
+    for (unsigned book = 0; book < batch::books; ++book) {
+      feedback[record + book] = live ? static_cast<unsigned short>(label[book + 1]) : (book ? 0 : batch::end_code);
+    }
+    if (live && continuing && step + 1 < limit) {
+      unsigned* old_row = work + batch::rows_at / 4 + input * 4;
+      unsigned slot = old_row[0], position = old_row[1] + 1;
+      unsigned* span = work + batch::spans_at / 4 + survivors * 4;
+      span[0] = slot;
+      span[1] = position;
+      span[2] = survivors;
+      span[3] = 1;
+      unsigned* row = work + batch::rows_at / 4 + survivors * 4;
+      row[0] = slot;
+      row[1] = position;
+      row[2] = 0;
+      row[3] = 1;
+      work[batch::members_at / 4 + survivors] = slot;
+      // A performance has at most 1,024 acoustic frames. Its 64-bit sampling
+      // counter uses these low bits; the high word remains zero.
+      ++work[batch::seeds_at / 4 + slot * 4 + 2];
+      unsigned* next = work + batch::current_at(batch::slots) / 4 + survivors * batch::words_per_label;
+      for (unsigned word = 0; word < batch::words_per_label; ++word) next[word] = label[word];
+      ++survivors;
+    }
+    if (was_live) ++input;
+  }
+  work[batch::step_at / 4] = step + 1;
+  if (continuing) {
+    work[0] = survivors;
+    work[1] = survivors;
+  }
+}
