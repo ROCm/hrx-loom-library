@@ -18,6 +18,26 @@ constexpr unsigned threads = 64;
 [[loom::inline]] unsigned channel() {
   return k::workgroup::id.x * threads + k::workitem::id.x;
 }
+
+// The checkpoint stores gamma minus one. Each workgroup owns a row or half-row.
+// Lanes read neighboring channels and retain their values across the reduction.
+template<class Read>
+[[loom::inline, loom::fastmath]] void normalize_row(const float* scale, float* output, Read read) {
+  constexpr unsigned channels_per_lane = hidden / threads;
+  unsigned lane = k::workitem::id.x;
+  float values[channels_per_lane];
+  float square = 0.0f;
+  [[loom::unroll]] for (unsigned i = 0; i < channels_per_lane; ++i) {
+    float x = read(lane + i * threads);
+    values[i] = x;
+    square += x * x;
+  }
+  float inverse = m::approximate::rsqrtf(k::workgroup::reduce::addf(square) / float(hidden) + 1.0e-6f);
+  [[loom::unroll]] for (unsigned i = 0; i < channels_per_lane; ++i) {
+    unsigned d = lane + i * threads;
+    output[d] = values[i] * inverse * (1.0f + scale[d]);
+  }
+}
 }
 #define FISH_KERNEL(grid) extern "C" [[loom::kernel(fish::grid), loom::fastmath]]
 
@@ -45,36 +65,25 @@ FISH_KERNEL(row_panels) void fish_frame_input(const int* frames, const std::bflo
   }
 }
 
-// With a teacher-supplied successor use its code at this depth. At generation
-// the same record holds the sampled semantic label and earlier residuals.
-FISH_KERNEL(row_panels) void fish_tower_input(const int* labels, const _Float16* embedding,
-    const float* side, float* output, unsigned book, unsigned first) {
+// Labels come from the prompt or from the previously sampled books. The
+// embedding occupies the first half of each [embedding, hidden] input row.
+FISH_KERNEL(rows_xy) void fish_tower_embedding_norm(const int* labels, const _Float16* embedding,
+    const float* side, const float* scale, float* output, unsigned book, unsigned first) {
   unsigned row = k::workgroup::id.y;
-  unsigned token = unsigned(labels[row * 11]);
-  for (unsigned c = channel(); c < hidden; c += k::workgroup::count.x * threads) {
-    float x = 0.0f;
-    if (token - speech_start < vocab) {
-      unsigned code = unsigned(labels[row * 11 + 1 + book]);
-      x = float(embedding[code * hidden + c]);
-    }
-    output[row * hidden + c] = first ? x + side[row * hidden + c] : x;
-  }
+  const int* frame = labels + row * (books + 1);
+  bool speech = unsigned(frame[0]) - speech_start < vocab;
+  unsigned code = speech ? unsigned(frame[1 + book]) : 0;
+  normalize_row(scale, output + row * (2 * hidden), [=](unsigned d) {
+    float x = speech ? float(embedding[code * hidden + d]) : 0.0f;
+    return first ? x + side[row * hidden + d] : x;
+  });
 }
 
-// A row may be written into either half of the tower's [embedding,hidden]
-// projection input. The language and acoustic checkpoint norms store gamma-1.
 FISH_KERNEL(rows_xy) void fish_rms(const float* input, const float* scale, float* output,
-    unsigned width, unsigned stride, unsigned offset) {
+    unsigned stride, unsigned offset) {
   unsigned row = k::workgroup::id.y;
-  unsigned lane = k::workitem::id.x;
-  float sq = 0.0f;
-  for (unsigned d = lane; d < width; d += threads) {
-    float x = input[row * width + d];
-    sq += x * x;
-  }
-  float inverse = m::approximate::rsqrtf(k::workgroup::reduce::addf(sq) / float(width) + 1.0e-6f);
-  for (unsigned d = lane; d < width; d += threads)
-    output[row * stride + offset + d] = input[row * width + d] * inverse * (1.0f + scale[d]);
+  normalize_row(scale, output + row * stride + offset,
+                [=](unsigned d) { return input[row * hidden + d]; });
 }
 
 FISH_KERNEL(row_panels) void fish_add(const float* x, const float* delta, float* y, unsigned width) {
