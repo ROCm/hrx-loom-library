@@ -9,9 +9,9 @@
 // Keep the result in its native fragment until the entire filter is summed.
 template.decl @tensor.matrix.f16_16x16.accumulate_f32(%accumulator_elements: index, %reduction_size: index, %left_columns: index, %left_layout: encoding<layout>, %left: buffer, %left_origin: offset, %right_rows: index, %right_columns: index, %right: buffer, %right_origin: offset, %right_row: index, %right_column: index, %initial: vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
 
-template.decl @audio.causal_convolution.f16_tile(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %row: index, %time: index, %column: index, %input: buffer, %weights: buffer, %output: buffer)
+template.decl @audio.causal_convolution.f16_tile(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %row: index, %time: index, %column: index, %input: buffer, %weights: buffer, %bias_channels: index, %bias: buffer, %output: buffer)
 
-template.def<@audio.causal_convolution.f16_tile> device @audio_causal_convolution_f16_tile(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %row: index, %time: index, %column: index, %input: buffer, %weights: buffer, %output: buffer) {
+template.def<@audio.causal_convolution.f16_tile> device @audio_causal_convolution_f16_tile(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %row: index, %time: index, %column: index, %input: buffer, %weights: buffer, %bias_channels: index, %bias: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %tile = index.constant 16 : index
@@ -53,10 +53,26 @@ template.def<@audio.causal_convolution.f16_tile> device @audio_causal_convolutio
     scf.yield %next : vector<[%elements]xf32>
   }
   %result = vector.fragment<result> %sum shape [%tile, %tile] : vector<[%elements]xf32>
+  // A zero row stride broadcasts channel bias through the native result
+  // fragment. Polyphase filters repeat the same channels for each phase.
+  %has_bias = index.cmp ne, %bias_channels, %c0 : index
+  %values = scf.if %has_bias -> (vector<[%elements]xf32>) {
+    %bias_column = index.rem %out_column, %bias_channels : index
+    %last_bias_column = index.sub %bias_channels, %tile : index
+    %start_column = index.assume %bias_column [ge(%bias_column, 0), le(%bias_column, %last_bias_column), multiple_of(%bias_column, 16)] : index
+    %broadcast = encoding.layout.strided [%c0, %c1] : encoding<layout>
+    %aligned_bias = buffer.assume.alignment %bias {minimum_alignment = 16} : buffer
+    %bias_view = buffer.view %aligned_bias[%origin] : buffer -> view<16x[%bias_channels]xf32, %broadcast>
+    %addend = vector.fragment.load<result> %bias_view[0, %start_column] shape [%tile, %tile] : view<16x[%bias_channels]xf32, %broadcast> -> vector<[%elements]xf32>
+    %biased = vector.addf %result, %addend : vector<[%elements]xf32>
+    scf.yield %biased : vector<[%elements]xf32>
+  } else {
+    scf.yield %result : vector<[%elements]xf32>
+  }
   %first_output = index.madd %row, %frames, %time : index
   %last_row = index.sub %output_rows, %tile : index
   %out_row = index.assume %first_output [ge(%first_output, 0), le(%first_output, %last_row)] : index
-  vector.fragment.store<result> %result, %window[%out_row, %out_column] shape [%tile, %tile] : vector<[%elements]xf32>, view<[%output_rows]x[%outputs]xf32>
+  vector.fragment.store<result> %values, %window[%out_row, %out_column] shape [%tile, %tile] : vector<[%elements]xf32>, view<[%output_rows]x[%outputs]xf32>
   template.return
 }
 
@@ -65,7 +81,7 @@ template.def<@audio.causal_convolution.f16_tile> device @audio_causal_convolutio
 // grid fits the caller's budget, including a budget smaller than one row.
 template.decl pure @audio.causal_convolution.grid(%rows: index, %frames: index, %outputs: index, %worker_budget: index) -> (index, index, index)
 
-template.decl @audio.causal_convolution.f16_panels(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %input: buffer, %weights: buffer, %output: buffer)
+template.decl @audio.causal_convolution.f16_panels(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %input: buffer, %weights: buffer, %bias_channels: index, %bias: buffer, %output: buffer)
 
 template.def<@audio.causal_convolution.grid> pure @audio_causal_grid(%rows: index, %frames: index, %outputs: index, %worker_budget: index) -> (index, index, index) {
   %c1 = index.constant 1 : index
@@ -84,7 +100,7 @@ template.def<@audio.causal_convolution.grid> pure @audio_causal_grid(%rows: inde
   template.return %x, %y, %z : index, index, index
 }
 
-template.def<@audio.causal_convolution.f16_panels> device @audio_causal_panels(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %input: buffer, %weights: buffer, %output: buffer) {
+template.def<@audio.causal_convolution.f16_panels> device @audio_causal_panels(%rows: index, %frames: index, %inputs: index, %outputs: index, %taps: index, %dilation: index, %input_step: index, %input: buffer, %weights: buffer, %bias_channels: index, %bias: buffer, %output: buffer) {
   %tile = index.constant 16 : index
   %tile_bits = index.constant 4 : index
   %threads = index.constant 64 : index
@@ -106,7 +122,7 @@ template.def<@audio.causal_convolution.f16_panels> device @audio_causal_panels(%
     scf.for %time = [%first_time to %frames step %time_stride] {
       scf.for %panel = [%first_panel to %panels step %panel_stride] {
         %column = index.mul %panel, %tile : index
-        template.apply<@audio.causal_convolution.f16_tile>(%rows, %frames, %inputs, %outputs, %taps, %dilation, %input_step, %row, %time, %column, %input, %weights, %output) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer)
+        template.apply<@audio.causal_convolution.f16_tile>(%rows, %frames, %inputs, %outputs, %taps, %dilation, %input_step, %row, %time, %column, %input, %weights, %bias_channels, %bias, %output) : (index, index, index, index, index, index, index, index, index, index, buffer, buffer, index, buffer, buffer)
       }
     }
   }

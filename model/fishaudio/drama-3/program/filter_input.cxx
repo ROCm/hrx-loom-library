@@ -30,10 +30,3 @@ extern "C" [[loom::kernel(fish::linear_grid)]] void fish_conv_pack(const float* 
     packed[i] = static_cast<_Float16>(value);
   }
 }
-
-extern "C" [[loom::kernel(fish::linear_grid)]] void fish_conv_bias(float* output, const float* bias, const unsigned* cohort, unsigned elements_per_row, unsigned width) {
-  unsigned count = cohort[0] * elements_per_row;
-  for (unsigned i = k::workgroup::id.x * 64 + k::workitem::id.x; i < count; i += k::workgroup::count.x * 64) {
-    output[i] += bias[i % width];
-  }
-}
