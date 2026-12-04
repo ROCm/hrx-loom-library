@@ -28,6 +28,8 @@ Temporal convolution weights have shape `[tap, input, output]` and are shared by
 
 ## Registered voices
 
+The voice encoder writes its RMS-normalized activations directly into the F16 projection inputs. Query, key, and value read the same immutable activation and can run concurrently. The gate and up projections share their input in the same way.
+
 Registration retains the tokenized reference, its transcript, and the acoustic codes. The first performance can populate a numerical checkpoint for the complete 16-row attention tiles that fit in one prompt submission. The acoustic predictor consumes the next label, so the last reference row stays available to join a different second request, prior turn, or line. Attention starts a tile at each request's span in a packed batch. The sum for one request then uses the same reduction order when another joins.
 
 Each saved row contributes 2,048 KV bytes in each of 23 attention layers. The 30 recurrent layers also retain 65,863,680 bytes of matrices and convolution history. A transfer carries the checkpoint's byte offset, the number of populated rows, the direction, and the resident performance row. One command can save one voice while restoring another through the same binding. Speech ABI 3 gives each active checkpoint its exact byte range in the shared conditioning buffer. A warm line restores the prefix and computes the remaining rows. A cold line rebuilds the same prefix from the registered speaker. Both then start the sampler and waveform decoder. Voice removal honors requests already admitted by the speech service. The portable take contains the codes and transcript needed to reproduce the prompt on a fresh server.

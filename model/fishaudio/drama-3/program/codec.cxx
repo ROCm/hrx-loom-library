@@ -181,14 +181,13 @@ namespace {
   }
   return terms[0];
 }
-}  // namespace
 
-// The transformer uses RMS normalization. The ConvNeXt layer first centers
-// the channels so that a common offset cannot cancel their variance.
-extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
+// The encoder and decoder share the same channel sum and reduction order.
+// The ConvNeXt layer centers its channels before computing their variance.
+template<class Output>
+[[loom::inline, loom::fastmath]] void normalize(const float* input, const float* gain, const float* bias, Output* output, unsigned width, unsigned center, float* terms) {
   unsigned row = kernel::workgroup::id.y;
   unsigned lane = kernel::workitem::id.x;
-  LOOM_WORKGROUP float terms[group_size];
   float mean = 0.0f;
   if (center) {
     float sum = 0.0f;
@@ -204,8 +203,19 @@ extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const f
   float inv = math::rsqrtf(group_sum(squares, terms) / float(width) + (center ? 1.e-6f : 1.e-5f));
   for (unsigned k = lane; k < width; k += group_size) {
     float scaled = (input[row * width + k] - mean) * inv * gain[k];
-    output[row * width + k] = center ? scaled + bias[k] : scaled;
+    output[row * width + k] = static_cast<Output>(center ? scaled + bias[k] : scaled);
   }
+}
+}  // namespace
+
+extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
+  LOOM_WORKGROUP float terms[group_size];
+  normalize(input, gain, bias, output, width, center, terms);
+}
+
+extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void fish_encoder_rms_f16(const float* input, const float* gain, _Float16* output, unsigned width) {
+  LOOM_WORKGROUP float terms[group_size];
+  normalize(input, gain, nullptr, output, width, 0, terms);
 }
 
 extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_rope(const float* input, const unsigned* members, float* output, unsigned frames, unsigned rate) {
