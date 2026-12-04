@@ -33,8 +33,4 @@ static inline Configuration filter_grid(unsigned rows, unsigned columns, unsigne
 static inline Configuration linear_grid(unsigned rows, unsigned, unsigned elements) {
   return {{bounded((rows * elements + 63) / 64, 1), 1, 1}, {64, 1, 1}};
 }
-static inline Configuration projection_grid(unsigned rows, unsigned outputs, unsigned) {
-  unsigned panels = (rows + 3) / 4;
-  return {{bounded(outputs, panels), panels, 1}, {64, 1, 1}};
-}
 }  // namespace fish
