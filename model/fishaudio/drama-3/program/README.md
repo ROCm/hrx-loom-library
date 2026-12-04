@@ -46,7 +46,7 @@ One 256-thread workgroup samples a row of logits for one live stream. The semant
 
 Fish applies the rank limit and probability limit independently. For example, given eight equally likely sounds, a top-k of four and a top-p of one half admit the first four. The cumulative probability includes the candidate itself. A candidate exactly at the limit is eligible, and the most likely candidate is always eligible. A semantic draw that repeats any of the preceding sixteen sounds gets an independent draw with temperature 1, top-k 30, and top-p 0.95.
 
-Scores and returned columns are in packed-row order. Each membership entry selects a stable request slot. Its controls hold F32 temperature and top-p bits followed by I32 top-k. Its state supplies the I64 seed and completed frame count. The counter reserves eleven draws per frame for the semantic choice, its repetition retry, and the nine residuals. The prior semantic columns occupy sixteen I32s per slot. At frame zero every entry is stale. EOS and residual choices leave this history intact.
+Scores and predicted labels are in packed-row order. The sampler writes the token ID and semantic code into the first two words of each label. Each residual draw fills its own word before the next layer reads it. Each membership entry selects a stable request slot. Its controls hold F32 temperature and top-p bits followed by I32 top-k. Its state supplies the I64 seed and completed frame count. The counter reserves eleven draws per frame for the semantic choice, its repetition retry, and the nine residuals. The prior semantic columns occupy sixteen I32s per slot. At frame zero every entry is stale. EOS and residual choices leave this history intact.
 
 ## Predicting a frame
 

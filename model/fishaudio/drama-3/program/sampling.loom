@@ -2,21 +2,22 @@ template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: in
 
 // Sample one acoustic book for each live request. Book zero has 4,097
 // candidates (EOS, then the 4,096 semantic codes). The other nine books each
-// have 4,096 candidates, including acoustic code zero. Output is the chosen
-// column in this book. Only a non-EOS semantic choice advances its ring.
+// have 4,096 candidates, including acoustic code zero. Sampling writes the
+// predicted label consumed by the next layer. The repeat ring holds columns.
 // Each request owns its Philox seed, absolute frame, and 16-column history.
 // Seeds and absolute positions stay independent of packing and scheduling.
-kernel.def @fish.sample.codebook(%active32: i32, %groups32: i32, %extent32: i32) {
+kernel.def @fish.sample.codebook(%active32: i32) {
   %c1 = index.constant 1 : index
   %threads = index.constant 256 : index
   %wide = scalar.extui %active32 : i32 to i64
   %active = index.cast %wide : i64 to index
   kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%rows: index, %capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer, %slot_stride: offset) {
+} launch(%capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer, %slot_stride: offset) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %origin = index.constant 0 : offset
   %group = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<x> : index
   %row = index.assume %group [lt(%group, %rows)] : index
   %members = buffer.view %membership[%origin] : buffer -> view<[%rows]xi32>
   %slot32 = view.load %members[%row] : view<[%rows]xi32> -> i32
@@ -33,9 +34,10 @@ kernel.def @fish.sample.codebook(%active32: i32, %groups32: i32, %extent32: i32)
   %frame = view.load %request[%slot, 1] : view<[%capacity]x2xi64> -> i64
   %draws_per_frame = scalar.constant 11 : i64
   %base = scalar.muli %frame, %draws_per_frame : i64
-  %semantic = index.cmp eq, %book, %c0 : index
-  %residual_draw = index.add %book, %c1 : index
-  %draw = scf.select %semantic, %c0, %residual_draw : index
+  %active_book = index.assume %book [range(%book, 0, 9)] : index
+  %semantic = index.cmp eq, %active_book, %c0 : index
+  %book_column = index.add %active_book, %c1 : index
+  %draw = scf.select %semantic, %c0, %book_column : index
   %draw64 = index.cast %draw : index to i64
   %position = scalar.addi %base, %draw64 : i64
   %codes = index.constant 4096 : index
@@ -88,16 +90,65 @@ kernel.def @fish.sample.codebook(%active32: i32, %groups32: i32, %extent32: i32)
   }
   %publish = index.cmp eq, %thread, %c0 : index
   scf.if %publish {
-    %result = buffer.view %output[%origin] : buffer -> view<[%rows]xi32>
-    view.store %chosen, %result[%row] : i32, view<[%rows]xi32>
-    %speech = scalar.cmpi ne, %chosen, %stop : i32
-    %remember = scalar.andi %semantic, %speech : i1
-    scf.if %remember {
-      %mask = scalar.constant 15 : i64
-      %ordinal = scalar.andi %frame, %mask : i64
-      %i = index.cast %ordinal : i64 to index
-      view.store %chosen, %ring[%i] : i32, view<16xi32>
+    %labels = buffer.view %output[%origin] : buffer -> view<[%rows]x11xi32>
+    scf.if %semantic {
+      %speech = scalar.cmpi ne, %chosen, %stop : i32
+      %c1_i32 = scalar.constant 1 : i32
+      %first = scalar.constant 248099 : i32
+      %end = scalar.constant 248046 : i32
+      %code_index = scalar.subi %chosen, %c1_i32 : i32
+      %token = scalar.addi %first, %code_index : i32
+      %label = scf.select %speech, %token, %end : i32
+      %code = scf.select %speech, %code_index, %stop : i32
+      view.store %label, %labels[%row, 0] : i32, view<[%rows]x11xi32>
+      view.store %code, %labels[%row, 1] : i32, view<[%rows]x11xi32>
+      scf.if %speech {
+        %mask = scalar.constant 15 : i64
+        %ordinal = scalar.andi %frame, %mask : i64
+        %i = index.cast %ordinal : i64 to index
+        view.store %chosen, %ring[%i] : i32, view<16xi32>
+      }
+    } else {
+      view.store %chosen, %labels[%row, %book_column] : i32, view<[%rows]x11xi32>
     }
   }
   kernel.return
+}
+
+func.decl pure @fish_batch_slots() -> (index)
+
+func.decl pure @fish_member_offset() -> (offset)
+
+func.decl pure @fish_options_offset() -> (offset)
+
+func.decl pure @fish_sampler_offset() -> (offset)
+
+func.decl pure @fish_history_offset() -> (offset)
+
+func.decl pure @fish_stream_bytes() -> (i64)
+
+// Scores and labels are packed by active row. The sampler reads controls and
+// history by resident slot, so finishing a neighbor changes neither RNG stream.
+command.def public @fish_draw_book(%packed_rows: i32, %book: index) launch(%work: buffer, %stream: buffer, %scores: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %capacity = func.call pure @fish_batch_slots() : () -> (index)
+  %members_at = func.call pure @fish_member_offset() : () -> (offset)
+  %members = buffer.view %work[%members_at] : buffer -> view<[%capacity]xi32>
+  %options_at = func.call pure @fish_options_offset() : () -> (offset)
+  %options = buffer.view %work[%options_at] : buffer -> view<[%capacity]x3xi32>
+  %states_at = func.call pure @fish_sampler_offset() : () -> (offset)
+  %states = buffer.view %work[%states_at] : buffer -> view<[%capacity]x2xi64>
+  %history_at = func.call pure @fish_history_offset() : () -> (offset)
+  %bytes = func.call pure @fish_stream_bytes() : () -> (i64)
+  %stride = index.cast %bytes : i64 to offset
+  %c1 = index.constant 1 : index
+  %last = index.sub %capacity, %c1 : index
+  %last_at = index.scale %last, %stride : index, offset -> offset
+  %ring_bytes = index.constant 64 : offset
+  %size = index.add %last_at, %ring_bytes : offset
+  %span = index.cast %size : offset to index
+  %recent = buffer.view %stream[%history_at] : buffer -> view<[%span]xi8>
+  %labels = buffer.view %output[%origin] : buffer -> view<[%capacity]x11xi32>
+  kernel.launch @fish.sample.codebook[%packed_rows](%capacity, %book, %members, %options, %states, %scores, %recent, %labels, %stride) : [i32](index, index, view<[%capacity]xi32>, view<[%capacity]x3xi32>, view<[%capacity]x2xi64>, buffer, view<[%span]xi8>, view<[%capacity]x11xi32>, offset)
+  command.return
 }

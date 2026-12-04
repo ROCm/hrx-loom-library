@@ -28,4 +28,5 @@ namespace batch = fish::batch;
   return fish_current_offset(capacity) + loom::index::scale(capacity, t::offset{batch::label_bytes});
 }
 
+[[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_at + fish::state::recurrent_bytes}; }
 [[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
