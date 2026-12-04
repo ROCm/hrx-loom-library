@@ -13,11 +13,11 @@ constexpr unsigned threads = 64;
 // masks missing rows. A single-row call has one accumulator and no tail.
 template<unsigned Rows, class W>
 [[loom::inline]] void project(const float* x, const W* weights, float* y, unsigned rows,
-                              unsigned inputs, unsigned outputs, unsigned first, unsigned gap) {
+                              unsigned inputs, unsigned outputs) {
   unsigned row = k::workgroup::id.y * Rows;
   unsigned lane = k::workitem::id.x;
   for (unsigned column = k::workgroup::id.x; column < outputs; column += k::workgroup::count.x) {
-    unsigned weight = (first + column + (column ? gap : 0)) * inputs;
+    unsigned weight = column * inputs;
     float sum[Rows] = {};
     for (unsigned d = lane; d < inputs; d += threads) {
       float w = float(weights[weight + d]);
@@ -35,16 +35,16 @@ template<unsigned Rows, class W>
 
 template<class W>
 [[loom::inline]] void panels(const float* input, const W* weight, float* output,
-                             unsigned rows, unsigned inputs, unsigned outputs, unsigned first, unsigned gap) {
-  if (rows == 1) project<1>(input, weight, output, rows, inputs, outputs, first, gap);
-  else project<4>(input, weight, output, rows, inputs, outputs, first, gap);
+                             unsigned rows, unsigned inputs, unsigned outputs) {
+  if (rows == 1) project<1>(input, weight, output, rows, inputs, outputs);
+  else project<4>(input, weight, output, rows, inputs, outputs);
 }
 }
 
 #define FISH_PROJECTION(name, type) \
   extern "C" [[loom::kernel(fish::projection_grid), loom::fastmath]] void name(const float* input, const type* weight, \
-      float* output, const unsigned* cohort, unsigned inputs, unsigned outputs, unsigned first, unsigned gap) { \
-    panels(input, weight, output, cohort[0], inputs, outputs, first, gap); \
+      float* output, const unsigned* cohort, unsigned inputs, unsigned outputs) { \
+    panels(input, weight, output, cohort[0], inputs, outputs); \
   }
 
 FISH_PROJECTION(fish_project_bf16, std::bfloat16_t)

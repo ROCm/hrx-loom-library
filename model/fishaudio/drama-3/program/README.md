@@ -4,6 +4,8 @@ An acoustic frame contains ten codes and expands into 2,048 mono samples at 44.1
 
 Eight causal transformer layers refine that signal. Each uses sixteen heads of width 64, interleaved rotary pairs, and a window of 128 acoustic frames. Two stride-two convolutional stages precede four waveform upsampling stages with strides 8, 8, 4, and 2. Each waveform stage applies three Snake residual units with dilations 1, 3, and 9. The last convolution and tanh produce mono floating-point PCM.
 
+The semantic output head loads the end token and the 4,096 acoustic rows directly from the original BF16 checkpoint tensor. They occupy consecutive score columns in that order. The separate input embedding serves the full text vocabulary.
+
 ## Batching independent streams
 
 Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(3, 128), (0, 0)]` continues the stream in slot three and starts a new stream in slot zero. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
