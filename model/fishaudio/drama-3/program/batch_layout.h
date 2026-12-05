@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "program/audio/playback.h"
+
 namespace fish::batch {
 
 // The fixed prefix is shared by reference encoding, prediction, and PCM.
@@ -73,7 +75,10 @@ constexpr unsigned kv_row_bytes = 2 * 2 * 256 * 2;
 constexpr unsigned kv_pitch = context * kv_row_bytes;
 constexpr unsigned recurrent_at = kv_planes * kv_pitch;
 constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
-constexpr unsigned stream_bytes = 171192640;
+// Model-owned numerical state precedes playback's bounded stream history.
+constexpr unsigned playback_at = 171192640;
+constexpr unsigned playback_hop = 512;
+constexpr unsigned stream_bytes = playback_at + audio::playback::history_bytes<playback_hop>;
 constexpr unsigned voice_bytes(unsigned prefix_rows) {
   return prefix_rows ? recurrent_bytes + kv_planes * prefix_rows * kv_row_bytes : 0;
 }

@@ -29,4 +29,11 @@ namespace batch = fish::batch;
 }
 
 [[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_at + fish::state::recurrent_bytes}; }
+[[loom::inline]] unsigned fish_stream_halfs() { return fish::state::stream_bytes / 2; }
+[[loom::inline]] unsigned fish_stream_floats() { return fish::state::stream_bytes / 4; }
+[[loom::inline]] t::offset fish_stream_stride() { return t::offset{fish::state::stream_bytes}; }
 [[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
+
+[[loom::inline]] unsigned long long fish_playback_capacity() {
+  return audio::playback::max_count<fish::state::playback_hop>(batch::frames_per_chunk * 2048);
+}

@@ -27,6 +27,8 @@ curl -N --fail-with-body http://127.0.0.1:8080/v1/audio/speech \
   -d '{"model":"fishaudio/drama-3","voice":"guide","input":"[warmly] Good evening. Come in.","seed":7,"stream_format":"sse","response_format":"pcm_native","return_take":true}'
 ```
 
+Set `speed` between 0.25 and 4 to change playback duration while retaining pitch. For example, `"speed": 1.5` emits two thirds as many samples at the same 44.1 kHz. Each request chooses its own speed. Stage directions still control how the model performs the line, and the returned take preserves that original performance.
+
 A client can save a completed take and pass it in `history` on a later request, including after a server restart. The `references` list supplies portable speaker references in order. A registered voice ID belongs to its running service instance. Concurrent requests own their own RNG, acoustic state, and waveform filter history. A short performance can finish while a longer one continues.
 
 ## Implementation

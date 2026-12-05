@@ -124,6 +124,18 @@ def qualify(start, document, output):
             raise AssertionError(
                 "neither directed performance exercised a short final block"
             )
+        speeds = [0.25, 1, 1.5, 4]
+        varied = playback.check_cohort(
+            address, [dict(request, speed=speed) for speed in speeds], clients=4
+        )
+        for speed, stream in zip(speeds, varied, strict=True):
+            if (
+                stream["frames"] != int(first["frames"] / speed + 0.5)
+                or stream["rate"] != first["rate"]
+                or stream["take_sha256"] != first["take_sha256"]
+            ):
+                raise AssertionError(f"incorrect duration, rate, or acoustic take at {speed}x")
+        playback.check_cancel(address, dict(requests[1], speed=0.75), request, first)
         accepted = []
         if playback.render(address, request, on_take=accepted.append) != first:
             raise AssertionError("warm replay changed the accepted line")
