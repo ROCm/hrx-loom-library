@@ -50,15 +50,18 @@ constexpr unsigned members_at = spans_at + 64;
 constexpr unsigned options_at = members_at + 64;
 constexpr unsigned seeds_at = options_at + 64;
 constexpr unsigned dac_members_at = seeds_at + 64;
-constexpr unsigned queued_codes = dac_members_at + 64;
-// PCM and prompt are different stages. A prompt uses the queued-code area
-// for the first packed row of each 16-query attention tile. Starting a tile
+// A prompt records the first packed row of each 16-query tile. Starting a tile
 // at each span boundary keeps attention reductions independent of its peers.
 constexpr unsigned query_tile_rows = 16;
 constexpr unsigned query_tiles = (prompt_rows + query_tile_rows - 1) / query_tile_rows + slots - 1;
-constexpr unsigned query_tiles_at = queued_codes;
-static_assert(query_tiles * sizeof(unsigned) <= slots * frames_per_chunk * code_bytes);
-constexpr unsigned rows_at = queued_codes + slots * frames_per_chunk * code_bytes;
+constexpr unsigned query_tiles_at = dac_members_at + 64;
+constexpr unsigned rows_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;
+
+// A prediction publishes a packet once. Prediction and waveform consumers
+// address it by its chronological frame and resident stream across cohort cuts.
+constexpr unsigned code_index(unsigned slot, unsigned frame, unsigned stride) {
+  return slot * stride + (frame % frames_per_chunk) * books;
+}
 constexpr unsigned current_at(unsigned rows) { return rows_at + rows * row_bytes; }
 constexpr unsigned next_at(unsigned rows) { return current_at(rows) + rows * label_bytes; }
 constexpr unsigned prompt_bytes = next_at(prompt_rows) + prompt_rows * label_bytes;
@@ -78,7 +81,8 @@ constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(f
 // Model-owned numerical state precedes playback's bounded stream history.
 constexpr unsigned playback_at = 171192640;
 constexpr unsigned playback_hop = 512;
-constexpr unsigned stream_bytes = playback_at + audio::playback::history_bytes<playback_hop>;
+constexpr unsigned codes_at = playback_at + audio::playback::history_bytes<playback_hop>;
+constexpr unsigned stream_bytes = (codes_at + batch::frames_per_chunk * batch::code_bytes + 63u) & ~63u;
 constexpr unsigned voice_bytes(unsigned prefix_rows) {
   return prefix_rows ? recurrent_bytes + kv_planes * prefix_rows * kv_row_bytes : 0;
 }

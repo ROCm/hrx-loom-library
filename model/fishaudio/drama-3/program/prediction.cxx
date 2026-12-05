@@ -10,7 +10,7 @@ namespace batch = fish::batch;
 // before the row being read. The predictor continues to address resident KV,
 // recurrent state, and RNG by slot; feedback preserves the original ordinals.
 extern "C" [[loom::kernel, loom::workgroup_count(1, 1, 1), loom::workgroup_size(1, 1, 1)]]
-void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned short* feedback) {
+void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned short* feedback, unsigned short* stream, unsigned origin, unsigned stride) {
   unsigned step = work[batch::step_at / 4];
   unsigned original = work[batch::original_rows_at / 4];
   unsigned input = 0, survivors = 0;
@@ -21,12 +21,23 @@ void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned sh
     bool was_live = step < limit && (!step || feedback[record - original * batch::books] != batch::end_code);
     const unsigned* label = labels + input * batch::words_per_label;
     bool live = was_live && label[0] != batch::end_token;
-    for (unsigned book = 0; book < batch::books; ++book) {
-      feedback[record + book] = live ? static_cast<unsigned short>(label[book + 1]) : (book ? 0 : batch::end_code);
+    unsigned slot = 0;
+    if (live) {
+      slot = work[batch::members_at / 4 + input];
+      unsigned frame = work[batch::seeds_at / 4 + slot * 4 + 2];
+      unsigned target = origin + batch::code_index(slot, frame, stride);
+      for (unsigned book = 0; book < batch::books; ++book) {
+        unsigned short code = static_cast<unsigned short>(label[book + 1]);
+        stream[target + book] = code;
+        feedback[record + book] = code;
+      }
+    } else {
+      feedback[record] = batch::end_code;
+      for (unsigned book = 1; book < batch::books; ++book) feedback[record + book] = 0;
     }
     if (live && continuing && step + 1 < limit) {
       unsigned* old_row = work + batch::rows_at / 4 + input * 4;
-      unsigned slot = old_row[0], position = old_row[1] + 1;
+      unsigned position = old_row[1] + 1;
       unsigned* span = work + batch::spans_at / 4 + survivors * 4;
       span[0] = slot;
       span[1] = position;
@@ -41,8 +52,6 @@ void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned sh
       // A performance has at most 1,024 acoustic frames. Its 64-bit sampling
       // counter uses these low bits; the high word remains zero.
       ++work[batch::seeds_at / 4 + slot * 4 + 2];
-      unsigned* next = work + batch::current_at(batch::slots) / 4 + survivors * batch::words_per_label;
-      for (unsigned word = 0; word < batch::words_per_label; ++word) next[word] = label[word];
       ++survivors;
     }
     if (was_live) ++input;

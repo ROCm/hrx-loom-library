@@ -5,6 +5,7 @@
 // caller groups live requests for one chunk and supplies one (resident row,
 // absolute acoustic frame) pair per packed row. State belongs to the resident
 // row. Reusing one at frame zero does not require clearing its old contents.
+#include "batch_layout.h"
 #include "cohort.h"
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
@@ -274,16 +275,22 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention
 
 // Semantic and residual embeddings have width eight. Each book projects to
 // 1024 channels separately, with its own bias, before the ten results are summed.
-extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_books(const unsigned short* codes, const float* embeddings, const float* weights, const float* bias, float* output, unsigned frames) {
+extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_books(const unsigned* spans, const unsigned short* stream, unsigned origin, unsigned stride, const float* embeddings, const float* weights, const float* bias, float* output, unsigned frames) {
   unsigned c = channel_id();
-  unsigned row = kernel::workgroup::id.z * frames + kernel::workgroup::id.y;
+  unsigned ordinal = kernel::workgroup::id.z, local = kernel::workgroup::id.y;
+  const unsigned* span = spans + ordinal * 4;
+  // A short final block repeats its last real input. Causal waveform history
+  // only publishes its live prefix; stale ring entries must never be decoded.
+  unsigned frame = span[1] + (local < span[3] ? local : span[3] - 1);
+  const unsigned short* codes = stream + origin + fish::batch::code_index(span[0], frame, stride);
+  unsigned row = ordinal * frames + local;
   float result = 0.0f;
   for (unsigned book = 0; book < 10; ++book) {
     unsigned start = book ? 4096 + (book - 1) * 1024 : 0;
     // The tower emits 12-bit codes. Its residual vocabulary is larger than the
     // DAC's. Only the waveform lookup saturates; prompt replay keeps the code.
     unsigned last = book ? 1023 : 4095;
-    unsigned code = codes[row * 10 + book];
+    unsigned code = codes[book];
     unsigned entry = start + (code < last ? code : last);
     float sum = 0.0f;
     for (unsigned d = 0; d < 8; ++d) {

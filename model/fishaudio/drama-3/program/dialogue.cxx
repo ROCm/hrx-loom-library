@@ -10,7 +10,7 @@
 #include <loomcxx/view.h>
 
 // The scheduler may move any request between packed rows. Offers carry actual
-// prompt rows or acoustic codes, while the persistent position is per slot.
+// prompt rows or positions in the resident acoustic stream.
 // Publishing a waveform and sampling the next code advance different cursors.
 namespace b = loom::buffer;
 namespace t = loom::type;
@@ -41,11 +41,10 @@ constexpr unsigned capacity = fish::batch::slots;
 constexpr unsigned max_rows = fish::batch::prompt_rows;
 constexpr unsigned row_bytes = fish::batch::label_bytes;
 constexpr unsigned header = 64;
-constexpr unsigned capture_at = header + context * row_bytes;
+constexpr unsigned accepted_at = header + context * row_bytes;
 constexpr unsigned audio_limit = 1024;
 constexpr unsigned quantum = fish::batch::frames_per_chunk;
 constexpr unsigned frame_bytes = fish::batch::code_bytes;
-constexpr unsigned accepted_at = capture_at + quantum * frame_bytes;
 constexpr unsigned text_at = accepted_at + audio_limit * frame_bytes;
 
 constexpr unsigned semantic = 248099;
@@ -323,8 +322,8 @@ Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float 
   return state;
 }
 
-// An offer contains progress and actual token rows only. A generation offer
-// consists of the last prompt row or the last emitted frame.
+// The first prediction consumes the final prompt row. Later offers carry
+// positions only; both prediction and the DAC read resident acoustic codes.
 Bytes fish_offer(Read state) {
   unsigned end = load<unsigned>(state, 0), at = load<unsigned>(state, 4), frame = load<unsigned>(state, 8);
   unsigned kind = load<unsigned>(state, 12);
@@ -354,25 +353,25 @@ Bytes fish_offer(Read state) {
   bool terminal = load<unsigned>(state, 36) != 0;
   if (kind == draining_playback || (pending && (!published || pending == quantum || terminal))) {
     unsigned width = published ? quantum : 1;
-    auto offer = make(24 + pending * frame_bytes);
+    auto offer = make(24);
     store<unsigned>(offer, 0, kind == draining_playback ? playback_stage : width == 1 ? 3 : 4);
     store<unsigned>(offer, 16, load<unsigned>(state, rate_at));
     store<unsigned>(offer, 4, 1);
     store<unsigned>(offer, 8, published);
     store<unsigned>(offer, 12, pending);
-    if (pending) copy(state, capture_at, offer, 24, pending * frame_bytes);
     return offer;
   }
   bool prefill = at + 1 < end;
   unsigned remaining = prefill ? end - at - 1 : 0;
   unsigned count = prefill ? (remaining < max_rows ? remaining : max_rows) : 1;
-  auto offer = make(24 + (prefill ? count + 1 : 1) * row_bytes);
+  unsigned labels = prefill ? count + 1 : frame == 0 ? 1 : 0;
+  auto offer = make(24 + labels * row_bytes);
   store<unsigned>(offer, 0, prefill ? 0 : 1);
   store<unsigned>(offer, 4, count);
   store<unsigned>(offer, 8, prefill ? at : end - 1 + frame);
   store<unsigned>(offer, 12, frame);
   store<Size>(offer, 16, load<Size>(state, 16));
-  copy(state, header + (prefill ? at : end - 1) * row_bytes, offer, 24, (prefill ? count + 1 : 1) * row_bytes);
+  if (labels) copy(state, header + (prefill ? at : end - 1) * row_bytes, offer, 24, labels * row_bytes);
   return offer;
 }
 Bytes fish_cohort(Read ranges, Read offers) {
@@ -425,12 +424,6 @@ Bytes fish_cohort(Read ranges, Read offers) {
       continue;
     }
     if (phase == 3 || phase == 4) {
-      unsigned width = phase == 3 ? 1 : quantum;
-      // Causal decoding makes padded final frames invisible to the client.
-      unsigned target = fish::batch::queued_codes + s * width * frame_bytes;
-      copy(offers, off + 24, work, target, frame * frame_bytes);
-      for (unsigned j = frame; j < width; ++j)
-        copy(offers, off + 24 + (frame - 1) * frame_bytes, work, target + j * frame_bytes, frame_bytes);
       store<unsigned>(work, span + 12, frame);
       store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
       store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, absolute);
@@ -458,7 +451,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
     }
     store<unsigned>(work, span + 8, row);
     store<unsigned>(work, span + 12, count);
-    copy(offers, off + 24, work, fish::batch::current_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
+    if (!phase || !frame) copy(offers, off + 24, work, fish::batch::current_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
     if (!phase) {
       copy(offers, off + 24 + row_bytes, work, fish::batch::next_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
       for (unsigned j = 0; j < count; j += fish::batch::query_tile_rows)
@@ -559,11 +552,8 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
     unsigned source = (step * original_rows + ordinal) * frame_bytes;
     terminal = load<unsigned short>(result, source) == fish::batch::end_code;
     if (!terminal) {
-      copy(result, source, state, capture_at + (frame - published) * frame_bytes, frame_bytes);
       if (load<unsigned>(state, 24)) copy(result, source, state, accepted_at + frame * frame_bytes, frame_bytes);
       ++frame;
-      // Only the newest accepted row can be a later cohort's input.
-      if (step + 1 == steps) acoustic_rows(result, source, state, end - 1, 1);
       terminal = frame == audio_limit || end + frame >= context;
     }
   }

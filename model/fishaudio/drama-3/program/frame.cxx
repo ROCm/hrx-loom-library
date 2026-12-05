@@ -1,10 +1,12 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+#include "batch_layout.h"
 #include "cohort.h"
 #include <stdfloat>
 #include <loomcxx/scalar.h>
 
+namespace batch = fish::batch;
 namespace k = loom::kernel;
 namespace m = loom::scalar;
 
@@ -46,24 +48,43 @@ template<class Read>
 // Prompt rows contain the tokenizer ID and all ten acoustic labels. The
 // backbone hears book one immediately. The acoustic tower receives books two
 // through nine as a side input only on its first shared layer.
-FISH_KERNEL(row_panels) void fish_frame_input(const int* frames, const std::bfloat16_t* words,
+template<class Code>
+[[loom::inline, loom::fastmath]] static void embed_frame(unsigned token, Code code, const std::bfloat16_t* words,
     const _Float16* acoustic, float* backbone, float* side) {
   unsigned row = k::workgroup::id.y;
-  const int* frame = frames + row * (books + 1);
-  unsigned token = unsigned(frame[0]);
   for (unsigned c = channel(); c < hidden; c += k::workgroup::count.x * threads) {
     float word = float(words[token * hidden + c]);
     float extra = 0.0f;
     if (token - speech_start < vocab) {
-      unsigned code = unsigned(frame[2]);
-      word = (word + float(acoustic[(vocab + code) * hidden + c])) * 0.7071067811865475f;
+      unsigned first = code(1);
+      word = (word + float(acoustic[(vocab + first) * hidden + c])) * 0.7071067811865475f;
       [[loom::unroll]] for (unsigned book = 2; book < books; ++book) {
-        unsigned id = unsigned(frame[book + 1]);
+        unsigned id = code(book);
         extra += float(acoustic[(book * vocab + id) * hidden + c]);
       }
     }
     backbone[row * hidden + c] = word;
     side[row * hidden + c] = extra;
+  }
+}
+
+FISH_KERNEL(row_panels) void fish_frame_input(const unsigned* frames, const std::bfloat16_t* words,
+    const _Float16* acoustic, float* backbone, float* side) {
+  const unsigned* frame = frames + k::workgroup::id.y * (books + 1);
+  embed_frame(frame[0], [=](unsigned book) { return frame[book + 1]; }, words, acoustic, backbone, side);
+}
+
+FISH_KERNEL(row_panels) void fish_prediction_input(const unsigned* work, const unsigned short* stream,
+    unsigned origin, unsigned stride, const std::bfloat16_t* words, const _Float16* acoustic, float* backbone, float* side) {
+  unsigned row = k::workgroup::id.y;
+  unsigned slot = work[batch::members_at / 4 + row];
+  unsigned frame = work[batch::seeds_at / 4 + slot * 4 + 2];
+  if (frame) {
+    const unsigned short* codes = stream + origin + batch::code_index(slot, frame - 1, stride);
+    embed_frame(speech_start + codes[0], [=](unsigned book) { return unsigned(codes[book]); }, words, acoustic, backbone, side);
+  } else {
+    const unsigned* prompt = work + batch::current_at(batch::slots) / 4 + row * (books + 1);
+    embed_frame(prompt[0], [=](unsigned book) { return prompt[book + 1]; }, words, acoustic, backbone, side);
   }
 }
 
