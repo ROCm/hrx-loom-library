@@ -59,8 +59,19 @@ template<bool Transpose, bool Depthwise>
         if (Depthwise) {
           sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
         } else {
-          for (unsigned k = 0; k < inputs; ++k) {
-            sum += samples[row * inputs + k] * float(weights[(tap * inputs + k) * outputs + channel]);
+          const float* activation = samples + row * inputs;
+          const _Float16* filter = weights + tap * inputs * outputs + channel;
+          // The lanes share an input channel and read adjacent output weights.
+          // Issue independent loads across channels while retiring the dot in order.
+          constexpr unsigned panel = 16;
+          unsigned full = inputs / panel * panel;
+          for (unsigned base = 0; base < full; base += panel) {
+            [[loom::unroll, loom::schedule("interleaved")]] for (unsigned i = 0; i < panel; ++i) {
+              sum += activation[base + i] * float(filter[(base + i) * outputs]);
+            }
+          }
+          for (unsigned k = full; k < inputs; ++k) {
+            sum += activation[k] * float(filter[k * outputs]);
           }
         }
       }
