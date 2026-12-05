@@ -155,3 +155,61 @@ command.def public @fish_dense_q8(%capacity: index, %packed_rows: i32, %inputs: 
   }
   command.return
 }
+
+func.decl pure @ggml_f32_panel_grid(%entries: i32, %channels: i32, %rows_per_entry: i32, %budget: i32) -> (index, index)
+
+func.decl @ggml_q8_0_f32_panel_column(%row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %output: buffer)
+
+// Gated delta consumes four projections with different widths. A subgroup
+// owns a whole column, so every lane selects the same matrix and destination.
+kernel.def @fish_gdn_project_inputs(%live32: i32) {
+  %c1 = index.constant 1 : index
+  %unit = scalar.constant 1 : i32
+  %limit = scalar.constant 2048 : i32
+  %channels = scalar.constant 12352 : i32
+  %x, %y = func.call pure @ggml_f32_panel_grid(%live32, %channels, %unit, %limit) : (i32, i32, i32, i32) -> (index, index)
+  %subgroup_width = target.subgroup.size : index
+  kernel.launch.config workgroups(%x, %y, %c1) workgroup_size(%subgroup_width, %c1, %c1) : index
+} launch(%cohort: buffer, %input: buffer, %qkv_weight: buffer, %z_weight: buffer, %alpha_weight: buffer, %beta_weight: buffer, %qkv_output: buffer, %z_output: buffer, %alpha_output: buffer, %beta_output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %input_width = index.constant 2048 : index
+  %qkv_width = index.constant 8192 : index
+  %z_width = index.constant 4096 : index
+  %gate_width = index.constant 32 : index
+  %alpha_start = index.add %qkv_width, %z_width : index
+  %beta_start = index.add %alpha_start, %gate_width : index
+  %total = index.add %beta_start, %gate_width : index
+  %header = buffer.view %cohort[%origin] : buffer -> view<1xi32>
+  %live32 = view.load %header[0] : view<1xi32> -> i32
+  %live = index.cast %live32 : i32 to index
+  %x = kernel.workgroup.id<x> : index
+  %stride_x = kernel.workgroup.count<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %groups_y = kernel.workgroup.count<y> : index
+  %first = index.mul %y, %c4 : index
+  %stride_y = index.mul %groups_y, %c4 : index
+  scf.for %row = [%first to %live step %stride_y] {
+    scf.for %logical_column = [%x to %total step %stride_x] {
+      %in_qkv = index.cmp ult, %logical_column, %qkv_width : index
+      %before_alpha = index.cmp ult, %logical_column, %alpha_start : index
+      %before_beta = index.cmp ult, %logical_column, %beta_start : index
+      %gate_weight = scf.select %before_beta, %alpha_weight, %beta_weight : buffer
+      %gate_output = scf.select %before_beta, %alpha_output, %beta_output : buffer
+      %tail_weight = scf.select %before_alpha, %z_weight, %gate_weight : buffer
+      %tail_output = scf.select %before_alpha, %z_output, %gate_output : buffer
+      %weight = scf.select %in_qkv, %qkv_weight, %tail_weight : buffer
+      %output = scf.select %in_qkv, %qkv_output, %tail_output : buffer
+      %after_qz = scf.select %before_beta, %alpha_start, %beta_start : index
+      %other_first = scf.select %before_alpha, %qkv_width, %after_qz : index
+      %base = scf.select %in_qkv, %c0, %other_first : index
+      %other_size = scf.select %before_alpha, %z_width, %gate_width : index
+      %width = scf.select %in_qkv, %qkv_width, %other_size : index
+      %relative = index.sub %logical_column, %base : index
+      %column = index.assume %relative [ge(%relative, 0), lt(%relative, %width)] : index
+      func.call @ggml_q8_0_f32_panel_column(%row, %live, %input_width, %width, %column, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
