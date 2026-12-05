@@ -12,9 +12,17 @@ constexpr unsigned threads = 64;
 constexpr unsigned prompt_rows = 8;
 constexpr unsigned short_rows = 4;
 
-static inline fish::Configuration projection_grid(unsigned rows, unsigned outputs, unsigned) {
+[[loom::inline]] static inline fish::Configuration column_grid(unsigned rows, unsigned outputs) {
   unsigned panels = (rows + prompt_rows - 1) / prompt_rows;
   return {{fish::bounded(outputs, panels), panels, 1}, {threads, 1, 1}};
+}
+
+static inline fish::Configuration projection_grid(unsigned rows, unsigned outputs, unsigned) {
+  return column_grid(rows, outputs);
+}
+
+static inline fish::Configuration expert_gate_grid(unsigned rows, unsigned experts, unsigned) {
+  return column_grid(rows, experts + 1);
 }
 
 // A panel reads a coefficient once for all its rows. Missing tail rows read
@@ -22,7 +30,7 @@ static inline fish::Configuration projection_grid(unsigned rows, unsigned output
 // before the dot keeps the input loop uniform even on a partial panel.
 template<unsigned Rows, class W>
 [[loom::inline]] void project(const float* x, const W* weights, float* y, unsigned rows,
-                              unsigned inputs, unsigned outputs) {
+                              unsigned inputs, unsigned outputs, unsigned first_column, unsigned column_step) {
   unsigned row = k::workgroup::id.y * Rows;
   unsigned lane = k::workitem::id.x;
   unsigned origins[Rows];
@@ -30,7 +38,7 @@ template<unsigned Rows, class W>
     unsigned source = Rows == 1 || row + j < rows ? row + j : row;
     origins[j] = source * inputs;
   }
-  for (unsigned column = k::workgroup::id.x; column < outputs; column += k::workgroup::count.x) {
+  for (unsigned column = first_column; column < outputs; column += column_step) {
     unsigned weight = column * inputs;
     float sum[Rows] = {};
     for (unsigned d = lane; d < inputs; d += threads) {
@@ -49,19 +57,27 @@ template<unsigned Rows, class W>
 
 template<class W>
 [[loom::inline]] void panels(const float* input, const W* weight, float* output,
-                             unsigned rows, unsigned inputs, unsigned outputs) {
-  if (rows == 1) project<1>(input, weight, output, rows, inputs, outputs);
-  else if (rows <= short_rows) project<short_rows>(input, weight, output, rows, inputs, outputs);
-  else project<prompt_rows>(input, weight, output, rows, inputs, outputs);
+                             unsigned rows, unsigned inputs, unsigned outputs, unsigned first_column, unsigned column_step) {
+  if (rows == 1) project<1>(input, weight, output, rows, inputs, outputs, first_column, column_step);
+  else if (rows <= short_rows) project<short_rows>(input, weight, output, rows, inputs, outputs, first_column, column_step);
+  else project<prompt_rows>(input, weight, output, rows, inputs, outputs, first_column, column_step);
 }
 }
 
-#define FISH_PROJECTION(name, type) \
-  extern "C" [[loom::kernel(projection_grid), loom::fastmath]] void name(const float* input, const type* weight, \
-      float* output, const unsigned* cohort, unsigned inputs, unsigned outputs) { \
-    panels(input, weight, output, cohort[0], inputs, outputs); \
-  }
+extern "C" [[loom::kernel(projection_grid), loom::fastmath]]
+void fish_project_bf16(const float* input, const std::bfloat16_t* weights, float* output,
+                       const unsigned* cohort, unsigned inputs, unsigned outputs) {
+  panels(input, weights, output, cohort[0], inputs, outputs, k::workgroup::id.x, k::workgroup::count.x);
+}
 
-FISH_PROJECTION(fish_project_bf16, std::bfloat16_t)
-FISH_PROJECTION(fish_project_f32, float)
-#undef FISH_PROJECTION
+// Each panel scores the routed experts and the shared expert on the same
+// normalized rows. The last workgroup owns the shared score. The others
+// stride over routed experts when a large prompt caps the grid width.
+extern "C" [[loom::kernel(expert_gate_grid), loom::fastmath]]
+void fish_project_expert_gates(const float* input, const float* router, float* scores, const unsigned* cohort,
+                               unsigned inputs, unsigned experts, const float* shared_gate, float* shared_score) {
+  unsigned group = k::workgroup::id.x;
+  unsigned route_groups = k::workgroup::count.x - 1;
+  if (group == route_groups) panels(input, shared_gate, shared_score, cohort[0], inputs, 1, 0, 1);
+  else panels(input, router, scores, cohort[0], inputs, experts, group, route_groups);
+}
