@@ -13,11 +13,10 @@ loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --output=./dram
 loom-serve --model=./drama-3/model.json --device=rdna://0 --workers=12 --listen=127.0.0.1:8080
 ```
 
-The default `streaming` preset uses the checkpoint's F16 acoustic projections. To trade some numerical precision for faster synthesis and a smaller resident model, fetch the `english-acoustic-q8` variant. Both choices use the same GGUF and tokenizer. The GPU packs the acoustic projection weights at model load. Reference enrollment, take history, and the audio API are shared. The same seed can produce a different performance.
+The default `streaming` preset selects `english-acoustic-q8`. At model load the GPU packs the acoustic predictor's projection weights into Q8_0 blocks. This reduces resident weight memory and speeds up synthesis. For the checkpoint's original F16 acoustic projections, select `--variant=english`. Both variants use the same GGUF, tokenizer, voice references, and portable takes. Switching precision can change the performance of a line even with the same seed.
 
 ```sh
-loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --variant=english-acoustic-q8 --output=./drama-3-q8
-loom-serve --model=./drama-3-q8/model.json --device=rdna://0 --workers=12 --listen=127.0.0.1:8080
+loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --variant=english --output=./drama-3-f16
 ```
 
 Register a reference recording and the exact words heard in it. The model resamples and encodes the recording once. The first line spoken with that voice can cache the shared start of the prompt on the device. If memory pressure evicts it, the next line can rebuild it from the registered voice. A new line can add different speakers and prior dialogue. Save the returned `take` to use the same voice after restarting the service.
