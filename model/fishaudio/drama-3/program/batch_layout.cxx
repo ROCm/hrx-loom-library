@@ -34,6 +34,10 @@ namespace batch = fish::batch;
 [[loom::inline]] unsigned fish_stream_halfs() { return fish::state::stream_bytes / 2; }
 [[loom::inline]] unsigned fish_stream_floats() { return fish::state::stream_bytes / 4; }
 [[loom::inline]] t::offset fish_stream_stride() { return t::offset{fish::state::stream_bytes}; }
+// A view beginning at a field in slot zero ends after that field in the last slot.
+[[loom::inline]] t::index fish_stream_span(t::index row_bytes) {
+  return t::index{(batch::slots - 1) * fish::state::stream_bytes} + row_bytes;
+}
 [[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
 
 [[loom::inline]] unsigned long long fish_playback_capacity() {
