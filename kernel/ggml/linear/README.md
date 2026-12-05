@@ -23,11 +23,13 @@ output channel as it publishes. Its row span lets one count describe several
 frames per stream. Both grid axes can stride within the caller's workgroup
 budget.
 
-For a single contiguous F32 row, `ggml_linear_f16_f32_vector` takes the
-activation, original F16 weights, and F32 output directly. Its workload is
-the output-channel count and workgroup budget. A zero channel count skips
-the projection. Each lane reads two coefficient packets per iteration and
-accumulates them in their original order. Widths can be any multiple of eight.
+For F16, `ggml_f16_f32_row_workload` returns the direct workgroup count,
+the number of 32-coefficient packets per input row, and the counted-panel
+entry count. Launch the vector and panel entries with those results. A zero
+workload skips that entry. A single row of whole packets uses four independent
+output subgroups per workgroup when the budget covers the matrix. Each lane
+reads two packets per iteration. The counted panel handles all other rows,
+including narrow widths and grids that need to stride.
 
 The small Q5_K/F16 entries fix a physical 16- or 32-row F32 input bank.
 Configuration supplies an enabled bit, K/N, and channel interleaving; execution
