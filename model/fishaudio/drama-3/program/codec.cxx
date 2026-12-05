@@ -252,6 +252,14 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_rope(cons
   output[i + 1] = even * sine + odd * cosine;
 }
 
+// Round each product before performing the head's descending pairwise sum.
+[[loom::inline]] static float codec_key_partial(const float* q, const float* key) {
+  float terms[8];
+  [[loom::unroll]] for (unsigned i = 0; i < 8; ++i) terms[i] = q[i] * key[i * 8];
+  return ((terms[0] + terms[4]) + (terms[2] + terms[6])) +
+         ((terms[1] + terms[5]) + (terms[3] + terms[7]));
+}
+
 // One workgroup computes one query/head. The oldest 127 entries come from the
 // resident ring. Queries in the current chunk can also see its earlier keys.
 extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention(const float* query, const float* keys, const float* values, const unsigned* members, const float* past_keys, const float* past_values, float* output, unsigned frames, unsigned slot_stride, unsigned window_history, unsigned rate) {
@@ -261,25 +269,44 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention
   unsigned end = position + time;
   unsigned first = end - (end < window_history ? end : window_history);
   unsigned row = (packed * frames + time) * channels + head * head_size;
-  LOOM_WORKGROUP float partial[head_size];
+  // Eight lanes reduce one key, with eight keys in flight. The products and
+  // descending tree have the same rounding order for a full tile and its tail.
+  constexpr unsigned keys_per_tile = 8;
+  constexpr unsigned lanes_per_key = group_size / keys_per_tile;
+  unsigned part = lane % lanes_per_key, key = lane / lanes_per_key;
+  float query_part[head_size / lanes_per_key];
+  [[loom::unroll]] for (unsigned i = 0; i < head_size / lanes_per_key; ++i)
+    query_part[i] = query[row + part + i * lanes_per_key];
+  LOOM_WORKGROUP float partial[group_size];
   float maximum = -3.4e38f, denominator = 0.0f, numerator = 0.0f;
-  for (unsigned j = first; j <= end; ++j) {
-    bool past = j < position;
-    unsigned src = past ? j % window_history : packed * frames + j - position;
-    unsigned i = src * channels + head * head_size + lane;
-    partial[lane] = query[row + lane] * (past ? past_keys[resident * slot_stride + i] : keys[i]);
+  for (unsigned base = first; base <= end; base += keys_per_tile) {
+    unsigned count = end - base + 1 < keys_per_tile ? end - base + 1 : keys_per_tile;
+    if (key < count) {
+      unsigned j = base + key;
+      bool past = j < position;
+      unsigned src = past ? j % window_history : packed * frames + j - position;
+      const float* keys_row = (past ? past_keys + resident * slot_stride : keys) + src * channels + head * head_size;
+      partial[lane] = codec_key_partial(query_part, keys_row + part);
+    }
     kernel::workgroup::barrier();
-    for (unsigned step = head_size / 2; step; step >>= 1) {
-      if (lane < step) partial[lane] += partial[lane + step];
+    [[loom::unroll]] for (unsigned level = 0; level < 3; ++level) {
+      unsigned step = lanes_per_key >> (level + 1);
+      if (key < count && part < step) partial[lane] += partial[lane + step];
       kernel::workgroup::barrier();
     }
-    float score = partial[0] * 0.125f;
+    for (unsigned t = 0; t < count; ++t) {
+      unsigned j = base + t;
+      bool past = j < position;
+      unsigned src = past ? j % window_history : packed * frames + j - position;
+      unsigned i = src * channels + head * head_size + lane;
+      float score = partial[t * lanes_per_key] * 0.125f;
+      float next = math::maxnumf(maximum, score);
+      float previous = math::expf(maximum - next), current = math::expf(score - next);
+      numerator = numerator * previous + (past ? past_values[resident * slot_stride + i] : values[i]) * current;
+      denominator = denominator * previous + current;
+      maximum = next;
+    }
     kernel::workgroup::barrier();
-    float next = math::maxnumf(maximum, score);
-    float previous = math::expf(maximum - next), current = math::expf(score - next);
-    numerator = numerator * previous + (past ? past_values[resident * slot_stride + i] : values[i]) * current;
-    denominator = denominator * previous + current;
-    maximum = next;
   }
   output[row + lane] = numerator / denominator;
 }
