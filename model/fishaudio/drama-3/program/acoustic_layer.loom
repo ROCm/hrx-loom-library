@@ -5,7 +5,9 @@ config.def @fish.acoustic.q8 = true : i1
 
 func.decl pure @fish_batch_slots() -> (index)
 
-command.decl @fish_dense_q8(%capacity: index, %packed_rows: i32, %inputs: i32, %outputs: i32) launch(%input: buffer, %weights: buffer, %output: buffer, %cohort: buffer)
+command.decl @fish_dense_linear(%packed: i1, %capacity: index, %packed_rows: i32, %width: i32, %columns: i32) launch(%dimensions: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+command.decl @fish_dense_swiglu(%packed: i1, %capacity: index, %rows: i32, %inputs: i32, %outputs: i32) launch(%count: buffer, %input: buffer, %gate: buffer, %up: buffer, %product: buffer)
 
 func.decl pure @fish_stream_halfs() -> (i32)
 
@@ -13,21 +15,15 @@ func.decl pure @fish_stream_halfs() -> (i32)
 // layers predicts one residual book. Both stages have the same transformer.
 func.decl pure @fish_row_offset() -> (offset)
 
-kernel.decl @fish_matrix_f16(%packed_rows: i32, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
-
 kernel.decl @fish_tower_embedding_norm(%packed_rows: i32, %groups: i32, %extent: i32) launch(%labels: buffer, %embedding: buffer, %side: buffer, %scale: buffer, %output: buffer, %book: i32, %first: i32)
 
 kernel.decl @fish_rms(%packed_rows: i32, %groups: i32, %extent: i32) launch(%input: buffer, %scale: buffer, %output: buffer, %stride: i32, %offset: i32)
-
-command.decl @fish_dense_half(%live: i32, %frames: i32, %inputs: i32, %outputs: i32) launch(%count: buffer, %input: buffer, %weights: buffer, %output: buffer)
 
 kernel.decl @fish_attention_prepare(%packed_rows: i32, %groups: i32, %extent: i32) launch(%q_projection: buffer, %k_projection: buffer, %v_projection: buffer, %q_scale: buffer, %k_scale: buffer, %rows: buffer, %queries_and_gate: buffer, %cache: buffer, %context: i32, %slot_stride: i32, %layer: i32, %acoustic: i32)
 
 command.decl @fish_causal_attention(%row_capacity: index, %packed_rows: i32, %context: i32, %stride: i32, %layer: i32) launch(%dimensions: buffer, %rows: buffer, %query: buffer, %cache: buffer, %output: buffer)
 
 kernel.decl @fish_add(%packed_rows: i32, %groups: i32, %extent: i32) launch(%x: buffer, %delta: buffer, %y: buffer, %width: i32)
-
-kernel.decl @fish_swiglu(%packed_rows: i32, %groups: i32, %extent: i32) launch(%gate: buffer, %up: buffer, %product: buffer, %width: i32)
 
 command.decl @fish_draw_book(%packed_rows: i32, %book: index) launch(%work: buffer, %stream: buffer, %scores: buffer, %output: buffer)
 
@@ -62,23 +58,6 @@ template.def<@fish.acoustic.ordinal> @fish_acoustic_ordinal(%weights: buffer, %o
 }
 
 // Precision and cohort capacity are both known when the command is recorded.
-command.def @fish_acoustic_linear(%capacity: index, %packed_rows: i32, %width: i32, %columns: i32) launch(%dimensions: buffer, %input: buffer, %weight: buffer, %output: buffer) {
-  %packed = config.get @fish.acoustic.q8 : i1
-  scf.if %packed {
-    command.launch @fish_dense_q8[%capacity, %packed_rows, %width, %columns](%input, %weight, %output, %dimensions) : [index, i32, i32, i32](buffer, buffer, buffer, buffer)
-  } else {
-    %tile_rows = index.constant 32 : index
-    %prompt = index.cmp uge, %capacity, %tile_rows : index
-    scf.if %prompt {
-      kernel.launch @fish_matrix_f16[%packed_rows, %columns](%input, %weight, %output, %dimensions, %width, %columns) : [i32, i32](buffer, buffer, buffer, buffer, i32, i32)
-    } else {
-      %frames = scalar.constant 1 : i32
-      command.launch @fish_dense_half[%packed_rows, %frames, %width, %columns](%dimensions, %input, %weight, %output) : [i32, i32, i32, i32](buffer, buffer, buffer, buffer)
-    }
-  }
-  command.return
-}
-
 // Every step writes the layer cache. Request the hidden state when another
 // layer or a codebook head consumes it. A cache-only step returns null.
 template.decl @fish.acoustic_layer(%return_hidden: i1, %stage: index, %capacity: index, %packed_rows: i32, %work: buffer, %labels: view<[%capacity]x11xi32>, %weights: buffer, %side: buffer, %stream: buffer, %hidden: buffer) -> (buffer)
@@ -154,7 +133,7 @@ template.def<@fish.acoustic_layer> @fish_acoustic_layer(%return_hidden: i1, %sta
     kernel.launch @fish_rms[%packed_rows, %c1, %c1](%hidden, %hnorm_weight, %combined, %c4096, %c2048) : [i32, i32, i32](buffer, view<8192xi8>, buffer, i32, i32)
   }
   %residual = buffer.alloca<global> align(64) %hidden_bytes : buffer
-  command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c4096, %c2048](%dimensions, %combined, %eh_proj_weight, %residual) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
+  command.launch @fish_dense_linear[%packed, %capacity, %packed_rows, %c4096, %c2048](%dimensions, %combined, %eh_proj_weight, %residual) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
   %c9_index = index.constant 9 : index
   %attention_norm_key = index.add %entry, %c9_index : index
   %attention_norm_weight = command.parameter %weights, "_audiocpp.{}"[%attention_norm_key] : view<8192xi8>
@@ -166,7 +145,7 @@ template.def<@fish.acoustic_layer> @fish_acoustic_layer(%return_hidden: i1, %sta
   %row_36864_bytes = index.constant 36864 : offset
   %qkv_bytes = index.scale %capacity, %row_36864_bytes : index, offset -> offset
   %qkv = buffer.alloca<global> align(64) %qkv_bytes : buffer
-  command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c2048, %c9216](%dimensions, %attention_input, %wqkv_weight, %qkv) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%qkv_weight_bytes]xi8>, buffer)
+  command.launch @fish_dense_linear[%packed, %capacity, %packed_rows, %c2048, %c9216](%dimensions, %attention_input, %wqkv_weight, %qkv) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%qkv_weight_bytes]xi8>, buffer)
   %c18 = scalar.constant 18 : i32
   %c6_index = index.constant 6 : index
   %query_norm_key = index.add %entry, %c6_index : index
@@ -189,7 +168,7 @@ template.def<@fish.acoustic_layer> @fish_acoustic_layer(%return_hidden: i1, %sta
     %attention_output_key = index.add %entry, %c7_index : index
     %wo_weight = template.apply<@fish.acoustic.ordinal>(%weights, %attention_output_key, %projection_bytes) : (buffer, index, index) -> (view<[%projection_bytes]xi8>)
     %attention_delta = buffer.alloca<global> align(64) %hidden_bytes : buffer
-    command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c4096, %c2048](%dimensions, %context, %wo_weight, %attention_delta) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
+    command.launch @fish_dense_linear[%packed, %capacity, %packed_rows, %c4096, %c2048](%dimensions, %context, %wo_weight, %attention_delta) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
     %attended = buffer.alloca<global> align(64) %hidden_bytes : buffer
     kernel.launch @fish_add[%packed_rows, %c32, %c1](%residual, %attention_delta, %attended, %c2048) : [i32, i32, i32](buffer, buffer, buffer, i32)
     %c13_index = index.constant 13 : index
@@ -202,23 +181,16 @@ template.def<@fish.acoustic_layer> @fish_acoustic_layer(%return_hidden: i1, %sta
     %w1_weight = template.apply<@fish.acoustic.ordinal>(%weights, %gate_key, %ffn_weight_bytes) : (buffer, index, index) -> (view<[%ffn_weight_bytes]xi8>)
     %row_24576_bytes = index.constant 24576 : offset
     %ffn_bytes = index.scale %capacity, %row_24576_bytes : index, offset -> offset
-    %gate = buffer.alloca<global> align(64) %ffn_bytes : buffer
     %c12_index = index.constant 12 : index
     %up_key = index.add %entry, %c12_index : index
     %w3_weight = template.apply<@fish.acoustic.ordinal>(%weights, %up_key, %ffn_weight_bytes) : (buffer, index, index) -> (view<[%ffn_weight_bytes]xi8>)
-    %up = buffer.alloca<global> align(64) %ffn_bytes : buffer
-    command.concurrent {
-      command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c2048, %c6144](%dimensions, %ffn_input, %w1_weight, %gate) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%ffn_weight_bytes]xi8>, buffer)
-      command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c2048, %c6144](%dimensions, %ffn_input, %w3_weight, %up) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%ffn_weight_bytes]xi8>, buffer)
-    }
-    %c96 = scalar.constant 96 : i32
     %product = buffer.alloca<global> align(64) %ffn_bytes : buffer
-    kernel.launch @fish_swiglu[%packed_rows, %c96, %c1](%gate, %up, %product, %c6144) : [i32, i32, i32](buffer, buffer, buffer, i32)
+    command.launch @fish_dense_swiglu[%packed, %capacity, %packed_rows, %c2048, %c6144](%dimensions, %ffn_input, %w1_weight, %w3_weight, %product) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%ffn_weight_bytes]xi8>, view<[%ffn_weight_bytes]xi8>, buffer)
     %c11_index = index.constant 11 : index
     %down_key = index.add %entry, %c11_index : index
     %w2_weight = template.apply<@fish.acoustic.ordinal>(%weights, %down_key, %ffn_weight_bytes) : (buffer, index, index) -> (view<[%ffn_weight_bytes]xi8>)
     %ffn_delta = buffer.alloca<global> align(64) %hidden_bytes : buffer
-    command.launch @fish_acoustic_linear[%capacity, %packed_rows, %c6144, %c2048](%dimensions, %product, %w2_weight, %ffn_delta) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%ffn_weight_bytes]xi8>, buffer)
+    command.launch @fish_dense_linear[%packed, %capacity, %packed_rows, %c6144, %c2048](%dimensions, %product, %w2_weight, %ffn_delta) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%ffn_weight_bytes]xi8>, buffer)
     %transformed = buffer.alloca<global> align(64) %hidden_bytes : buffer
     kernel.launch @fish_add[%packed_rows, %c32, %c1](%attended, %ffn_delta, %transformed, %c2048) : [i32, i32, i32](buffer, buffer, buffer, i32)
     %final_norm = scf.if %shared -> (view<8192xi8>) {
@@ -257,7 +229,7 @@ command.def public @fish_draw_residual(%packed_rows: i32, %layer: index) launch(
   %capacity = func.call pure @fish_batch_slots() : () -> (index)
   %score_bytes = index.constant 65536 : offset
   %scores = buffer.alloca<global> align(64) %score_bytes : buffer
-  command.launch @fish_acoustic_linear[%capacity, %packed_rows, %width, %codes](%dimensions, %hidden, %weight, %scores) : [index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
+  command.launch @fish_dense_linear[%packed, %capacity, %packed_rows, %width, %codes](%dimensions, %hidden, %weight, %scores) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<[%projection_bytes]xi8>, buffer)
   %semantic_books = index.constant 1 : index
   %book = index.add %layer, %semantic_books : index
   command.launch @fish_draw_book[%packed_rows, %book](%work, %state, %scores, %output) : [i32, index](buffer, buffer, buffer, buffer)

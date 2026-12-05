@@ -1,0 +1,65 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The backbone and acoustic feed-forward layers share the same activation,
+// row-count binding, and Q8_0 projection policy. The acoustic precision profile
+// can also supply F16 weights.
+command.decl @fish_dense_q8(%capacity: index, %packed_rows: i32, %inputs: i32, %outputs: i32) launch(%input: buffer, %weights: buffer, %output: buffer, %cohort: buffer)
+
+kernel.decl @fish_matrix_f16(%packed_rows: i32, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
+
+command.decl @fish_dense_half(%live: i32, %frames: i32, %inputs: i32, %outputs: i32) launch(%count: buffer, %input: buffer, %weights: buffer, %output: buffer)
+
+kernel.decl @fish_swiglu(%packed_rows: i32, %groups: i32, %extent: i32) launch(%gate: buffer, %up: buffer, %product: buffer, %width: i32)
+
+kernel.decl @ggml_linear_q8_0_f32_swiglu(%rows: i32, %channels: i32, %budget: i32) launch(%count: buffer, %inputs: index, %outputs: index, %input: buffer, %gate: buffer, %up: buffer, %product: buffer)
+
+func.decl pure @fish_dense_matrix(%capacity: index, %outputs: i32) -> (i1)
+
+command.def public @fish_dense_linear(%packed: i1, %capacity: index, %packed_rows: i32, %width: i32, %columns: i32) launch(%dimensions: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  scf.if %packed {
+    command.launch @fish_dense_q8[%capacity, %packed_rows, %width, %columns](%input, %weight, %output, %dimensions) : [index, i32, i32, i32](buffer, buffer, buffer, buffer)
+  } else {
+    %tile_rows = index.constant 32 : index
+    %prompt = index.cmp uge, %capacity, %tile_rows : index
+    scf.if %prompt {
+      kernel.launch @fish_matrix_f16[%packed_rows, %columns](%input, %weight, %output, %dimensions, %width, %columns) : [i32, i32](buffer, buffer, buffer, buffer, i32, i32)
+    } else {
+      %frames = scalar.constant 1 : i32
+      command.launch @fish_dense_half[%packed_rows, %frames, %width, %columns](%dimensions, %input, %weight, %output) : [i32, i32, i32, i32](buffer, buffer, buffer, buffer)
+    }
+  }
+  command.return
+}
+
+command.def public @fish_dense_swiglu(%packed: i1, %capacity: index, %rows: i32, %inputs: i32, %outputs: i32) launch(%count: buffer, %input: buffer, %gate: buffer, %up: buffer, %product: buffer) {
+  %one = scalar.constant 1 : i32
+  %width = index.cast %inputs : i32 to index
+  %channels = index.cast %outputs : i32 to index
+  %matrix = func.call pure @fish_dense_matrix(%capacity, %outputs) : (index, i32) -> (i1)
+  %true = scalar.constant true : i1
+  %panel = scalar.xori %matrix, %true : i1
+  %paired = scalar.andi %panel, %packed : i1
+  scf.if %paired {
+    %workers = scalar.constant 2048 : i32
+    kernel.launch @ggml_linear_q8_0_f32_swiglu[%rows, %outputs, %workers](%count, %width, %channels, %input, %gate, %up, %product) : [i32, i32, i32](buffer, index, index, buffer, buffer, buffer, buffer)
+  } else {
+    %word = index.constant 4 : offset
+    %elements = index.mul %capacity, %channels : index
+    %bytes = index.scale %elements, %word : index, offset -> offset
+    %gates = buffer.alloca<global> align(64) %bytes : buffer
+    %values = buffer.alloca<global> align(64) %bytes : buffer
+    command.concurrent {
+      command.launch @fish_dense_linear[%packed, %capacity, %rows, %inputs, %outputs](%count, %input, %gate, %gates) : [i1, index, i32, i32, i32](buffer, buffer, buffer, buffer)
+      command.launch @fish_dense_linear[%packed, %capacity, %rows, %inputs, %outputs](%count, %input, %up, %values) : [i1, index, i32, i32, i32](buffer, buffer, buffer, buffer)
+    }
+    %mask = scalar.constant 63 : i64
+    %shift = scalar.constant 6 : i64
+    %wide_outputs = scalar.extui %outputs : i32 to i64
+    %rounded = scalar.addi %wide_outputs, %mask : i64
+    %panels = scalar.shrui %rounded, %shift : i64
+    %groups = scalar.trunci %panels : i64 to i32
+    kernel.launch @fish_swiglu[%rows, %groups, %one](%gates, %values, %product, %outputs) : [i32, i32, i32](buffer, buffer, buffer, i32)
+  }
+  command.return
+}
