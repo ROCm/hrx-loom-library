@@ -20,7 +20,9 @@ establish each voice's PCM; concurrent requests must reproduce those bytes
 while rows and active cohorts change. Streamed PCM must also match the raw PCM response. Changing the seed must change the output.
 A paragraph longer than one text chunk replays exactly across an elastic server and a fresh server with fixed backing. A disconnected
 response must retire with an incremented cancellation counter before its row
-can be reused. Invalid voices, empty input, unsupported speed/instructions,
+can be reused. Mixed-speed requests retain their sample rate and exact rounded
+duration across text chunks, cancellation, and row reuse. Invalid voices,
+empty input, out-of-range speeds, unsupported instructions,
 and excessive input fail with HTTP diagnostics.
 
 The checker verifies service and lifecycle invariants. The numerical

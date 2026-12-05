@@ -59,6 +59,9 @@ struct alignas(8) Row {
   unsigned first;
   // True when all remaining samples, including a partial hop, may be emitted.
   unsigned final;
+  // Bytes of producer metadata immediately preceding the native PCM. Those
+  // bytes travel immediately before the playback status in the result.
+  unsigned prefix_bytes;
 };
 static_assert(sizeof(Row) == 56);
 

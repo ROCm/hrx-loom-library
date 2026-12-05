@@ -15,7 +15,7 @@ bazel build --config=amdgpu \
   //model/kyutai/pocket-tts:archive
 ```
 
-`source` retains Loom text and `archive` uses bytecode. Both expose speech ABI 3
+`source` retains the Loom and C++ programs with their headers, and `archive` packages them as bytecode. Both expose speech ABI 3
 and remain inputs to runtime linking and JIT specialization. The numerical
 phases share the scoped `model` checkpoint;
 the tokenizer identity is `text`. CPU Loom prepares audio and initializes

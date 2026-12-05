@@ -35,9 +35,10 @@ def speech(address, request, *, status=200):
             if response.getheader("Content-Type") != "audio/pcm;rate=24000;channels=1":
                 raise AssertionError(f"unexpected audio format: {response.headers}")
             pcm = response.read()
-            if not pcm or len(pcm) % 3840 or not any(pcm):
+            alignment = 3840 if request.get("speed", 1) == 1 else 2
+            if not pcm or len(pcm) % alignment or not any(pcm):
                 raise AssertionError(
-                    f"expected nonempty PCM16 model blocks: {len(pcm)}"
+                    f"invalid PCM16 response length or silence: {len(pcm)} bytes"
                 )
             return pcm
     finally:
@@ -66,6 +67,19 @@ def check(address, model, voices, output):
         if (stream["rate"], stream["channels"]) != (24000, 1):
             raise AssertionError(f"unexpected stream geometry for {voice}: {stream}")
 
+    speeds = (0.25, 1.0, 1.5, 4.0)
+    varied = playback.check_cohort(
+        address, [dict(requests[0], speed=speed) for speed in speeds], clients=4
+    )
+    for speed, stream in zip(speeds, varied, strict=True):
+        if (stream["rate"], stream["frames"]) != (
+            24000,
+            int(streams[0]["frames"] / speed + 0.5),
+        ):
+            raise AssertionError(f"unexpected playback duration or rate at {speed}x")
+    if varied[1] != streams[0]:
+        raise AssertionError("explicit native speed changed the waveform")
+
     changed = speech(address, {**request, "voice": voices[0], "seed": 43})
     if changed == reference[voices[0]]:
         raise AssertionError("a distinct request seed reused the same PCM")
@@ -79,14 +93,22 @@ def check(address, model, voices, output):
         raise AssertionError(
             "paragraph output did not extend beyond one short utterance"
         )
-    playback.check_cancel(address, paragraph, requests[0], streams[0])
+    faster = {**paragraph, "speed": 1.375}
+    scaled = playback.render(address, faster)
+    raw = speech(address, faster)
+    if (scaled["frames"], scaled["pcm_sha256"]) != (
+        int(len(complete) / (2 * faster["speed"]) + 0.5),
+        hashlib.sha256(raw).hexdigest(),
+    ):
+        raise AssertionError("scaled playback lost samples across text chunks or transports")
+    playback.check_cancel(address, faster, requests[0], streams[0])
 
     result = speech(address, {**request, "voice": "unregistered-voice"}, status=404)
     if "error" not in result:
         raise AssertionError(f"missing voice has no diagnostic: {result}")
     for override in (
         {"input": ""},
-        {"speed": 1.25},
+        {"speed": 4.01},
         {"instructions": "whisper"},
         {"input": "word " * 5000},
     ):

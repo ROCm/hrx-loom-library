@@ -24,5 +24,5 @@ unsigned plan512(Bytes packet, unsigned at, Size history, unsigned source, unsig
                  unsigned destination, Size input, unsigned rate, bool final);
 [[loom::symbol("audio.playback.plan256")]]
 unsigned plan256(Bytes packet, unsigned at, Size history, unsigned source, unsigned capacity, unsigned live,
-                 unsigned destination, Size input, unsigned rate, bool final);
+                 unsigned destination, Size input, unsigned rate, bool final, unsigned prefix_bytes);
 }  // namespace audio::playback

@@ -3,7 +3,7 @@
 [Pocket TTS](https://huggingface.co/kyutai/pocket-tts) turns English text into
 streaming speech. This Loom package implements its learned voice encoder,
 FlowLM acoustic generator, and Mimi waveform decoder. The native service
-returns mono PCM16 audio at 24 kHz in 1,920-sample model blocks (80 ms).
+returns mono PCM16 audio at 24 kHz. Native playback emits 1,920-sample blocks (80 ms).
 It uses Kyutai's original BF16 checkpoint; inference runs in Loom on an AMD GPU
 through libamdf, with no Python model runtime or ROCm SDK.
 
@@ -47,7 +47,10 @@ ffplay -nodisp -autoexit -f s16le -sample_rate 24000 -ch_layout mono speech.pcm
 ```
 
 An HTTP client can consume audio as it arrives. HTTP reads can split or combine
-model blocks, and closing the response cancels that request. A slow or cancelled
+model blocks, and closing the response cancels that request. Set `"speed": 1.5`
+for pitch-preserving playback at one and a half times the native pace. Each
+request accepts a rate from 0.25 to 4.0. The sample rate stays at 24 kHz as
+the number of returned samples changes. A slow or cancelled
 request retains its own state rather than advancing another request's history.
 
 ## Voice variants and provenance

@@ -109,6 +109,8 @@ template <unsigned Hop>
       failed |= unsigned(flags[at / 64] > (remaining < 64 ? 64 - remaining : 0));
     }
     *status = failed;
+    for (unsigned i = 0; i < row.prefix_bytes; ++i)
+      packet[row.destination - row.prefix_bytes + i] = packet[row.source - row.prefix_bytes + i];
   }
   if (row.rate == playback::unity) {
     for (unsigned i = lane; i < row.count; i += Hop) output[i] = native[i];
