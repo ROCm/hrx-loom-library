@@ -1,4 +1,6 @@
-template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+template.decl @sampling.full_nucleus.workspace() -> (buffer, buffer)
+
+template.decl @sampling.full_nucleus.draw(%key_storage: buffer, %weight_storage: buffer, %bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 // Sample one acoustic book for each live request. Book zero has 4,097
 // candidates (EOS, then the 4,096 semantic codes). The other nine books each
@@ -48,45 +50,57 @@ kernel.def @fish.sample.codebook(%active32: i32) {
   %scores_at = index.scale %row, %row_bytes : index, offset -> offset
   %none = scalar.constant -1 : i32
   %f32_storage = scalar.constant false : i1
-  %primary = template.apply<@sampling.categorical_full_nucleus>(%f32_storage, %columns, %scores, %scores_at, %none, %temperature, %top_p, %top_k, %seed, %position) : (i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
   %ring_at = index.scale %slot, %slot_stride : index, offset -> offset
   %ring = buffer.view %recent[%ring_at] : buffer -> view<16xi32>
   %thread = kernel.workitem.id<x> : index
   %stop = scalar.constant 0 : i32
-  %audible = scalar.cmpi ne, %primary, %stop : i32
-  %semantic_code = scalar.andi %semantic, %audible : i1
-  %repeat = scf.if %semantic_code -> (i1) {
-    %c16 = scalar.constant 16 : i64
-    %count64 = scalar.minui %frame, %c16 : i64
-    %count = index.cast %count64 : i64 to index
-    %live = index.cmp ult, %thread, %count : index
-    %vote = scf.if %live -> (i32) {
-      %slot_lane = index.assume %thread [range(%thread, 0, 15)] : index
-      %previous = view.load %ring[%slot_lane] : view<16xi32> -> i32
-      %equal = scalar.cmpi eq, %previous, %primary : i32
-      %v = scalar.extui %equal : i1 to i32
-      scf.yield %v : i32
+  // A repeated semantic code permits one retry. Both draws use the same
+  // score row and workgroup sampler, including its shared selection storage.
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %one64 = scalar.constant 1 : i64
+  %retry_position = scalar.addi %base, %one64 : i64
+  %retry_temperature = scalar.constant 1.0 : f32
+  %retry_p = scalar.constant 0.94999999999999996 : f32
+  %retry_k = scalar.constant 30 : i32
+  %key_storage, %weight_storage = template.apply<@sampling.full_nucleus.workspace>() : () -> (buffer, buffer)
+  %retried, %chosen = scf.while(%retry = %false : i1, %prior = %stop : i32) -> (i1, i32) {
+    %draw_temperature = scf.select %retry, %retry_temperature, %temperature : f32
+    %draw_p = scf.select %retry, %retry_p, %top_p : f32
+    %draw_k = scf.select %retry, %retry_k, %top_k : i32
+    %draw_position = scf.select %retry, %retry_position, %position : i64
+    %sample = template.apply<@sampling.full_nucleus.draw>(%key_storage, %weight_storage, %f32_storage, %columns, %scores, %scores_at, %none, %draw_temperature, %draw_p, %draw_k, %seed, %draw_position) : (buffer, buffer, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+    %audible = scalar.cmpi ne, %sample, %stop : i32
+    %semantic_code = scalar.andi %semantic, %audible : i1
+    %first = scalar.xori %retry, %true : i1
+    %inspect = scalar.andi %semantic_code, %first : i1
+    %repeat = scf.if %inspect -> (i1) {
+      %c16 = scalar.constant 16 : i64
+      %count64 = scalar.minui %frame, %c16 : i64
+      %count = index.cast %count64 : i64 to index
+      %live = index.cmp ult, %thread, %count : index
+      %vote = scf.if %live -> (i32) {
+        %slot_lane = index.assume %thread [range(%thread, 0, 15)] : index
+        %previous = view.load %ring[%slot_lane] : view<16xi32> -> i32
+        %equal = scalar.cmpi eq, %previous, %sample : i32
+        %v = scalar.extui %equal : i1 to i32
+        scf.yield %v : i32
+      } else {
+        %v = scalar.constant 0 : i32
+        scf.yield %v : i32
+      }
+      %votes = kernel.workgroup.reduce<maxui> %vote : i32
+      %found = scalar.cmpi ne, %votes, %stop : i32
+      scf.yield %found : i1
     } else {
-      %v = scalar.constant 0 : i32
-      scf.yield %v : i32
+      scf.yield %false : i1
     }
-    %votes = kernel.workgroup.reduce<maxui> %vote : i32
-    %found = scalar.cmpi ne, %votes, %stop : i32
-    scf.yield %found : i1
-  } else {
-    %false = scalar.constant false : i1
-    scf.yield %false : i1
-  }
-  %chosen = scf.if %repeat -> (i32) {
-    %one64 = scalar.constant 1 : i64
-    %redraw = scalar.addi %base, %one64 : i64
-    %unit = scalar.constant 1.0 : f32
-    %p = scalar.constant 0.94999999999999996 : f32
-    %k = scalar.constant 30 : i32
-    %alternate = template.apply<@sampling.categorical_full_nucleus>(%f32_storage, %columns, %scores, %scores_at, %none, %unit, %p, %k, %seed, %redraw) : (i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
-    scf.yield %alternate : i32
-  } else {
-    scf.yield %primary : i32
+    scf.condition %repeat, %true, %sample : i1, i1, i32
+  } do(%next_retry: i1, %sampled: i32) {
+    // Every worker finishes reading the previous draw's shared candidates
+    // before the retry reuses the same workgroup storage.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next_retry, %sampled : i1, i32
   }
   %publish = index.cmp eq, %thread, %c0 : index
   scf.if %publish {

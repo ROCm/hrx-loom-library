@@ -2,8 +2,8 @@
 // templates consume a 256-thread workgroup, validated sampling options,
 // immutable logits, and request/absolute-position counters. The scalar key
 // needs only a logit and ID. Stable descending-logit and ascending-ID order
-// defines greedy, top-k, and nucleus support. No configuration, target record,
-// allocation, or mutable random state belongs to this motif.
+// defines greedy, top-k, and nucleus support. Draws use only row-local
+// workgroup storage and the caller's seed and absolute position.
 
 template.decl @random.philox4x32(%counter0: i32, %counter1: i32, %counter2: i32, %counter3: i32, %seed0: i32, %seed1: i32) -> (i32, i32, i32, i32)
 
@@ -19,9 +19,17 @@ template.decl @sampling.categorical_excluding(%bf16_storage: i1, %columns: index
 // over all permitted scores. The highest-ranked candidate always survives.
 template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
-template.decl @sampling.categorical_policy(%full_nucleus: i1, %bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+// Repeated draws may reuse this 3 KiB workgroup allocation. A workgroup
+// rendezvous separates draws that can touch the same scratch storage.
+template.decl @sampling.full_nucleus.workspace() -> (buffer, buffer)
+
+template.decl @sampling.full_nucleus.draw(%key_storage: buffer, %weight_storage: buffer, %bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+template.decl @sampling.categorical_policy(%key_storage: buffer, %weight_storage: buffer, %full_nucleus: i1, %bf16_storage: i1, %columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 template.decl @sampling.reduce_key(%key: i64, %minimum: i1) -> (i64)
+
+template.decl @sampling.shortlist(%key_storage: buffer, %weight_storage: buffer, %bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %peak: i64, %maximum_logit: f32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
 // Each categorical entry specializes the score storage at its call site.
 // Ranking, probability mass, and random selection all consume F32 values.
@@ -218,6 +226,180 @@ template.def<@sampling.cutoff> device @sampling_cutoff(%bf16_storage: i1, %colum
   template.return %bound : i64
 }
 
+// Try a bounded top-k over a full-vocabulary nucleus. The caller's first
+// pass supplies each worker's maximum order key and the row's maximum logit.
+// At most 32 candidates can win. Return -1 when the candidate set exceeds
+// the workgroup width or the nucleus boundary requires the general reduction.
+template.def<@sampling.shortlist> device @sampling_shortlist(%key_storage: buffer, %weight_storage: buffer, %bf16_storage: i1, %row_width: index, %logits: buffer, %origin: offset, %excluded: i32, %peak: i64, %maximum_logit: f32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+  %columns = index.assume %row_width [range(%row_width, 1, 8192)] : index
+  %lane = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %width = index.constant 256 : index
+  %stripe_count = index.constant 32 : index
+  %zero_offset = index.constant 0 : offset
+  %keys = buffer.view %key_storage[%zero_offset] : buffer -> view<256xi64>
+  %weights = buffer.view %weight_storage[%zero_offset] : buffer -> view<256xf32>
+  %empty = scalar.constant 0 : i64
+  %full = scalar.constant -1 : i64
+  %all_bits = scalar.constant -1 : i32
+  %zero32 = scalar.constant 0 : i32
+  %one32 = scalar.constant 1 : i32
+  %zero_f = scalar.constant 0.0 : f32
+  %no_score = scalar.constant -inf : f32
+  %no_id = scalar.constant 2147483647 : i32
+  %true = scalar.constant true : i1
+  // Each stripe owns the same lane from eight groups of 32 workers. Its
+  // highest key witnesses a distinct candidate. The weakest of these 32
+  // witnesses therefore bounds every possible top-32 result from below.
+  view.store %peak, %keys[%lane] : i64, view<256xi64>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %owns_stripe = index.cmp ult, %lane, %stripe_count : index
+  %stripe_maximum = scf.if %owns_stripe -> (i64) {
+    %top = scf.for %worker = [%lane to %width step %stripe_count](%high = %empty : i64) -> (i64) {
+      %value = view.load %keys[%worker] : view<256xi64> -> i64
+      %next = scalar.maxui %high, %value : i64
+      scf.yield %next : i64
+    }
+    scf.yield %top : i64
+  } else {
+    scf.yield %full : i64
+  }
+  %threshold = template.apply<@sampling.reduce_key>(%stripe_maximum, %true) : (i64, i1) -> (i64)
+  // Retain one bit per qualifying column in each worker. Every permitted
+  // score still contributes to the full-vocabulary probability mass.
+  %mask, %local_mass = scf.for %column = [%lane to %columns step %width](%selected = %zero32 : i32, %mass = %zero_f : f32) -> (i32, f32) {
+    %score = func.call @sampling_load_logit(%bf16_storage, %columns, %column, %logits, %origin) : (i1, index, index, buffer, offset) -> (f32)
+    %id = index.cast %column : index to i32
+    %key = func.call @sampling_key(%score, %id) : (f32, i32) -> (i64)
+    %above = scalar.cmpi uge, %key, %threshold : i64
+    %allowed = scalar.cmpi ne, %id, %excluded : i32
+    %live = scalar.andi %above, %allowed : i1
+    %eight = scalar.constant 8 : i32
+    %stripe = scalar.shrui %id, %eight : i32
+    %flag = scalar.extui %live : i1 to i32
+    %bit = scalar.shli %flag, %stripe : i32
+    %next_mask = scalar.ori %selected, %bit : i32
+    %centered = scalar.subf %score, %maximum_logit : f32
+    %scaled = scalar.divf<arcp> %centered, %temperature : f32
+    %weight = scalar.expf<afn> %scaled : f32
+    %term = scf.select %allowed, %weight, %zero_f : f32
+    %next_mass = scalar.addf %mass, %term : f32
+    scf.yield %next_mask, %next_mass : i32, f32
+  }
+  %count = scalar.ctpopi %mask : i32
+  %survivors = kernel.workgroup.reduce<addi> %count : i32
+  %limit = scalar.constant 256 : i32
+  %fits = scalar.cmpi ule, %survivors, %limit : i32
+  %winner = scf.if %fits -> (i32) {
+    %mass = kernel.workgroup.reduce<addf> %local_mass : f32
+    %budget = scalar.mulf %mass, %top_p : f32
+    %no_cutoff = scalar.cmpf oge, %budget, %mass : f32
+    // Pack once into shared memory. A lane then owns one candidate and uses
+    // the immutable shortlist for both its rank and inclusive prefix mass.
+    %start = kernel.workgroup.scan<addi> %count {direction = forward, mode = exclusive} : i32
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %exhausted_mask, %final_offset = scf.while(%bits = %mask : i32, %offset = %start : i32) -> (i32, i32) {
+      %more = scalar.cmpi ne, %bits, %zero32 : i32
+      scf.condition %more, %bits, %offset : i1, i32, i32
+    } do(%bits: i32, %offset: i32) {
+      %bit = scalar.cttzi %bits : i32
+      %stripe = index.cast %bit : i32 to index
+      %candidate = index.madd %stripe, %width, %lane : index
+      %column = index.assume %candidate [ge(%candidate, 0), lt(%candidate, %columns)] : index
+      %score = func.call @sampling_load_logit(%bf16_storage, %columns, %column, %logits, %origin) : (i1, index, index, buffer, offset) -> (f32)
+      %id = index.cast %column : index to i32
+      %key = func.call @sampling_key(%score, %id) : (f32, i32) -> (i64)
+      %at = index.cast %offset : i32 to index
+      %slot = index.assume %at [range(%at, 0, 255)] : index
+      view.store %key, %keys[%slot] : i64, view<256xi64>
+      %prior = scalar.subi %bits, %one32 : i32
+      %rest = scalar.andi %bits, %prior : i32
+      %next = scalar.addi %offset, %one32 : i32
+      scf.yield %rest, %next : i32, i32
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %length = index.cast %survivors : i32 to index
+    %valid = index.cmp ult, %lane, %length : index
+    %key = scf.if %valid -> (i64) {
+      %value = view.load %keys[%lane] : view<256xi64> -> i64
+      scf.yield %value : i64
+    } else {
+      scf.yield %empty : i64
+    }
+    %inverse_id = scalar.trunci %key : i64 to i32
+    %id = scalar.xori %inverse_id, %all_bits : i32
+    %score = scf.if %valid -> (f32) {
+      %index = index.cast %id : i32 to index
+      %column = index.assume %index [ge(%index, 0), lt(%index, %columns)] : index
+      %value = func.call @sampling_load_logit(%bf16_storage, %columns, %column, %logits, %origin) : (i1, index, index, buffer, offset) -> (f32)
+      scf.yield %value : f32
+    } else {
+      scf.yield %no_score : f32
+    }
+    scf.if %valid {
+      %centered = scalar.subf %score, %maximum_logit : f32
+      %scaled = scalar.divf<arcp> %centered, %temperature : f32
+      %weight = scalar.expf<afn> %scaled : f32
+      view.store %weight, %weights[%lane] : f32, view<256xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // A cutoff pass and a compact prefix sum can associate floating additions
+    // differently. Resolve a close comparison with the original cutoff tree.
+    // The prefix has at most 256 terms. A cutoff pass sums at most 32 terms
+    // per lane and 256 partials, with at most 64 residual-budget updates.
+    %roundoff = scalar.constant 0.0001220703125 : f32
+    %margin = scalar.mulf %mass, %roundoff : f32
+    %race, %candidate, %ambiguous = scf.if %valid -> (f32, i32, i32) {
+      %rank, %prefix_mass = scf.for %other = [%zero to %length step %one](%rank0 = %zero32 : i32, %sum = %zero_f : f32) -> (i32, f32) {
+        %peer = view.load %keys[%other] : view<256xi64> -> i64
+        %weight = view.load %weights[%other] : view<256xf32> -> f32
+        %greater = scalar.cmpi ugt, %peer, %key : i64
+        %included = scalar.cmpi uge, %peer, %key : i64
+        %increment = scalar.extui %greater : i1 to i32
+        %next_rank = scalar.addi %rank0, %increment : i32
+        %term = scf.select %included, %weight, %zero_f : f32
+        %next_sum = scalar.addf %sum, %term : f32
+        scf.yield %next_rank, %next_sum : i32, f32
+      }
+      %is_top = scalar.cmpi eq, %rank, %zero32 : i32
+      %within_k = scalar.cmpi ult, %rank, %top_k : i32
+      %within_p = scalar.cmpf ole, %prefix_mass, %budget : f32
+      %mass_ok = scalar.ori %within_p, %no_cutoff : i1
+      %keep_mass = scalar.ori %mass_ok, %is_top : i1
+      %keep = scalar.andi %within_k, %keep_mass : i1
+      %race_value, %winner_id = scf.if %keep -> (f32, i32) {
+        %value = func.call @sampling_race(%score, %maximum_logit, %temperature, %seed, %position, %id) : (f32, f32, f32, i64, i64, i32) -> (f32)
+        scf.yield %value, %id : f32, i32
+      } else {
+        scf.yield %no_score, %no_id : f32, i32
+      }
+      %delta = scalar.subf %prefix_mass, %budget : f32
+      %distance = scalar.absf %delta : f32
+      %near = scalar.cmpf ole, %distance, %margin : f32
+      %fixed = scalar.ori %is_top, %no_cutoff : i1
+      %needs_mass = scalar.xori %fixed, %true : i1
+      %affected_rank = scalar.andi %within_k, %needs_mass : i1
+      %uncertain = scalar.andi %affected_rank, %near : i1
+      %unresolved = scalar.extui %uncertain : i1 to i32
+      scf.yield %race_value, %winner_id, %unresolved : f32, i32, i32
+    } else {
+      scf.yield %no_score, %no_id, %zero32 : f32, i32, i32
+    }
+    %best = kernel.workgroup.reduce<maxnumf> %race : f32
+    %at_best = scalar.cmpf oeq, %race, %best : f32
+    %which = scf.select %at_best, %candidate, %no_id : i32
+    %result = kernel.workgroup.reduce<minsi> %which : i32
+    %uncertain = kernel.workgroup.reduce<maxui> %ambiguous : i32
+    %resolved = scalar.cmpi eq, %uncertain, %zero32 : i32
+    %chosen = scf.select %resolved, %result, %all_bits : i32
+    scf.yield %chosen : i32
+  } else {
+    scf.yield %all_bits : i32
+  }
+  template.return %winner : i32
+}
+
 // Temperature -> top-k -> nucleus -> categorical selection. top_k=0 keeps
 // the vocabulary; top_p=1 keeps all top-k candidates. Temperature zero is
 // greedy with the same stable lowest-ID tie rule. No scratch allocation or
@@ -240,18 +422,33 @@ template.def<@sampling.categorical_excluding_f32> device @sampling_categorical_e
 }
 
 template.def<@sampling.categorical_excluding> device @sampling_categorical_excluding(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+  %unused = buffer.null : buffer
   %full = scalar.constant false : i1
-  %chosen = template.apply<@sampling.categorical_policy>(%full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  %chosen = template.apply<@sampling.categorical_policy>(%unused, %unused, %full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (buffer, buffer, i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
   template.return %chosen : i32
+}
+
+template.def<@sampling.full_nucleus.workspace> device @sampling_full_nucleus_workspace() -> (buffer, buffer) {
+  %key_bytes = index.constant 2048 : offset
+  %weight_bytes = index.constant 1024 : offset
+  %key_storage = buffer.alloca<workgroup> align(8) %key_bytes : buffer
+  %weight_storage = buffer.alloca<workgroup> align(4) %weight_bytes : buffer
+  template.return %key_storage, %weight_storage : buffer, buffer
 }
 
 template.def<@sampling.categorical_full_nucleus> device @sampling_categorical_full_nucleus(%bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
-  %full = scalar.constant true : i1
-  %chosen = template.apply<@sampling.categorical_policy>(%full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  %key_storage, %weight_storage = template.apply<@sampling.full_nucleus.workspace>() : () -> (buffer, buffer)
+  %chosen = template.apply<@sampling.full_nucleus.draw>(%key_storage, %weight_storage, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (buffer, buffer, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
   template.return %chosen : i32
 }
 
-template.def<@sampling.categorical_policy> device @sampling_categorical_policy(%full_nucleus: i1, %bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+template.def<@sampling.full_nucleus.draw> device @sampling_full_nucleus_draw(%key_storage: buffer, %weight_storage: buffer, %bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
+  %full = scalar.constant true : i1
+  %chosen = template.apply<@sampling.categorical_policy>(%key_storage, %weight_storage, %full, %bf16_storage, %columns_value, %logits, %logits_origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (buffer, buffer, i1, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  template.return %chosen : i32
+}
+
+template.def<@sampling.categorical_policy> device @sampling_categorical_policy(%key_storage: buffer, %weight_storage: buffer, %full_nucleus: i1, %bf16_storage: i1, %columns_value: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32) {
   %columns = index.assume %columns_value [range(%columns_value, 1, 16777216)] : index
   %origin = index.constant 0 : offset
   %begin = index.constant 0 : index
@@ -287,18 +484,38 @@ template.def<@sampling.categorical_policy> device @sampling_categorical_policy(%
   }
   %true = scalar.constant true : i1
   %false = scalar.constant false : i1
-  %minimum = template.apply<@sampling.reduce_key>(%local_min, %true) : (i64, i1) -> (i64)
-  %maximum = template.apply<@sampling.reduce_key>(%local_max, %false) : (i64, i1) -> (i64)
   %maximum_logit = kernel.workgroup.reduce<maxnumf> %local_logit : f32
   %greedy = scalar.cmpf oeq, %temperature, %c0 : f32
   %single = scalar.cmpi eq, %top_k, %one32 : i32
   %deterministic = scalar.ori %greedy, %single : i1
-  %selected = scf.if %deterministic -> (i32) {
+  %max_k = scalar.constant 32 : i32
+  %max_columns = index.constant 8192 : index
+  %requested = scalar.cmpi ugt, %top_k, %one32 : i32
+  %bounded_k = scalar.cmpi ule, %top_k, %max_k : i32
+  %rank_fits = scalar.andi %requested, %bounded_k : i1
+  %row_fits = index.cmp ule, %columns, %max_columns : index
+  %bounded_row = scalar.andi %rank_fits, %row_fits : i1
+  %full_row = scalar.andi %full_nucleus, %bounded_row : i1
+  %stochastic = scalar.cmpf ogt, %temperature, %c0 : f32
+  %use_shortlist = scalar.andi %full_row, %stochastic : i1
+  %missing = scalar.constant -1 : i32
+  %shortlisted = scf.if %use_shortlist -> (i32) {
+    %winner = template.apply<@sampling.shortlist>(%key_storage, %weight_storage, %bf16_storage, %columns, %logits, %logits_origin, %excluded_id, %local_max, %maximum_logit, %temperature, %top_p, %top_k, %seed, %position) : (buffer, buffer, i1, index, buffer, offset, i32, i64, f32, f32, f32, i32, i64, i64) -> (i32)
+    scf.yield %winner : i32
+  } else {
+    scf.yield %missing : i32
+  }
+  %found = scalar.cmpi ne, %shortlisted, %missing : i32
+  %maximum = template.apply<@sampling.reduce_key>(%local_max, %false) : (i64, i1) -> (i64)
+  %resolved = scalar.ori %deterministic, %found : i1
+  %selected = scf.if %resolved -> (i32) {
     %inverse = scalar.trunci %maximum : i64 to i32
     %all_bits = scalar.constant -1 : i32
     %id = scalar.xori %inverse, %all_bits : i32
-    scf.yield %id : i32
+    %winner = scf.select %deterministic, %id, %shortlisted : i32
+    scf.yield %winner : i32
   } else {
+    %minimum = template.apply<@sampling.reduce_key>(%local_min, %true) : (i64, i1) -> (i64)
     %cap_requested = scalar.cmpi ne, %top_k, %zero32 : i32
     %vocabulary = index.cast %columns : index to i32
     %has_exclusion = scalar.cmpi ult, %excluded_id, %vocabulary : i32

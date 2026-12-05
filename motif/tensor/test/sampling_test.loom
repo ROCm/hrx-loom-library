@@ -7,6 +7,8 @@ template.decl @sampling.categorical_f32(%columns: index, %logits: buffer, %logit
 
 template.decl @sampling.categorical_excluding_f32(%columns: index, %logits: buffer, %logits_origin: offset, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
 
+template.decl @sampling.categorical_full_nucleus(%bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
 // The integer counter contract has its own exact known-answer checks.
 // This oracle independently evaluates the race with F64 logarithms; it never
 // calls the device sampler's key, support-partition, or race implementation.
@@ -481,5 +483,124 @@ check.case public @reference_log_values {
   %actual6 = func.call @reference_log(%input6) : (f64) -> (f64)
   %expected6 = check.literal value(2.8523629042865366) : f64
   check.expect.approximate actual(%actual6) expected(%expected6) atol(1.0000000000000001e-15) rtol(2e-14) nan(different) : f64, f64
+  check.return
+}
+
+kernel.def @sample_full_nucleus(%columns: index) {
+  %unit = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%threads, %unit, %unit) : index
+} launch(%bf16: i1, %columns: index, %logits: buffer, %excluded_id: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %token = template.apply<@sampling.categorical_full_nucleus>(%bf16, %columns, %logits, %origin, %excluded_id, %temperature, %top_p, %top_k, %seed, %position) : (i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+  %thread = kernel.workitem.id<x> : index
+  %leader_index = index.constant 0 : index
+  %leader = index.cmp eq, %thread, %leader_index : index
+  scf.if %leader {
+    %result = buffer.view %output[%origin] : buffer -> view<1xi32>
+    view.store %token, %result[0] : i32, view<1xi32>
+  }
+  kernel.return
+}
+
+// Draw from an analytically known prefix of equal-weight IDs. The independent
+// Philox reference determines which ID wins within that support.
+func.def @equal_weight_reference(%offset: i32, %stride: i32, %limit: index, %seed: i64, %position: i64, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %unit = scalar.constant 1.0 : f32
+  %negative = scalar.constant -inf : f32
+  %unused, %winner = scf.for %i = [%zero to %limit step %one](%best = %negative : f32, %id = %offset : i32) -> (f32, i32) {
+    %ordinal = index.cast %i : index to i32
+    %distance = scalar.muli %ordinal, %stride : i32
+    %token = scalar.addi %offset, %distance : i32
+    %race = func.call @reference_race(%unit, %unit, %unit, %seed, %position, %token) : (f32, f32, f32, i64, i64, i32) -> (f32)
+    %better = scalar.cmpf ogt, %race, %best : f32
+    %next = scf.select %better, %race, %best : f32
+    %next_id = scf.select %better, %token, %id : i32
+    scf.yield %next, %next_id : f32, i32
+  }
+  %result = buffer.view %output[%origin] : buffer -> view<1xi32>
+  view.store %winner, %result[0] : i32, view<1xi32>
+  func.return
+}
+
+// Excluding ID zero leaves 512 unit weights in ascending ID order.
+func.def @flat_nucleus_reference(%bf16: i1, %columns: index, %logits: buffer, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64, %output: buffer) {
+  %mass = scalar.constant 512.0 : f32
+  %fraction = scalar.mulf %mass, %top_p : f32
+  %ceiling = scalar.fptosi %fraction : f32 to i32
+  %count32 = scalar.minsi %ceiling, %top_k : i32
+  %count = index.cast %count32 : i32 to index
+  %first = scalar.constant 1 : i32
+  func.call @equal_weight_reference(%first, %first, %count, %seed, %position, %output) : (i32, i32, index, i64, i64, buffer)
+  func.return
+}
+
+// The 127 permitted maxima have IDs 63, 95, ... and unit weight. All lower
+// scores contribute about 74.5 more. Exactly 20 maxima fit at p=0.1.
+func.def @striped_nucleus_reference(%bf16: i1, %columns: index, %logits: buffer, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64, %output: buffer) {
+  %first = scalar.constant 63 : i32
+  %stride = scalar.constant 32 : i32
+  %count = index.constant 20 : index
+  func.call @equal_weight_reference(%first, %stride, %count, %seed, %position, %output) : (i32, i32, index, i64, i64, buffer)
+  func.return
+}
+
+func.def @bounded_draw(%trial: index, %random_seed: i64, %random_position: i64) -> (f32, i64, i64) {
+  %fraction = scalar.constant 0.039999999100000003 : f32
+  %boundary = scalar.constant 0.03125 : f32
+  %edge = scalar.constant 0.031249998099999999 : f32
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %is_edge = index.cmp eq, %trial, %c1 : index
+  %is_exact = index.cmp eq, %trial, %c2 : index
+  %near = scf.select %is_edge, %edge, %fraction : f32
+  %p = scf.select %is_exact, %boundary, %near : f32
+  // With seed 3 at position 0, ID 16 wins at the boundary, ID 7 just below.
+  %check_boundary = scalar.ori %is_exact, %is_edge : i1
+  %three = scalar.constant 3 : i64
+  %zero = scalar.constant 0 : i64
+  %seed = scf.select %check_boundary, %three, %random_seed : i64
+  %position = scf.select %check_boundary, %zero, %random_position : i64
+  func.return %p, %seed, %position : f32, i64, i64
+}
+
+check.scenario public @bounded_full_nucleus {
+  check.trial[8](%trial: index, %entropy: check.entropy) {
+    %random_seed = check.entropy.read %entropy[0] : check.entropy -> i64
+    %random_position = check.entropy.read %entropy[1] : check.entropy -> i64
+    %temperature = check.literal value(1.0) : f32
+    %top_k = check.literal value(30) : i32
+    %output = check.generate.fill value(-1) : tensor<1xi32>
+    %small = check.literal value(513) : index
+    %flat = check.generate.fill value(0.0) : tensor<513xf32>
+    %f32_scores = check.literal value(false) : i1
+    %exclude_zero = check.literal value(0) : i32
+    %p, %seed, %position = check.generate<@bounded_draw>(%trial, %random_seed, %random_position) : (index, i64, i64) -> (f32, i64, i64)
+    check.compare<@sample_full_nucleus, @flat_nucleus_reference>[%small](%f32_scores, %small, %flat, %exclude_zero, %temperature, %p, %top_k, %seed, %position, %output) : [index](i1, index, tensor<513xf32>, i32, f32, f32, i32, i64, i64, tensor<1xi32>) -> () {
+      check.expect.equal actual(%output) expected(%output) : tensor<1xi32>
+    }
+  }
+  check.return
+}
+
+check.scenario public @concentrated_full_nucleus {
+  check.trial[8](%trial: index, %entropy: check.entropy) {
+    %seed = check.entropy.read %entropy[0] : check.entropy -> i64
+    %position = check.entropy.read %entropy[1] : check.entropy -> i64
+    %temperature = check.literal value(1.0) : f32
+    %top_k = check.literal value(30) : i32
+    %output = check.generate.fill value(-1) : tensor<1xi32>
+    %large = check.literal value(4097) : index
+    %striped = check.generate.iota offset(0.0) step(1.0) period(32) : tensor<4097xbf16>
+    %bf16_scores = check.literal value(true) : i1
+    %exclude_peak = check.literal value(31) : i32
+    %tenth = check.literal value(0.10000000000000001) : f32
+    check.compare<@sample_full_nucleus, @striped_nucleus_reference>[%large](%bf16_scores, %large, %striped, %exclude_peak, %temperature, %tenth, %top_k, %seed, %position, %output) : [index](i1, index, tensor<4097xbf16>, i32, f32, f32, i32, i64, i64, tensor<1xi32>) -> () {
+      check.expect.equal actual(%output) expected(%output) : tensor<1xi32>
+    }
+  }
   check.return
 }
