@@ -281,7 +281,7 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_books(con
   const unsigned* span = spans + ordinal * 4;
   // A short final block repeats its last real input. Causal waveform history
   // only publishes its live prefix; stale ring entries must never be decoded.
-  unsigned frame = span[1] + (local < span[3] ? local : span[3] - 1);
+  unsigned frame = span[1] + (local < span[3] ? local : span[3] ? span[3] - 1 : 0);
   const unsigned short* codes = stream + origin + fish::batch::code_index(span[0], frame, stride);
   unsigned row = ordinal * frames + local;
   float result = 0.0f;
@@ -290,7 +290,7 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_books(con
     // The tower emits 12-bit codes. Its residual vocabulary is larger than the
     // DAC's. Only the waveform lookup saturates; prompt replay keeps the code.
     unsigned last = book ? 1023 : 4095;
-    unsigned code = codes[book];
+    unsigned code = span[3] ? codes[book] : 0;
     unsigned entry = start + (code < last ? code : last);
     float sum = 0.0f;
     for (unsigned d = 0; d < 8; ++d) {

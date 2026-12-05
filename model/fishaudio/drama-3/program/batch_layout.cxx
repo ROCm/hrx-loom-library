@@ -10,7 +10,9 @@ namespace t = loom::type;
 namespace batch = fish::batch;
 
 [[loom::inline]] t::index fish_prompt_rows() { return t::index{batch::prompt_rows}; }
-[[loom::inline]] t::offset fish_prediction_feedback_offset() { return t::offset{batch::feedback_at}; }
+[[loom::inline]] t::offset fish_delivery_offset() { return t::offset{batch::delivery_at}; }
+[[loom::inline]] t::offset fish_native_pcm_offset() { return t::offset{batch::pcm_at}; }
+[[loom::inline]] t::offset fish_playback_rows_offset() { return t::offset{batch::prediction_bytes}; }
 [[loom::inline]] t::index fish_batch_slots() { return t::index{batch::slots}; }
 [[loom::inline]] unsigned long long fish_prompt_bytes() { return batch::prompt_bytes; }
 [[loom::inline]] t::offset fish_span_offset() { return t::offset{batch::spans_at}; }

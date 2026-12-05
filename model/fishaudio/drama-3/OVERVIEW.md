@@ -2,6 +2,8 @@
 
 Drama 3 turns stage-directed dialogue into mono speech at 44,100 Hz. A reference recording sets the voice, and previously synthesized speech can condition a later request. Each 2,048 samples correspond to one semantic code and nine residual acoustic codes. The service streams the first frame as soon as it is decoded and groups up to four frames in later deliveries.
 
+The predictor keeps the last four acoustic packets with each live stream. It feeds them directly to both the next prediction and the waveform decoder, even as requests enter or leave a batch. Each audio delivery carries its actual sample count. A request that asks for a reusable take also receives its accepted acoustic codes.
+
 ## Synthesize speech
 
 Use a Loom SDK with speech service version 3. From this checkout, fetch the streaming preset and start the service.

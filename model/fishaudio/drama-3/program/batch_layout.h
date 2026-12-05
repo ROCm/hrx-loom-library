@@ -27,10 +27,8 @@ constexpr unsigned step_at = 20;
 constexpr unsigned original_rows_at = 24;
 // Each original request keeps its step limit as completed rows leave the batch.
 constexpr unsigned limits_at = 32;
-// Each GPU prediction first writes full labels. The following feedback table
-// holds ten compact codes per original request and prediction step.
-constexpr unsigned feedback_at = slots * label_bytes;
-constexpr unsigned short end_code = 0xffff;
+// Accepted frames per original row, including rows that already emitted EOS.
+constexpr unsigned accepted_counts_at = limits_at + slots * sizeof(unsigned);
 constexpr unsigned end_token = 248046;
 constexpr unsigned spans_at = 64;
 // A prefix transfer shares the 16-byte span record used by the other stages.
@@ -55,6 +53,32 @@ constexpr unsigned dac_members_at = seeds_at + 64;
 constexpr unsigned query_tile_rows = 16;
 constexpr unsigned query_tiles = (prompt_rows + query_tile_rows - 1) / query_tile_rows + slots - 1;
 constexpr unsigned query_tiles_at = dac_members_at + 64;
+// The DAC reads two words per original ordinal. The remaining words before
+// the prompt tile table describe this batch's contiguous completion.
+constexpr unsigned delivery_at = dac_members_at + slots * 2 * sizeof(unsigned);
+struct Delivery {
+  // Acoustic frames per waveform row (one for onset, four for sustained speech).
+  unsigned width;
+  // Nonzero when rows carry a playback plan after the prediction workspace.
+  unsigned playback;
+  // Size of each completion record, including any requested acoustic codes.
+  unsigned record_bytes;
+  // Byte origin of the contiguous readback in the device output.
+  unsigned origin;
+  // Number of bytes covering every completion record and its PCM.
+  unsigned length;
+  // Bit for each original ordinal whose caller requested a portable take.
+  unsigned take_mask;
+};
+static_assert(sizeof(Delivery) <= query_tiles_at - delivery_at);
+// A result begins with the accepted frame count and delivered sample count.
+constexpr unsigned result_header = 2 * sizeof(unsigned);
+constexpr unsigned max_result = result_header + frames_per_chunk * code_bytes;
+// The predictor writes compact metadata immediately before native or processed
+// PCM. The constant native origin keeps the DAC's output binding direct.
+constexpr unsigned pcm_at = (slots * max_result + 63u) & ~63u;
+constexpr unsigned samples_per_frame = 2048;
+
 constexpr unsigned rows_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;
 
 // A prediction publishes a packet once. Prediction and waveform consumers
