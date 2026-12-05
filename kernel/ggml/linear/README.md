@@ -18,7 +18,9 @@ original output-major weights and publish F32 results. A subgroup owns one
 output channel. Lanes read packets of 32 F16 coefficients when the width
 permits, or eight coefficients for narrow F16 and Q8_0 rows. One weight
 packet serves up to four activation rows. Q8_0 applies
-the scale in each original 34-byte weight block. F16 can add an F32 bias per
+the scale in each original 34-byte weight block. Its residual entry adds one
+F32 value per live output element before storing the result. The residual and
+result have the same row-major shape. F16 can add a broadcast F32 bias per
 output channel as it publishes. Its row span lets one count describe several
 frames per stream. Both grid axes can stride within the caller's workgroup
 budget.
