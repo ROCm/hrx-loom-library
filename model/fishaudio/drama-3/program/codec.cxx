@@ -21,6 +21,12 @@ LOOM_TEMPLATE_DECL("audio.publish_history")
 void publish_history(Index worker, Index workers, Index frames, Index capacity, Index lanes, Index lane,
                      Index first_slot, Buffer input, Offset input_origin, Buffer history, Offset history_origin);
 
+LOOM_TEMPLATE_DECL("audio.pcm16.store")
+unsigned short store_pcm(float sample, Buffer output, Offset origin, Index samples, Index element);
+
+LOOM_TEMPLATE_DECL("audio.pcm16.finish_tile")
+void finish_pcm_tile(unsigned short status, Buffer output, Offset origin, Index samples, Index tile);
+
 namespace {
 
 constexpr unsigned group_size = 64;
@@ -116,10 +122,11 @@ static inline fish::Configuration pcm_grid(unsigned rows, unsigned frames) {
 }
 }  // namespace
 
-extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned input_rate, unsigned slot_stride) {
+extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, Buffer output, unsigned frames, unsigned input_rate, unsigned slot_stride) {
   LOOM_WORKGROUP float window[(group_size + pcm_history) * pcm_pitch];
   unsigned row = kernel::workgroup::id.y;
   unsigned lane = kernel::workitem::id.x;
+  Offset output_origin{row * (frames + (frames + group_size - 1) / group_size) * sizeof(short)};
   unsigned position = members[2 * row + 1] * input_rate;
   unsigned slot = members[2 * row];
   for (unsigned first = kernel::workgroup::id.x * group_size; first < frames; first += kernel::workgroup::count.x * group_size) {
@@ -139,13 +146,14 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
       }
     }
     kernel::workgroup::barrier();
+    unsigned short status = 0;
     if (lane < count) {
       unsigned available = position + first + lane;
       unsigned first_tap = available < pcm_history ? pcm_history - available : 0;
       float sample = pcm_sample(window + lane * pcm_pitch, weights, first_tap);
-      output[row * frames + first + lane] = math::tanhf(sample + bias[0]);
+      status = store_pcm(math::tanhf(sample + bias[0]), output, output_origin, Index{frames}, Index{first + lane});
     }
-    kernel::workgroup::barrier();
+    finish_pcm_tile(status, output, output_origin, Index{frames}, Index{first / group_size});
   }
 }
 

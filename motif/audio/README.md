@@ -32,3 +32,7 @@ one-lane window and publishes the chronological tail. Each worker owns
 distinct destinations. A partial ring update preserves earlier samples for
 the next block. The caller orders publication after all readers of the old
 history and controls its own startup padding.
+
+## Streaming PCM16
+
+A waveform producer can publish PCM16 from its final sample calculation. Each row starts with little-endian signed samples and ends with one validity word per 64 samples. The model uses `audio.pcm16.row_bytes` to size the row. A one-dimensional workgroup of up to 64 threads owns a tile. Each thread calls `audio.pcm16.store` for its samples and keeps the largest returned status. All threads then call `audio.pcm16.finish_tile` together. The CPU checks `audio.pcm16.valid` for the published prefix before passing the sample span to the consumer. The validity words keep nonfinite synthesis results observable while allowing every PCM16 code, including both clipping rails.

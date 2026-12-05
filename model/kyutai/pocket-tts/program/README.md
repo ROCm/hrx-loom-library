@@ -16,11 +16,12 @@ elastic device. A warm synthesis restores that prefix. Each performance
 advances its own mutable decoder and sampler state.
 
 Numerical commands compose FlowLM and Mimi with explicit checkpoint keys and
-tensor layouts. Activations and outputs use F32 channel/time order. FlowLM and
+tensor layouts. Decoder activations use F32 channel/time order. FlowLM and
 voice encoding retain F64 reductions; Mimi waveform decoding selects F32
 reductions. A generation output row contains one F32 EOS score followed by
-1,920 mono samples. The host converts accepted samples to the requested audio
-encoding and publishes them after completion.
+1,920 mono PCM16 samples and their tile status words. The startup fade writes
+directly into the packed row. Retirement checks the live samples before the
+server publishes them.
 
 Batch membership separates transient packed rows from persistent request rows.
 Every numerical wrapper receives offsets and strides; zero parameter strides

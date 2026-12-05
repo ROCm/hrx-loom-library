@@ -1,0 +1,130 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// An output row holds interleaved S16LE samples followed by one i16 status per
+// 64 samples. The final producer writes both while its F32 sample is live.
+// Retiring a row only reads the status of tiles containing published samples.
+func.def public pure @audio.pcm16.row_bytes(%samples: i64) -> (i64) {
+  %tail = scalar.constant 63 : i64
+  %shift = scalar.constant 6 : i64
+  %rounded = scalar.addi %samples, %tail : i64
+  %tiles = scalar.shrui %rounded, %shift : i64
+  %words = scalar.addi %samples, %tiles : i64
+  %two = scalar.constant 2 : i64
+  %bytes = scalar.muli %words, %two : i64
+  func.return %bytes : i64
+}
+
+// Encode one sample and return zero on success. A nonfinite sample returns
+// 64 minus its position in the tile, so max retains the earliest failure.
+// Scale and round in F32. Clipping before conversion keeps both signed rails
+// representable and scalar.roundf gives half-away-from-zero at ties.
+template.decl @audio.pcm16.store(%sample: f32, %row: buffer, %origin: offset, %samples: index, %element: index) -> (i16)
+
+template.def<@audio.pcm16.store> device @audio_pcm16_store(%sample: f32, %row: buffer, %origin: offset, %samples: index, %element: index) -> (i16) {
+  %values = buffer.view %row[%origin] : buffer -> view<[%samples]xi16>
+  %bits = scalar.bitcast %sample : f32 to i32
+  %mask = scalar.constant 2139095040 : i32
+  %exponent = scalar.andi %bits, %mask : i32
+  %invalid = scalar.cmpi eq, %exponent, %mask : i32
+  %silence = scalar.constant 0.0 : f32
+  %valid = scf.select %invalid, %silence, %sample : f32
+  %low = scalar.constant -1.0 : f32
+  %high = scalar.constant 0.999969482421875 : f32
+  %lower = scalar.maxnumf %valid, %low : f32
+  %clipped = scalar.minnumf %lower, %high : f32
+  %scale = scalar.constant 32768.0 : f32
+  %scaled = scalar.mulf %clipped, %scale : f32
+  %rounded = scalar.roundf %scaled : f32
+  %encoded = scalar.fptosi %rounded : f32 to i32
+  %pcm = scalar.trunci %encoded : i32 to i16
+  %position = index.assume %element [ge(%element, 0), lt(%element, %samples)] : index
+  view.store %pcm, %values[%position] : i16, view<[%samples]xi16>
+  %position32 = index.cast %element : index to i32
+  %mask32 = scalar.constant 63 : i32
+  %local = scalar.andi %position32, %mask32 : i32
+  %width32 = scalar.constant 64 : i32
+  %reverse = scalar.subi %width32, %local : i32
+  %code = scalar.trunci %reverse : i32 to i16
+  %zero = scalar.constant 0 : i16
+  %status = scf.select %invalid, %code, %zero : i16
+  template.return %status : i16
+}
+
+// A workgroup owns a complete 64-sample tile, or the final partial tile.
+// Each lane contributes the greatest failure code among the samples it owns.
+template.decl @audio.pcm16.finish_tile(%status: i16, %row: buffer, %origin: offset, %samples: index, %tile: index)
+
+template.def<@audio.pcm16.finish_tile> device @audio_pcm16_finish_tile(%status: i16, %row: buffer, %origin: offset, %samples: index, %tile: index) {
+  %lane = kernel.workitem.id<x> : index
+  %zero = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %zero : index
+  %bytes = index.constant 128 : offset
+  %scratch = buffer.alloca<workgroup> align(4) %bytes : buffer
+  %origin_zero = index.constant 0 : offset
+  %failures = buffer.view %scratch[%origin_zero] : buffer -> view<64xi16>
+  %worker = index.assume %lane [ge(%lane, 0), lt(%lane, 64)] : index
+  view.store %status, %failures[%worker] : i16, view<64xi16>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %leader {
+    %actual = kernel.workgroup.size<x> : index
+    %workers = index.assume %actual [ge(%actual, 1), le(%actual, 64)] : index
+    %clear = scalar.constant 0 : i16
+    %step = index.constant 1 : index
+    %flag = scf.for %i = [%zero to %workers step %step](%prior = %clear : i16) -> (i16) {
+      %lane_flag = view.load %failures[%i] : view<64xi16> -> i16
+      %next = scalar.maxui %prior, %lane_flag : i16
+      scf.yield %next : i16
+    }
+    %width = index.constant 64 : index
+    %tail = index.constant 63 : index
+    %rounded = index.add %samples, %tail : index
+    %tiles = index.div %rounded, %width : index
+    %word = index.constant 2 : offset
+    %pcm_bytes = index.scale %samples, %word : index, offset -> offset
+    %flags_offset = index.add %origin, %pcm_bytes : offset
+    %flags = buffer.view %row[%flags_offset] : buffer -> view<[%tiles]xi16>
+    %position = index.assume %tile [ge(%tile, 0), lt(%tile, %tiles)] : index
+    view.store %flag, %flags[%position] : i16, view<[%tiles]xi16>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  template.return
+}
+
+// A short terminal block can publish any prefix of the allocated sample row.
+func.def public @audio.pcm16.valid(%row: buffer, %origin: i64, %samples: i64, %live: i64) -> (i1) {
+  %two = scalar.constant 2 : i64
+  %bytes = scalar.muli %samples, %two : i64
+  %start = scalar.addi %origin, %bytes : i64
+  %bounded = scalar.assume %start [ge(%start, 0)] : i64
+  %offset = index.cast %bounded : i64 to offset
+  %prefix = scalar.assume %live [ge(%live, 0), le(%live, %samples)] : i64
+  %count = index.cast %prefix : i64 to index
+  %capacity = index.cast %samples : i64 to index
+  %tail = index.constant 63 : index
+  %width = index.constant 64 : index
+  %rounded = index.add %count, %tail : index
+  %available = index.add %capacity, %tail : index
+  %capacity_tiles = index.div %available, %width : index
+  %required = index.div %rounded, %width : index
+  %tiles = index.assume %required [ge(%required, 0), le(%required, %capacity_tiles)] : index
+  %flags = buffer.view %row[%offset] : buffer -> view<[%capacity_tiles]xi16>
+  %zero = index.constant 0 : index
+  %one = index.constant 1 : index
+  %clear = scalar.constant 0 : i16
+  %flags_or = scf.for %i = [%zero to %tiles step %one](%previous = %clear : i16) -> (i16) {
+    %flag = view.load %flags[%i] : view<[%capacity_tiles]xi16> -> i16
+    %first = index.mul %i, %width : index
+    %remaining = index.sub %count, %first : index
+    %covered = index.min %remaining, %width : index
+    %suffix = index.sub %width, %covered : index
+    %limit = index.cast %suffix : index to i32
+    %code = scalar.extui %flag : i16 to i32
+    %failed = scalar.cmpi ugt, %code, %limit : i32
+    %failed16 = scalar.extui %failed : i1 to i16
+    %combined = scalar.ori %previous, %failed16 : i16
+    scf.yield %combined : i16
+  }
+  %valid = scalar.cmpi eq, %flags_or, %clear : i16
+  func.return %valid : i1
+}
