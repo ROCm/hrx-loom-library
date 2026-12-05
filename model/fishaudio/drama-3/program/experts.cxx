@@ -14,26 +14,35 @@ constexpr unsigned hidden = 2048;
 }  // namespace
 #define FISH_KERNEL(grid) extern "C" [[loom::kernel(fish::grid), loom::fastmath]]
 
+// One subgroup ranks the entire row on wave32 and wave64 machines. A
+// workgroup reduction covers the same 32 workers on narrower subgroup targets.
+static inline fish::Configuration route_grid(unsigned rows, unsigned, unsigned) {
+  return {{1, rows, 1}, {32, 1, 1}};
+}
+
 // Softmax is monotonic. Selecting on logits first and normalizing only the
 // winners gives Fish's renormalized top eight without exposing middle rows.
-FISH_KERNEL(rows_xy) void fish_route(const float* logits, int* ids, float* weights) {
+extern "C" [[loom::kernel(route_grid), loom::fastmath]]
+void fish_route(const float* logits, int* ids, float* weights) {
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
-  float values[experts / threads];
-  [[loom::unroll]] for (unsigned j = 0; j < experts / threads; ++j)
-    values[j] = logits[row * experts + j * threads + lane];
+  constexpr unsigned route_width = 32;
+  bool one_subgroup = k::subgroup::size() >= route_width;
+  float values[experts / route_width];
+  [[loom::unroll]] for (unsigned j = 0; j < experts / route_width; ++j)
+    values[j] = logits[row * experts + j * route_width + lane];
   float best_logit = 0.0f, mass = 0.0f, mine = 0.0f;
   [[loom::unroll]] for (unsigned rank = 0; rank < selected; ++rank) {
     float local = values[0];
-    [[loom::unroll]] for (unsigned j = 1; j < experts / threads; ++j)
+    [[loom::unroll]] for (unsigned j = 1; j < experts / route_width; ++j)
       local = m::maximumf(local, values[j]);
-    float score = k::workgroup::reduce::maximumf(local);
+    float score = one_subgroup ? k::subgroup::reduce::maximumf(local) : k::workgroup::reduce::maximumf(local);
     unsigned id = experts;
-    [[loom::unroll]] for (unsigned j = 0; j < experts / threads; ++j)
-      if (values[j] == score && j * threads + lane < id) id = j * threads + lane;
-    unsigned winner = k::workgroup::reduce::minui(id);
-    [[loom::unroll]] for (unsigned j = 0; j < experts / threads; ++j)
-      if (j * threads + lane == winner) values[j] = -__builtin_inff();
+    [[loom::unroll]] for (unsigned j = 0; j < experts / route_width; ++j)
+      if (values[j] == score && j * route_width + lane < id) id = j * route_width + lane;
+    unsigned winner = one_subgroup ? k::subgroup::reduce::minui(id) : k::workgroup::reduce::minui(id);
+    [[loom::unroll]] for (unsigned j = 0; j < experts / route_width; ++j)
+      if (j * route_width + lane == winner) values[j] = -__builtin_inff();
     if (rank == 0) best_logit = score;
     float p = m::approximate::expf(score - best_logit);
     mass += p;

@@ -41,12 +41,21 @@ template<unsigned Rows, class W>
   for (unsigned column = first_column; column < outputs; column += column_step) {
     unsigned weight = column * inputs;
     float sum[Rows] = {};
-    for (unsigned d = lane; d < inputs; d += threads) {
+    constexpr unsigned panel_width = 4 * threads;
+    unsigned full_width = inputs - inputs % panel_width;
+    auto accumulate = [&](unsigned d) {
       float w = float(weights[weight + d]);
       [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
         sum[j] += w * x[origins[j] + d];
       }
+    };
+    for (unsigned base = 0; base < full_width; base += panel_width) {
+      [[loom::unroll]] for (unsigned packet = 0; packet < 4; ++packet)
+        accumulate(base + packet * threads + lane);
     }
+    unsigned remaining = inputs - full_width;
+    for (unsigned d = lane; d < remaining; d += threads)
+      accumulate(full_width + d);
     [[loom::unroll]] for (unsigned j = 0; j < Rows; ++j) {
       float result = k::workgroup::reduce::addf(sum[j]);
       if (lane == 0 && (Rows == 1 || row + j < rows))
