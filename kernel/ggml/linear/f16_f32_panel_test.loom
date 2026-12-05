@@ -1,8 +1,11 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// Widths 256 and 280 exercise wide and narrow packets on full and bounded
-// grids. Nine rows cover two banks and a tail.
+// Short and long rows cover both packet widths, complete pairs, and subgroup
+// tails. A single worker must traverse all five output columns. Inactive
+// activation rows retain their sentinels in both output buffers.
+kernel.decl @ggml_linear_f16_f32_vector(%channels: i32, %budget: i32) launch(%inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer)
+
 kernel.decl @ggml_linear_f16_f32_panel(%entries: i32, %channels: i32, %span: i32, %budget: i32) launch(%count: buffer, %frames: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @ggml_linear_f16_f32_panel_bias(%entries: i32, %channels: i32, %span: i32, %budget: i32) launch(%count: buffer, %frames: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer)
@@ -15,7 +18,25 @@ func.def pure @test_width(%setting: index) -> (index) {
   %parity = index.andi %setting, %c1 : index
   %aligned = index.cmp eq, %parity, %c0 : index
   %width = scf.select %aligned, %regular, %uneven : index
-  func.return %width : index
+  %c4 = index.constant 4 : index
+  %wide = index.constant 6240 : index
+  %narrow = index.constant 1576 : index
+  %long_width = scf.select %aligned, %wide, %narrow : index
+  %long_row = index.cmp uge, %setting, %c4 : index
+  %inputs = scf.select %long_row, %long_width, %width : index
+  func.return %inputs : index
+}
+
+func.def pure @test_span(%setting: index) -> (index) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %multiframe = index.cmp uge, %setting, %c2 : index
+  %short_width = index.cmp ult, %setting, %c4 : index
+  %panel = scalar.andi %multiframe, %short_width : i1
+  %span = scf.select %panel, %c3, %c1 : index
+  func.return %span : index
 }
 
 func.def @set_count(%setting: index, %trial: index, %count: buffer) {
@@ -23,11 +44,8 @@ func.def @set_count(%setting: index, %trial: index, %count: buffer) {
   %entries = index.cast %trial : index to i32
   %header = buffer.view %count[%origin] : buffer -> view<3xi32>
   view.store %entries, %header[0] : i32, view<3xi32>
-  %c1 = scalar.constant 1 : i32
-  %c3 = scalar.constant 3 : i32
-  %c2 = index.constant 2 : index
-  %short = index.cmp ult, %setting, %c2 : index
-  %span = scf.select %short, %c1, %c3 : i32
+  %span_index = func.call pure @test_span(%setting) : (index) -> (index)
+  %span = index.cast %span_index : index to i32
   view.store %span, %header[1] : i32, view<3xi32>
   %width = func.call pure @test_width(%setting) : (index) -> (index)
   %width32 = index.cast %width : index to i32
@@ -37,8 +55,6 @@ func.def @set_count(%setting: index, %trial: index, %count: buffer) {
 
 command.def @dispatch(%setting: index) launch(%count: buffer, %input: buffer, %weight: buffer, %bias: buffer, %plain: buffer, %biased: buffer) {
   %origin = index.constant 0 : offset
-  %c1 = index.constant 1 : index
-  %c3 = index.constant 3 : index
   %inputs = func.call pure @test_width(%setting) : (index) -> (index)
   %outputs = index.constant 5 : index
   %channels = scalar.constant 5 : i32
@@ -46,12 +62,19 @@ command.def @dispatch(%setting: index) launch(%count: buffer, %input: buffer, %w
   %single = scalar.constant 1 : i32
   %c2 = index.constant 2 : index
   %short = index.cmp ult, %setting, %c2 : index
-  %span = scf.select %short, %c1, %c3 : index
+  %span = func.call pure @test_span(%setting) : (index) -> (index)
   %span32 = index.cast %span : index to i32
   %budget = scf.select %short, %full, %single : i32
   %header = buffer.view %count[%origin] : buffer -> view<3xi32>
   %entries = view.load %header[0] : view<3xi32> -> i32
-  kernel.launch @ggml_linear_f16_f32_panel[%entries, %channels, %span32, %budget](%count, %span, %inputs, %outputs, %input, %weight, %plain) : [i32, i32, i32, i32](buffer, index, index, index, buffer, buffer, buffer)
+  %c0 = scalar.constant 0 : i32
+  %single_entry = scalar.cmpi eq, %entries, %single : i32
+  %single_frame = scalar.cmpi eq, %span32, %single : i32
+  %one_row = scalar.andi %single_entry, %single_frame : i1
+  %columns = scf.select %one_row, %channels, %c0 : i32
+  %panel_rows = scf.select %one_row, %c0, %entries : i32
+  kernel.launch @ggml_linear_f16_f32_vector[%columns, %budget](%inputs, %outputs, %input, %weight, %plain) : [i32, i32](index, index, buffer, buffer, buffer)
+  kernel.launch @ggml_linear_f16_f32_panel[%panel_rows, %channels, %span32, %budget](%count, %span, %inputs, %outputs, %input, %weight, %plain) : [i32, i32, i32, i32](buffer, index, index, index, buffer, buffer, buffer)
   kernel.launch @ggml_linear_f16_f32_panel_bias[%entries, %channels, %span32, %budget](%count, %span, %inputs, %outputs, %input, %weight, %bias, %biased) : [i32, i32, i32, i32](buffer, index, index, index, buffer, buffer, buffer, buffer)
   command.return
 }
@@ -97,18 +120,19 @@ func.def @reference(%count: buffer, %input: buffer, %weight: buffer, %bias: buff
   func.return
 }
 
-check.scenario public @half_rows configure[4](%setting: index, %settings: check.entropy) {
+check.scenario public @half_rows configure[6](%setting: index, %settings: check.entropy) {
   check.trial[4](%trial: index, %entropy: check.entropy) {
+    %inputs = check.generate<@test_width>(%setting) : (index) -> (index)
     %xs = check.entropy.read %entropy[0] : check.entropy -> i64
     %ws = check.entropy.read %entropy[1] : check.entropy -> i64
     %count = check.generate.fill value(0) : tensor<3xi32>
     check.generate<@set_count>(%setting, %trial, %count) : (index, index, tensor<3xi32>) -> ()
-    %x = check.generate.random.uniform seed(%xs) range(-1.0 to 1.0) : tensor<9x280xf32>
-    %w = check.generate.random.uniform seed(%ws) range(-1.0 to 1.0) : tensor<5x280xf16>
+    %x = check.generate.random.uniform seed(%xs) range(-1.0 to 1.0) : tensor<9x[%inputs]xf32>
+    %w = check.generate.random.uniform seed(%ws) range(-1.0 to 1.0) : tensor<5x[%inputs]xf16>
     %b = check.generate.iota offset(-2.0) step(1.5) : tensor<5xf32>
     %y = check.generate.fill value(-77.0) : tensor<9x5xf32>
     %z = check.generate.fill value(44.0) : tensor<9x5xf32>
-    check.compare<@dispatch, @reference>[%setting](%count, %x, %w, %b, %y, %z) : [index](tensor<3xi32>, tensor<9x280xf32>, tensor<5x280xf16>, tensor<5xf32>, tensor<9x5xf32>, tensor<9x5xf32>) -> () {
+    check.compare<@dispatch, @reference>[%setting](%count, %x, %w, %b, %y, %z) : [index](tensor<3xi32>, tensor<9x[%inputs]xf32>, tensor<5x[%inputs]xf16>, tensor<5xf32>, tensor<9x5xf32>, tensor<9x5xf32>) -> () {
       check.expect.approximate actual(%y) expected(%y) atol(5.0000000000000004e-06) rtol(9.9999999999999995e-07) nan(different) : tensor<9x5xf32>, tensor<9x5xf32>
       check.expect.approximate actual(%z) expected(%z) atol(5.0000000000000004e-06) rtol(9.9999999999999995e-07) nan(different) : tensor<9x5xf32>, tensor<9x5xf32>
     }

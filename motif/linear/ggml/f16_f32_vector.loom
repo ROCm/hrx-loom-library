@@ -1,0 +1,98 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Consecutive lanes own consecutive K packets. A lane accumulates its packets
+// in increasing K order, including the partial band at the end of a row.
+func.def inline @ggml_f16_row_packet(%packets: index, %packet_width: index, %x: view<[%packets]x[%packet_width]xf32>, %w: view<[%packets]x[%packet_width]xf16>, %position: index, %prior: f32) -> (f32) {
+  %p = index.assume %position [ge(%position, 0), lt(%position, %packets)] : index
+  %activation = vector.load %x[%p, 0] : view<[%packets]x[%packet_width]xf32> -> vector<[%packet_width]xf32>
+  %half = vector.load %w[%p, 0] : view<[%packets]x[%packet_width]xf16> -> vector<[%packet_width]xf16>
+  %coefficients = vector.extf %half : vector<[%packet_width]xf16> to vector<[%packet_width]xf32>
+  %identity = scalar.constant 0.0 : f32
+  %products = vector.mulf<contract> %activation, %coefficients : vector<[%packet_width]xf32>
+  %dot = vector.reduce<addf> %products, %identity : vector<[%packet_width]xf32>, f32
+  %sum = scalar.addf<contract> %dot, %prior : f32
+  func.return %sum : f32
+}
+
+// A complete pair gives each lane two independent memory reads before it
+// needs either result. The one-row path carries a scalar accumulator.
+func.def inline @ggml_f16_single_column(%packet_width: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %bits = index.cttzi %packet_width : index
+  %packets = index.shrui %inputs, %bits : index
+  %origin = index.constant 0 : offset
+  %half = index.constant 2 : offset
+  %w_stride = index.scale %inputs, %half : index, offset -> offset
+  %w_origin = index.scale %column, %w_stride : index, offset -> offset
+  %x = buffer.view %input[%origin] : buffer -> view<[%packets]x[%packet_width]xf32>
+  %w = buffer.view %weight[%w_origin] : buffer -> view<[%packets]x[%packet_width]xf16>
+  %subgroup = target.subgroup.size : index
+  %lane = kernel.subgroup.lane.id : index
+  %bands = index.div %packets, %subgroup : index
+  %pairs = index.div %bands, %c2 : index
+  %stride = index.mul %c2, %subgroup : index
+  %identity = scalar.constant 0.0 : f32
+  %bulk = scf.for %pair = [%c0 to %pairs step %c1](%prior = %identity : f32) -> (f32) {
+    %base = index.mul %pair, %stride : index
+    %lo = index.add %base, %lane : index
+    %hi = index.add %lo, %subgroup : index
+    %a = func.call @ggml_f16_row_packet(%packets, %packet_width, %x, %w, %lo, %prior) : (index, index, view<[%packets]x[%packet_width]xf32>, view<[%packets]x[%packet_width]xf16>, index, f32) -> (f32)
+    %b = func.call @ggml_f16_row_packet(%packets, %packet_width, %x, %w, %hi, %a) : (index, index, view<[%packets]x[%packet_width]xf32>, view<[%packets]x[%packet_width]xf16>, index, f32) -> (f32)
+    scf.yield %b : f32
+  }
+  %trailing = index.andi %bands, %c1 : index
+  %has_full = index.cmp ne, %trailing, %c0 : index
+  %full = scf.if %has_full -> (f32) {
+    %base = index.mul %pairs, %stride : index
+    %p = index.add %base, %lane : index
+    %next = func.call @ggml_f16_row_packet(%packets, %packet_width, %x, %w, %p, %bulk) : (index, index, view<[%packets]x[%packet_width]xf32>, view<[%packets]x[%packet_width]xf16>, index, f32) -> (f32)
+    scf.yield %next : f32
+  } else {
+    scf.yield %bulk : f32
+  }
+  %remainder = index.rem %packets, %subgroup : index
+  %has_tail = index.cmp ult, %lane, %remainder : index
+  %value = scf.if %has_tail -> (f32) {
+    %base = index.mul %bands, %subgroup : index
+    %p = index.add %base, %lane : index
+    %next = func.call @ggml_f16_row_packet(%packets, %packet_width, %x, %w, %p, %full) : (index, index, view<[%packets]x[%packet_width]xf32>, view<[%packets]x[%packet_width]xf16>, index, f32) -> (f32)
+    scf.yield %next : f32
+  } else {
+    scf.yield %full : f32
+  }
+  %sum = kernel.subgroup.reduce<addf> %value : f32
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.if %leader {
+    %y = buffer.view %output[%origin] : buffer -> view<[%outputs]xf32>
+    view.store %sum, %y[%column] : f32, view<[%outputs]xf32>
+  }
+  func.return
+}
+
+// Each subgroup owns an output column. The grid strides across wider
+// matrices without changing the order of a row reduction.
+func.def public inline @ggml_f16_f32_vector(%inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %waves = kernel.subgroup.count : index
+  %group = kernel.workgroup.id<x> : index
+  %groups = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %first = index.madd %group, %waves, %wave : index
+  %step = index.mul %groups, %waves : index
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c32 = index.constant 32 : index
+  %mask = index.constant 31 : index
+  %tail = index.andi %inputs, %mask : index
+  %wide = index.cmp eq, %tail, %c0 : index
+  scf.for %column = [%first to %outputs step %step] {
+    scf.if %wide {
+      func.call @ggml_f16_single_column(%c32, %inputs, %outputs, %column, %input, %weight, %output) : (index, index, index, index, buffer, buffer, buffer)
+    } else {
+      func.call @ggml_f16_single_column(%c8, %inputs, %outputs, %column, %input, %weight, %output) : (index, index, index, index, buffer, buffer, buffer)
+    }
+  }
+  func.return
+}

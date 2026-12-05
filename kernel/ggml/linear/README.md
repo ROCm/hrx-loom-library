@@ -15,12 +15,19 @@ its target flag.
 
 The F16 and Q8_0 panels contract contiguous F32 activations against the
 original output-major weights and publish F32 results. A subgroup owns one
-output channel. Each lane reads eight adjacent coefficients and reuses them
-across up to four live rows. A lone row keeps one accumulator. Q8_0 applies
+output channel. Lanes read packets of 32 F16 coefficients when the width
+permits, or eight coefficients for narrow F16 and Q8_0 rows. One weight
+packet serves up to four activation rows. Q8_0 applies
 the scale in each original 34-byte weight block. F16 can add an F32 bias per
 output channel as it publishes. Its row span lets one count describe several
 frames per stream. Both grid axes can stride within the caller's workgroup
 budget.
+
+For a single contiguous F32 row, `ggml_linear_f16_f32_vector` takes the
+activation, original F16 weights, and F32 output directly. Its workload is
+the output-channel count and workgroup budget. A zero channel count skips
+the projection. Each lane reads two coefficient packets per iteration and
+accumulates them in their original order. Widths can be any multiple of eight.
 
 The small Q5_K/F16 entries fix a physical 16- or 32-row F32 input bank.
 Configuration supplies an enabled bit, K/N, and channel interleaving; execution
