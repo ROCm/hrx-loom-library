@@ -187,27 +187,6 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
   }
 }
 
-enum class Activation : unsigned { snake, add, layer_scale, gated_silu, gelu };
-
-extern "C" [[loom::kernel(fish::linear_grid), loom::fastmath]] void dac_point(const float* input, const float* parameter, const float* residual, float* output, const unsigned* cohort, unsigned elements_per_row, unsigned width, Activation op) {
-  unsigned count = cohort[0] * elements_per_row;
-  for (unsigned i = channel_id(); i < count; i += group_size * kernel::workgroup::count.x) {
-    float value = input[i];
-    switch (op) {
-      case Activation::snake: {
-        float alpha = parameter[i % width];
-        float sine = math::sinf(alpha * value);
-        output[i] = value + sine * sine / alpha;
-        break;
-      }
-      case Activation::add: output[i] = value + parameter[i]; break;
-      case Activation::layer_scale: output[i] = value * parameter[i % width] + residual[i]; break;
-      case Activation::gated_silu: output[i] = value / (1.0f + math::expf(-value)) * parameter[i]; break;
-      case Activation::gelu: output[i] = 0.5f * value * (1.0f + math::erff(value * 0.7071067811865475f)); break;
-    }
-  }
-}
-
 namespace {
 [[loom::inline]] float group_sum(float term, float* terms) {
   unsigned lane = kernel::workitem::id.x;

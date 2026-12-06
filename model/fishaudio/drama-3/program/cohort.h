@@ -30,7 +30,10 @@ static inline Configuration frames_xyz(unsigned rows, unsigned columns, unsigned
 static inline Configuration filter_grid(unsigned rows, unsigned columns, unsigned frames) {
   return {{columns, bounded(frames, columns * rows), rows}, {64, 1, 1}};
 }
+[[loom::inline]] static inline unsigned linear_groups(unsigned rows, unsigned elements) {
+  return bounded((rows * elements + 63) / 64, 1);
+}
 static inline Configuration linear_grid(unsigned rows, unsigned, unsigned elements) {
-  return {{bounded((rows * elements + 63) / 64, 1), 1, 1}, {64, 1, 1}};
+  return {{linear_groups(rows, elements), 1, 1}, {64, 1, 1}};
 }
 }  // namespace fish
