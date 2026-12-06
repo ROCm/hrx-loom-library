@@ -38,20 +38,36 @@ constexpr unsigned head_size = 64;
   return kernel::workgroup::id.x * group_size + kernel::workitem::id.x;
 }
 
+// Neighboring time groups use the same 64 output channels and the same phase
+// of the filter. Each phase produces one sample per input frame.
+static inline fish::Configuration upsample_grid(unsigned rows, unsigned frames, unsigned outputs, unsigned phases) {
+  unsigned columns = outputs / group_size + (outputs % group_size != 0);
+  unsigned planes = rows * phases;
+  unsigned groups = fish::bounded(frames, columns * planes);
+  // A panel with live samples needs one group even if the planes exhaust the budget.
+  if (frames && !groups) groups = 1;
+  return {{groups, columns, planes}, {group_size, 1, 1}};
+}
+
 // The ring stores the preceding input frames. The read and publish operations
 // are separate dispatches because time workgroups may still read the old tail.
 // slot_stride is the resident spacing in F32 elements, including other state.
 template<bool Transpose, bool Depthwise>
 [[loom::inline]] void convolution(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) {
-  unsigned channel = channel_id();
-  unsigned packed = kernel::workgroup::id.z;
+  unsigned channel = Transpose ? unsigned(kernel::workgroup::id.y) * group_size + unsigned(kernel::workitem::id.x) : channel_id();
   if (channel >= outputs) return;
+  unsigned plane = kernel::workgroup::id.z;
+  unsigned packed = Transpose ? plane / spacing : plane;
+  unsigned phase = Transpose ? plane % spacing : 0;
   unsigned position = members[2 * packed + 1] * input_rate;
   unsigned output_frames = Transpose ? frames * spacing : frames;
-  for (unsigned time = kernel::workgroup::id.y; time < output_frames; time += kernel::workgroup::count.y) {
+  unsigned first = Transpose ? unsigned(kernel::workgroup::id.x) : unsigned(kernel::workgroup::id.y);
+  unsigned step = Transpose ? unsigned(kernel::workgroup::count.x) : unsigned(kernel::workgroup::count.y);
+  for (unsigned frame = first; frame < frames; frame += step) {
     float sum = 0.0f;
-    for (unsigned tap = Transpose ? time % spacing : 0; tap < taps; tap += Transpose ? spacing : 1) {
-      int source = Transpose ? (int(time) - int(tap)) / int(spacing) : int(time) - int((taps - 1 - tap) * spacing);
+    int source_frame = int(frame);
+    for (unsigned tap = phase; tap < taps; tap += Transpose ? spacing : 1) {
+      int source = Transpose ? source_frame : int(frame) - int((taps - 1 - tap) * spacing);
       if (source >= 0 || (retained && unsigned(-source) <= position)) {
         const float* samples = source >= 0 ? input : history + members[2 * packed] * slot_stride;
         unsigned row = source >= 0 ? packed * frames + unsigned(source)
@@ -60,22 +76,24 @@ template<bool Transpose, bool Depthwise>
           sum += samples[row * inputs + channel] * float(weights[tap * outputs + channel]);
         } else {
           const float* activation = samples + row * inputs;
-          const _Float16* filter = weights + tap * inputs * outputs + channel;
-          // The lanes share an input channel and read adjacent output weights.
-          // Issue independent loads across channels while retiring the dot in order.
+          // The prepared bank fits in 32-bit element indices. Lanes read
+          // adjacent outputs and accumulate their input channels in order.
+          unsigned first_weight = tap * inputs * outputs + channel;
           constexpr unsigned panel = 16;
           unsigned full = inputs / panel * panel;
           for (unsigned base = 0; base < full; base += panel) {
             [[loom::unroll, loom::schedule("interleaved")]] for (unsigned i = 0; i < panel; ++i) {
-              sum += activation[base + i] * float(filter[(base + i) * outputs]);
+              sum += activation[base + i] * float(weights[first_weight + (base + i) * outputs]);
             }
           }
           for (unsigned k = full; k < inputs; ++k) {
-            sum += activation[k] * float(filter[k * outputs]);
+            sum += activation[k] * float(weights[first_weight + k * outputs]);
           }
         }
       }
+      if (Transpose) --source_frame;
     }
+    unsigned time = Transpose ? frame * spacing + phase : frame;
     output[(packed * output_frames + time) * outputs + channel] = has_bias ? sum + bias[channel] : sum;
   }
 }
@@ -86,13 +104,13 @@ template<bool Transpose, bool Depthwise>
 
 // Packed weights are [tap, input, output], with the output channel contiguous
 // across lanes. The depthwise bank has one weight per tap and channel.
-#define FISH_CONVOLUTION(name, transpose, depthwise) \
-  FISH_KERNEL void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) { \
+#define FISH_CONVOLUTION(name, grid, transpose, depthwise) \
+  extern "C" [[loom::kernel(grid), loom::fastmath]] void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) { \
     convolution<transpose, depthwise>(input, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate, slot_stride); \
   }
-FISH_CONVOLUTION(dac_conv, false, false)
-FISH_CONVOLUTION(dac_up, true, false)
-FISH_CONVOLUTION(dac_depthwise, false, true)
+FISH_CONVOLUTION(dac_conv, fish::filter_grid, false, false)
+FISH_CONVOLUTION(dac_up, upsample_grid, true, false)
+FISH_CONVOLUTION(dac_depthwise, fish::filter_grid, false, true)
 #undef FISH_CONVOLUTION
 
 // Publish at most one full ring. Each destination is written by exactly one
