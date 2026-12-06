@@ -4,10 +4,25 @@
 #include "cohort.h"
 #include <stdfloat>
 #include <loomcxx/scalar.h>
+#include <loomcxx/template.h>
+#include <loomcxx/vector.h>
 
 namespace k = loom::kernel;
 namespace m = loom::scalar;
 namespace a = loom::scalar::approximate;
+
+using Fragment = float __attribute__((ext_vector_type(32)));
+using Matrix = loom::type::buffer<float>;
+using Offset = loom::type::offset;
+struct StateUpdate {
+  // The caller's 32 consecutive keys of one value column.
+  Fragment state;
+  // Query dot product summed across all four fragments of the column.
+  float output;
+};
+
+LOOM_TEMPLATE_DECL("gated_delta.update_128")
+StateUpdate update_column(Fragment prior, Fragment query, Fragment key, float value, float decay, float beta);
 
 namespace {
 constexpr unsigned threads = 64;
@@ -15,6 +30,56 @@ constexpr unsigned width = 128;
 constexpr unsigned value_heads = 32;
 constexpr unsigned value_width = value_heads * width;
 constexpr unsigned channels = 8192;
+constexpr unsigned cluster_size = 4;
+constexpr unsigned fragment_keys = width / cluster_size;
+
+static inline fish::Configuration scan_grid(unsigned streams) {
+  return {{value_width / (threads / cluster_size), streams, 1}, {threads, 1, 1}};
+}
+static inline fish::Configuration step_grid(unsigned rows) {
+  return {{value_heads, rows, 1}, {width, 1, 1}};
+}
+
+// State is indexed by resident slot and layer. Queries, gates, and output
+// use the compact row index, which can change every time a voice is offered.
+[[loom::inline]] auto state_fragment(Matrix matrix, Offset slot_at, unsigned layer, unsigned column, unsigned key) {
+  unsigned element = (layer * value_width + column) * width + key;
+  return loom::buffer::view<fragment_keys>(matrix, slot_at + Offset{element * sizeof(float)}, {});
+}
+
+struct HeadInput {
+  // This cluster lane's normalized query fragment.
+  Fragment query;
+  // Corresponding normalized key fragment.
+  Fragment key;
+  // Beginning of the packed value row, after all query and key heads.
+  const float* values;
+  // Multiplier for the carried matrix.
+  float decay;
+  // Gate on the residual for this head.
+  float beta;
+
+  [[loom::inline]] StateUpdate advance(Fragment prior, unsigned column) const {
+    return update_column(prior, query, key, values[column], decay, beta);
+  }
+};
+
+[[loom::inline]] HeadInput head_input(const float* qkv, const float* gates, unsigned row, unsigned head, unsigned key) {
+  const float* input = qkv + row * channels;
+  unsigned at = head / 2 * width + key;
+  auto q = loom::buffer::view<fragment_keys>(input + at, {});
+  auto k = loom::buffer::view<fragment_keys>(input + value_width / 2 + at, {});
+  unsigned gate = 2 * (row * value_heads + head);
+  return {loom::vector::load<Fragment>(q, {0}), loom::vector::load<Fragment>(k, {0}),
+          input + value_width, gates[gate], gates[gate + 1]};
+}
+
+[[loom::inline, loom::fastmath]] float inverse_rms(float square) {
+  return a::rsqrtf(k::workgroup::reduce::addf(square) / float(width) + 1.0e-6f);
+}
+[[loom::inline, loom::fastmath]] float gated_output(float x, float inverse, std::bfloat16_t gain, float z) {
+  return (x * inverse * float(gain)) * a::siluf(z);
+}
 }  // namespace
 #define FISH_KERNEL(grid) extern "C" [[loom::kernel(fish::grid), loom::fastmath]]
 
@@ -104,16 +169,67 @@ FISH_KERNEL(row_panels) void fish_gdn_filter_step(const unsigned* rows, const fl
   filter_channels<true>(rows, qkv, taps, history, result, layer, slot_stride);
 }
 
+// Prompt rows for one slot stay in order. Each four-lane cluster keeps its
+// column in registers throughout the span and publishes the matrix once.
+extern "C" [[loom::kernel(scan_grid)]] void fish_gdn_scan(const unsigned* spans, const float* qkv, const float* gates,
+    Matrix matrix, float* output, unsigned layer, Offset slot_stride) {
+  const unsigned* span = spans + k::workgroup::id.y * 4;
+  unsigned lane = k::workitem::id.x;
+  unsigned column = k::workgroup::id.x * (threads / cluster_size) + lane / cluster_size;
+  unsigned key = (lane % cluster_size) * fragment_keys;
+  auto storage = state_fragment(matrix, loom::index::scale(loom::type::index{span[0]}, slot_stride), layer, column, key);
+  Fragment state = span[1] ? loom::vector::load<Fragment>(storage, {0}) : Fragment{};
+  unsigned begin = span[2], end = begin + span[3];
+  for (unsigned row = begin; row < end; ++row) {
+    auto input = head_input(qkv, gates, row, column / width, key);
+    StateUpdate next = input.advance(state, column);
+    state = next.state;
+    if (lane % cluster_size == 0) output[row * value_width + column] = next.output;
+  }
+  loom::vector::store(state, storage, {0});
+}
+
+// A prediction contributes one row per live slot. Keeping its whole head
+// in one workgroup lets the gate consume the column outputs in shared memory.
+extern "C" [[loom::kernel(step_grid), loom::fastmath]] void fish_gdn_step(const unsigned* rows, const float* qkv, const float* gates,
+    Matrix matrix, float* output, const float* z, const std::bfloat16_t* gamma, unsigned layer, Offset slot_stride) {
+  LOOM_WORKGROUP float answers[width];
+  unsigned row = k::workgroup::id.y, head = k::workgroup::id.x, lane = k::workitem::id.x;
+  unsigned key = (lane % cluster_size) * fragment_keys;
+  Offset slot_at = loom::index::scale(loom::type::index{rows[4 * row]}, slot_stride);
+  bool continuing = rows[4 * row + 1] != 0;
+  auto input = head_input(qkv, gates, row, head, key);
+  // All lanes reach the clustered reductions together on every strip.
+  constexpr unsigned columns_per_strip = width / cluster_size;
+  for (unsigned strip = 0; strip < cluster_size; ++strip) {
+    unsigned c = strip * columns_per_strip + lane / cluster_size;
+    unsigned column = head * width + c;
+    auto storage = state_fragment(matrix, slot_at, layer, column, key);
+    Fragment state = continuing ? loom::vector::load<Fragment>(storage, {0}) : Fragment{};
+    StateUpdate next = input.advance(state, column);
+    loom::vector::store(next.state, storage, {0});
+    if (lane % cluster_size == 0) answers[c] = next.output;
+  }
+  k::workgroup::barrier();
+  float square = 0.0f;
+  if (lane < width / 2) {
+    float x = answers[lane], y = answers[lane + width / 2];
+    square = x * x + y * y;
+  }
+  float inverse = inverse_rms(square);
+  unsigned at = (row * value_heads + head) * width + lane;
+  output[at] = gated_output(answers[lane], inverse, gamma[lane], z[at]);
+}
+
 FISH_KERNEL(row_panels) void fish_gdn_output(const float* answer, const float* z, const std::bfloat16_t* gamma, float* output) {
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
   for (unsigned head = k::workgroup::id.x; head < value_heads; head += k::workgroup::count.x) {
     unsigned base = row * value_width + head * width;
     float x = answer[base + lane], y = answer[base + lane + threads];
-    float square = k::workgroup::reduce::addf(x * x + y * y);
-    float inverse = a::rsqrtf(square / float(width) + 1.0e-6f);
-    output[base + lane] = (x * inverse * float(gamma[lane])) * a::siluf(z[base + lane]);
-    output[base + lane + threads] = (y * inverse * float(gamma[lane + threads])) * a::siluf(z[base + lane + threads]);
+    float inverse = inverse_rms(x * x + y * y);
+    output[base + lane] = gated_output(x, inverse, gamma[lane], z[base + lane]);
+    output[base + lane + threads] = gated_output(y, inverse, gamma[lane + threads], z[base + lane + threads]);
   }
 }
 #undef FISH_KERNEL
