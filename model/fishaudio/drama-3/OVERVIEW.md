@@ -13,7 +13,9 @@ loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --output=./dram
 loom-serve --model=./drama-3/model.json --device=rdna://0 --workers=12 --listen=127.0.0.1:8080
 ```
 
-The default `streaming` preset selects `english-acoustic-q8`. At model load the GPU packs the acoustic predictor's projection weights into Q8_0 blocks. This reduces resident weight memory and speeds up synthesis. For the checkpoint's original F16 acoustic projections, select `--variant=english`. Both variants use the same GGUF, tokenizer, voice references, and portable takes. Switching precision can change the performance of a line even with the same seed.
+The default `streaming` preset selects `english-acoustic-q8`. At model load the GPU packs the acoustic predictor's projection weights into Q8_0 blocks. This reduces resident weight memory and speeds up synthesis. For the checkpoint's original F16 acoustic projections, select `--variant=english`. Both variants use the same GGUF, tokenizer, voice references, and portable takes. Switching acoustic precision can change how the speaker delivers a line, even with the same seed.
+
+Both profiles store the forty expert router matrices in BF16 and accumulate their scores in F32. Every router coefficient in the pinned checkpoint has an exact BF16 representation, bringing the resident router weights from 80 MiB to 40 MiB.
 
 ```sh
 loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --variant=english --output=./drama-3-f16

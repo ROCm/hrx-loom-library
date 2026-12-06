@@ -83,7 +83,7 @@ void fish_project_bf16(const float* input, const std::bfloat16_t* weights, float
 // normalized rows. The last workgroup owns the shared score. The others
 // stride over routed experts when a large prompt caps the grid width.
 extern "C" [[loom::kernel(expert_gate_grid), loom::fastmath]]
-void fish_project_expert_gates(const float* input, const float* router, float* scores, const unsigned* cohort,
+void fish_project_expert_gates(const float* input, const std::bfloat16_t* router, float* scores, const unsigned* cohort,
                                unsigned inputs, unsigned experts, const float* shared_gate, float* shared_score) {
   unsigned group = k::workgroup::id.x;
   unsigned route_groups = k::workgroup::count.x - 1;
