@@ -54,7 +54,8 @@ template<class Read>
 
 // Prompt rows contain the tokenizer ID and all ten acoustic labels. The
 // backbone hears book one immediately. The acoustic tower receives books two
-// through nine as a side input only on its first shared layer.
+// through nine as a side input only on its first shared layer. The resident
+// acoustic table starts at book one; the semantic embedding comes from words.
 template<class Code>
 [[loom::inline, loom::fastmath]] static void embed_frame(unsigned token, Code code, const std::bfloat16_t* words,
     const _Float16* acoustic, float* backbone, float* side) {
@@ -64,10 +65,10 @@ template<class Code>
     float extra = 0.0f;
     if (token - speech_start < vocab) {
       unsigned first = code(1);
-      word = (word + float(acoustic[(vocab + first) * hidden + c])) * 0.7071067811865475f;
+      word = (word + float(acoustic[first * hidden + c])) * 0.7071067811865475f;
       [[loom::unroll]] for (unsigned book = 2; book < books; ++book) {
         unsigned id = code(book);
-        extra += float(acoustic[(book * vocab + id) * hidden + c]);
+        extra += float(acoustic[((book - 1) * vocab + id) * hidden + c]);
       }
     }
     backbone[row * hidden + c] = word;
