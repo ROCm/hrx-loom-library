@@ -17,7 +17,10 @@ constexpr unsigned row_bytes = 16;
 constexpr unsigned books = 10;
 constexpr unsigned words_per_label = 1 + books;
 constexpr unsigned label_bytes = words_per_label * 4;
+// Prediction returns to the scheduler after at most this many frames.
 constexpr unsigned frames_per_chunk = 4;
+// The waveform can consume several previously accepted prediction batches.
+constexpr unsigned waveform_frames = 16;
 constexpr unsigned code_bytes = books * sizeof(unsigned short);
 
 // The VM plan and the initially uploaded GPU packet share this header.
@@ -46,6 +49,10 @@ struct VoiceTransfer {
 static_assert(sizeof(VoiceTransfer) == 16);
 constexpr unsigned members_at = spans_at + 64;
 constexpr unsigned options_at = members_at + 64;
+// The host plan uses the padding after the cohort members for the model's
+// stage ordinals, indexed by their speech role. Device kernels only read members.
+constexpr unsigned stages_at = members_at + slots * sizeof(unsigned);
+static_assert(stages_at + 9 * sizeof(unsigned) <= options_at);
 constexpr unsigned seeds_at = options_at + 64;
 constexpr unsigned dac_members_at = seeds_at + 64;
 // A prompt records the first packed row of each 16-query tile. Starting a tile
@@ -57,7 +64,7 @@ constexpr unsigned query_tiles_at = dac_members_at + 64;
 // the prompt tile table describe this batch's contiguous completion.
 constexpr unsigned delivery_at = dac_members_at + slots * 2 * sizeof(unsigned);
 struct Delivery {
-  // Acoustic frames per waveform row (one for onset, four for sustained speech).
+  // One, four, or sixteen acoustic frames per waveform row.
   unsigned width;
   // Nonzero when rows carry a playback plan after the prediction workspace.
   unsigned playback;
@@ -84,7 +91,7 @@ constexpr unsigned rows_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 
 // A prediction publishes a packet once. Prediction and waveform consumers
 // address it by its chronological frame and resident stream across cohort cuts.
 constexpr unsigned code_index(unsigned slot, unsigned frame, unsigned stride) {
-  return slot * stride + (frame % frames_per_chunk) * books;
+  return slot * stride + (frame % waveform_frames) * books;
 }
 constexpr unsigned current_at(unsigned rows) { return rows_at + rows * row_bytes; }
 constexpr unsigned next_at(unsigned rows) { return current_at(rows) + rows * label_bytes; }
@@ -106,7 +113,7 @@ constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(f
 constexpr unsigned playback_at = 171192640;
 constexpr unsigned playback_hop = 512;
 constexpr unsigned codes_at = playback_at + audio::playback::history_bytes<playback_hop>;
-constexpr unsigned stream_bytes = (codes_at + batch::frames_per_chunk * batch::code_bytes + 63u) & ~63u;
+constexpr unsigned stream_bytes = (codes_at + batch::waveform_frames * batch::code_bytes + 63u) & ~63u;
 constexpr unsigned voice_bytes(unsigned prefix_rows) {
   return prefix_rows ? recurrent_bytes + kv_planes * prefix_rows * kv_row_bytes : 0;
 }

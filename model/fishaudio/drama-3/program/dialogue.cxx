@@ -26,10 +26,16 @@ Bytes fish_seal(Read text, Read acoustic);
 
 namespace {
 constexpr unsigned context = fish::state::context;
-enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice, draining_playback };
+enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice, draining_playback, draining_codes };
 constexpr unsigned transfer_stage = 5;
 constexpr unsigned playback_stage = 6;
+constexpr unsigned waveform_stage = 7;
+constexpr unsigned buffered_prediction = 8;
+// Acoustic position up to which PCM has been published for this request.
+constexpr unsigned published_at = 36;
 constexpr unsigned rate_at = 40;
+// Build a full packet of playback credit after emitting the first frame.
+constexpr unsigned initial_frames = 1 + fish::batch::waveform_frames;
 constexpr unsigned hop = fish::state::playback_hop;
 constexpr unsigned samples_per_frame = fish::batch::samples_per_frame;
 namespace play = audio::playback;
@@ -231,6 +237,7 @@ Bytes fish_open_voice(Read transcript, Size samples) {
   store<unsigned>(state, 0, frames);
   store<unsigned>(state, 4, 0);
   store<unsigned>(state, 8, 0);
+  store<unsigned>(state, published_at, 0);
   store<unsigned>(state, 12, encoding_voice);
   store<unsigned>(state, 16, unsigned(samples));
   store<unsigned>(state, 20, unsigned(size(transcript)));
@@ -295,6 +302,7 @@ Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float 
   store<unsigned>(state, 24, capture);
   store<unsigned>(state, 28, unsigned(size(text)));
   store<unsigned>(state, 8, 0);
+  store<unsigned>(state, published_at, 0);
   unsigned prefix = 0;
   int row;
   if (size(voice)) {
@@ -342,6 +350,17 @@ Bytes fish_offer(Read state) {
     store<unsigned>(offer, 20, unsigned(kind == saving_prefix));
     return offer;
   }
+  unsigned published = load<unsigned>(state, published_at);
+  // A partial packet can be rendered only after EOS. The causal filter may
+  // pad past that point, and no later prediction will use that history.
+  if (kind == draining_codes || (kind == synthesis && frame - published == fish::batch::waveform_frames)) {
+    auto offer = make(16);
+    store<unsigned>(offer, 0, waveform_stage);
+    store<unsigned>(offer, 4, 1);
+    store<unsigned>(offer, 8, published);
+    store<unsigned>(offer, 12, frame - published);
+    return offer;
+  }
   if (kind == preparing_prefix) end = load<unsigned>(state, prefix_rows_at) + 1;
   if (kind == draining_playback) {
     auto offer = make(32);
@@ -358,7 +377,8 @@ Bytes fish_offer(Read state) {
   unsigned labels = prefill ? count + 1 : frame == 0 ? 1 : 0;
   unsigned payload = prefill ? 24 : 32;
   auto offer = make(payload + labels * row_bytes);
-  store<unsigned>(offer, 0, prefill ? 0 : 1);
+  bool buffered = frame != published;
+  store<unsigned>(offer, 0, prefill ? 0u : buffered ? buffered_prediction : 1u);
   store<unsigned>(offer, 4, count);
   store<unsigned>(offer, 8, prefill ? at : end - 1 + frame);
   store<unsigned>(offer, 12, frame);
@@ -373,11 +393,17 @@ Bytes fish_offer(Read state) {
 Bytes fish_cohort(Read ranges, Read offers) {
   unsigned sequences = bounded<capacity + 1>(unsigned(size(ranges) / 24)), row = 0;
   // All offers selected by the service have the same stage tag.
-  unsigned phase = load<unsigned>(offers, load<Size>(ranges, 8));
+  Size first = load<Size>(ranges, 8);
+  unsigned phase = load<unsigned>(offers, first);
+  // Peers already share waveform weights across their packed rows. A single
+  // native-speed voice can share those weights across time instead.
+  if (sequences == 1 && phase == 1 && load<unsigned>(offers, first + 12) >= initial_frames &&
+      !load<unsigned>(offers, first + 24)) phase = buffered_prediction;
   unsigned rows = phase == 0 ? max_rows : capacity;
   unsigned tiles = 0;
-  bool predict = phase == 1, drain = phase == playback_stage;
-  unsigned width = predict ? quantum : 0;
+  bool predict = phase == 1 || phase == buffered_prediction, drain = phase == playback_stage;
+  bool waveform = phase == waveform_stage;
+  unsigned width = waveform ? fish::batch::waveform_frames : predict ? quantum : 0;
   unsigned captures = 0;
   bool playback = drain;
   if (predict) {
@@ -394,7 +420,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   unsigned metadata = sequences * record;
   unsigned native_end = fish::batch::pcm_at + sequences * native_stride;
   unsigned start = drain ? 0 : playback ? native_end : fish::batch::pcm_at - metadata;
-  unsigned cursor = playback ? start + metadata : native_end;
+  unsigned cursor = playback || phase == buffered_prediction ? start + metadata : native_end;
   auto work = make(phase == 0 ? fish::batch::prompt_bytes : predict || drain ?
                    playback_rows + (playback ? sequences * sizeof(play::Row) : 0) : fish::batch::rows_at);
   store<unsigned>(work, 8, phase);
@@ -426,15 +452,15 @@ Bytes fish_cohort(Read ranges, Read offers) {
       ++row;
       continue;
     }
-    if (phase == 2) {
-      store<unsigned>(work, span + 8, frame);
-      store<unsigned>(work, span + 12, load<unsigned>(offers, off + 16));
+    if (waveform || phase == 2) {
+      store<unsigned>(work, span + 8, waveform ? s : frame);
+      store<unsigned>(work, span + 12, waveform ? frame : load<unsigned>(offers, off + 16));
       store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
       store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, absolute);
       ++row;
       continue;
     }
-    if (phase == 1) {
+    if (predict) {
       unsigned until_context = absolute + 1 < context ? context - 1 - absolute : 1;
       unsigned limit = width < until_context ? width : until_context;
       if (limit > audio_limit - frame) limit = audio_limit - frame;
@@ -469,7 +495,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   store<unsigned>(work, 0, row);
   store<unsigned>(work, 4, sequences);
   store<unsigned>(work, 12, tiles);
-  if (predict || drain) {
+  if (predict || drain || waveform) {
     constexpr unsigned at = fish::batch::delivery_at;
     store<unsigned>(work, at + __builtin_offsetof(Delivery, width), width);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, playback), unsigned(playback));
@@ -477,6 +503,8 @@ Bytes fish_cohort(Read ranges, Read offers) {
     store<unsigned>(work, at + __builtin_offsetof(Delivery, origin), start);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, length), cursor - start);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, take_mask), captures);
+  }
+  if (predict) {
     store<unsigned>(work, fish::batch::steps_at, width);
     store<unsigned>(work, fish::batch::step_at, 0);
     store<unsigned>(work, fish::batch::original_rows_at, sequences);
@@ -484,7 +512,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   return work;
 }
 Size fish_playback_position(Read state) {
-  return play::ready<hop>(Size(load<unsigned>(state, 8)) * samples_per_frame, play::unity + load<unsigned>(state, rate_at));
+  return play::ready<hop>(Size(load<unsigned>(state, published_at)) * samples_per_frame, play::unity + load<unsigned>(state, rate_at));
 }
 unsigned fish_playback_count(Read work, unsigned ordinal) {
   return load<unsigned>(work, playback_rows + ordinal * sizeof(play::Row) + __builtin_offsetof(play::Row, count));
@@ -502,6 +530,11 @@ unsigned fish_finish(Bytes state, bool final) {
 unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
   unsigned count = load<unsigned>(work, fish::batch::spans_at + 16 * ordinal + 12);
   unsigned phase = load<unsigned>(work, 8);
+  if (phase == waveform_stage) {
+    unsigned generated = load<unsigned>(state, 8);
+    store<unsigned>(state, published_at, generated);
+    return unsigned(load<unsigned>(state, 12) == draining_codes);
+  }
   if (phase == playback_stage) return 1;
   if (phase == transfer_stage) {
     store<unsigned>(state, 12, synthesis);
@@ -535,6 +568,11 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
   store<unsigned>(state, 8, frame);
   unsigned limit = load<unsigned>(work, fish::batch::limits_at + ordinal * 4);
   bool final = accepted < limit || frame == audio_limit || load<unsigned>(state, 0) + frame >= context;
+  if (phase != buffered_prediction) store<unsigned>(state, published_at, frame);
+  if (final && load<unsigned>(state, published_at) < frame) {
+    store<unsigned>(state, 12, draining_codes);
+    return 0;
+  }
   return fish_finish(state, final);
 }
 Bytes fish_completed_take(Read state) {

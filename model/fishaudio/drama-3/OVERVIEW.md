@@ -1,8 +1,8 @@
 # Fish Audio Drama 3
 
-Drama 3 turns stage-directed dialogue into mono speech at 44,100 Hz. A reference recording sets the voice, and previously synthesized speech can condition a later request. Each 2,048 samples correspond to one semantic code and nine residual acoustic codes. The service streams the first frame as soon as it is decoded and groups up to four frames in later deliveries.
+Drama 3 turns stage-directed dialogue into mono speech at 44,100 Hz. A reference recording sets the voice, and previously synthesized speech can condition a later request. Each 2,048 samples correspond to one semantic code and nine residual acoustic codes. The service streams the first frame as soon as it is decoded. During sustained speech it can combine several prediction batches into one waveform delivery.
 
-The predictor keeps the last four acoustic packets with each live stream. It feeds them directly to both the next prediction and the waveform decoder, even as requests enter or leave a batch. Each audio delivery carries its actual sample count. A request that asks for a reusable take also receives its accepted acoustic codes.
+The predictor keeps a sixteen-frame ring of acoustic codes with each live stream. It feeds them directly to both the next prediction and the waveform decoder, even as requests enter or leave a batch. Each audio delivery carries its actual sample count. A request that asks for a reusable take also receives its accepted acoustic codes.
 
 ## Synthesize speech
 

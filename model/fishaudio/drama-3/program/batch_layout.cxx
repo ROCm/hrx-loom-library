@@ -17,6 +17,7 @@ namespace batch = fish::batch;
 [[loom::inline]] unsigned long long fish_prompt_bytes() { return batch::prompt_bytes; }
 [[loom::inline]] t::offset fish_span_offset() { return t::offset{batch::spans_at}; }
 [[loom::inline]] t::offset fish_member_offset() { return t::offset{batch::members_at}; }
+[[loom::inline]] t::offset fish_stages_offset() { return t::offset{batch::stages_at}; }
 [[loom::inline]] t::offset fish_options_offset() { return t::offset{batch::options_at}; }
 [[loom::inline]] t::offset fish_sampler_offset() { return t::offset{batch::seeds_at}; }
 [[loom::inline]] t::offset fish_codec_member_offset() { return t::offset{batch::dac_members_at}; }
@@ -41,5 +42,11 @@ namespace batch = fish::batch;
 [[loom::inline]] unsigned long long fish_stream_bytes() { return fish::state::stream_bytes; }
 
 [[loom::inline]] unsigned long long fish_playback_capacity() {
-  return audio::playback::max_count<fish::state::playback_hop>(batch::frames_per_chunk * 2048);
+  constexpr unsigned immediate = batch::frames_per_chunk * batch::samples_per_frame;
+  constexpr unsigned sustained = batch::waveform_frames * batch::samples_per_frame;
+  constexpr unsigned capacity = audio::playback::max_count<fish::state::playback_hop>(immediate);
+  // A native packet owns the output alone. Its PCM and one validity word per
+  // 64 samples fit in the same readback reserved for variable-speed playback.
+  static_assert(sustained + sustained / 64 <= capacity);
+  return capacity;
 }
