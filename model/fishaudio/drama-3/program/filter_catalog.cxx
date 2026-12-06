@@ -6,7 +6,7 @@
 #include <loomcxx/scalar.h>
 
 namespace {
-enum Layout : unsigned { convolution, transpose, widen, widen_transpose, polyphase, centroid, matrix };
+enum Layout : unsigned { convolution, transpose, widen, widen_transpose, polyphase, centroid, matrix, tiled_convolution };
 // Each row maps an original GGUF tensor slice to its resident filter layout.
 struct Filter {
   // Length of the corresponding UTF-8 name in the concatenated name table.
@@ -96,13 +96,20 @@ template <unsigned N>
       }
       float inv = squares > 0.0 ? float(1.0 / loom::scalar::sqrtf(squares)) : 0.0f;
       static_cast<_Float16*>(output)[i] = static_cast<_Float16>(float(input[i]) * inv);
-    } else if (layout == polyphase) {
-      unsigned co = i % outputs;
-      unsigned phases = taps / 2;
-      unsigned filter_tap = i / (inputs * outputs * phases);
-      unsigned phase = (i / outputs) % phases;
-      unsigned input_channel = (i / (outputs * phases)) % inputs;
-      unsigned source = (input_channel * outputs + co) * taps + (1 - filter_tap) * phases + phase;
+    } else if (layout == tiled_convolution || layout == polyphase) {
+      // Each output owns 16 adjacent input coefficients in a reduction slab.
+      // A polyphase column selects both the output channel and its time phase.
+      unsigned phases = layout == polyphase ? taps / 2 : 1;
+      unsigned columns = outputs * phases;
+      unsigned slab_column = i / 16;
+      unsigned row = (slab_column / columns) * 16 + i % 16;
+      unsigned column = slab_column % columns;
+      unsigned channel = row % inputs;
+      unsigned tap = row / inputs;
+      // Checkpoint upsamplers store the two causal taps in reverse order.
+      unsigned source = layout == polyphase
+          ? (channel * outputs + column % outputs) * taps + (1 - tap) * phases + column / outputs
+          : (column * inputs + channel) * taps + tap;
       static_cast<_Float16*>(output)[i] = input[source];
     } else if (layout == widen) {
       static_cast<float*>(output)[i] = float(input[i]);
