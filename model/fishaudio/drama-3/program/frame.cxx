@@ -4,7 +4,9 @@
 #include "batch_layout.h"
 #include "cohort.h"
 #include <stdfloat>
+#include <loomcxx/numeric.h>
 #include <loomcxx/scalar.h>
+#include <loomcxx/vector.h>
 
 namespace batch = fish::batch;
 namespace k = loom::kernel;
@@ -16,9 +18,14 @@ constexpr unsigned books = 10;
 constexpr unsigned vocab = 4096;
 constexpr unsigned speech_start = 248099;
 constexpr unsigned threads = 64;
+constexpr unsigned rms_threads = 128;
 
 [[loom::inline]] unsigned channel() {
   return k::workgroup::id.x * threads + k::workitem::id.x;
+}
+
+[[loom::inline, loom::fastmath]] float inverse_rms(float lane_square_sum) {
+  return m::approximate::rsqrtf(k::workgroup::reduce::addf(lane_square_sum) / float(hidden) + 1.0e-6f);
 }
 
 // The checkpoint stores gamma minus one. Each workgroup owns a row or half-row.
@@ -26,7 +33,7 @@ constexpr unsigned threads = 64;
 // The learned scale and writable activation have distinct bindings, so gain
 // loads can overlap the reduction and output stores.
 template<class Read>
-[[loom::inline, loom::fastmath]] void normalize_row(const float* scale, float* output, Read read) {
+[[loom::inline, loom::fastmath]] void normalize_row(const std::bfloat16_t* scale, float* output, Read read) {
   constexpr unsigned channels_per_lane = hidden / threads;
   unsigned lane = k::workitem::id.x;
   float values[channels_per_lane];
@@ -36,10 +43,10 @@ template<class Read>
     values[i] = x;
     square += x * x;
   }
-  float inverse = m::approximate::rsqrtf(k::workgroup::reduce::addf(square) / float(hidden) + 1.0e-6f);
+  float inverse = inverse_rms(square);
   [[loom::unroll]] for (unsigned i = 0; i < channels_per_lane; ++i) {
     unsigned d = lane + i * threads;
-    output[d] = values[i] * inverse * (1.0f + scale[d]);
+    output[d] = values[i] * inverse * (1.0f + float(scale[d]));
   }
 }
 }
@@ -96,8 +103,8 @@ static inline fish::Configuration tower_input_grid(unsigned rows) {
 
 extern "C" [[loom::kernel(tower_input_grid), loom::fastmath]]
 void fish_tower_input_norm(const int* labels, const _Float16* embedding,
-    const float* side, const float* hidden_state, [[loom::noalias]] const float* embedding_scale,
-    [[loom::noalias]] const float* hidden_scale, [[loom::noalias]] float* output, unsigned book, unsigned first) {
+    const float* side, const float* hidden_state, [[loom::noalias]] const std::bfloat16_t* embedding_scale,
+    [[loom::noalias]] const std::bfloat16_t* hidden_scale, [[loom::noalias]] float* output, unsigned book, unsigned first) {
   unsigned row = k::workgroup::id.y;
   float* destination = output + row * (2 * hidden);
   if (k::workgroup::id.x == 1) {
@@ -121,11 +128,38 @@ void fish_tower_input_norm(const int* labels, const _Float16* embedding,
   }
 }
 
-FISH_KERNEL(rows_xy) void fish_rms(const float* input, [[loom::noalias]] const float* scale, [[loom::noalias]] float* output,
+static inline fish::Configuration rms_grid(unsigned rows, unsigned columns, unsigned work_per_row) {
+  return {{columns, rows * work_per_row, 1}, {rms_threads, 1, 1}};
+}
+
+// The first 64 lanes accumulate the same 32 squares in the same order as
+// the embedding row. All lanes then read packed gains and write four
+// consecutive channels. The activation row fits in 8 KiB across both passes.
+extern "C" [[loom::kernel(rms_grid), loom::fastmath]] void fish_rms(const float* input, [[loom::noalias]] const std::bfloat16_t* scale, [[loom::noalias]] float* output,
     unsigned stride, unsigned offset) {
+  constexpr unsigned channels = 4;
+  using Values = float __attribute__((ext_vector_type(channels)));
+  using Gains = std::bfloat16_t __attribute__((ext_vector_type(channels)));
   unsigned row = k::workgroup::id.y;
-  normalize_row(scale, output + row * stride + offset,
-                [=](unsigned d) { return input[row * hidden + d]; });
+  unsigned lane = k::workitem::id.x;
+  const float* row_input = input + row * hidden;
+  float square = 0.0f;
+  if (lane < threads) {
+    [[loom::unroll]] for (unsigned i = 0; i < hidden / threads; ++i) {
+      float value = row_input[lane + i * threads];
+      square += value * value;
+    }
+  }
+  float inverse = inverse_rms(square);
+  auto values = loom::buffer::view<hidden>(row_input, {});
+  auto gains = loom::buffer::view<hidden>(scale, {});
+  auto result = loom::buffer::view<hidden>(output + row * stride + offset, {});
+  [[loom::unroll]] for (unsigned i = 0; i < hidden / (rms_threads * channels); ++i) {
+    unsigned first = channels * (lane + i * rms_threads);
+    Values weight = loom::convert<Values>(loom::vector::load<Gains>(gains, {first}));
+    Values value = loom::vector::load<Values>(values, {first});
+    loom::vector::store((value * inverse) * (weight + 1.0f), result, {first});
+  }
 }
 
 FISH_KERNEL(row_panels) void fish_add(const float* x, const float* delta, float* y, unsigned width) {

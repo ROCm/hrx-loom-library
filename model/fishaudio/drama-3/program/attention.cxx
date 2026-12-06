@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cohort.h"
+#include <stdfloat>
 #include <loomcxx/scalar.h>
 
 namespace k = loom::kernel;
@@ -17,14 +18,14 @@ constexpr unsigned kv_width = groups * dim;
 
 // Both networks rotate the first 64 components. Qwen pairs its two halves.
 // The acoustic transformer pairs neighbors. The remaining 192 lanes pass through.
-[[loom::inline]] float rotated(const float* input, const float* scale, unsigned channel,
+[[loom::inline]] float rotated(const float* input, const std::bfloat16_t* scale, unsigned channel,
                                float inverse, unsigned position, bool interleaved) {
-  float value = input[channel] * inverse * (1.0f + scale[channel]);
+  float value = input[channel] * inverse * (1.0f + float(scale[channel]));
   if (channel >= 64) return value;
   unsigned pair = interleaved ? channel / 2 : channel % 32;
   bool second = interleaved ? (channel & 1) != 0 : channel >= 32;
   unsigned peer = interleaved ? channel ^ 1 : channel ^ 32;
-  float neighbor = input[peer] * inverse * (1.0f + scale[peer]);
+  float neighbor = input[peer] * inverse * (1.0f + float(scale[peer]));
   float angle = float(position) * m::approximate::expf(float(pair) * -0.5036904890924475f);
   return value * m::approximate::cosf(angle) + (second ? neighbor : -neighbor) * m::approximate::sinf(angle);
 }
@@ -38,7 +39,7 @@ constexpr unsigned kv_width = groups * dim;
 // layer owns a slice of the shared KV store. The first two row fields are slot
 // and absolute position. slot_stride counts F16 elements between resident slots.
 FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* k_projection,
-    const float* v_projection, const float* q_scale, const float* k_scale,
+    const float* v_projection, const std::bfloat16_t* q_scale, const std::bfloat16_t* k_scale,
     const unsigned* rows, float* queries_and_gate, _Float16* cache,
     unsigned context, unsigned slot_stride, unsigned layer, unsigned acoustic) {
   unsigned head = k::workgroup::id.x;
@@ -52,7 +53,7 @@ FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* 
   unsigned q_at = base + h * (acoustic ? dim : 2 * dim);
   unsigned key_at = acoustic ? base + 2 * query_width + h * dim : row * kv_width + h * dim;
   const float* input = is_query ? q_projection + q_at : k_projection + key_at;
-  const float* scale = is_query ? q_scale : k_scale;
+  const std::bfloat16_t* scale = is_query ? q_scale : k_scale;
   float square = 0.0f;
   for (unsigned d = lane; d < dim; d += threads) square += input[d] * input[d];
   float inverse = m::approximate::rsqrtf(k::workgroup::reduce::addf(square) / float(dim) + 1.0e-6f);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "cohort.h"
+#include <stdfloat>
 #include <loomcxx/scalar.h>
 
 namespace k = loom::kernel;
@@ -79,31 +80,31 @@ FISH_KERNEL(rows_xy) void fish_gdn_publish_tail(const unsigned* spans, const flo
   }
 }
 
-[[loom::inline, loom::fastmath]] static void compute_row_gates(const float* alpha, const float* beta, const float* a_log,
-    const float* bias, float* gates) {
+[[loom::inline, loom::fastmath]] static void compute_row_gates(const float* alpha, const float* beta, const std::bfloat16_t* a_log,
+    const std::bfloat16_t* bias, float* gates) {
   unsigned head = k::workitem::id.x;
   unsigned row = k::workgroup::id.y;
   if (head < value_heads) {
     unsigned at = row * value_heads + head;
-    gates[2 * at] = a::expf(-a::softplusf(alpha[at] + bias[head]) * a::expf(a_log[head]));
+    gates[2 * at] = a::expf(-a::softplusf(alpha[at] + float(bias[head])) * a::expf(float(a_log[head])));
     gates[2 * at + 1] = a::logisticf(beta[at]);
   }
 }
 
-FISH_KERNEL(rows_xy) void fish_gdn_gates(const float* alpha, const float* beta, const float* a_log,
-    const float* bias, float* gates) {
+FISH_KERNEL(rows_xy) void fish_gdn_gates(const float* alpha, const float* beta, const std::bfloat16_t* a_log,
+    const std::bfloat16_t* bias, float* gates) {
   compute_row_gates(alpha, beta, a_log, bias, gates);
 }
 
 FISH_KERNEL(row_panels) void fish_gdn_filter_step(const unsigned* rows, const float* qkv, const _Float16* taps,
     float* history, float* result, unsigned layer, unsigned slot_stride,
-    const float* alpha, const float* beta, const float* a_log, const float* bias, float* gates) {
+    const float* alpha, const float* beta, const std::bfloat16_t* a_log, const std::bfloat16_t* bias, float* gates) {
   // One workgroup covers all 32 gates for the row.
   if (k::workgroup::id.x == 0) compute_row_gates(alpha, beta, a_log, bias, gates);
   filter_channels<true>(rows, qkv, taps, history, result, layer, slot_stride);
 }
 
-FISH_KERNEL(row_panels) void fish_gdn_output(const float* answer, const float* z, const float* gamma, float* output) {
+FISH_KERNEL(row_panels) void fish_gdn_output(const float* answer, const float* z, const std::bfloat16_t* gamma, float* output) {
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
   for (unsigned head = k::workgroup::id.x; head < value_heads; head += k::workgroup::count.x) {
@@ -111,8 +112,8 @@ FISH_KERNEL(row_panels) void fish_gdn_output(const float* answer, const float* z
     float x = answer[base + lane], y = answer[base + lane + threads];
     float square = k::workgroup::reduce::addf(x * x + y * y);
     float inverse = a::rsqrtf(square / float(width) + 1.0e-6f);
-    output[base + lane] = (x * inverse * gamma[lane]) * a::siluf(z[base + lane]);
-    output[base + lane + threads] = (y * inverse * gamma[lane + threads]) * a::siluf(z[base + lane + threads]);
+    output[base + lane] = (x * inverse * float(gamma[lane])) * a::siluf(z[base + lane]);
+    output[base + lane + threads] = (y * inverse * float(gamma[lane + threads])) * a::siluf(z[base + lane + threads]);
   }
 }
 #undef FISH_KERNEL
