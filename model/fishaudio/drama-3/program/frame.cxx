@@ -88,18 +88,37 @@ FISH_KERNEL(row_panels) void fish_prediction_input(const unsigned* work, const u
   }
 }
 
-// Labels come from the prompt or from the previously sampled books. The
-// embedding occupies the first half of each [embedding, hidden] input row.
-FISH_KERNEL(rows_xy) void fish_tower_embedding_norm(const int* labels, const _Float16* embedding,
-    const float* side, [[loom::noalias]] const float* scale, [[loom::noalias]] float* output, unsigned book, unsigned first) {
+// Each row feeds the following projection as [normalized embedding, normalized
+// hidden state]. The two workgroups own disjoint halves of that same row.
+static inline fish::Configuration tower_input_grid(unsigned rows) {
+  return {{2, rows, 1}, {threads, 1, 1}};
+}
+
+extern "C" [[loom::kernel(tower_input_grid), loom::fastmath]]
+void fish_tower_input_norm(const int* labels, const _Float16* embedding,
+    const float* side, const float* hidden_state, [[loom::noalias]] const float* embedding_scale,
+    [[loom::noalias]] const float* hidden_scale, [[loom::noalias]] float* output, unsigned book, unsigned first) {
   unsigned row = k::workgroup::id.y;
+  float* destination = output + row * (2 * hidden);
+  if (k::workgroup::id.x == 1) {
+    normalize_row(hidden_scale, destination + hidden, [=](unsigned d) { return hidden_state[row * hidden + d]; });
+    return;
+  }
   const int* frame = labels + row * (books + 1);
   bool speech = unsigned(frame[0]) - speech_start < vocab;
-  unsigned code = speech ? unsigned(frame[1 + book]) : 0;
-  normalize_row(scale, output + row * (2 * hidden), [=](unsigned d) {
-    float x = speech ? float(embedding[code * hidden + d]) : 0.0f;
-    return first ? x + side[row * hidden + d] : x;
-  });
+  if (speech) {
+    unsigned code = unsigned(frame[1 + book]);
+    const _Float16* word = embedding + code * hidden;
+    if (first) {
+      normalize_row(embedding_scale, destination, [=](unsigned d) { return float(word[d]) + side[row * hidden + d]; });
+    } else {
+      normalize_row(embedding_scale, destination, [=](unsigned d) { return float(word[d]); });
+    }
+  } else if (first) {
+    normalize_row(embedding_scale, destination, [=](unsigned d) { return side[row * hidden + d]; });
+  } else {
+    normalize_row(embedding_scale, destination, [](unsigned) { return 0.0f; });
+  }
 }
 
 FISH_KERNEL(rows_xy) void fish_rms(const float* input, [[loom::noalias]] const float* scale, [[loom::noalias]] float* output,
