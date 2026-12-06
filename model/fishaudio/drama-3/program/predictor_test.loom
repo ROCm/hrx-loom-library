@@ -357,6 +357,92 @@ check.scenario public @repacked_recurrent_tails {
   check.return
 }
 
+kernel.decl @fish_gdn_filter_step(%packed_rows: i32, %groups: i32, %extent: i32) launch(%rows: buffer, %qkv: buffer, %taps: buffer, %history: buffer, %result: buffer, %layer: i32, %slot_stride: i32, %alpha: buffer, %beta: buffer, %a_log: buffer, %bias: buffer, %gates: buffer)
+
+command.def @recurrent_prediction_filter() launch(%rows: buffer, %input: buffer, %taps: buffer, %history: buffer, %filtered: buffer, %alpha: buffer, %beta: buffer, %log_a: buffer, %bias: buffer, %gates: buffer) {
+  %c2 = scalar.constant 2 : i32
+  %heads = scalar.constant 64 : i32
+  %c1 = scalar.constant 1 : i32
+  %layer = scalar.constant 0 : i32
+  %stride = scalar.constant 24576 : i32
+  kernel.launch @fish_gdn_filter_step[%c2, %heads, %c1](%rows, %input, %taps, %history, %filtered, %layer, %stride, %alpha, %beta, %log_a, %bias, %gates) : [i32, i32, i32](buffer, buffer, buffer, buffer, buffer, i32, i32, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Every channel receives 2 in the current frame, 4 in each retained frame,
+// and four weights of 1/4. Thus the wrapped row sees SiLU(3.5), the new row
+// SiLU(0.5). Each 128-wide query/key head has identical positive components.
+func.def @recurrent_filter_expected(%rows: buffer, %input: buffer, %taps: buffer, %history: buffer, %filtered: buffer, %alpha: buffer, %beta: buffer, %log_a: buffer, %bias: buffer, %gates: buffer) {
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 32768 : offset
+  %wrapped = index.constant 262144 : offset
+  buffer.copy %input[%origin], %history[%wrapped], %row_bytes
+  buffer.copy %input[%row_bytes], %history[%origin], %row_bytes
+  %q = scalar.constant 0.0078125 : f32
+  %k = scalar.constant 0.088388347648318447 : f32
+  %wrapped_input = scalar.constant 3.5 : f32
+  %new_input = scalar.constant 0.5 : f32
+  %old_v = scalar.siluf %wrapped_input : f32
+  %new_v = scalar.siluf %new_input : f32
+  %width = index.constant 8192 : offset
+  %values = index.constant 16384 : offset
+  %second_k = index.constant 40960 : offset
+  %second_v = index.constant 49152 : offset
+  buffer.fill %q, %filtered[%origin], %width : f32
+  buffer.fill %k, %filtered[%width], %width : f32
+  buffer.fill %old_v, %filtered[%values], %values : f32
+  buffer.fill %q, %filtered[%row_bytes], %width : f32
+  buffer.fill %k, %filtered[%second_k], %width : f32
+  buffer.fill %new_v, %filtered[%second_v], %values : f32
+  %probability = scalar.constant 0.75 : f32
+  %pairs = buffer.view %gates[%origin] : buffer -> view<64x2xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %gate_count = index.constant 64 : index
+  scf.for %gate = [%c0 to %gate_count step %c1] {
+    view.store %new_input, %pairs[%gate, 0] : f32, view<64x2xf32>
+    view.store %probability, %pairs[%gate, 1] : f32, view<64x2xf32>
+  }
+  func.return
+}
+
+// Row zero wraps slot two's three-tap history. Row one starts a new stream
+// in slot zero. Slot one must survive untouched.
+func.def @repacked_filter_rows(%rows: buffer) {
+  %origin = index.constant 0 : offset
+  %layout = buffer.view %rows[%origin] : buffer -> view<2x4xi32>
+  %c2 = scalar.constant 2 : i32
+  %c5 = scalar.constant 5 : i32
+  %c1 = scalar.constant 1 : i32
+  view.store %c2, %layout[0, 0] : i32, view<2x4xi32>
+  view.store %c5, %layout[0, 1] : i32, view<2x4xi32>
+  view.store %c1, %layout[0, 3] : i32, view<2x4xi32>
+  view.store %c1, %layout[1, 3] : i32, view<2x4xi32>
+  func.return
+}
+
+check.scenario public @repacked_single_step_filter {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %rows = check.generate.fill value(0) : tensor<2x4xi32>
+    %input = check.generate.fill value(2.0) : tensor<2x8192xf32>
+    %taps = check.generate.fill value(0.25) : tensor<8192x4xf16>
+    %history = check.generate.fill value(4.0) : tensor<3x3x8192xf32>
+    %filtered = check.generate.fill value(-9.0) : tensor<2x8192xf32>
+    %alpha = check.generate.fill value(0.0) : tensor<2x32xf32>
+    %beta = check.generate.fill value(1.0986122886681098) : tensor<2x32xf32>
+    %log_a = check.generate.fill value(0.0) : tensor<32xf32>
+    %bias = check.generate.fill value(0.0) : tensor<32xf32>
+    %gates = check.generate.fill value(-9.0) : tensor<2x32x2xf32>
+    check.generate<@repacked_filter_rows>(%rows) : (tensor<2x4xi32>) -> ()
+    check.compare<@recurrent_prediction_filter, @recurrent_filter_expected>(%rows, %input, %taps, %history, %filtered, %alpha, %beta, %log_a, %bias, %gates) : (tensor<2x4xi32>, tensor<2x8192xf32>, tensor<8192x4xf16>, tensor<3x3x8192xf32>, tensor<2x8192xf32>, tensor<2x32xf32>, tensor<2x32xf32>, tensor<32xf32>, tensor<32xf32>, tensor<2x32x2xf32>) -> () {
+      check.expect.bitwise actual(%history) expected(%history) : tensor<3x3x8192xf32>
+      check.expect.approximate actual(%filtered) expected(%filtered) atol(1.9999999999999999e-06) rtol(1.9999999999999999e-06) nan(different) : tensor<2x8192xf32>, tensor<2x8192xf32>
+      check.expect.approximate actual(%gates) expected(%gates) atol(1.9999999999999999e-06) rtol(1.9999999999999999e-06) nan(different) : tensor<2x32x2xf32>, tensor<2x32x2xf32>
+    }
+  }
+  check.return
+}
+
 kernel.decl @fish_advance_prediction() launch(%work: buffer, %labels: buffer, %feedback: buffer, %stream: buffer, %origin: i32, %stride: i32)
 
 func.decl pure @fish_row_offset() -> (offset)

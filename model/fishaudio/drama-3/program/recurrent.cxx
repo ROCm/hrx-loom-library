@@ -21,13 +21,17 @@ constexpr unsigned channels = 8192;
 // absolute position, time within this offered span, and span length. The input
 // tail stays indexed by resident slot across repacking. slot_stride counts F32
 // elements between the starts of two independently backed slots.
-FISH_KERNEL(row_panels) void fish_gdn_convolve(const unsigned* rows, const float* qkv, const _Float16* taps,
-    const float* history, float* result, unsigned layer, unsigned slot_stride) {
+// A prediction cohort has one row per slot. Its lane owns the history for
+// its channels and can replace the oldest tap after reading it. A prompt can
+// contain several rows for one slot, so its tail is published separately.
+template<bool Publish, class History>
+[[loom::inline, loom::fastmath]] static void filter_channels(const unsigned* rows, const float* qkv, const _Float16* taps,
+    History* history, float* result, unsigned layer, unsigned slot_stride) {
   unsigned row = k::workgroup::id.y;
   unsigned lane = k::workitem::id.x;
   unsigned slot = rows[row * 4];
   unsigned pos = rows[row * 4 + 1];
-  unsigned within = rows[row * 4 + 2];
+  unsigned within = Publish ? 0u : rows[row * 4 + 2];
   for (unsigned head = k::workgroup::id.x; head < channels / width; head += k::workgroup::count.x) {
     float values[2];
     float square = 0.0f;
@@ -40,6 +44,10 @@ FISH_KERNEL(row_panels) void fish_gdn_convolve(const unsigned* rows, const float
                : history[slot * slot_stride + (layer * 3 + (pos - delay) % 3) * channels + c];
           sum += x * float(taps[4 * c + 3 - delay]);
         }
+      }
+      if constexpr (Publish) {
+        unsigned at = slot * slot_stride + (layer * 3 + pos % 3) * channels + c;
+        history[at] = qkv[row * channels + c];
       }
       values[i] = a::siluf(sum);
       square += values[i] * values[i];
@@ -55,6 +63,11 @@ FISH_KERNEL(row_panels) void fish_gdn_convolve(const unsigned* rows, const float
   }
 }
 
+FISH_KERNEL(row_panels) void fish_gdn_convolve(const unsigned* rows, const float* qkv, const _Float16* taps,
+    const float* history, float* result, unsigned layer, unsigned slot_stride) {
+  filter_channels<false>(rows, qkv, taps, history, result, layer, slot_stride);
+}
+
 // Only the last three rows of each span survive in the causal filter.
 FISH_KERNEL(rows_xy) void fish_gdn_publish_tail(const unsigned* spans, const float* qkv, float* history, unsigned layer, unsigned slot_stride) {
   unsigned channel = k::workgroup::id.x * threads + k::workitem::id.x;
@@ -66,7 +79,7 @@ FISH_KERNEL(rows_xy) void fish_gdn_publish_tail(const unsigned* spans, const flo
   }
 }
 
-FISH_KERNEL(rows_xy) void fish_gdn_gates(const float* alpha, const float* beta, const float* a_log,
+[[loom::inline, loom::fastmath]] static void compute_row_gates(const float* alpha, const float* beta, const float* a_log,
     const float* bias, float* gates) {
   unsigned head = k::workitem::id.x;
   unsigned row = k::workgroup::id.y;
@@ -75,6 +88,19 @@ FISH_KERNEL(rows_xy) void fish_gdn_gates(const float* alpha, const float* beta, 
     gates[2 * at] = a::expf(-a::softplusf(alpha[at] + bias[head]) * a::expf(a_log[head]));
     gates[2 * at + 1] = a::logisticf(beta[at]);
   }
+}
+
+FISH_KERNEL(rows_xy) void fish_gdn_gates(const float* alpha, const float* beta, const float* a_log,
+    const float* bias, float* gates) {
+  compute_row_gates(alpha, beta, a_log, bias, gates);
+}
+
+FISH_KERNEL(row_panels) void fish_gdn_filter_step(const unsigned* rows, const float* qkv, const _Float16* taps,
+    float* history, float* result, unsigned layer, unsigned slot_stride,
+    const float* alpha, const float* beta, const float* a_log, const float* bias, float* gates) {
+  // One workgroup covers all 32 gates for the row.
+  if (k::workgroup::id.x == 0) compute_row_gates(alpha, beta, a_log, bias, gates);
+  filter_channels<true>(rows, qkv, taps, history, result, layer, slot_stride);
 }
 
 FISH_KERNEL(row_panels) void fish_gdn_output(const float* answer, const float* z, const float* gamma, float* output) {
