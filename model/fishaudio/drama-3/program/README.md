@@ -10,7 +10,7 @@ The semantic output head loads the end token and the 4,096 acoustic rows directl
 
 Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(3, 128), (0, 0)]` continues the stream in slot three and starts a new stream in slot zero. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
 
-Each command reads the packed row count at entry. The recurrent scan also needs the number of requests. Two requests contributing prompt fragments of 24 tokens and one token give 25 packed rows and two spans. Kernels receive those counts as launch workload values. This lets Loom prepare the grids together while numerical kernels still receive the views they need for membership, positions, and state.
+Prefill and batched prediction read the packed row count at entry. The recurrent scan also needs the number of requests. Two requests contributing prompt fragments of 24 tokens and one token give 25 packed rows and two spans. Kernels receive those counts as launch workload values. This lets Loom prepare the grids together while numerical kernels still receive the views they need for membership, positions, and state.
 
 Prompt prefill packs up to 384 rows across the admitted requests. Longer prompts resume from their previous position. The budget bounds one shared workspace and lets each dense projection reuse its weights across a typical voice reference in one dispatch. Channel-wise kernels divide work among the live rows and stride over channels. Each recurrent filter publishes only the last three rows of its stream.
 
@@ -20,7 +20,7 @@ The first prediction produces one acoustic frame. After that the service admits 
 
 Inside a full four-frame prediction for one voice, the next frame's text backbone can start as soon as the current frame has its semantic code and first residual code. The other eight residuals feed the next acoustic tower. The command expresses those two chains as serial branches inside a concurrent region. They write separate activations and cache planes, then join before publishing the ten codes and advancing the sampler. An end token leaves the following backbone with zero live rows.
 
-The service backs each resident slot independently. The command passes a stride spanning that slot’s attention, recurrence, sampler, and waveform state. Compact input and output tensors use the packed row. A late arrival can therefore use slot three while slots one and two have no backing.
+The four-frame command starts with one live row, so its transient activations and scores need space for one row. A voice in slot three still reads and writes its own attention, recurrence, sampler, and waveform state. The service backs each resident slot independently. A late arrival can therefore use slot three while slots one and two have no backing.
 
 The waveform transformer and single-tap ConvNeXt layers read their checkpoint matrices through the shared F16 projection library. A single row of whole packets can stream two contiguous packets per lane. Multiple rows share a weight panel across voices or waveform frames. The biased projection adds its channel bias as it writes the result.
 
