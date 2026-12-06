@@ -109,8 +109,15 @@ constexpr unsigned kv_row_bytes = 2 * 2 * 256 * 2;
 constexpr unsigned kv_pitch = context * kv_row_bytes;
 constexpr unsigned recurrent_at = kv_planes * kv_pitch;
 constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
-// Model-owned numerical state precedes playback's bounded stream history.
-constexpr unsigned playback_at = 171192640;
+// The first upsampler reads F32. The subsequent matrix filters consume F16
+// windows at 768, 384, 192, and 96 channels. Each stage retains 6, 18, and
+// 54 frames for its dilated filters and one for the next upsampler, if any.
+constexpr unsigned upsample_history_at = 170729536;
+constexpr unsigned packed_filters_at = upsample_history_at + 1536 * sizeof(float);
+constexpr unsigned filter_samples = (768 + 384 + 192 + 96) * (6 + 18 + 54) + (768 + 384 + 192);
+constexpr unsigned pcm_history_at = packed_filters_at + filter_samples * sizeof(_Float16);
+// The seven-tap PCM head reads the last six frames at full precision.
+constexpr unsigned playback_at = pcm_history_at + 6 * 96 * sizeof(float);
 constexpr unsigned playback_hop = 512;
 constexpr unsigned codes_at = playback_at + audio::playback::history_bytes<playback_hop>;
 constexpr unsigned stream_bytes = (codes_at + batch::waveform_frames * batch::code_bytes + 63u) & ~63u;

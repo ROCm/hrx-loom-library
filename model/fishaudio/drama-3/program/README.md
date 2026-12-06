@@ -22,9 +22,9 @@ The service backs each resident slot independently. The command passes a stride 
 
 The waveform transformer and single-tap ConvNeXt layers read their checkpoint matrices through the shared F16 projection library. A single row of whole packets can stream two contiguous packets per lane. Multiple rows share a weight panel across voices or waveform frames. The biased projection adds its channel bias as it writes the result.
 
-The temporal convolutions keep only the input tail required by their receptive field. Attention retains the preceding 127 keys and values at each layer. Each read uses the request's absolute time to distinguish prior chunks, this chunk, and the zero-padded beginning of the utterance. History publication follows the corresponding reads. Several time workgroups may still need the old tail while a chunk is executing. Position zero makes old data in a reused row unreachable.
+The temporal convolutions keep the input tail required by their receptive field. The matrix filters consume F16 windows. The worker that packs a previous sample into a window also writes the newest sample for that ring cell. Direct F32 filters and attention can have several workgroups reading an old sample, so they publish their histories after those reads. Attention retains the preceding 127 keys and values at each layer. Absolute time distinguishes prior chunks from a fresh voice's zero padding, even when the voice starts in a reused row.
 
-Temporal convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. Activations, reductions, and state use F32, with dense filter coefficients in F16. Launch grids follow the live cohort and the number of frames. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
+Temporal convolution weights have shape `[tap, input, output]` and are shared by the entire batch. The depthwise layout is `[tap, channel]`. The matrix filters multiply F16 samples and coefficients with F32 accumulation. Their rings store the same F16 samples that enter the convolution. Launch grids follow the live cohort and the number of frames. The numerical kernel package can also be used independently of the text sampler to decode saved acoustic codes.
 
 ## Registered voices
 
