@@ -390,6 +390,17 @@ Bytes fish_offer(Read state) {
   if (labels) copy(state, header + (prefill ? at : end - 1) * row_bytes, offer, payload, labels * row_bytes);
   return offer;
 }
+
+// A full buffered quantum can overlap adjacent frames for one native-speed
+// stream. Short and mixed cohorts keep the ordinary one-frame predictor.
+unsigned fish_execution_role(Read plan, unsigned phase) {
+  if (phase != buffered_prediction) return phase;
+  bool full = load<unsigned>(plan, fish::batch::steps_at) == fish::batch::frames_per_chunk;
+  bool solo = load<unsigned>(plan, 4) == 1;
+  bool native = !load<unsigned>(plan, fish::batch::delivery_at + __builtin_offsetof(Delivery, playback));
+  return full && solo && native ? buffered_prediction : 1u;
+}
+
 Bytes fish_cohort(Read ranges, Read offers) {
   unsigned sequences = bounded<capacity + 1>(unsigned(size(ranges) / 24)), row = 0;
   // All offers selected by the service have the same stage tag.

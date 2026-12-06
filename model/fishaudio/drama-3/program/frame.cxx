@@ -57,22 +57,52 @@ template<class Read>
 // through nine as a side input only on its first shared layer. The resident
 // acoustic table starts at book one; the semantic embedding comes from words.
 template<class Code>
+[[loom::inline, loom::fastmath]] static float backbone_channel(unsigned token, Code code, unsigned c,
+    const std::bfloat16_t* words, const _Float16* acoustic) {
+  float word = float(words[token * hidden + c]);
+  if (token - speech_start < vocab) {
+    word = (word + float(acoustic[code(1) * hidden + c])) * 0.7071067811865475f;
+  }
+  return word;
+}
+
+template<class Code>
+[[loom::inline, loom::fastmath]] static float side_channel(unsigned token, Code code, unsigned c, const _Float16* acoustic) {
+  float sum = 0.0f;
+  if (token - speech_start < vocab) {
+    [[loom::unroll]] for (unsigned book = 2; book < books; ++book) {
+      sum += float(acoustic[((book - 1) * vocab + code(book)) * hidden + c]);
+    }
+  }
+  return sum;
+}
+
+template<class Code>
 [[loom::inline, loom::fastmath]] static void embed_frame(unsigned token, Code code, const std::bfloat16_t* words,
     const _Float16* acoustic, float* backbone, float* side) {
   unsigned row = k::workgroup::id.y;
   for (unsigned c = channel(); c < hidden; c += k::workgroup::count.x * threads) {
-    float word = float(words[token * hidden + c]);
-    float extra = 0.0f;
-    if (token - speech_start < vocab) {
-      unsigned first = code(1);
-      word = (word + float(acoustic[first * hidden + c])) * 0.7071067811865475f;
-      [[loom::unroll]] for (unsigned book = 2; book < books; ++book) {
-        unsigned id = code(book);
-        extra += float(acoustic[((book - 1) * vocab + id) * hidden + c]);
-      }
-    }
-    backbone[row * hidden + c] = word;
-    side[row * hidden + c] = extra;
+    backbone[row * hidden + c] = backbone_channel(token, code, c, words, acoustic);
+    side[row * hidden + c] = side_channel(token, code, c, acoustic);
+  }
+}
+
+// These two grids consume different parts of the same sampled frame. The
+// backbone input is ready eight codebook draws before the acoustic side input.
+FISH_KERNEL(row_panels) void fish_frame_backbone_input(const unsigned* frames, const std::bfloat16_t* words,
+    const _Float16* acoustic, float* backbone) {
+  unsigned row = k::workgroup::id.y;
+  const unsigned* frame = frames + row * (books + 1);
+  for (unsigned c = channel(); c < hidden; c += k::workgroup::count.x * threads) {
+    backbone[row * hidden + c] = backbone_channel(frame[0], [=](unsigned book) { return frame[book + 1]; }, c, words, acoustic);
+  }
+}
+
+FISH_KERNEL(row_panels) void fish_frame_side_input(const unsigned* frames, const _Float16* acoustic, float* side) {
+  unsigned row = k::workgroup::id.y;
+  const unsigned* frame = frames + row * (books + 1);
+  for (unsigned c = channel(); c < hidden; c += k::workgroup::count.x * threads) {
+    side[row * hidden + c] = side_channel(frame[0], [=](unsigned book) { return frame[book + 1]; }, c, acoustic);
   }
 }
 

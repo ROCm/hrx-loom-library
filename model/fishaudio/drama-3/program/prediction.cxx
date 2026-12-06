@@ -6,6 +6,37 @@
 
 namespace batch = fish::batch;
 
+static inline void write_prediction_row(unsigned* work, unsigned row_index, unsigned slot, unsigned position) {
+  unsigned* span = work + batch::spans_at / 4 + row_index * 4;
+  span[0] = slot;
+  span[1] = position;
+  span[2] = row_index;
+  span[3] = 1;
+  unsigned* row = work + batch::rows_at / 4 + row_index * 4;
+  row[0] = slot;
+  row[1] = position;
+  row[2] = 0;
+  row[3] = 1;
+  work[batch::members_at / 4 + row_index] = slot;
+}
+
+// The next backbone can advance its private row descriptor once EOS and the
+// first residual are known. Publishing this frame, including its other eight
+// codes and RNG progress, still belongs to fish_advance_prediction at the join.
+extern "C" [[loom::kernel, loom::workgroup_count(1, 1, 1), loom::workgroup_size(1, 1, 1)]]
+void fish_following_row(const unsigned* work, const unsigned* labels, unsigned* following) {
+  unsigned next_step = work[batch::step_at / 4] + 1;
+  bool live = work[0] && next_step < work[batch::limits_at / 4] && labels[0] != batch::end_token;
+  following[0] = following[1] = unsigned(live);
+  following[2] = work[2];
+  following[3] = work[3];
+  if (live) {
+    unsigned slot = work[batch::members_at / 4];
+    unsigned position = work[batch::rows_at / 4 + 1] + 1;
+    write_prediction_row(following, 0, slot, position);
+  }
+}
+
 // One work item owns at most four rows. Stable compaction only writes at or
 // before the row being read. The predictor continues to address resident KV,
 // recurrent state, and RNG by slot; feedback preserves the original ordinals.
@@ -35,17 +66,7 @@ void fish_advance_prediction(unsigned* work, const unsigned* labels, unsigned ch
     if (live && continuing && step + 1 < limit) {
       unsigned* old_row = work + batch::rows_at / 4 + input * 4;
       unsigned position = old_row[1] + 1;
-      unsigned* span = work + batch::spans_at / 4 + survivors * 4;
-      span[0] = slot;
-      span[1] = position;
-      span[2] = survivors;
-      span[3] = 1;
-      unsigned* row = work + batch::rows_at / 4 + survivors * 4;
-      row[0] = slot;
-      row[1] = position;
-      row[2] = 0;
-      row[3] = 1;
-      work[batch::members_at / 4 + survivors] = slot;
+      write_prediction_row(work, survivors, slot, position);
       // A performance has at most 1,024 acoustic frames. Its 64-bit sampling
       // counter uses these low bits; the high word remains zero.
       ++work[batch::seeds_at / 4 + slot * 4 + 2];
