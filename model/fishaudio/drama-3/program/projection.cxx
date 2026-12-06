@@ -41,7 +41,10 @@ template<unsigned Rows, class W>
   for (unsigned column = first_column; column < outputs; column += column_step) {
     unsigned weight = column * inputs;
     float sum[Rows] = {};
-    constexpr unsigned panel_width = 4 * threads;
+    // A single row exposes independent loads across its input width. Larger
+    // panels already reuse each load across several independent row sums.
+    constexpr unsigned stripes = Rows == 1 ? 16 : 4;
+    constexpr unsigned panel_width = stripes * threads;
     unsigned full_width = inputs - inputs % panel_width;
     auto accumulate = [&](unsigned d) {
       float w = float(weights[weight + d]);
@@ -50,7 +53,7 @@ template<unsigned Rows, class W>
       }
     };
     for (unsigned base = 0; base < full_width; base += panel_width) {
-      [[loom::unroll]] for (unsigned packet = 0; packet < 4; ++packet)
+      [[loom::unroll]] for (unsigned packet = 0; packet < stripes; ++packet)
         accumulate(base + packet * threads + lane);
     }
     unsigned remaining = inputs - full_width;
@@ -87,6 +90,7 @@ void fish_project_expert_gates(const float* input, const std::bfloat16_t* router
                                unsigned inputs, unsigned experts, const std::bfloat16_t* shared_gate, float* shared_score) {
   unsigned group = k::workgroup::id.x;
   unsigned route_groups = k::workgroup::count.x - 1;
-  if (group == route_groups) panels(input, shared_gate, shared_score, cohort[0], inputs, 1, 0, 1);
-  else panels(input, router, scores, cohort[0], inputs, experts, group, route_groups);
+  bool shared = group == route_groups;
+  panels(input, shared ? shared_gate : router, shared ? shared_score : scores, cohort[0], inputs,
+         shared ? 1u : experts, shared ? 0u : group, shared ? 1u : route_groups);
 }
