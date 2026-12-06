@@ -43,6 +43,13 @@ The [test package](test/) owns independent oracles and bounded workloads.
 [Component authoring](../../docs/component-authoring.md) covers dependencies,
 source/test separation, and the shared verification workflow.
 
+A 32-thread workgroup can select up to sixteen experts from a row of up to
+512 finite scores with `selection.topk_row_f32`. It reads the row once and
+returns scores and column IDs ordered by descending score and increasing ID.
+The same selection handles tied routers and short rows. The caller owns the
+input byte offset, both result spans, and any subsequent softmax.
+[Row selection](topk_row.loom)
+
 Routed experts use a compact table shared by the gate, up, and down
 contractions. One workgroup ranks each token's selected experts and publishes
 one or more records per occupied expert. A record retains the original token

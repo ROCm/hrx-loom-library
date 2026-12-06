@@ -1,0 +1,172 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// A 32-thread group selects 1..16 winners from one row of 1..512 finite
+// scores. IDs are column ordinals. The caller supplies two output spans of
+// count elements each, ordered by descending score, then lowest ID. Excess
+// ranks receive -inf and INT_MAX, matching tile selection. The whole group
+// participates with the same arguments. Synchronize before reusing results
+// produced in workgroup memory.
+template.decl @selection.topk_row_f32(%columns: index, %count: index, %input: buffer, %origin: offset, %output_scores: buffer, %output_ids: buffer)
+
+template.decl @selection.topk_tile_f32(%count: index, %row: index, %rows: index, %values: vector<16xf32>, %ids: vector<16xi32>, %output_scores: buffer, %output_ids: buffer)
+
+// Sort the 32 lane maxima. The kth greatest is a lower bound for the kth
+// row score, since each maximum witnesses a distinct column.
+func.def inline @topk_row_threshold(%local: f32, %lane: i32, %rank: i32) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %stages = index.constant 5 : index
+  %unit = scalar.constant 1 : i32
+  %initial = scalar.constant 0 : i32
+  %width = scalar.constant 32 : i32
+  %sorted = scf.for %stage = [%c0 to %stages step %c1](%value = %local : f32) -> (f32) unroll {
+    %levels = index.add %stage, %c1 : index
+    %shift = index.cast %levels : index to i32
+    %span = scalar.shli %unit, %shift : i32
+    %half = scalar.andi %lane, %span : i32
+    %descending = scalar.cmpi eq, %half, %initial : i32
+    %merged = scf.for %level = [%c0 to %levels step %c1](%current = %value : f32) -> (f32) unroll {
+      %exponent = index.sub %stage, %level : index
+      %bits = index.cast %exponent : index to i32
+      %distance = scalar.shli %unit, %bits : i32
+      %peer, %valid = kernel.subgroup.shuffle<xor> %current, %distance, %width : f32, i32, i32
+      %side = scalar.andi %lane, %distance : i32
+      %first = scalar.cmpi eq, %side, %initial : i32
+      %high = scalar.cmpi eq, %first, %descending : i1
+      %maximum = scalar.maxnumf %current, %peer : f32
+      %minimum = scalar.minnumf %current, %peer : f32
+      %next = scf.select %high, %maximum, %minimum : f32
+      scf.yield %next : f32
+    }
+    scf.yield %merged : f32
+  }
+  %threshold = kernel.subgroup.broadcast %sorted from %rank : f32, i32
+  func.return %threshold : f32
+}
+
+template.def<@selection.topk_row_f32> device @topk_row_f32(%columns: index, %count: index, %input: buffer, %origin: offset, %output_scores: buffer, %output_ids: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %start = index.constant 0 : offset
+  %width = index.constant 32 : index
+  %stripes = index.constant 16 : index
+  %worker = kernel.workitem.id<x> : index
+  %negative = scalar.constant -inf : f32
+  %absent = scalar.constant 2147483647 : i32
+  %empty_scores = vector.splatf -inf : vector<16xf32>
+  %empty_ids = vector.splati 2147483647 : vector<16xi32>
+  %source = buffer.view %input[%origin] : buffer -> view<[%columns]xf32>
+  %values, %ids = scf.for %s = [%c0 to %stripes step %c1](%scores = %empty_scores : vector<16xf32>, %indices = %empty_ids : vector<16xi32>) -> (vector<16xf32>, vector<16xi32>) unroll {
+    %column = index.madd %s, %width, %worker : index
+    %valid = index.cmp ult, %column, %columns : index
+    %score, %id = scf.if %valid -> (f32, i32) {
+      %score = view.load %source[%column] : view<[%columns]xf32> -> f32
+      %id = index.cast %column : index to i32
+      scf.yield %score, %id : f32, i32
+    } else {
+      scf.yield %negative, %absent : f32, i32
+    }
+    %next_scores = vector.insert %score into %scores[%s] : f32, vector<16xf32>
+    %next_ids = vector.insert %id into %indices[%s] : i32, vector<16xi32>
+    scf.yield %next_scores, %next_ids : vector<16xf32>, vector<16xi32>
+  }
+  // A full 32-lane subgroup has a dense ballot word. The workgroup path
+  // also covers partial or multiple subgroups without assuming lane order.
+  %subgroup = kernel.subgroup.size : index
+  %groups = kernel.subgroup.count : index
+  %full_word = index.cmp eq, %subgroup, %width : index
+  %single = index.cmp eq, %groups, %c1 : index
+  %one_subgroup = scalar.andi %single, %full_word : i1
+  %false = scalar.constant false : i1
+  %done = scf.if %one_subgroup -> (i1) {
+    %lane = kernel.subgroup.lane.id : index
+    %lane32 = index.cast %lane : index to i32
+    %local = vector.reduce<maxnumf> %values, %negative : vector<16xf32>, f32
+    %last = index.sub %count, %c1 : index
+    %rank = index.cast %last : index to i32
+    %threshold = func.call @topk_row_threshold(%local, %lane32, %rank) : (f32, i32, i32) -> (f32)
+    %empty = vector.splati 0 : vector<16xi32>
+    %initial = scalar.constant 0 : i32
+    // Retain every tie at the cutoff. A crowded cutoff takes the tile path.
+    %masks, %length = scf.for %s = [%c0 to %stripes step %c1](%prior = %empty : vector<16xi32>, %length = %initial : i32) -> (vector<16xi32>, i32) unroll {
+      %value = vector.extract %values[%s] : vector<16xf32> -> f32
+      %included = scalar.cmpf oge, %value, %threshold : f32
+      %bits = kernel.subgroup.vote.ballot %included : i1 -> i64
+      %mask = scalar.trunci %bits : i64 to i32
+      %n = scalar.ctpopi %mask : i32
+      %next_length = scalar.addi %length, %n : i32
+      %next = vector.insert %mask into %prior[%s] : i32, vector<16xi32>
+      scf.yield %next, %next_length : vector<16xi32>, i32
+    }
+    %survivors = index.cast %length : i32 to index
+    %fits = index.cmp ule, %survivors, %width : index
+    %finite = scalar.cmpf ogt, %threshold, %negative : f32
+    %compact = scalar.andi %fits, %finite : i1
+    scf.if %compact {
+      %bytes = index.constant 128 : offset
+      %score_buffer = buffer.alloca<workgroup> align(4) %bytes : buffer
+      %id_buffer = buffer.alloca<workgroup> align(4) %bytes : buffer
+      %scores = buffer.view %score_buffer[%start] : buffer -> view<32xf32>
+      %indices = buffer.view %id_buffer[%start] : buffer -> view<32xi32>
+      %unit = scalar.constant 1 : i32
+      %bit = scalar.shli %unit, %lane32 : i32
+      %preceding = scalar.subi %bit, %unit : i32
+      %end = scf.for %s = [%c0 to %stripes step %c1](%base = %initial : i32) -> (i32) unroll {
+        %mask = vector.extract %masks[%s] : vector<16xi32> -> i32
+        %value = vector.extract %values[%s] : vector<16xf32> -> f32
+        %store = scalar.cmpf oge, %value, %threshold : f32
+        scf.if %store {
+          %before = scalar.andi %mask, %preceding : i32
+          %prefix = scalar.ctpopi %before : i32
+          %slot32 = scalar.addi %base, %prefix : i32
+          // This candidate contributes one bit to a shortlist of at most 32.
+          %position = index.cast %slot32 : i32 to index
+          %slot = index.assume %position [ge(%position, 0), lt(%position, 32)] : index
+          %id = vector.extract %ids[%s] : vector<16xi32> -> i32
+          view.store %value, %scores[%slot] : f32, view<32xf32>
+          view.store %id, %indices[%slot] : i32, view<32xi32>
+        }
+        %n = scalar.ctpopi %mask : i32
+        %next = scalar.addi %base, %n : i32
+        scf.yield %next : i32
+      }
+      kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
+      %live = index.cmp ult, %lane, %survivors : index
+      %at = scf.select %live, %lane, %c0 : index
+      %score = view.load %scores[%at] : view<32xf32> -> f32
+      %id = view.load %indices[%at] : view<32xi32> -> i32
+      // Rank the compacted row once by its original ID as well as its score.
+      %position = scf.for %other = [%c0 to %survivors step %c1](%r = %initial : i32) -> (i32) {
+        %peer = index.cast %other : index to i32
+        %their_score = kernel.subgroup.broadcast %score from %peer : f32, i32
+        %their_id = kernel.subgroup.broadcast %id from %peer : i32, i32
+        %greater = scalar.cmpf ogt, %their_score, %score : f32
+        %equal = scalar.cmpf oeq, %their_score, %score : f32
+        %earlier = scalar.cmpi ult, %their_id, %id : i32
+        %earlier_tie = scalar.andi %equal, %earlier : i1
+        %higher = scalar.ori %greater, %earlier_tie : i1
+        %increment = scalar.extui %higher : i1 to i32
+        %next = scalar.addi %r, %increment : i32
+        scf.yield %next : i32
+      }
+      %order = index.cast %position : i32 to index
+      %selected = index.cmp ult, %order, %count : index
+      %publish = scalar.andi %live, %selected : i1
+      scf.if %publish {
+        %winners = buffer.view %output_scores[%start] : buffer -> view<[%count]xf32>
+        %winning_ids = buffer.view %output_ids[%start] : buffer -> view<[%count]xi32>
+        view.store %score, %winners[%order] : f32, view<[%count]xf32>
+        view.store %id, %winning_ids[%order] : i32, view<[%count]xi32>
+      }
+    }
+    scf.yield %compact : i1
+  } else {
+    scf.yield %false : i1
+  }
+  %fallback = scalar.cmpi eq, %done, %false : i1
+  scf.if %fallback {
+    template.apply<@selection.topk_tile_f32>(%count, %c0, %c1, %values, %ids, %output_scores, %output_ids) : (index, index, index, vector<16xf32>, vector<16xi32>, buffer, buffer)
+  }
+  template.return
+}

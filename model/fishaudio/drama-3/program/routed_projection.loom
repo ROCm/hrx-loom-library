@@ -1,3 +1,60 @@
+template.decl @selection.topk_row_f32(%columns: index, %count: index, %input: buffer, %origin: offset, %output_scores: buffer, %output_ids: buffer)
+
+// The row selector returns raw logits in stable expert order. Normalize over
+// the eight retained experts using exactly that order on every subgroup size.
+kernel.def @fish_route(%rows: i32) {
+  %unsigned_rows = scalar.extui %rows : i32 to i64
+  %count = index.cast %unsigned_rows : i64 to index
+  %c1 = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %count, %c1) workgroup_size(%width, %c1, %c1) : index
+} launch(%logits: buffer, %ids: buffer, %weights: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %count = index.constant 8 : index
+  %experts = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 1024 : offset
+  %winner_bytes = index.constant 32 : offset
+  %lane = kernel.workitem.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %input_at = index.scale %row, %row_bytes : index, offset -> offset
+  %output_at = index.scale %row, %winner_bytes : index, offset -> offset
+  %scores = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  %selected = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  template.apply<@selection.topk_row_f32>(%experts, %count, %logits, %input_at, %scores, %selected) : (index, index, buffer, offset, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %live = index.cmp ult, %lane, %count : index
+  %winners = buffer.view %scores[%origin] : buffer -> view<8xf32>
+  %weight_scratch = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  %masses = buffer.view %weight_scratch[%origin] : buffer -> view<8xf32>
+  scf.if %live {
+    %best = view.load %winners[0] : view<8xf32> -> f32
+    %score = view.load %winners[%lane] : view<8xf32> -> f32
+    %delta = scalar.subf %score, %best : f32
+    %probability = scalar.expf<afn> %delta : f32
+    view.store %probability, %masses[%lane] : f32, view<8xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %live {
+    %indices = buffer.view %selected[%origin] : buffer -> view<8xi32>
+    %output_ids = buffer.view %ids[%output_at] : buffer -> view<8xi32>
+    %output_weights = buffer.view %weights[%output_at] : buffer -> view<8xf32>
+    %initial_mass = scalar.constant 0.0 : f32
+    %mass = scf.for %rank = [%c0 to %count step %c1](%sum = %initial_mass : f32) -> (f32) unroll {
+      %value = view.load %masses[%rank] : view<8xf32> -> f32
+      %next = scalar.addf %sum, %value : f32
+      scf.yield %next : f32
+    }
+    %mine = view.load %masses[%lane] : view<8xf32> -> f32
+    %id = view.load %indices[%lane] : view<8xi32> -> i32
+    %weight = scalar.divf<arcp> %mine, %mass : f32
+    view.store %id, %output_ids[%lane] : i32, view<8xi32>
+    view.store %weight, %output_weights[%lane] : f32, view<8xf32>
+  }
+  kernel.return
+}
+
 func.decl @ggml_routed_q4k_f32_value(%down: i1, %inputs: index, %input: buffer, %at: offset, %weight: buffer, %up: buffer, %bank: offset) -> (f32)
 
 func.def pure inline @fish_routed_grid(%active32: i32, %groups32: i32, %extent32: i32) -> (index, index, index) {
