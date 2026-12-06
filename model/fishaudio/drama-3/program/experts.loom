@@ -46,6 +46,20 @@ template.def<@fish.experts.join_projections> pure target(@fish_navi31) @fish_joi
   template.return %value : i1
 }
 
+template.decl @fish.select_experts(%capacity: index, %rows: i32, %dimensions: view<4xi32>, %normalized: buffer, %router: view<256x2048xbf16>, %shared_gate: view<2048xbf16>, %ids: buffer, %route_weights: buffer, %shared_score: buffer)
+
+template.def<@fish.select_experts> @fish_select_experts(%capacity: index, %rows: i32, %dimensions: view<4xi32>, %normalized: buffer, %router: view<256x2048xbf16>, %shared_gate: view<2048xbf16>, %ids: buffer, %route_weights: buffer, %shared_score: buffer) {
+  %score_row_bytes = index.constant 1024 : offset
+  %score_bytes = index.scale %capacity, %score_row_bytes : index, offset -> offset
+  %scores = buffer.alloca<global> align(64) %score_bytes : buffer
+  %width = scalar.constant 2048 : i32
+  %experts = scalar.constant 256 : i32
+  %extent = scalar.constant 1 : i32
+  kernel.launch @fish_project_expert_gates[%rows, %experts, %extent](%normalized, %router, %scores, %dimensions, %width, %experts, %shared_gate, %shared_score) : [i32, i32, i32](buffer, view<256x2048xbf16>, buffer, view<4xi32>, i32, i32, view<2048xbf16>, buffer)
+  kernel.launch @fish_route[%rows](%scores, %ids, %route_weights) : [i32](buffer, buffer, buffer)
+  template.return
+}
+
 template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %input: buffer, %weights: buffer, %weight_ordinal: index, %row_capacity: index, %layer: index, %mixed: buffer) {
   %c0_bytes = index.constant 0 : offset
   %dims = buffer.view %work[%c0_bytes] : buffer -> view<4xi32>
@@ -57,7 +71,6 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
   %c2048 = scalar.constant 2048 : i32
   %c0 = scalar.constant 0 : i32
   kernel.launch @fish_rms[%packed_rows, %c1, %c1](%input, %post_attention_layernorm_weight, %output, %c2048, %c0) : [i32, i32, i32](buffer, view<2048xbf16>, buffer, i32, i32)
-  %c256 = scalar.constant 256 : i32
   %gate_weight = command.parameter %weights, "bf16/model_weights/model.language_model.layers.{}.mlp.gate.weight"[%layer] : view<256x2048xbf16>
   %c1_index = index.constant 1 : index
   %shared_gate_ordinal = index.sub %weight_ordinal, %c1_index : index
@@ -65,9 +78,6 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
   %float_bytes = index.constant 4 : offset
   %shared_bytes = index.scale %row_capacity, %float_bytes : index, offset -> offset
   %shared_score = buffer.alloca<global> align(64) %shared_bytes : buffer
-  %c1024_bytes = index.constant 1024 : offset
-  %output_bytes_2 = index.scale %row_capacity, %c1024_bytes : index, offset -> offset
-  %output_2 = buffer.alloca<global> align(64) %output_bytes_2 : buffer
   %c32_bytes = index.constant 32 : offset
   %ids_bytes = index.scale %row_capacity, %c32_bytes : index, offset -> offset
   %ids = buffer.alloca<global> align(64) %ids_bytes : buffer
@@ -101,11 +111,10 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
   %c4_index = index.constant 4 : index
   %weight_ordinal_7 = index.sub %weight_ordinal, %c4_index : index
   %down_proj_weight_2 = command.parameter %weights, "_audiocpp.{}"[%weight_ordinal_7] : view<1114112xi8>
-  kernel.launch @fish_project_expert_gates[%packed_rows, %c256, %c1](%output, %gate_weight, %output_2, %dims, %c2048, %c256, %shared_gate, %shared_score) : [i32, i32, i32](buffer, view<256x2048xbf16>, buffer, view<4xi32>, i32, i32, view<2048xbf16>, buffer)
-  kernel.launch @fish_route[%packed_rows](%output_2, %ids, %route_weights) : [i32](buffer, buffer, buffer)
   %joined = template.apply<@fish.experts.join_projections>() : () -> (i1)
   %fused_decode = scalar.andi %decode, %joined : i1
   scf.if %fused_decode {
+    template.apply<@fish.select_experts>(%row_capacity, %packed_rows, %dims, %output, %gate_weight, %shared_gate, %ids, %route_weights, %shared_score) : (index, i32, view<4xi32>, buffer, view<256x2048xbf16>, view<2048xbf16>, buffer, buffer, buffer)
     kernel.launch @fish_expert_products[%packed_rows, %c512](%output, %gate_proj_weight, %up_proj_weight, %ids, %product, %gate_proj_weight_2, %up_proj_weight_2, %product_2, %c2048, %c512) : [i32, i32](buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer, view<1114112xi8>, view<1114112xi8>, buffer, i32, i32)
     kernel.launch @fish_expert_down[%packed_rows, %c2048](%product, %down_proj_weight, %ids, %route_weights, %product_2, %down_proj_weight_2, %shared_score, %input, %mixed, %c512, %c2048) : [i32, i32](buffer, view<150994944xi8>, buffer, buffer, buffer, view<1114112xi8>, buffer, buffer, buffer, i32, i32)
   } else {
@@ -113,9 +122,11 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
     %routed_down_bytes = index.scale %row_capacity, %c65536_bytes : index, offset -> offset
     %routed_down = buffer.alloca<global> align(64) %routed_down_bytes : buffer
     %shared_down = buffer.alloca<global> align(64) %output_bytes : buffer
-    // Both experts read the normalized row. Only the final mix needs both outputs.
+    // The shared expert reads the normalized row independently of routing.
+    // Its gate is applied only when both outputs reach the final mix.
     command.concurrent {
       command.serial {
+        template.apply<@fish.select_experts>(%row_capacity, %packed_rows, %dims, %output, %gate_weight, %shared_gate, %ids, %route_weights, %shared_score) : (index, i32, view<4xi32>, buffer, view<256x2048xbf16>, view<2048xbf16>, buffer, buffer, buffer)
         scf.if %decode {
           kernel.launch @fish_routed_gate_up[%packed_rows, %c512, %c8](%output, %gate_proj_weight, %up_proj_weight, %ids, %product, %c2048, %c512) : [i32, i32, i32](buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer, i32, i32)
           kernel.launch @fish_routed_project[%packed_rows, %c2048, %c8](%product, %down_proj_weight, %ids, %routed_down, %c512, %c2048) : [i32, i32, i32](buffer, view<150994944xi8>, buffer, buffer, i32, i32)
