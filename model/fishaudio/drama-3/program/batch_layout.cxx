@@ -33,6 +33,7 @@ namespace batch = fish::batch;
 
 [[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_at + fish::state::recurrent_bytes}; }
 [[loom::inline]] t::offset fish_upsample_history_offset() { return t::offset{fish::state::upsample_history_at}; }
+[[loom::inline]] unsigned fish_context_capacity() { return fish::state::context; }
 [[loom::inline]] unsigned fish_stream_halfs() { return fish::state::stream_bytes / 2; }
 [[loom::inline]] unsigned fish_stream_floats() { return fish::state::stream_bytes / 4; }
 [[loom::inline]] t::offset fish_stream_stride() { return t::offset{fish::state::stream_bytes}; }
