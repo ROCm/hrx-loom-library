@@ -1,6 +1,6 @@
 // F16 operands with F32 accumulation/publication across dense and transposed
-// panels, offsets, and one/four active subgroups. The scalar F64 oracle
-// computes the exact dyadic result. Native matrix arithmetic retains the
+// panels on either side, offsets, and one/four active subgroups. The scalar
+// F64 oracle computes the exact dyadic result. Native matrix arithmetic retains the
 // established 2^-12 absolute bound, below the 2^-10 precision-case lattice.
 // Trials cover zero and nonzero incoming accumulators. Precision cases retain
 // small terms after a large tile and F16 midpoints.
@@ -11,6 +11,8 @@ target.decl @matrix_execution
 amdgpu.target<gfx11-generic> @tensor_matrix_rdna3
 
 template.decl @tensor.matrix.f16_16x16.accumulate_f32(%accumulator_elements: index, %reduction_size: index, %left_columns: index, %left_layout: encoding<layout>, %left: buffer, %left_origin: offset, %right_rows: index, %right_columns: index, %right: buffer, %right_origin: offset, %right_row: index, %right_column: index, %initial: vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
+
+template.decl @tensor.matrix.f16_16x16.accumulate_strided_f32(%accumulator_elements: index, %reduction_size: index, %left_columns: index, %left_layout: encoding<layout>, %left: buffer, %left_origin: offset, %right_rows: index, %right_columns: index, %right_layout: encoding<layout>, %right: buffer, %right_origin: offset, %right_row: index, %right_column: index, %initial: vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
 
 template.decl pure @matrix.test.dimensions(%configuration: index) -> (index, index, index, index, index, index)
 
@@ -53,7 +55,7 @@ kernel.def @matrix_product() {
   %width = target.subgroup.size : index
   %threads = index.mul %subgroups, %width : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%active_subgroups: index, %reduction: index, %row_stride: index, %column_stride: index, %right_row: index, %column: index, %control: buffer, %left: buffer, %right: buffer, %output: buffer) {
+} launch(%right_transposed: i1, %active_subgroups: index, %reduction: index, %row_stride: index, %column_stride: index, %right_row: index, %column: index, %control: buffer, %left: buffer, %right: buffer, %output: buffer) {
   %metadata_origin = index.constant 0 : offset
   %metadata = buffer.view %control[%metadata_origin] : buffer -> view<2xi32>
   %seed_word = view.load %metadata[1] : view<2xi32> -> i32
@@ -81,7 +83,15 @@ kernel.def @matrix_product() {
     %output_view = buffer.view %output_aligned[%zero_origin] : buffer -> view<16x96xf32>
     %initial_values = vector.splat %initial : vector<[%accumulator_elements]xf32>
     %initial_fragment = vector.fragment<init> %initial_values shape [%tile, %tile] : vector<[%accumulator_elements]xf32>
-    %product = template.apply<@tensor.matrix.f16_16x16.accumulate_f32>(%accumulator_elements, %reduction, %left_columns, %layout, %left_aligned, %left_origin, %right_rows, %columns, %right_aligned, %origin, %right_row, %selected_column, %initial_fragment) : (index, index, index, encoding<layout>, buffer, offset, index, index, buffer, offset, index, index, vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
+    %product = scf.if %right_transposed -> (vector<[%accumulator_elements]xf32>) {
+      %unit_stride = index.constant 1 : index
+      %right_layout = encoding.layout.strided [%unit_stride, %right_rows] : encoding<layout>
+      %tile_product = template.apply<@tensor.matrix.f16_16x16.accumulate_strided_f32>(%accumulator_elements, %reduction, %left_columns, %layout, %left_aligned, %left_origin, %right_rows, %columns, %right_layout, %right_aligned, %origin, %right_row, %selected_column, %initial_fragment) : (index, index, index, encoding<layout>, buffer, offset, index, index, encoding<layout>, buffer, offset, index, index, vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
+      scf.yield %tile_product : vector<[%accumulator_elements]xf32>
+    } else {
+      %tile_product = template.apply<@tensor.matrix.f16_16x16.accumulate_f32>(%accumulator_elements, %reduction, %left_columns, %layout, %left_aligned, %left_origin, %right_rows, %columns, %right_aligned, %origin, %right_row, %selected_column, %initial_fragment) : (index, index, index, encoding<layout>, buffer, offset, index, index, buffer, offset, index, index, vector<[%accumulator_elements]xf32>) -> (vector<[%accumulator_elements]xf32>)
+      scf.yield %tile_product : vector<[%accumulator_elements]xf32>
+    }
     vector.fragment.store<result> %product, %output_view[%first_output_row, %selected_column] shape [%tile, %tile] : vector<[%accumulator_elements]xf32>, view<16x96xf32>
   }
   kernel.return
@@ -89,7 +99,9 @@ kernel.def @matrix_product() {
 
 command.def target(@matrix_execution) @matrix_projection(%configuration: index) launch(%control: buffer, %left: buffer, %right: buffer, %output: buffer) {
   %reduction, %row_stride, %column_stride, %subgroups, %row, %column = template.apply<@matrix.test.dimensions>(%configuration) pure : (index) -> (index, index, index, index, index, index)
-  kernel.launch @matrix_product(%subgroups, %reduction, %row_stride, %column_stride, %row, %column, %control, %left, %right, %output) : (index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  %c6 = index.constant 6 : index
+  %right_transposed = index.cmp eq, %configuration, %c6 : index
+  kernel.launch @matrix_product(%right_transposed, %subgroups, %reduction, %row_stride, %column_stride, %row, %column, %control, %left, %right, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -128,8 +140,9 @@ func.def @matrix_precision_inputs(%configuration: index, %trial: index, %control
   %left_origin = index.constant 16 : offset
   %left_values = buffer.view %left[%left_origin] : buffer -> view<2048xf16>
   %right_values = buffer.view %right[%right_origin] : buffer -> view<96x96xf16>
-  %precision = index.cmp uge, %configuration, %c4 : index
+  %small_terms = index.cmp eq, %configuration, %c4 : index
   %midpoint = index.cmp eq, %configuration, %c5 : index
+  %precision = scalar.ori %small_terms, %midpoint : i1
   %c0_f16 = scalar.constant 0.0 : f16
   %c1_f16 = scalar.constant 1.0 : f16
   %leading = scalar.constant 4.0 : f16
@@ -175,7 +188,7 @@ func.def @matrix_reference(%control: buffer, %left: buffer, %right: buffer, %out
   %metadata = buffer.view %control[%metadata_origin] : buffer -> view<2xi32>
   %configuration_word = view.load %metadata[0] : view<2xi32> -> i32
   %configuration_value = index.cast %configuration_word : i32 to index
-  %configuration = index.assume %configuration_value [range(%configuration_value, 0, 5)] : index
+  %configuration = index.assume %configuration_value [range(%configuration_value, 0, 6)] : index
   %reduction, %row_stride, %column_stride, %subgroups, %right_row, %column_origin = template.apply<@matrix.test.dimensions>(%configuration) pure : (index) -> (index, index, index, index, index, index)
   %origin = index.constant 0 : offset
   %right_origin = index.constant 32 : offset
@@ -187,6 +200,8 @@ func.def @matrix_reference(%control: buffer, %left: buffer, %right: buffer, %out
   %left_values = buffer.view %left[%left_origin] : buffer -> view<2048xf16>
   %right_values = buffer.view %right[%right_origin] : buffer -> view<96x96xf16>
   %output_values = buffer.view %output[%origin] : buffer -> view<16x96xf32>
+  %c6 = index.constant 6 : index
+  %right_transposed = index.cmp eq, %configuration, %c6 : index
   %seed_word = view.load %metadata[1] : view<2xi32> -> i32
   %seed = scalar.sitofp %seed_word : i32 to f64
   %initial_scale = scalar.constant 0.375 : f64
@@ -199,7 +214,9 @@ func.def @matrix_reference(%control: buffer, %left: buffer, %right: buffer, %out
         %left_position = index.madd %element, %column_stride, %left_base : index
         %selected_row = index.add %right_row, %element : index
         %left_half = view.load %left_values[%left_position] : view<2048xf16> -> f16
-        %right_half = view.load %right_values[%selected_row, %selected_column] : view<96x96xf16> -> f16
+        %physical_row = scf.select %right_transposed, %selected_column, %selected_row : index
+        %physical_column = scf.select %right_transposed, %selected_row, %selected_column : index
+        %right_half = view.load %right_values[%physical_row, %physical_column] : view<96x96xf16> -> f16
         %left_wide = scalar.extf %left_half : f16 to f64
         %right_wide = scalar.extf %right_half : f16 to f64
         %product = scalar.mulf %left_wide, %right_wide : f64
@@ -213,7 +230,7 @@ func.def @matrix_reference(%control: buffer, %left: buffer, %right: buffer, %out
   func.return
 }
 
-check.scenario public @matrix_products configure[6](%configuration: index, %configuration_entropy: check.entropy) {
+check.scenario public @matrix_products configure[7](%configuration: index, %configuration_entropy: check.entropy) {
   %left_count = check.literal value(2056) : index
   %right_count = check.literal value(9240) : index
   check.trial[2](%trial: index, %entropy: check.entropy) {
