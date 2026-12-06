@@ -20,6 +20,8 @@ kernel.decl @fish_block_down() launch(%input: buffer, %weight: buffer, %tasks: b
 
 kernel.decl @fish_routed_project(%packed_rows: i32, %groups: i32, %extent: i32) launch(%input: buffer, %weights: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32, %row_stride32: i32, %rank_stride32: i32)
 
+kernel.decl @fish_routed_gate_up(%packed_rows: i32, %groups: i32, %extent: i32) launch(%input: buffer, %weights: buffer, %up_weights: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32, %row_stride32: i32, %rank_stride32: i32)
+
 kernel.decl @fish_expert_products(%active: i32, %channels: i32) launch(%input: buffer, %q4_gate: buffer, %q4_up: buffer, %ids: buffer, %products: buffer, %q8_gate: buffer, %q8_up: buffer, %shared_product: buffer, %width32: i32, %hidden32: i32)
 
 command.decl @fish_dense_swiglu(%packed: i1, %capacity: index, %rows: i32, %inputs: i32, %outputs: i32) launch(%count: buffer, %input: buffer, %gate: buffer, %up: buffer, %product: buffer)
@@ -27,6 +29,20 @@ command.decl @fish_dense_swiglu(%packed: i1, %capacity: index, %rows: i32, %inpu
 kernel.decl @fish_expert_mix(%packed_rows: i32, %groups: i32, %extent: i32) launch(%residual: buffer, %routed: buffer, %weights: buffer, %shared: buffer, %shared_gate: buffer, %output: buffer)
 
 template.decl @fish.experts(%packed_rows: i32, %work: buffer, %input: buffer, %weights: buffer, %weight_ordinal: index, %row_capacity: index, %layer: index) -> (buffer)
+
+target.decl @fish_navi31
+
+template.decl @fish.experts.join_products() -> (i1)
+
+template.def<@fish.experts.join_products> pure priority(-1) @fish_separate_products() -> (i1) {
+  %value = scalar.constant false : i1
+  template.return %value : i1
+}
+
+template.def<@fish.experts.join_products> pure target(@fish_navi31) @fish_joined_products() -> (i1) {
+  %value = scalar.constant true : i1
+  template.return %value : i1
+}
 
 template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %input: buffer, %weights: buffer, %weight_ordinal: index, %row_capacity: index, %layer: index) -> (buffer) {
   %c0_bytes = index.constant 0 : offset
@@ -89,6 +105,9 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
   %output_8 = buffer.alloca<global> align(64) %output_bytes : buffer
   kernel.launch @fish_project_expert_gates[%packed_rows, %c256, %c1](%output, %gate_weight, %output_2, %dims, %c2048, %c256, %shared_gate, %shared_score) : [i32, i32, i32](buffer, view<2097152xi8>, buffer, view<4xi32>, i32, i32, view<8192xi8>, buffer)
   kernel.launch @fish_route[%packed_rows, %c1, %c1](%output_2, %ids, %weights_2) : [i32, i32, i32](buffer, buffer, buffer)
+  %joined = template.apply<@fish.experts.join_products>() : () -> (i1)
+  %decode = scalar.xori %prompt, %packed : i1
+  %combined = scalar.andi %decode, %joined : i1
   scf.if %prompt {
     %experts = index.constant 256 : index
     %selected = index.constant 8 : index
@@ -99,11 +118,18 @@ template.def<@fish.experts> @fish_experts(%packed_rows: i32, %work: buffer, %inp
     kernel.launch @fish_group_routes(%dims, %ids, %ranks, %tasks) : (view<4xi32>, buffer, buffer, buffer)
     kernel.launch @fish_block_gate(%output, %gate_proj_weight, %up_proj_weight, %tasks, %product) : (buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer)
     kernel.launch @fish_block_down(%product, %down_proj_weight, %tasks, %output_5) : (buffer, view<150994944xi8>, buffer, buffer)
-    command.launch @fish_dense_swiglu[%packed, %row_capacity, %packed_rows, %c2048, %c512](%dims, %output, %gate_proj_weight_2, %up_proj_weight_2, %product_2) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<1114112xi8>, view<1114112xi8>, buffer)
   } else {
-    kernel.launch @fish_expert_products[%packed_rows, %c512](%output, %gate_proj_weight, %up_proj_weight, %ids, %product, %gate_proj_weight_2, %up_proj_weight_2, %product_2, %c2048, %c512) : [i32, i32](buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer, view<1114112xi8>, view<1114112xi8>, buffer, i32, i32)
+    scf.if %combined {
+      kernel.launch @fish_expert_products[%packed_rows, %c512](%output, %gate_proj_weight, %up_proj_weight, %ids, %product, %gate_proj_weight_2, %up_proj_weight_2, %product_2, %c2048, %c512) : [i32, i32](buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer, view<1114112xi8>, view<1114112xi8>, buffer, i32, i32)
+    } else {
+      kernel.launch @fish_routed_gate_up[%packed_rows, %c512, %c8](%output, %gate_proj_weight, %up_proj_weight, %ids, %product, %c2048, %c512, %c2048, %c0) : [i32, i32, i32](buffer, view<150994944xi8>, view<150994944xi8>, buffer, buffer, i32, i32, i32, i32)
+    }
     %c4096 = scalar.constant 4096 : i32
     kernel.launch @fish_routed_project[%packed_rows, %c2048, %c8](%product, %down_proj_weight, %ids, %output_5, %c512, %c2048, %c4096, %c512) : [i32, i32, i32](buffer, view<150994944xi8>, buffer, buffer, i32, i32, i32, i32)
+  }
+  %separate = scalar.xori %combined, %packed : i1
+  scf.if %separate {
+    command.launch @fish_dense_swiglu[%packed, %row_capacity, %packed_rows, %c2048, %c512](%dims, %output, %gate_proj_weight_2, %up_proj_weight_2, %product_2) : [i1, index, i32, i32, i32](view<4xi32>, buffer, view<1114112xi8>, view<1114112xi8>, buffer)
   }
   command.launch @fish_dense_q8[%row_capacity, %packed_rows, %c512, %c2048](%product_2, %down_proj_weight_2, %output_8, %dims) : [index, i32, i32, i32](buffer, view<1114112xi8>, buffer, view<4xi32>)
   %c32 = scalar.constant 32 : i32
