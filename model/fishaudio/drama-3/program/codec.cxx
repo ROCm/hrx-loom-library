@@ -156,7 +156,9 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
   LOOM_WORKGROUP float window[(group_size + pcm_history) * pcm_pitch];
   unsigned row = kernel::workgroup::id.y;
   unsigned lane = kernel::workitem::id.x;
-  Offset output_origin{row * (frames + (frames + group_size - 1) / group_size) * sizeof(short)};
+  // The planner packs this batch into one PCM buffer with 32-bit byte offsets.
+  unsigned row_bytes = unsigned(audio::playback::native_row_bytes(frames));
+  Offset output_origin{row * row_bytes};
   unsigned position = members[2 * row + 1] * input_rate;
   unsigned slot = members[2 * row];
   for (unsigned first = kernel::workgroup::id.x * group_size; first < frames; first += kernel::workgroup::count.x * group_size) {

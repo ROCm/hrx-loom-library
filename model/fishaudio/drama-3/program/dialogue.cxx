@@ -427,7 +427,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
     }
   }
   unsigned native_samples = width * samples_per_frame;
-  unsigned native_stride = 2 * (native_samples + native_samples / 64);
+  unsigned native_stride = unsigned(play::native_row_bytes(native_samples));
   unsigned record = predict ? fish::batch::result_header + (captures ? width * frame_bytes : 0u) : 0u;
   unsigned metadata = sequences * record;
   unsigned native_end = fish::batch::pcm_at + sequences * native_stride;

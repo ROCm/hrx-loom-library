@@ -9,6 +9,10 @@ constexpr unsigned unity = 1u << 25;
 inline unsigned rate(float speed) { return unsigned(speed * float(unity)); }
 
 using Size = unsigned long long;
+
+// Native PCM16 samples and their tile status words, excluding model metadata.
+[[loom::symbol("audio.pcm16.row_bytes")]] Size native_row_bytes(Size capacity);
+
 constexpr Size duration(Size input, unsigned rate) {
   return input / rate * unity + (input % rate * unity + rate / 2) / rate;
 }

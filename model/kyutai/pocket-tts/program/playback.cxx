@@ -13,8 +13,7 @@ using p::write;
 
 namespace {
 constexpr unsigned hop = 256, block = 1920;
-constexpr unsigned score_bytes = 4;
-constexpr unsigned native_stride = score_bytes + 2 * (block + block / 64);
+constexpr unsigned score_bytes = sizeof(float);
 constexpr unsigned rate_at = 48;
 constexpr unsigned generation = 6;
 }
@@ -23,6 +22,14 @@ constexpr unsigned generation = 6;
 [[loom::inline]] t::offset pocket_request_header() { return t::offset{56}; }
 [[loom::inline]] t::offset pocket_playback_history() { return t::offset{p::history_bytes<hop>}; }
 [[loom::inline]] Size pocket_playback_capacity() { return p::max_count<hop>(block); }
+struct NativeBlock {
+  // Samples produced by a decoder step before its EOS decision.
+  Size samples;
+  // Size of the EOS score at the front of the row, in bytes.
+  Size prefix;
+};
+
+[[loom::inline]] NativeBlock pocket_native_block() { return {block, score_bytes}; }
 void pocket_set_speed(Bytes state, float speed) { write<unsigned>(state, rate_at, p::rate(speed) - p::unity); }
 Size pocket_heard(Read state) {
   return p::ready<hop>(read<Size>(state, 32), p::unity + read<unsigned>(state, rate_at));
@@ -54,7 +61,7 @@ t::offset pocket_playback_bytes(unsigned phase, unsigned count, Read ranges, Rea
 
 // The CPU retains phase, membership count, transfer range, and each row's
 // offset and published count. The device needs only the detailed descriptors.
-Bytes pocket_plan_audio(Bytes payload, unsigned rows_at, Size state_stride, unsigned count, Read ranges, Read offers) {
+Bytes pocket_plan_audio(Bytes payload, unsigned rows_at, Size state_stride, unsigned native_stride, unsigned count, Read ranges, Read offers) {
   auto plan = loom::buffer::root(loom::buffer::alloca<loom::memory_space::private_, 8>(t::offset{16u + count * 8}));
   unsigned start = count * native_stride, cursor = start;
   write<unsigned>(plan, 0, generation);
