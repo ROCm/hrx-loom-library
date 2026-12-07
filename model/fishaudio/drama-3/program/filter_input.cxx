@@ -9,10 +9,10 @@ namespace math = loom::scalar;
 
 namespace {
 constexpr unsigned threads = 64;
-// The low three bits name the expression. Bit three selects an F16 store.
-enum class Activation : unsigned { snake, add, layer_scale, gated_silu, convert };
-constexpr unsigned activation_bits = 7;
-constexpr unsigned f16_output = 8;
+// The low two bits name the expression. Bit two selects an F16 store.
+enum class Activation : unsigned { snake, convert, layer_scale, gated_silu };
+constexpr unsigned activation_bits = 3;
+constexpr unsigned f16_output = 4;
 
 [[loom::inline]] unsigned first_lane() {
   return k::workgroup::id.x * threads + k::workitem::id.x;
@@ -42,7 +42,6 @@ extern "C" [[loom::kernel(fish::linear_grid), loom::fastmath]] void fish_filter_
     float x = input[i];
     switch (static_cast<Activation>(mode & activation_bits)) {
       case Activation::snake: x = snake(x, parameter[i % width]); break;
-      case Activation::add: x += parameter[i]; break;
       case Activation::layer_scale: x = x * parameter[i % width] + residual[i]; break;
       case Activation::gated_silu: x = x / (1.0f + math::expf(-x)) * parameter[i]; break;
       case Activation::convert: break;
