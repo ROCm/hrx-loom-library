@@ -1,6 +1,10 @@
 // Pocket attention correctness and bounded workloads.
 // Canonical test geometry is explicit in this leaf; weights are synthetic.
 
+config.def @pocket.batch_capacity = 1 : index
+
+config.def @pocket.request_capacity = 1 : index
+
 config.def @pocket.context_capacity = 320 : index
 
 config.def @pocket.rotary_capacity = 4096 : index
@@ -9,51 +13,83 @@ config.def @pocket.threads = 128 : index
 
 amdgpu.target<gfx11-generic> @pocket {subgroup_size = 32}
 
-kernel.decl @row.attention_scores_flow() launch(%query: buffer, %keys: buffer, %position: buffer, %scores: buffer)
+kernel.decl @pocket.batch.attention_scores_flow_kernel() launch(%membership: buffer, %q_storage: buffer, %keys_storage: buffer, %position_storage: buffer, %scores_storage: buffer, %q_offset: offset, %q_stride: offset, %keys_offset: offset, %keys_stride: offset, %position_offset: offset, %position_stride: offset, %scores_offset: offset, %scores_stride: offset)
 
-kernel.decl @row.softmax_flow() launch(%scores: buffer, %probabilities: buffer)
+kernel.decl @pocket.batch.softmax_flow_kernel() launch(%membership: buffer, %scores_storage: buffer, %probabilities_storage: buffer, %scores_offset: offset, %scores_stride: offset, %probabilities_offset: offset, %probabilities_stride: offset)
 
-kernel.decl @row.attention_values_flow() launch(%values: buffer, %probabilities: buffer, %position: buffer, %output: buffer)
+kernel.decl @pocket.batch.attention_values_flow_kernel() launch(%membership: buffer, %values_storage: buffer, %probabilities_storage: buffer, %position_storage: buffer, %y_storage: buffer, %values_offset: offset, %values_stride: offset, %probabilities_offset: offset, %probabilities_stride: offset, %position_offset: offset, %position_stride: offset, %y_offset: offset, %y_stride: offset)
 
-kernel.decl @row.rotary_cache_512x16_c265_p249() launch(%input: buffer, %query: buffer, %keys: buffer, %values: buffer, %position: buffer, %cosine: buffer, %sine: buffer)
+kernel.decl @pocket.batch.rotary_cache_512x16_c265_p249_kernel() launch(%membership: buffer, %x_storage: buffer, %q_storage: buffer, %keys_storage: buffer, %values_storage: buffer, %position_storage: buffer, %cosine_storage: buffer, %sine_storage: buffer, %x_offset: offset, %x_stride: offset, %q_offset: offset, %q_stride: offset, %keys_offset: offset, %keys_stride: offset, %values_offset: offset, %values_stride: offset, %position_offset: offset, %position_stride: offset, %cosine_offset: offset, %cosine_stride: offset, %sine_offset: offset, %sine_stride: offset)
 
-// Zero queries and keys give uniform attention over exactly the populated
-// prefix. Values at position p and channel c are p - 1 + c/1024, so the
-// mean is last_position/2 - 1 + c/1024. Unpopulated future slots are finite
-// but nonzero, making an omitted causal mask observable.
-check.case public @causal_prefix {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
-  %query = check.generate.fill value(0.0) : tensor<1024x1xf32>
-  %keys = check.generate.fill value(0.0) : tensor<320x1024xf32>
-  %values = check.generate.iota offset(-1.0) step(0.0009765625) : tensor<320x1024xf32>
-  %position = check.generate.fill value(127) : tensor<1xi32>
-  %scores = check.generate.fill value(-123.0) : tensor<16x320xf32>
-  %probabilities = check.generate.fill value(-123.0) : tensor<16x320xf32>
-  %output = check.generate.fill value(-123.0) : tensor<1024x1xf32>
-  %expected = check.generate.iota offset(62.5) step(0.0009765625) : tensor<1024x1xf32>
-  kernel.launch @row.attention_scores_flow(%query, %keys, %position, %scores) : (tensor<1024x1xf32>, tensor<320x1024xf32>, tensor<1xi32>, tensor<16x320xf32>)
-  kernel.launch @row.softmax_flow(%scores, %probabilities) : (tensor<16x320xf32>, tensor<16x320xf32>)
-  kernel.launch @row.attention_values_flow(%values, %probabilities, %position, %output) : (tensor<320x1024xf32>, tensor<16x320xf32>, tensor<1xi32>, tensor<1024x1xf32>)
-  check.expect.approximate actual(%output) expected(%expected) atol(0.0001) rtol(0.0) nan(different) : tensor<1024x1xf32>, tensor<1024x1xf32>
-  check.return
+command.def @causal_attention() launch(%membership: buffer, %query: buffer, %keys: buffer, %values: buffer, %position: buffer, %scores: buffer, %probabilities: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  kernel.launch @pocket.batch.attention_scores_flow_kernel(%membership, %query, %keys, %position, %scores, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin) : (buffer, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, offset)
+  kernel.launch @pocket.batch.softmax_flow_kernel(%membership, %scores, %probabilities, %origin, %origin, %origin, %origin) : (buffer, buffer, buffer, offset, offset, offset, offset)
+  kernel.launch @pocket.batch.attention_values_flow_kernel(%membership, %values, %probabilities, %position, %output, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin) : (buffer, buffer, buffer, buffer, buffer, offset, offset, offset, offset, offset, offset, offset, offset)
+  command.return
 }
 
-// FlowLM retains every earlier position when the context extends beyond 256.
-// A 256-position sliding window would raise this mean by 32.
-check.case public @full_context_beyond_256 {
+// Four trials end at positions 0, 127, 255, and 319, reaching both sides
+// of the 256-position boundary and the last entry of the full context.
+func.def @prefix_position(%trial: index, %storage: buffer) {
+  %origin = index.constant 0 : offset
+  %position = buffer.view %storage[%origin] : buffer -> view<1xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %step = index.constant 128 : index
+  %last = index.constant 319 : index
+  %length = index.mul %trial, %step : index
+  %end = index.sub %length, %c1 : index
+  %nonnegative = index.max %end, %c0 : index
+  %bounded = index.min %nonnegative, %last : index
+  %word = index.cast %bounded : index to i32
+  view.store %word, %position[0] : i32, view<1xi32>
+  func.return
+}
+
+// Zero queries and keys give uniform attention over the populated prefix.
+// Values at time t and channel c are t - 1 + c/1024, making their mean
+// position/2 - 1 + c/1024. Future cache entries contain finite, distinct values.
+func.def @causal_mean(%membership: buffer, %query: buffer, %keys: buffer, %values: buffer, %position: buffer, %scores: buffer, %probabilities: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %positions = buffer.view %position[%origin] : buffer -> view<1xi32>
+  %samples = buffer.view %output[%origin] : buffer -> view<1024x1xf32>
+  %last = view.load %positions[0] : view<1xi32> -> i32
+  %last_float = scalar.sitofp %last : i32 to f32
+  %half = scalar.constant 0.5 : f32
+  %c1 = scalar.constant 1.0 : f32
+  %slope = scalar.constant 0.0009765625 : f32
+  %average = scalar.mulf %last_float, %half : f32
+  %base = scalar.subf %average, %c1 : f32
+  %start = index.constant 0 : index
+  %step = index.constant 1 : index
+  %channels = index.constant 1024 : index
+  scf.for %channel = [%start to %channels step %step] {
+    %word = index.cast %channel : index to i32
+    %coordinate = scalar.uitofp %word : i32 to f32
+    %delta = scalar.mulf %coordinate, %slope : f32
+    %expected = scalar.addf %base, %delta : f32
+    view.store %expected, %samples[%channel, 0] : f32, view<1024x1xf32>
+  }
+  func.return
+}
+
+check.scenario public @causal_prefix {
   check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
-  %query = check.generate.fill value(0.0) : tensor<1024x1xf32>
-  %keys = check.generate.fill value(0.0) : tensor<320x1024xf32>
-  %values = check.generate.iota offset(-1.0) step(0.0009765625) : tensor<320x1024xf32>
-  %position = check.generate.fill value(319) : tensor<1xi32>
-  %scores = check.generate.fill value(-123.0) : tensor<16x320xf32>
-  %probabilities = check.generate.fill value(-123.0) : tensor<16x320xf32>
-  %output = check.generate.fill value(-123.0) : tensor<1024x1xf32>
-  %expected = check.generate.iota offset(158.5) step(0.0009765625) : tensor<1024x1xf32>
-  kernel.launch @row.attention_scores_flow(%query, %keys, %position, %scores) : (tensor<1024x1xf32>, tensor<320x1024xf32>, tensor<1xi32>, tensor<16x320xf32>)
-  kernel.launch @row.softmax_flow(%scores, %probabilities) : (tensor<16x320xf32>, tensor<16x320xf32>)
-  kernel.launch @row.attention_values_flow(%values, %probabilities, %position, %output) : (tensor<320x1024xf32>, tensor<16x320xf32>, tensor<1xi32>, tensor<1024x1xf32>)
-  check.expect.approximate actual(%output) expected(%expected) atol(0.0001) rtol(0.0) nan(different) : tensor<1024x1xf32>, tensor<1024x1xf32>
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %membership = check.generate.iota offset(1) step(-1) : tensor<2xi32>
+    %query = check.generate.fill value(0.0) : tensor<1024x1xf32>
+    %keys = check.generate.fill value(0.0) : tensor<320x1024xf32>
+    %values = check.generate.iota offset(-1.0) step(0.0009765625) : tensor<320x1024xf32>
+    %position = check.generate.fill value(-1) : tensor<1xi32>
+    check.generate<@prefix_position>(%trial, %position) : (index, tensor<1xi32>) -> ()
+    %scores = check.generate.fill value(-123.0) : tensor<16x320xf32>
+    %probabilities = check.generate.fill value(-123.0) : tensor<16x320xf32>
+    %output = check.generate.fill value(-123.0) : tensor<1024x1xf32>
+    check.compare<@causal_attention, @causal_mean>(%membership, %query, %keys, %values, %position, %scores, %probabilities, %output) : (tensor<2xi32>, tensor<1024x1xf32>, tensor<320x1024xf32>, tensor<320x1024xf32>, tensor<1xi32>, tensor<16x320xf32>, tensor<16x320xf32>, tensor<1024x1xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(0.0001) rtol(0.0) nan(different) : tensor<1024x1xf32>, tensor<1024x1xf32>
+    }
+  }
   check.return
 }
 
@@ -61,7 +97,7 @@ check.case public @full_context_beyond_256 {
 // distinguish absolute positions from cache slots. Its exact closed form is
 // p + f/32 - 1 for real channels and p + f/32 + 1 for imaginary channels.
 // The final block reaches the last configured rotary row, well beyond 2048.
-func.def @rotary_expected(%input: buffer, %query: buffer, %keys: buffer, %values: buffer, %position: buffer, %cosine: buffer, %sine: buffer) {
+func.def @rotary_expected(%membership: buffer, %input: buffer, %query: buffer, %keys: buffer, %values: buffer, %position: buffer, %cosine: buffer, %sine: buffer, %x_offset: offset, %x_stride: offset, %q_offset: offset, %q_stride: offset, %keys_offset: offset, %keys_stride: offset, %values_offset: offset, %values_stride: offset, %position_offset: offset, %position_stride: offset, %cosine_offset: offset, %cosine_stride: offset, %sine_offset: offset, %sine_stride: offset) {
   %origin = index.constant 0 : offset
   %output = buffer.view %query[%origin] : buffer -> view<512x16xf32>
   %c0 = index.constant 0 : index
@@ -96,6 +132,8 @@ func.def @rotary_expected(%input: buffer, %query: buffer, %keys: buffer, %values
 check.scenario public @absolute_rotary_extent {
   check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
   check.trial[1](%trial: index, %entropy: check.entropy) {
+    %membership = check.generate.iota offset(1) step(-1) : tensor<2xi32>
+    %origin = check.literal value(0) : offset
     %input = check.generate.fill value(1.0) : tensor<1536x16xf32>
     %query = check.generate.fill value(-123.0) : tensor<512x16xf32>
     %keys = check.generate.fill value(0.0) : tensor<265x512xf32>
@@ -103,7 +141,7 @@ check.scenario public @absolute_rotary_extent {
     %position = check.generate.fill value(4080) : tensor<1xi32>
     %cosine = check.generate.iota offset(0.0) step(0.03125) : tensor<4096x32xf32>
     %sine = check.generate.fill value(1.0) : tensor<4096x32xf32>
-    check.compare<@row.rotary_cache_512x16_c265_p249, @rotary_expected>(%input, %query, %keys, %values, %position, %cosine, %sine) : (tensor<1536x16xf32>, tensor<512x16xf32>, tensor<265x512xf32>, tensor<265x512xf32>, tensor<1xi32>, tensor<4096x32xf32>, tensor<4096x32xf32>) -> () {
+    check.compare<@pocket.batch.rotary_cache_512x16_c265_p249_kernel, @rotary_expected>(%membership, %input, %query, %keys, %values, %position, %cosine, %sine, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin, %origin) : (tensor<2xi32>, tensor<1536x16xf32>, tensor<512x16xf32>, tensor<265x512xf32>, tensor<265x512xf32>, tensor<1xi32>, tensor<4096x32xf32>, tensor<4096x32xf32>, offset, offset, offset, offset, offset, offset, offset, offset, offset, offset, offset, offset, offset, offset) -> () {
       check.expect.bitwise actual(%query) expected(%query) : tensor<512x16xf32>
     }
   }
@@ -111,7 +149,5 @@ check.scenario public @absolute_rotary_extent {
 }
 
 check.benchmark<@causal_prefix> @causal_prefix_workload
-
-check.benchmark<@full_context_beyond_256> @full_context_beyond_256_workload
 
 check.benchmark<@absolute_rotary_extent> @absolute_rotary_extent_workload
