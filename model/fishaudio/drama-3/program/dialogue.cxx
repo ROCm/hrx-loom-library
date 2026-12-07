@@ -27,6 +27,7 @@ Bytes fish_seal(Read text, Read acoustic);
 namespace {
 constexpr unsigned context = fish::state::context;
 enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice, draining_playback, draining_codes };
+constexpr unsigned immediate_prediction = 1;
 constexpr unsigned transfer_stage = 5;
 constexpr unsigned playback_stage = 6;
 constexpr unsigned waveform_stage = 7;
@@ -379,7 +380,7 @@ Bytes fish_offer(Read state) {
   unsigned payload = prefill ? 24 : 32;
   auto offer = make(payload + labels * row_bytes);
   bool buffered = frame != published;
-  store<unsigned>(offer, 0, prefill ? 0u : buffered ? buffered_prediction : 1u);
+  store<unsigned>(offer, 0, prefill ? 0u : buffered ? buffered_prediction : immediate_prediction);
   store<unsigned>(offer, 4, count);
   store<unsigned>(offer, 8, prefill ? at : end - 1 + frame);
   store<unsigned>(offer, 12, frame);
@@ -392,14 +393,13 @@ Bytes fish_offer(Read state) {
   return offer;
 }
 
-// A full buffered quantum can overlap adjacent frames for one native-speed
-// stream. Short and mixed cohorts keep the ordinary one-frame predictor.
+// Both delivery phases can use the four-frame predictor for a full solo
+// quantum. The original phase still determines when the waveform is rendered.
 unsigned fish_execution_role(Read plan, unsigned phase) {
-  if (phase != buffered_prediction) return phase;
+  if (phase != immediate_prediction && phase != buffered_prediction) return phase;
   bool full = load<unsigned>(plan, fish::batch::steps_at) == fish::batch::frames_per_chunk;
   bool solo = load<unsigned>(plan, 4) == 1;
-  bool native = !load<unsigned>(plan, fish::batch::delivery_at + __builtin_offsetof(Delivery, playback));
-  return full && solo && native ? buffered_prediction : 1u;
+  return full && solo ? buffered_prediction : immediate_prediction;
 }
 
 Bytes fish_cohort(Read ranges, Read offers) {
@@ -409,11 +409,11 @@ Bytes fish_cohort(Read ranges, Read offers) {
   unsigned phase = load<unsigned>(offers, first);
   // Peers already share waveform weights across their packed rows. A single
   // native-speed voice can share those weights across time instead.
-  if (sequences == 1 && phase == 1 && load<unsigned>(offers, first + 12) >= initial_frames &&
+  if (sequences == 1 && phase == immediate_prediction && load<unsigned>(offers, first + 12) >= initial_frames &&
       !load<unsigned>(offers, first + 24)) phase = buffered_prediction;
   unsigned rows = phase == 0 ? max_rows : capacity;
   unsigned tiles = 0;
-  bool predict = phase == 1 || phase == buffered_prediction, drain = phase == playback_stage;
+  bool predict = phase == immediate_prediction || phase == buffered_prediction, drain = phase == playback_stage;
   bool waveform = phase == waveform_stage;
   unsigned width = waveform ? fish::batch::waveform_frames : predict ? quantum : 0;
   unsigned captures = 0;
