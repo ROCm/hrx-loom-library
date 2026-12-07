@@ -1,9 +1,11 @@
 # Pocket model checks
 
-The Loom tests use synthetic inputs to check individual decoder operations and
-state transitions. Start with the streaming-state cases for continuity between
-blocks, and the batch cases for what happens when requests change rows.
-[Streaming state](streaming_state_test.loom) · [Batch state](batch_flow_state_test.loom) · [Test targets](BUILD.bazel)
+The streaming-state tests dispatch a single live request through the same kernels
+that serve a full batch. The pointwise and projection scenarios compare entire
+padded row banks with scalar references as the active count changes. The
+attention checks compare resident cache contents with separately sliced
+single-request tensors after each membership change.
+[Streaming state](streaming_state_test.loom) · [Pointwise](batch_pointwise_test.loom) · [Projection](batch_projection_test.loom) · [Attention](batch_attention_test.loom)
 
 ## Full learned speech
 
