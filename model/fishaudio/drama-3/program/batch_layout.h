@@ -108,7 +108,8 @@ constexpr unsigned kv_planes = 10 + 4 + 9;
 constexpr unsigned kv_row_bytes = 2 * 2 * 256 * 2;
 constexpr unsigned kv_pitch = context * kv_row_bytes;
 constexpr unsigned recurrent_at = kv_planes * kv_pitch;
-constexpr unsigned recurrent_bytes = 30 * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
+constexpr unsigned recurrent_layers = 30;
+constexpr unsigned recurrent_bytes = recurrent_layers * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
 // The first upsampler reads F32. The subsequent matrix filters consume F16
 // windows at 768, 384, 192, and 96 channels. Each stage retains 6, 18, and
 // 54 frames for its dilated filters and one for the next upsampler, if any.

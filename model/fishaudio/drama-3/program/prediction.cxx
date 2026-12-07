@@ -30,7 +30,10 @@ void fish_following_row(const unsigned* work, const unsigned* labels, unsigned* 
   following[0] = following[1] = unsigned(live);
   following[2] = work[2];
   following[3] = work[3];
-  if (live) {
+  // A retiring voice still owns the preceding frame's matrix update. Keep
+  // its slot addressable until the backbone has published that state.
+  following[batch::original_rows_at / 4] = work[0];
+  if (work[0]) {
     unsigned slot = work[batch::members_at / 4];
     unsigned position = work[batch::rows_at / 4 + 1] + 1;
     write_prediction_row(following, 0, slot, position);

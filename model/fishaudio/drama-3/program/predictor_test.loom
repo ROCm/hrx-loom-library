@@ -552,6 +552,104 @@ check.scenario public @repacked_prediction_state {
   check.return
 }
 
+kernel.decl @fish_gdn_defer(%rows: i32) launch(%records: buffer, %qkv: buffer, %gates: buffer, %matrix: buffer, %output: buffer, %z: buffer, %gain: buffer, %layer: i32, %stride: offset, %factors: buffer)
+
+kernel.decl @fish_gdn_replay(%rows: i32) launch(%records: buffer, %qkv: buffer, %gates: buffer, %matrix: buffer, %output: buffer, %z: buffer, %gain: buffer, %layer: i32, %stride: offset, %factors: buffer, %following: buffer)
+
+func.decl pure @fish_gdn_pending_bytes() -> (offset)
+
+command.def @paired_recurrent_steps() launch(%records: buffer, %following: buffer, %qkv: buffer, %gates: buffer, %matrix: buffer, %outputs: buffer, %z: buffer, %gain: buffer) {
+  %one = scalar.constant 1 : i32
+  %layer = scalar.constant 0 : i32
+  %slot_stride = index.constant 2097152 : offset
+  %bytes = func.call pure @fish_gdn_pending_bytes() : () -> (offset)
+  %pending = buffer.alloca<global> align(64) %bytes : buffer
+  %origin = index.constant 0 : offset
+  %next_record_at = index.constant 16 : offset
+  %next_output_at = index.constant 16384 : offset
+  %first = buffer.view %records[%origin] : buffer -> view<4xi32>
+  %next = buffer.view %records[%next_record_at] : buffer -> view<4xi32>
+  %first_output = buffer.view %outputs[%origin] : buffer -> view<4096xf32>
+  %next_output = buffer.view %outputs[%next_output_at] : buffer -> view<4096xf32>
+  kernel.launch @fish_gdn_defer[%one](%first, %qkv, %gates, %matrix, %first_output, %z, %gain, %layer, %slot_stride, %pending) : [i32](view<4xi32>, buffer, buffer, buffer, view<4096xf32>, buffer, buffer, i32, offset, buffer)
+  kernel.launch @fish_gdn_replay[%one](%next, %qkv, %gates, %matrix, %next_output, %z, %gain, %layer, %slot_stride, %pending, %following) : [i32](view<4xi32>, buffer, buffer, buffer, view<4096xf32>, buffer, buffer, i32, offset, buffer, buffer)
+  command.return
+}
+
+// The second resident slot is prepopulated even for a newly admitted voice.
+// Each start condition can terminate after its first frame or advance twice.
+func.def @paired_recurrent_inputs(%trial: index, %records: buffer, %following: buffer) {
+  %two = index.constant 2 : index
+  %parity = index.rem %trial, %two : index
+  %position = index.cast %parity : index to i32
+  %live = index.cmp ult, %trial, %two : index
+  %following_rows = scalar.extui %live : i1 to i32
+  %one = scalar.constant 1 : i32
+  %next_position = scalar.addi %position, %one : i32
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %records[%origin] : buffer -> view<2x4xi32>
+  %header = buffer.view %following[%origin] : buffer -> view<1xi32>
+  view.store %one, %rows[0, 0] : i32, view<2x4xi32>
+  view.store %position, %rows[0, 1] : i32, view<2x4xi32>
+  view.store %one, %rows[1, 0] : i32, view<2x4xi32>
+  view.store %next_position, %rows[1, 1] : i32, view<2x4xi32>
+  view.store %following_rows, %header[0] : i32, view<1xi32>
+  func.return
+}
+
+// For this input each entry follows S' = 3/8 S + 1/512 exactly.
+// Only a real successor writes the second normalized output.
+func.def @paired_recurrent_expected(%records: buffer, %following: buffer, %qkv: buffer, %gates: buffer, %matrix: buffer, %outputs: buffer, %z: buffer, %gain: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %records[%origin] : buffer -> view<2x4xi32>
+  %header = buffer.view %following[%origin] : buffer -> view<1xi32>
+  %position = view.load %rows[0, 1] : view<2x4xi32> -> i32
+  %count = view.load %header[0] : view<1xi32> -> i32
+  %zero = scalar.constant 0 : i32
+  %carried = scalar.cmpi ne, %position, %zero : i32
+  %live = scalar.cmpi ne, %count, %zero : i32
+  %fresh = scalar.constant 0.001953125 : f32
+  %continued = scalar.constant 0.376953125 : f32
+  %first = scf.select %carried, %continued, %fresh : f32
+  %slope = scalar.constant 0.375 : f32
+  %scaled = scalar.mulf %slope, %first : f32
+  %second = scalar.addf %scaled, %fresh : f32
+  %final = scf.select %live, %second, %first : f32
+  %slot_bytes = index.constant 2097152 : offset
+  buffer.fill %final, %matrix[%slot_bytes], %slot_bytes : f32
+  %row_bytes = index.constant 16384 : offset
+  %fresh_output = scalar.constant 0.72956595444054795 : f32
+  %continued_output = scalar.constant 0.73105853843542656 : f32
+  %first_output = scf.select %carried, %continued_output, %fresh_output : f32
+  buffer.fill %first_output, %outputs[%origin], %row_bytes : f32
+  scf.if %live {
+    %fresh_second = scalar.constant 0.73026795140344414 : f32
+    %continued_second = scalar.constant 0.73105830053982446 : f32
+    %second_output = scf.select %carried, %continued_second, %fresh_second : f32
+    buffer.fill %second_output, %outputs[%row_bytes], %row_bytes : f32
+  }
+  func.return
+}
+
+check.scenario public @paired_recurrent_publication {
+  check.trial[4](%trial: index, %entropy: check.entropy) {
+    %rows = check.generate.fill value(0) : tensor<2x4xi32>
+    %following = check.generate.fill value(0) : tensor<1xi32>
+    check.generate<@paired_recurrent_inputs>(%trial, %rows, %following) : (index, tensor<2x4xi32>, tensor<1xi32>) -> ()
+    %qkv = check.generate.fill value(0.0625) : tensor<8192xf32>
+    %gates = check.generate.fill value(0.5) : tensor<32x2xf32>
+    %matrix = check.generate.fill value(1.0) : tensor<2x32x128x128xf32>
+    %outputs = check.generate.fill value(-9.0) : tensor<2x4096xf32>
+    %z = check.generate.fill value(1.0) : tensor<4096xf32>
+    %gain = check.generate.fill value(1.0) : tensor<128xbf16>
+    check.compare<@paired_recurrent_steps, @paired_recurrent_expected>(%rows, %following, %qkv, %gates, %matrix, %outputs, %z, %gain) : (tensor<2x4xi32>, tensor<1xi32>, tensor<8192xf32>, tensor<32x2xf32>, tensor<2x32x128x128xf32>, tensor<2x4096xf32>, tensor<4096xf32>, tensor<128xbf16>) -> () {
+      check.expect.bitwise actual(%matrix) expected(%matrix) : tensor<2x32x128x128xf32>
+      check.expect.approximate actual(%outputs) expected(%outputs) atol(1.9999999999999999e-06) rtol(0.0) nan(different) : tensor<2x4096xf32>, tensor<2x4096xf32>
+    }
+  }
+  check.return
+}
+
 kernel.decl @fish_advance_prediction() launch(%work: buffer, %labels: buffer, %feedback: buffer, %stream: buffer, %origin: i32, %stride: i32)
 
 kernel.decl @fish_following_row() launch(%work: buffer, %labels: buffer, %following: buffer)
@@ -742,7 +840,9 @@ func.def @following_expected(%work: buffer, %labels: buffer, %expected: buffer) 
   %next_header = scf.select %live, %admitted, %stopped : vector<4xi32>
   %result = buffer.view %expected[%origin] : buffer -> view<4xi32>
   vector.store %next_header, %result[0] : vector<4xi32>, view<4xi32>
-  scf.if %live {
+  %incoming = buffer.view %expected[%origin] : buffer -> view<9xi32>
+  view.store %rows, %incoming[6] : i32, view<9xi32>
+  scf.if %active {
     %slot = scalar.constant 3 : i32
     %advanced = vector.constanti [3, 18, 0, 1] : vector<4xi32>
     %spans_at = func.call pure @fish_span_offset() : () -> (offset)
