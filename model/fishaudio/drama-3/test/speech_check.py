@@ -13,13 +13,14 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from loom_serve_testing import speech_check as playback
+from loom_serve_testing.http_harness import wait_counters
 
 
-def reference_audio():
+def reference_audio(frames):
     # A deterministic triangle wave crosses the encoder's final frame boundary.
-    samples = bytearray()
-    for i in range(3 * 2048 + 17):
-        samples.extend(struct.pack("<h", (abs(i % 128 - 64) - 32) * 128))
+    count = (frames - 1) * 2048 + 17
+    period = struct.pack("<128h", *((abs(i - 64) - 32) * 128 for i in range(128)))
+    samples = period * (count // 128) + period[: 2 * (count % 128)]
     storage = io.BytesIO()
     with wave.open(storage, "wb") as wav:
         wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
@@ -27,21 +28,21 @@ def reference_audio():
     return storage.getvalue()
 
 
-def enroll(address, model):
+def enroll(address, model, voice_id="guide", frames=4):
     # No external recordings are needed. Keep exactly what a client can save.
     boundary = "loom-fish-reference"
     parts = [
         f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}'.encode()
         for name, value in (
             ("model", model),
-            ("id", "guide"),
+            ("id", voice_id),
             ("transcript", "Hello."),
             ("return_take", "true"),
         )
     ]
     parts.append(
         b'Content-Disposition: form-data; name="file"; filename="guide.wav"\r\nContent-Type: audio/wav\r\n\r\n'
-        + reference_audio()
+        + reference_audio(frames)
     )
     separator = b"--" + boundary.encode()
     body = (
@@ -65,8 +66,8 @@ def enroll(address, model):
     data = base64.b64decode(take, validate=True)
     if (
         data[:8] != b"FISHD3T1"
-        or struct.unpack_from("<Q", data, 8)[0] != 4 * 20
-        or data[16 + 4 * 20 :] != b"Hello."
+        or struct.unpack_from("<Q", data, 8)[0] != frames * 20
+        or data[16 + frames * 20 :] != b"Hello."
     ):
         raise AssertionError(
             "enrollment lost the partial reference frame or transcript"
@@ -79,9 +80,10 @@ def enroll(address, model):
         (3254, 658, 572, 176, 431, 498, 600, 40, 776, 843),
         (1231, 993, 870, 429, 393, 260, 887, 624, 91, 517),
     ]
-    actual = list(struct.iter_unpack("<10H", data[16 : 16 + 4 * 20]))
-    if actual != expected:
-        raise AssertionError(f"reference encoder disagrees with audio.cpp: {actual}")
+    if frames == 4:
+        actual = list(struct.iter_unpack("<10H", data[16 : 16 + 4 * 20]))
+        if actual != expected:
+            raise AssertionError(f"reference encoder disagrees with audio.cpp: {actual}")
     return take
 
 
@@ -95,6 +97,33 @@ def check_blocks(request, blocks):
             raise AssertionError(f"invalid native Fish delivery: {blocks}")
     elif any(frames % 512 for frames in blocks[:-1]):
         raise AssertionError(f"time-stretched Fish delivery split a playback hop: {blocks}")
+
+
+def check_long_voice(address, request):
+    # Two complete prompt submissions fit before the successor label. A warm
+    # restore replaces both with one copy and produces identical speech.
+    model = request["model"]
+    named = dict(request, voice="long-guide")
+    take = enroll(address, model, named["voice"], frames=769)
+    portable = dict(request, references=[take])
+    del portable["voice"]
+    first = playback.render(address, named)
+
+    def batches():
+        return wait_counters(address, lambda _: True, model=model)["batches"]
+
+    start = batches()
+    warm = playback.render(address, named)
+    restored = batches()
+    uncached = playback.render(address, portable)
+    if first != warm or warm != uncached:
+        raise AssertionError("long speaker checkpoint changed the delivered speech")
+    warm_batches, portable_batches = restored - start, batches() - restored
+    if warm_batches >= portable_batches:
+        raise AssertionError(
+            f"long speaker restore took {warm_batches} batches, uncached took {portable_batches}"
+        )
+    return named
 
 
 def qualify(start, document, output):
@@ -114,9 +143,10 @@ def qualify(start, document, output):
         portable = dict(request, references=[reference])
         del portable["voice"]
         control = playback.render(address, portable)
+        long_voice = check_long_voice(address, request)
         requests = [
             request,
-            dict(request, input="The lantern is still burning.", seed=29),
+            dict(long_voice, input="The lantern is still burning.", seed=29),
         ]
         first, second = playback.check_cohort(
             address, requests, clients=4, check_blocks=check_blocks

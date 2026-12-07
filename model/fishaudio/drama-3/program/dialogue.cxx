@@ -228,11 +228,12 @@ Bytes fish_open_voice(Read transcript, Size samples) {
   unsigned prefix = 0;
   if (labels < context) {
     copy(text_labels, header, state, header, unsigned(row) * row_bytes);
-    // The acoustic tower consumes the successor label too. Leave the bridge
-    // to the next speaker reference or text input, then split on a complete query tile so that
-    // restoring preserves attention's floating-point reduction order.
-    prefix = labels - 1 < max_rows ? labels - 1 : max_rows;
-    prefix -= prefix % fish::batch::query_tile_rows;
+    // The acoustic tower needs the next label as well. Short voices end at a
+    // whole attention tile. Longer voices save whole prompt submissions so
+    // the first performance can process the tail together with its own text.
+    unsigned available = labels - 1;
+    unsigned alignment = available >= max_rows ? max_rows : fish::batch::query_tile_rows;
+    prefix = available - available % alignment;
   }
   store<unsigned>(state, 0, frames);
   store<unsigned>(state, 4, 0);
