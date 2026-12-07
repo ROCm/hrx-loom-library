@@ -199,10 +199,14 @@ namespace {
   return terms[0];
 }
 
-// The encoder and decoder share the same channel sum and reduction order.
-// The ConvNeXt layer centers its channels before computing their variance.
-template<class Output>
-[[loom::inline, loom::fastmath]] void normalize(const float* input, const float* gain, const float* bias, Output* output, unsigned width, unsigned center, float* terms) {
+}  // namespace
+
+// Both reductions keep F32 intermediates. The low mode bit selects centering
+// and bias. The next bit rounds the result to F16 at the consumer boundary.
+extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const float* input, const float* gain, const float* bias, void* output, unsigned width, unsigned mode) {
+  LOOM_WORKGROUP float terms[group_size];
+  bool center = (mode & 1u) != 0;
+  bool output_f16 = (mode & 2u) != 0;
   unsigned row = kernel::workgroup::id.y;
   unsigned lane = kernel::workitem::id.x;
   float mean = 0.0f;
@@ -219,20 +223,12 @@ template<class Output>
   }
   float inv = math::rsqrtf(group_sum(squares, terms) / float(width) + (center ? 1.e-6f : 1.e-5f));
   for (unsigned k = lane; k < width; k += group_size) {
-    float scaled = (input[row * width + k] - mean) * inv * gain[k];
-    output[row * width + k] = static_cast<Output>(center ? scaled + bias[k] : scaled);
+    unsigned index = row * width + k;
+    float scaled = (input[index] - mean) * inv * gain[k];
+    float value = center ? scaled + bias[k] : scaled;
+    if (output_f16) static_cast<_Float16*>(output)[index] = static_cast<_Float16>(value);
+    else static_cast<float*>(output)[index] = value;
   }
-}
-}  // namespace
-
-extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void dac_norm(const float* input, const float* gain, const float* bias, float* output, unsigned width, unsigned center) {
-  LOOM_WORKGROUP float terms[group_size];
-  normalize(input, gain, bias, output, width, center, terms);
-}
-
-extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]] void fish_encoder_rms_f16(const float* input, const float* gain, _Float16* output, unsigned width) {
-  LOOM_WORKGROUP float terms[group_size];
-  normalize(input, gain, nullptr, output, width, 0, terms);
 }
 
 extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_rope(const float* input, const unsigned* members, float* output, unsigned frames, unsigned rate) {
