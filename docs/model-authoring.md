@@ -203,6 +203,19 @@ the same acoustic codes or latents to the reference and the Loom provider.
 Compare the waveform for the whole input and when a chunk boundary splits
 it. This isolates filter history and end-of-stream handling from sampling.
 
+At the final decoder store, the audio motif packs each normalized sample and
+records whether it is finite. The service checks the requested prefix before
+publishing the packed samples. Exercise a full tile, a partial tile, and the
+model's first and final blocks. Pocket's streaming-state checks
+run the same decoder operations on a single native CPU worker and on GPU
+workgroups. [Streaming PCM16](../motif/audio/README.md#streaming-pcm16)
+
+For pitch-preserving playback, Fish passes a 44.1 kHz row with no prefix.
+Pocket passes a 24 kHz row with its four-byte decoder score ahead of the
+samples. Both use the same playback stage. The decoder supplies the live
+sample count and the final-block flag. Playback owns the sample clock,
+overlap history, and the final drain. [Streaming playback](../program/audio/README.md)
+
 The `speech_model_test` rule runs a checker against a built source or bytecode
 card and the checkpoint supplied in `LOOM_MODEL_ASSETS`. Model checkers use
 `loom_serve_testing.speech_check` for real server lifetimes, cohort replay,

@@ -161,7 +161,8 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
   Offset output_origin{row * row_bytes};
   unsigned position = members[2 * row + 1] * input_rate;
   unsigned slot = members[2 * row];
-  for (unsigned first = kernel::workgroup::id.x * group_size; first < frames; first += kernel::workgroup::count.x * group_size) {
+  unsigned step = kernel::workgroup::count.x * group_size;
+  for (unsigned first = kernel::workgroup::id.x * group_size; first < frames; first += step) {
     unsigned count = frames - first < group_size ? frames - first : group_size;
     for (unsigned t = 0; t < group_size + pcm_history; ++t) {
       if (t >= count + pcm_history) break;
@@ -186,6 +187,8 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
       status = store_pcm(math::tanhf(sample + bias[0]), output, output_origin, Index{frames}, Index{first + lane});
     }
     finish_pcm_tile(status, output, output_origin, Index{frames}, Index{first / group_size});
+    // Every reader must finish before the next tile overwrites the shared window.
+    if (frames - first > step) kernel::workgroup::barrier();
   }
 }
 
