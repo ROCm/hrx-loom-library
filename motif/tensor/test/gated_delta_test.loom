@@ -11,6 +11,10 @@
 
 template.decl @gated_delta.update_128(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32)
 
+template.decl @gated_delta.update_128.factored(%prior: vector<32xf32>, %query: vector<32xf32>, %key: vector<32xf32>, %value: f32, %decay: f32, %update_gate: f32) -> (vector<32xf32>, f32, f32)
+
+template.decl @gated_delta.replay_128(%prior: vector<32xf32>, %key: vector<32xf32>, %decay: f32, %delta: f32) -> (vector<32xf32>)
+
 // This wrapper supplies only storage and traversal. Model adapters own their
 // normalization, nonlinear gates, state origins, and publication contracts.
 kernel.def @gated_delta_columns() {
@@ -18,6 +22,22 @@ kernel.def @gated_delta_columns() {
   %threads = index.constant 32 : index
   kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%threads, %unit, %unit) : index
 } launch(%parameters: buffer, %query: buffer, %key: buffer, %value: buffer, %state: buffer, %output: buffer) {
+  %defer = scalar.constant false : i1
+  func.call @gated_delta_columns_body(%defer, %parameters, %query, %key, %value, %state, %output) : (i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @gated_delta_deferred_columns() {
+  %unit = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%threads, %unit, %unit) : index
+} launch(%parameters: buffer, %query: buffer, %key: buffer, %value: buffer, %state: buffer, %output: buffer) {
+  %defer = scalar.constant true : i1
+  func.call @gated_delta_columns_body(%defer, %parameters, %query, %key, %value, %state, %output) : (i1, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.def inline @gated_delta_columns_body(%defer: i1, %parameters: buffer, %query: buffer, %key: buffer, %value: buffer, %state: buffer, %output: buffer) {
   %tokens, %decay, %update_gate = func.call @gated_delta_parameters(%parameters) : (buffer) -> (index, f32, f32)
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
@@ -34,23 +54,51 @@ kernel.def @gated_delta_columns() {
   %states = buffer.view %state[%origin] : buffer -> view<8x128xf32>
   %outputs = buffer.view %output[%origin] : buffer -> view<[%tokens]x8xf32>
   %initial = vector.load %states[%column, %begin] : view<8x128xf32> -> vector<32xf32>
-  %final = scf.for %token = [%c0 to %tokens step %unit](%prior = %initial : vector<32xf32>) -> (vector<32xf32>) {
+  %zero = scalar.constant 0.0 : f32
+  %empty = vector.splat %zero : vector<32xf32>
+  %base, %last_key, %last_delta = scf.for %token = [%c0 to %tokens step %unit](%base_fragment = %initial : vector<32xf32>, %prior_key = %empty : vector<32xf32>, %prior_delta = %zero : f32) -> (vector<32xf32>, vector<32xf32>, f32) {
+    %after_first = index.cmp ne, %token, %c0 : index
+    %pending = scalar.andi %defer, %after_first : i1
+    %prior = scf.if %pending -> (vector<32xf32>) {
+      %restored = template.apply<@gated_delta.replay_128>(%base_fragment, %prior_key, %decay, %prior_delta) : (vector<32xf32>, vector<32xf32>, f32, f32) -> (vector<32xf32>)
+      scf.yield %restored : vector<32xf32>
+    } else {
+      scf.yield %base_fragment : vector<32xf32>
+    }
     %query_fragment = vector.load %queries[%token, %begin] : view<[%tokens]x128xf32> -> vector<32xf32>
     %key_fragment = vector.load %keys[%token, %begin] : view<[%tokens]x128xf32> -> vector<32xf32>
     %value_scalar = view.load %values[%token, %column] : view<[%tokens]x8xf32> -> f32
-    %updated, %result = template.apply<@gated_delta.update_128>(%prior, %query_fragment, %key_fragment, %value_scalar, %decay, %update_gate) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32)
+    %next, %result, %delta = scf.if %defer -> (vector<32xf32>, f32, f32) {
+      %updated, %output_now, %correction = template.apply<@gated_delta.update_128.factored>(%prior, %query_fragment, %key_fragment, %value_scalar, %decay, %update_gate) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32, f32)
+      scf.yield %prior, %output_now, %correction : vector<32xf32>, f32, f32
+    } else {
+      %updated, %output_now = template.apply<@gated_delta.update_128>(%prior, %query_fragment, %key_fragment, %value_scalar, %decay, %update_gate) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32)
+      scf.yield %updated, %output_now, %zero : vector<32xf32>, f32, f32
+    }
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
       view.store %result, %outputs[%token, %column] : f32, view<[%tokens]x8xf32>
     }
-    scf.yield %updated : vector<32xf32>
+    scf.yield %next, %key_fragment, %delta : vector<32xf32>, vector<32xf32>, f32
+  }
+  %final = scf.if %defer -> (vector<32xf32>) {
+    %restored = template.apply<@gated_delta.replay_128>(%base, %last_key, %decay, %last_delta) : (vector<32xf32>, vector<32xf32>, f32, f32) -> (vector<32xf32>)
+    scf.yield %restored : vector<32xf32>
+  } else {
+    scf.yield %base : vector<32xf32>
   }
   vector.store %final, %states[%column, %begin] : vector<32xf32>, view<8x128xf32>
-  kernel.return
+  func.return
 }
 
-command.def @gated_delta_program() launch(%parameters: buffer, %query: buffer, %key: buffer, %value: buffer, %state: buffer, %output: buffer) {
-  kernel.launch @gated_delta_columns(%parameters, %query, %key, %value, %state, %output) : (buffer, buffer, buffer, buffer, buffer, buffer)
+command.def @gated_delta_program(%publication: index) launch(%parameters: buffer, %query: buffer, %key: buffer, %value: buffer, %state: buffer, %output: buffer) {
+  %immediate = index.constant 0 : index
+  %eager = index.cmp eq, %publication, %immediate : index
+  scf.if %eager {
+    kernel.launch @gated_delta_columns(%parameters, %query, %key, %value, %state, %output) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @gated_delta_deferred_columns(%parameters, %query, %key, %value, %state, %output) : (buffer, buffer, buffer, buffer, buffer, buffer)
+  }
   command.return
 }
 
@@ -157,7 +205,7 @@ func.def @gated_delta_workload(%workload: index, %parameters: buffer) -> (index)
   func.return %tokens : index
 }
 
-check.scenario public @gated_delta_recurrence {
+check.scenario public @gated_delta_recurrence configure[2](%publication: index, %configuration_entropy: check.entropy) {
   check.trial[5](%workload: index, %entropy: check.entropy) {
     %parameters = check.generate.fill value(0) : tensor<3xi32>
     %tokens = check.generate<@gated_delta_workload>(%workload, %parameters) : (index, tensor<3xi32>) -> (index)
@@ -166,7 +214,7 @@ check.scenario public @gated_delta_recurrence {
     %value = check.generate.iota offset(-0.5) step(0.03125) period(31) : tensor<[%tokens]x8xf32>
     %state = check.generate.iota offset(-0.03125) step(0.00048828125) period(127) : tensor<8x128xf32>
     %output = check.generate.fill value(-99.0) : tensor<[%tokens]x8xf32>
-    check.compare<@gated_delta_program, @gated_delta_reference>(%parameters, %query, %key, %value, %state, %output) : (tensor<3xi32>, tensor<[%tokens]x128xf32>, tensor<[%tokens]x128xf32>, tensor<[%tokens]x8xf32>, tensor<8x128xf32>, tensor<[%tokens]x8xf32>) -> () {
+    check.compare<@gated_delta_program, @gated_delta_reference>[%publication](%parameters, %query, %key, %value, %state, %output) : [index](tensor<3xi32>, tensor<[%tokens]x128xf32>, tensor<[%tokens]x128xf32>, tensor<[%tokens]x8xf32>, tensor<8x128xf32>, tensor<[%tokens]x8xf32>) -> () {
       check.expect.approximate actual(%state) expected(%state) atol(1.0000000000000001e-05) rtol(1.0000000000000001e-05) nan(same) : tensor<8x128xf32>, tensor<8x128xf32>
       check.expect.approximate actual(%output) expected(%output) atol(1.0000000000000001e-05) rtol(1.0000000000000001e-05) nan(same) : tensor<[%tokens]x8xf32>, tensor<[%tokens]x8xf32>
       check.expect.bitwise actual(%parameters) expected(%parameters) : tensor<3xi32>
