@@ -1,12 +1,7 @@
-// Pocket causal convolution, transpose convolution, and overlap histories.
-// Channel-major F32 activations consume BF16 checkpoint weights. Voice
-// encoding preserves F64 accumulation; waveform decoding uses F32. Caller-
-// owned history retains samples across 1920-sample audio blocks.
-
-// Activations use channel/time order; stored BF16 weights are extended at
-// use. History is owned by one stream and updated after its padded input is
-// complete. Transposed kernels have twice the stride in taps; their overlap
-// retains the un-biased tail so a later block contributes its bias once.
+// Channel-major F32 activations use BF16 checkpoint weights. The voice
+// encoder accumulates in F64 and the waveform decoder in F32. Each stream
+// retains its history across audio blocks. The transposed filters have two
+// taps per stride phase and carry the unbiased overlap into the next block.
 
 config.decl @pocket.threads : %value: index where [range(%value, 1, 256)]
 
@@ -14,46 +9,60 @@ template.decl @pocket.lane() -> (index)
 
 template.decl @pocket.element() -> (index)
 
+// The current input and its predecessor contribute to one output phase. At the
+// first or last phase only one contributes. Clip that window before walking
+// channels so padding never issues a load and both filters use the same order.
+template.decl @pocket.transpose_convolution.sum(%inputs: index, %times: index, %group_outputs: index, %extent: index, %stride: index, %group_inputs: index, %row: index, %column: index, %x_storage: buffer, %w_storage: buffer, %x_origin: offset, %w_origin: offset) -> (f32)
+
+template.def<@pocket.transpose_convolution.sum> device @transpose_convolution_sum(%inputs: index, %times: index, %group_outputs: index, %extent: index, %stride: index, %group_inputs: index, %row: index, %column: index, %x_storage: buffer, %w_storage: buffer, %x_origin: offset, %w_origin: offset) -> (f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %taps_per_phase = index.constant 2 : index
+  %initial = scalar.constant 0.0 : f32
+  %x = buffer.view %x_storage[%x_origin] : buffer -> view<[%inputs]x[%times]xf32>
+  %w = buffer.view %w_storage[%w_origin] : buffer -> view<[%inputs]x[%group_outputs]x[%extent]xbf16>
+  %group = index.div %row, %group_outputs : index
+  %channel_origin = index.mul %group, %group_inputs : index
+  %weight_row_value = index.rem %row, %group_outputs : index
+  %weight_row = index.assume %weight_row_value [ge(%weight_row_value, 0), lt(%weight_row_value, %group_outputs)] : index
+  %base = index.div %column, %stride : index
+  %phase = index.rem %column, %stride : index
+  %previous = index.sub %base, %c1 : index
+  %has_current = index.cmp ult, %base, %times : index
+  %has_previous = index.cmp ult, %previous, %times : index
+  %first = scf.select %has_current, %c0, %c1 : index
+  %end = scf.select %has_previous, %taps_per_phase, %c1 : index
+  %sum = scf.for %i = [%c0 to %group_inputs step %c1](%acc = %initial : f32) -> (f32) {
+    %channel_value = index.add %channel_origin, %i : index
+    %channel = index.assume %channel_value [ge(%channel_value, 0), lt(%channel_value, %inputs)] : index
+    %partial = scf.for %tap = [%first to %end step %c1](%inner = %acc : f32) -> (f32) unroll(%taps_per_phase) schedule(recurrence) {
+      %position_value = index.sub %base, %tap : index
+      %position = index.assume %position_value [ge(%position_value, 0), lt(%position_value, %times)] : index
+      %tap_value = index.madd %tap, %stride, %phase : index
+      %weight_tap = index.assume %tap_value [ge(%tap_value, 0), lt(%tap_value, %extent)] : index
+      %value = view.load %x[%channel, %position] : view<[%inputs]x[%times]xf32> -> f32
+      %stored = view.load %w[%channel, %weight_row, %weight_tap] : view<[%inputs]x[%group_outputs]x[%extent]xbf16> -> bf16
+      %weight = scalar.extf %stored : bf16 to f32
+      %next = scalar.fmaf %value, %weight, %inner : f32
+      scf.yield %next : f32
+    }
+    scf.yield %partial : f32
+  }
+  template.return %sum : f32
+}
+
 template.decl @pocket.transpose_convolution.body(%elements: index, %inputs: index, %times: index, %outputs: index, %raw_times: index, %group_outputs: index, %extent: index, %stride: index, %group_inputs: index, %x_storage: buffer, %w_storage: buffer, %y_storage: buffer, %x_origin: offset, %w_origin: offset, %y_origin: offset)
 
 template.def<@pocket.transpose_convolution.body> device @transpose_convolution_body(%elements: index, %inputs: index, %times: index, %outputs: index, %raw_times: index, %group_outputs: index, %extent: index, %stride: index, %group_inputs: index, %x_storage: buffer, %w_storage: buffer, %y_storage: buffer, %x_origin: offset, %w_origin: offset, %y_origin: offset) {
   %element = template.apply<@pocket.element>() : () -> (index)
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %f0 = scalar.constant 0.0 : f32
   %live = index.cmp ult, %element, %elements : index
   scf.if %live {
-    %x_view = buffer.view %x_storage[%x_origin] : buffer -> view<[%inputs]x[%times]xf32>
-    %w_view = buffer.view %w_storage[%w_origin] : buffer -> view<[%inputs]x[%group_outputs]x[%extent]xbf16>
+    %row_value = index.div %element, %raw_times : index
+    %row = index.assume %row_value [ge(%row_value, 0), lt(%row_value, %outputs)] : index
+    %column_value = index.rem %element, %raw_times : index
+    %column = index.assume %column_value [ge(%column_value, 0), lt(%column_value, %raw_times)] : index
+    %sum = template.apply<@pocket.transpose_convolution.sum>(%inputs, %times, %group_outputs, %extent, %stride, %group_inputs, %row, %column, %x_storage, %w_storage, %x_origin, %w_origin) : (index, index, index, index, index, index, index, index, buffer, buffer, offset, offset) -> (f32)
     %y_view = buffer.view %y_storage[%y_origin] : buffer -> view<[%outputs]x[%raw_times]xf32>
-    %row = index.div %element, %raw_times : index
-    %column = index.rem %element, %raw_times : index
-    %channel_group = index.div %row, %group_outputs : index
-    %weight_output = index.rem %row, %group_outputs : index
-    %input_origin = index.mul %channel_group, %group_inputs : index
-    %base = index.div %column, %stride : index
-    %phase = index.rem %column, %stride : index
-    %c2 = index.constant 2 : index
-    %sum = scf.for %i = [%c0 to %group_inputs step %c1](%acc = %f0 : f32) -> (f32) {
-      %channel = index.add %input_origin, %i : index
-      %partial = scf.for %tap = [%c0 to %c2 step %c1](%inner = %acc : f32) -> (f32) {
-        %position = index.sub %base, %tap : index
-        %valid = index.cmp ult, %position, %times : index
-        %next = scf.if %valid -> (f32) {
-          %input = view.load %x_view[%channel, %position] : view<[%inputs]x[%times]xf32> -> f32
-          %weight_tap = index.madd %tap, %stride, %phase : index
-          %weight_stored = view.load %w_view[%channel, %weight_output, %weight_tap] : view<[%inputs]x[%group_outputs]x[%extent]xbf16> -> bf16
-          %weight = scalar.extf %weight_stored : bf16 to f32
-          %updated = scalar.fmaf %input, %weight, %inner : f32
-          scf.yield %updated : f32
-        } else {
-          scf.yield %inner : f32
-        }
-        scf.yield %next : f32
-      }
-      scf.yield %partial : f32
-    }
-
     view.store %sum, %y_view[%row, %column] : f32, view<[%outputs]x[%raw_times]xf32>
   }
   template.return
@@ -165,6 +174,8 @@ template.def<@pocket.history.body> device @history_body(%channels: index, %times
   template.return
 }
 
+// Forward filters consume taps consecutively within each input channel.
+// Unroll the tap loop while carrying the accumulator through every FMA.
 template.decl @pocket.convolution_f32_bias.body(%elements: index, %inputs: index, %padded_times: index, %outputs: index, %times: index, %extent: index, %stride: index, %x_storage: buffer, %w_storage: buffer, %y_storage: buffer, %b_storage: buffer, %x_origin: offset, %w_origin: offset, %y_origin: offset, %b_origin: offset)
 
 template.def<@pocket.convolution_f32_bias.body> device @convolution_f32_bias_body(%elements: index, %inputs: index, %padded_times: index, %outputs: index, %times: index, %extent: index, %stride: index, %x_storage: buffer, %w_storage: buffer, %y_storage: buffer, %b_storage: buffer, %x_origin: offset, %w_origin: offset, %y_origin: offset, %b_origin: offset) {
@@ -184,9 +195,10 @@ template.def<@pocket.convolution_f32_bias.body> device @convolution_f32_bias_bod
     %column_value = index.rem %element, %time_count : index
     %column = index.assume %column_value [ge(%column_value, 0), lt(%column_value, %times)] : index
     %start = index.mul %column, %stride : index
+    %tap_unroll = index.constant 3 : index
     %acc_zero = scalar.constant 0.0 : f32
     %sum = scf.for %i = [%c0 to %inputs step %c1](%acc = %acc_zero : f32) -> (f32) {
-      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f32) -> (f32) {
+      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f32) -> (f32) unroll(%tap_unroll) schedule(recurrence) {
         %position_value = index.add %start, %tap : index
         %position = index.assume %position_value [ge(%position_value, 0), lt(%position_value, %padded_times)] : index
         %input = view.load %x_view[%i, %position] : view<[%inputs]x[%padded_times]xf32> -> f32
@@ -211,48 +223,15 @@ template.decl @pocket.transpose_convolution_bias.body(%elements: index, %inputs:
 
 template.def<@pocket.transpose_convolution_bias.body> device @transpose_convolution_bias_body(%elements: index, %inputs: index, %times: index, %outputs: index, %raw_times: index, %group_outputs: index, %extent: index, %stride: index, %group_inputs: index, %x_storage: buffer, %w_storage: buffer, %y_storage: buffer, %b_storage: buffer, %x_origin: offset, %w_origin: offset, %y_origin: offset, %b_origin: offset) {
   %element = template.apply<@pocket.element>() : () -> (index)
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %f0 = scalar.constant 0.0 : f32
   %live = index.cmp ult, %element, %elements : index
   scf.if %live {
-    %x_view = buffer.view %x_storage[%x_origin] : buffer -> view<[%inputs]x[%times]xf32>
-    %w_view = buffer.view %w_storage[%w_origin] : buffer -> view<[%inputs]x[%group_outputs]x[%extent]xbf16>
-    %y_view = buffer.view %y_storage[%y_origin] : buffer -> view<[%outputs]x[%raw_times]xf32>
-    %b_view = buffer.view %b_storage[%b_origin] : buffer -> view<[%outputs]xbf16>
-    // Groups partition the input and output channels. Two stride phases span the taps.
     %row_value = index.div %element, %raw_times : index
     %row = index.assume %row_value [ge(%row_value, 0), lt(%row_value, %outputs)] : index
     %column_value = index.rem %element, %raw_times : index
     %column = index.assume %column_value [ge(%column_value, 0), lt(%column_value, %raw_times)] : index
-    %channel_group = index.div %row, %group_outputs : index
-    %weight_output_value = index.rem %row, %group_outputs : index
-    %weight_output = index.assume %weight_output_value [ge(%weight_output_value, 0), lt(%weight_output_value, %group_outputs)] : index
-    %input_origin = index.mul %channel_group, %group_inputs : index
-    %base = index.div %column, %stride : index
-    %phase = index.rem %column, %stride : index
-    %c2 = index.constant 2 : index
-    %sum = scf.for %i = [%c0 to %group_inputs step %c1](%acc = %f0 : f32) -> (f32) {
-      %channel_value = index.add %input_origin, %i : index
-      %channel = index.assume %channel_value [ge(%channel_value, 0), lt(%channel_value, %inputs)] : index
-      %partial = scf.for %tap = [%c0 to %c2 step %c1](%inner = %acc : f32) -> (f32) {
-        %position = index.sub %base, %tap : index
-        %valid = index.cmp ult, %position, %times : index
-        %next = scf.if %valid -> (f32) {
-          %input = view.load %x_view[%channel, %position] : view<[%inputs]x[%times]xf32> -> f32
-          %weight_tap_value = index.madd %tap, %stride, %phase : index
-          %weight_tap = index.assume %weight_tap_value [ge(%weight_tap_value, 0), lt(%weight_tap_value, %extent)] : index
-          %weight_stored = view.load %w_view[%channel, %weight_output, %weight_tap] : view<[%inputs]x[%group_outputs]x[%extent]xbf16> -> bf16
-          %weight = scalar.extf %weight_stored : bf16 to f32
-          %updated = scalar.fmaf %input, %weight, %inner : f32
-          scf.yield %updated : f32
-        } else {
-          scf.yield %inner : f32
-        }
-        scf.yield %next : f32
-      }
-      scf.yield %partial : f32
-    }
+    %sum = template.apply<@pocket.transpose_convolution.sum>(%inputs, %times, %group_outputs, %extent, %stride, %group_inputs, %row, %column, %x_storage, %w_storage, %x_origin, %w_origin) : (index, index, index, index, index, index, index, index, buffer, buffer, offset, offset) -> (f32)
+    %y_view = buffer.view %y_storage[%y_origin] : buffer -> view<[%outputs]x[%raw_times]xf32>
+    %b_view = buffer.view %b_storage[%b_origin] : buffer -> view<[%outputs]xbf16>
     %bias_stored = view.load %b_view[%row] : view<[%outputs]xbf16> -> bf16
     %bias = scalar.extf %bias_stored : bf16 to f32
     %biased = scalar.addf %sum, %bias : f32
@@ -322,9 +301,10 @@ template.def<@pocket.convolution_f64_bias.body> device @convolution_f64_bias_bod
     %column_value = index.rem %element, %time_count : index
     %column = index.assume %column_value [ge(%column_value, 0), lt(%column_value, %times)] : index
     %start = index.mul %column, %stride : index
+    %tap_unroll = index.constant 3 : index
     %acc_zero = scalar.constant 0.0 : f64
     %wide_sum = scf.for %i = [%c0 to %inputs step %c1](%acc = %acc_zero : f64) -> (f64) {
-      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f64) -> (f64) {
+      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f64) -> (f64) unroll(%tap_unroll) schedule(recurrence) {
         %position_value = index.add %start, %tap : index
         %position = index.assume %position_value [ge(%position_value, 0), lt(%position_value, %padded_times)] : index
         %input = view.load %x_view[%i, %position] : view<[%inputs]x[%padded_times]xf32> -> f32
@@ -371,9 +351,10 @@ template.def<@pocket.convolution_f64.body> device @convolution_f64_body(%element
     %row = index.div %element, %times : index
     %column = index.rem %element, %times : index
     %start = index.mul %column, %stride : index
+    %tap_unroll = index.constant 3 : index
     %acc_zero = scalar.constant 0.0 : f64
     %wide_sum = scf.for %i = [%c0 to %inputs step %c1](%acc = %acc_zero : f64) -> (f64) {
-      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f64) -> (f64) {
+      %partial = scf.for %tap = [%c0 to %extent step %c1](%inner = %acc : f64) -> (f64) unroll(%tap_unroll) schedule(recurrence) {
         %position = index.add %start, %tap : index
         %input = view.load %x_view[%i, %position] : view<[%inputs]x[%padded_times]xf32> -> f32
         %weight_stored = view.load %w_view[%row, %i, %tap] : view<[%outputs]x[%inputs]x[%extent]xbf16> -> bf16
