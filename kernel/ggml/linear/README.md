@@ -21,7 +21,9 @@ packet serves up to four activation rows. Q8_0 applies
 the scale in each original 34-byte weight block. Its residual entry adds one
 F32 value per live output element before storing the result. The residual and
 result have the same row-major shape. F16 can add a broadcast F32 bias per
-output channel as it publishes. Its row span lets one count describe several
+output channel as it publishes. Its biased entry accepts F16 or F32
+activation rows. F16 rows widen at the load and preserve the F32 reduction
+order. Its row span lets one count describe several
 frames per stream. Both grid axes can stride within the caller's workgroup
 budget.
 

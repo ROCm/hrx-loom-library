@@ -1,8 +1,9 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// One subgroup contracts contiguous coefficient packets against a bank of F32
-// rows. The weight representation and bias epilogue specialize at the call.
+// One subgroup contracts contiguous coefficient packets against a bank of
+// activation rows. F16 activations widen at the load. Products, reductions,
+// and the bias epilogue use the same F32 arithmetic for either storage width.
 // Original Q8_0 blocks contribute an F16 scale after each packet dot. Plain
 // F16 weights widen directly. Widths divisible by 32 use wide loads.
 // Other widths use eight coefficients per packet. Both formats accumulate and publish in F32.
@@ -10,7 +11,7 @@
 
 func.decl @ggml_q8_0_load_chunk8(%weight: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<8xi8>, f32)
 
-func.def inline @ggml_f32_accumulate_packet(%packet_width: index, %quantized: i1, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %packet: index, %input: buffer, %weight: buffer, %prior: vector<[%bank]xf32>) -> (vector<[%bank]xf32>) {
+func.def inline @ggml_f32_accumulate_packet(%f16_input: i1, %packet_width: index, %quantized: i1, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %packet: index, %input: buffer, %weight: buffer, %prior: vector<[%bank]xf32>) -> (vector<[%bank]xf32>) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -25,7 +26,6 @@ func.def inline @ggml_f32_accumulate_packet(%packet_width: index, %quantized: i1
   %packet_bits = index.cttzi %packet_width : index
   %packets = index.shrui %inputs, %packet_bits : index
   %fzero = scalar.constant 0.0 : f32
-  %x = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x[%packet_width]xf32>
   %weights, %scale = scf.if %quantized -> (vector<[%packet_width]xf32>, f32) {
     %block = index.shrui %packet, %packet_in_block_bits : index
     %piece = index.andi %packet, %packet_in_block_mask : index
@@ -48,7 +48,16 @@ func.def inline @ggml_f32_accumulate_packet(%packet_width: index, %quantized: i1
   %next = scf.for %slot = [%c0 to %bank step %c1](%values = %prior : vector<[%bank]xf32>) -> (vector<[%bank]xf32>) unroll schedule(linear) {
     %row = index.add %first_row, %slot : index
     %active_row = index.assume %row [ge(%row, 0), lt(%row, %live)] : index
-    %activation = vector.load %x[%active_row, %packet, 0] : view<[%live]x[%packets]x[%packet_width]xf32> -> vector<[%packet_width]xf32>
+    %activation = scf.if %f16_input -> (vector<[%packet_width]xf32>) {
+      %x_f16 = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x[%packet_width]xf16>
+      %packed = vector.load %x_f16[%active_row, %packet, 0] : view<[%live]x[%packets]x[%packet_width]xf16> -> vector<[%packet_width]xf16>
+      %expanded = vector.extf %packed : vector<[%packet_width]xf16> to vector<[%packet_width]xf32>
+      scf.yield %expanded : vector<[%packet_width]xf32>
+    } else {
+      %x = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x[%packet_width]xf32>
+      %wide_values = vector.load %x[%active_row, %packet, 0] : view<[%live]x[%packets]x[%packet_width]xf32> -> vector<[%packet_width]xf32>
+      scf.yield %wide_values : vector<[%packet_width]xf32>
+    }
     %products = vector.mulf<contract> %activation, %weights : vector<[%packet_width]xf32>
     %dot = vector.reduce<addf> %products, %fzero : vector<[%packet_width]xf32>, f32
     %partial = scf.if %quantized -> (f32) {
@@ -67,7 +76,7 @@ func.def inline @ggml_f32_accumulate_packet(%packet_width: index, %quantized: i1
 
 // Interleave two independent Q8 weight reads per lane. The carried sum keeps
 // its original order. A partial Q8 tile and the plain F16 path use one sweep.
-func.def inline @ggml_f32_panel_partials(%packet_width: index, %quantized: i1, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer) -> (vector<[%bank]xf32>) {
+func.def inline @ggml_f32_panel_partials(%f16_input: i1, %packet_width: index, %quantized: i1, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer) -> (vector<[%bank]xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %pair = index.constant 2 : index
@@ -85,7 +94,7 @@ func.def inline @ggml_f32_panel_partials(%packet_width: index, %quantized: i1, %
       %sum = scf.for %i = [%c0 to %pair step %c1](%prior = %initial : vector<[%bank]xf32>) -> (vector<[%bank]xf32>) unroll schedule(interleaved) {
         %id = index.madd %i, %width, %first : index
         %packet = index.assume %id [ge(%id, 0), lt(%id, %packets)] : index
-        %next = func.call @ggml_f32_accumulate_packet(%packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %packet, %input, %weight, %prior) : (index, i1, index, index, index, index, index, index, index, buffer, buffer, vector<[%bank]xf32>) -> (vector<[%bank]xf32>)
+        %next = func.call @ggml_f32_accumulate_packet(%f16_input, %packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %packet, %input, %weight, %prior) : (i1, index, i1, index, index, index, index, index, index, index, buffer, buffer, vector<[%bank]xf32>) -> (vector<[%bank]xf32>)
         scf.yield %next : vector<[%bank]xf32>
       }
       scf.yield %sum : vector<[%bank]xf32>
@@ -96,7 +105,7 @@ func.def inline @ggml_f32_panel_partials(%packet_width: index, %quantized: i1, %
   }
   %first = index.add %end, %lane : index
   %result = scf.for %packet = [%first to %packets step %width](%prior = %seed : vector<[%bank]xf32>) -> (vector<[%bank]xf32>) {
-    %next = func.call @ggml_f32_accumulate_packet(%packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %packet, %input, %weight, %prior) : (index, i1, index, index, index, index, index, index, index, buffer, buffer, vector<[%bank]xf32>) -> (vector<[%bank]xf32>)
+    %next = func.call @ggml_f32_accumulate_packet(%f16_input, %packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %packet, %input, %weight, %prior) : (i1, index, i1, index, index, index, index, index, index, index, buffer, buffer, vector<[%bank]xf32>) -> (vector<[%bank]xf32>)
     scf.yield %next : vector<[%bank]xf32>
   }
   func.return %result : vector<[%bank]xf32>
@@ -108,7 +117,8 @@ func.def public inline @ggml_q8_0_f32_subgroup_dot(%row: index, %live: index, %i
   %bank = index.constant 1 : index
   %packet = index.constant 8 : index
   %quantized = scalar.constant true : i1
-  %partials = func.call @ggml_f32_panel_partials(%packet, %quantized, %bank, %row, %live, %inputs, %outputs, %column, %input, %weight) : (index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
+  %f16_input = scalar.constant false : i1
+  %partials = func.call @ggml_f32_panel_partials(%f16_input, %packet, %quantized, %bank, %row, %live, %inputs, %outputs, %column, %input, %weight) : (i1, index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
   %partial = vector.extract %partials[0] : vector<[%bank]xf32> -> f32
   %dot = kernel.subgroup.reduce<addf> %partial : f32
   func.return %dot : f32
@@ -118,14 +128,14 @@ func.def public inline @ggml_q8_0_f32_subgroup_dot(%row: index, %live: index, %i
 // SiLU(gate) * up. The auxiliary binding is the second matrix in that case,
 // or an addend for a biased projection. A zero stride broadcasts the same
 // addend row. A full row stride selects each output row's own residual.
-func.def inline @ggml_f32_panel_bank(%packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
+func.def inline @ggml_f32_panel_bank(%f16_input: i1, %packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %bank: index, %first_row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %lane = kernel.subgroup.lane.id : index
-  %result = func.call @ggml_f32_panel_partials(%packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %input, %weight) : (index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
+  %result = func.call @ggml_f32_panel_partials(%f16_input, %packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %input, %weight) : (i1, index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
   %up = scf.if %gated -> (vector<[%bank]xf32>) {
-    %partials = func.call @ggml_f32_panel_partials(%packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %input, %auxiliary) : (index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
+    %partials = func.call @ggml_f32_panel_partials(%f16_input, %packet_width, %quantized, %bank, %first_row, %live, %inputs, %outputs, %column, %input, %auxiliary) : (i1, index, i1, index, index, index, index, index, index, buffer, buffer) -> (vector<[%bank]xf32>)
     scf.yield %partials : vector<[%bank]xf32>
   } else {
     scf.yield %result : vector<[%bank]xf32>
@@ -166,7 +176,7 @@ func.def inline @ggml_f32_panel_bank(%packet_width: index, %quantized: i1, %bias
 
 // Every selected row has an activation and a destination. Select the bank
 // before reading any weights so the contraction needs no per-row masking.
-func.def inline @ggml_f32_panel_column(%packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
+func.def inline @ggml_f32_panel_column(%f16_input: i1, %packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
@@ -174,16 +184,16 @@ func.def inline @ggml_f32_panel_column(%packet_width: index, %quantized: i1, %bi
   %remaining = index.sub %live, %row : index
   scf.switch %remaining {
     case 1 {
-      func.call @ggml_f32_panel_bank(%packet_width, %quantized, %biased, %gated, %bias_stride, %c1, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @ggml_f32_panel_bank(%f16_input, %packet_width, %quantized, %biased, %gated, %bias_stride, %c1, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
     }
     case 2 {
-      func.call @ggml_f32_panel_bank(%packet_width, %quantized, %biased, %gated, %bias_stride, %c2, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @ggml_f32_panel_bank(%f16_input, %packet_width, %quantized, %biased, %gated, %bias_stride, %c2, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
     }
     case 3 {
-      func.call @ggml_f32_panel_bank(%packet_width, %quantized, %biased, %gated, %bias_stride, %c3, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @ggml_f32_panel_bank(%f16_input, %packet_width, %quantized, %biased, %gated, %bias_stride, %c3, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
     }
     default {
-      func.call @ggml_f32_panel_bank(%packet_width, %quantized, %biased, %gated, %bias_stride, %c4, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @ggml_f32_panel_bank(%f16_input, %packet_width, %quantized, %biased, %gated, %bias_stride, %c4, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
     }
   }
   func.return
@@ -198,7 +208,8 @@ func.def public inline @ggml_q8_0_f32_panel_column(%row: index, %live: index, %i
   %c8 = index.constant 8 : index
   %q8 = scalar.constant true : i1
   %plain = scalar.constant false : i1
-  func.call @ggml_f32_panel_column(%c8, %q8, %plain, %plain, %zero_stride, %row, %live, %inputs, %outputs, %column, %input, %weight, %output, %output) : (index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  %f16_input = scalar.constant false : i1
+  func.call @ggml_f32_panel_column(%f16_input, %c8, %q8, %plain, %plain, %zero_stride, %row, %live, %inputs, %outputs, %column, %input, %weight, %output, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
   func.return
 }
 
@@ -208,11 +219,12 @@ func.def public inline @ggml_q8_0_f32_swiglu_column(%row: index, %live: index, %
   %q8 = scalar.constant true : i1
   %unbiased = scalar.constant false : i1
   %zero_stride = index.constant 0 : index
-  func.call @ggml_f32_panel_column(%packet, %q8, %unbiased, %q8, %zero_stride, %row, %live, %inputs, %outputs, %column, %input, %gate, %up, %product) : (index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+  %f16_input = scalar.constant false : i1
+  func.call @ggml_f32_panel_column(%f16_input, %packet, %q8, %unbiased, %q8, %zero_stride, %row, %live, %inputs, %outputs, %column, %input, %gate, %up, %product) : (i1, index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
   func.return
 }
 
-func.def inline @ggml_f32_panel_packets(%packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %count: buffer, %rows_per_entry: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
+func.def inline @ggml_f32_panel_packets(%f16_input: i1, %packet_width: index, %quantized: i1, %biased: i1, %gated: i1, %bias_stride: index, %count: buffer, %rows_per_entry: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %auxiliary: buffer, %output: buffer) {
   %origin = index.constant 0 : offset
   %c4 = index.constant 4 : index
   %header = buffer.view %count[%origin] : buffer -> view<1xi32>
@@ -227,7 +239,7 @@ func.def inline @ggml_f32_panel_packets(%packet_width: index, %quantized: i1, %b
   %step = index.mul %panels, %c4 : index
   scf.for %row = [%first to %live step %step] {
     scf.for %column = [%first_column to %outputs step %column_step] {
-      func.call @ggml_f32_panel_column(%packet_width, %quantized, %biased, %gated, %bias_stride, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
+      func.call @ggml_f32_panel_column(%f16_input, %packet_width, %quantized, %biased, %gated, %bias_stride, %row, %live, %inputs, %outputs, %column, %input, %weight, %auxiliary, %output) : (i1, index, i1, i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer)
     }
   }
   func.return
@@ -235,7 +247,7 @@ func.def inline @ggml_f32_panel_packets(%packet_width: index, %quantized: i1, %b
 
 // The count buffer starts with the live entry count. Each entry supplies the
 // same number of consecutive rows. Both grid axes can stride when bounded.
-func.def public inline @ggml_f32_panel_rows(%quantized: i1, %biased: i1, %count: buffer, %rows_per_entry: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+func.def public inline @ggml_f32_panel_rows(%f16_input: i1, %quantized: i1, %biased: i1, %count: buffer, %rows_per_entry: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
   %c0 = index.constant 0 : index
   %c8 = index.constant 8 : index
   %wide = index.constant 32 : index
@@ -245,9 +257,9 @@ func.def public inline @ggml_f32_panel_rows(%quantized: i1, %biased: i1, %count:
   %has_tail = index.cmp ne, %tail, %c0 : index
   %use_eight = scalar.ori %quantized, %has_tail : i1
   scf.if %use_eight {
-    func.call @ggml_f32_panel_packets(%c8, %quantized, %biased, %gated, %c0, %count, %rows_per_entry, %inputs, %outputs, %input, %weight, %bias, %output) : (index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
+    func.call @ggml_f32_panel_packets(%f16_input, %c8, %quantized, %biased, %gated, %c0, %count, %rows_per_entry, %inputs, %outputs, %input, %weight, %bias, %output) : (i1, index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
   } else {
-    func.call @ggml_f32_panel_packets(%wide, %quantized, %biased, %gated, %c0, %count, %rows_per_entry, %inputs, %outputs, %input, %weight, %bias, %output) : (index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
+    func.call @ggml_f32_panel_packets(%f16_input, %wide, %quantized, %biased, %gated, %c0, %count, %rows_per_entry, %inputs, %outputs, %input, %weight, %bias, %output) : (i1, index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
   }
   func.return
 }
@@ -258,7 +270,8 @@ func.def public inline @ggml_q8_0_f32_residual_rows(%count: buffer, %inputs: ind
   %span = index.constant 1 : index
   %enabled = scalar.constant true : i1
   %plain = scalar.constant false : i1
-  func.call @ggml_f32_panel_packets(%packet, %enabled, %enabled, %plain, %outputs, %count, %span, %inputs, %outputs, %input, %weight, %residual, %output) : (index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
+  %f16_input = scalar.constant false : i1
+  func.call @ggml_f32_panel_packets(%f16_input, %packet, %enabled, %enabled, %plain, %outputs, %count, %span, %inputs, %outputs, %input, %weight, %residual, %output) : (i1, index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
   func.return
 }
 
@@ -271,7 +284,8 @@ func.def public inline @ggml_q8_0_f32_swiglu_rows(%count: buffer, %inputs: index
   %q8 = scalar.constant true : i1
   %biased = scalar.constant false : i1
   %gated = scalar.constant true : i1
-  func.call @ggml_f32_panel_packets(%packet, %q8, %biased, %gated, %zero_stride, %count, %span, %inputs, %outputs, %input, %gate, %up, %output) : (index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
+  %f16_input = scalar.constant false : i1
+  func.call @ggml_f32_panel_packets(%f16_input, %packet, %q8, %biased, %gated, %zero_stride, %count, %span, %inputs, %outputs, %input, %gate, %up, %output) : (i1, index, i1, i1, i1, index, buffer, index, index, index, buffer, buffer, buffer, buffer)
   func.return
 }
 
