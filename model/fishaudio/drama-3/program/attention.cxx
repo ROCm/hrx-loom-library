@@ -9,12 +9,16 @@ namespace k = loom::kernel;
 namespace m = loom::scalar;
 
 namespace {
-constexpr unsigned threads = 64;
+constexpr unsigned normalization_lanes = 64;
 constexpr unsigned dim = 256;
 constexpr unsigned queries = 16;
 constexpr unsigned groups = 2;
 constexpr unsigned query_width = queries * dim;
 constexpr unsigned kv_width = groups * dim;
+
+static inline fish::Configuration attention_grid(unsigned rows, unsigned heads, unsigned rows_per_entry) {
+  return {{heads, rows * rows_per_entry, 1}, {dim, 1, 1}};
+}
 
 // Both networks rotate the first 64 components. Qwen pairs its two halves.
 // The acoustic transformer pairs neighbors. The remaining 192 lanes pass through.
@@ -31,20 +35,18 @@ constexpr unsigned kv_width = groups * dim;
 }
 }
 
-#define FISH_KERNEL extern "C" [[loom::kernel(fish::rows_xy), loom::fastmath]]
-
 // The Qwen projection interleaves Q and gate per head. The acoustic tower groups
 // all queries before all gates. Publish Q and K after normalization and rotary,
 // V as supplied, and preserve the gate for the attention output. Each attention
 // layer owns a slice of the shared KV store. The first two row fields are slot
 // and absolute position. slot_stride counts F16 elements between resident slots.
-FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* k_projection,
+extern "C" [[loom::kernel(attention_grid), loom::fastmath]] void fish_attention_prepare(const float* q_projection, const float* k_projection,
     const float* v_projection, const std::bfloat16_t* q_scale, const std::bfloat16_t* k_scale,
     const unsigned* rows, float* queries_and_gate, _Float16* cache,
     unsigned context, unsigned slot_stride, unsigned layer, unsigned acoustic) {
   unsigned head = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y;
-  unsigned lane = k::workitem::id.x;
+  unsigned channel = k::workitem::id.x;
   unsigned slot = rows[4 * row];
   unsigned position = rows[4 * row + 1];
   bool is_query = head < queries;
@@ -55,21 +57,20 @@ FISH_KERNEL void fish_attention_prepare(const float* q_projection, const float* 
   const float* input = is_query ? q_projection + q_at : k_projection + key_at;
   const std::bfloat16_t* scale = is_query ? q_scale : k_scale;
   float square = 0.0f;
-  for (unsigned d = lane; d < dim; d += threads) square += input[d] * input[d];
+  // Use a fixed four-square reduction per lane, then publish one channel per worker.
+  if (channel < normalization_lanes) {
+    for (unsigned d = channel; d < dim; d += normalization_lanes) square += input[d] * input[d];
+  }
   float inverse = m::approximate::rsqrtf(k::workgroup::reduce::addf(square) / float(dim) + 1.0e-6f);
-  for (unsigned d = lane; d < dim; d += threads) {
-    float value = rotated(input, scale, d, inverse, position, acoustic != 0);
-    if (is_query) {
-      unsigned target = row * (2 * query_width) + h * dim + d;
-      queries_and_gate[target] = value;
-      queries_and_gate[target + query_width] = q_projection[q_at + (acoustic ? query_width : dim) + d];
-    } else {
-      unsigned target = slot * slot_stride + (layer * context + position) * (2 * kv_width) + h * dim + d;
-      cache[target] = _Float16(value);
-      unsigned v_at = acoustic ? key_at + kv_width : key_at;
-      cache[target + kv_width] = _Float16(v_projection[v_at + d]);
-    }
+  float value = rotated(input, scale, channel, inverse, position, acoustic != 0);
+  if (is_query) {
+    unsigned target = row * (2 * query_width) + h * dim + channel;
+    queries_and_gate[target] = value;
+    queries_and_gate[target + query_width] = q_projection[q_at + (acoustic ? query_width : dim) + channel];
+  } else {
+    unsigned target = slot * slot_stride + (layer * context + position) * (2 * kv_width) + h * dim + channel;
+    cache[target] = _Float16(value);
+    unsigned v_at = acoustic ? key_at + kv_width : key_at;
+    cache[target + kv_width] = _Float16(v_projection[v_at + channel]);
   }
 }
-
-#undef FISH_KERNEL
