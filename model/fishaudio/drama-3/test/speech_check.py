@@ -85,6 +85,18 @@ def enroll(address, model):
     return take
 
 
+def check_blocks(request, blocks):
+    if request.get("speed", 1) == 1:
+        # Onset is one acoustic frame. A solo voice can fill a 16-frame
+        # waveform batch. Concurrent voices can publish smaller batches.
+        if blocks[0] != 2048 or any(
+            frames % 2048 or not 0 < frames <= 16 * 2048 for frames in blocks
+        ):
+            raise AssertionError(f"invalid native Fish delivery: {blocks}")
+    elif any(frames % 512 for frames in blocks[:-1]):
+        raise AssertionError(f"time-stretched Fish delivery split a playback hop: {blocks}")
+
+
 def qualify(start, document, output):
     """Deliver identical PCM and codes by name, across cohorts, and after restart."""
     model = document["model"]["id"]
@@ -106,27 +118,26 @@ def qualify(start, document, output):
             request,
             dict(request, input="The lantern is still burning.", seed=29),
         ]
-        first, second = playback.check_cohort(address, requests, clients=4)
+        first, second = playback.check_cohort(
+            address, requests, clients=4, check_blocks=check_blocks
+        )
         if first != control or first["take_sha256"] == second["take_sha256"]:
             raise AssertionError(
                 "named and portable conditioning or request isolation changed"
             )
         for result in (first, second):
-            blocks = result["block_frames"]
-            if (
-                (result["rate"], result["channels"]) != (44100, 1)
-                or blocks[0] != 2048
-                or any(count != 8192 for count in blocks[1:-1])
-                or blocks[-1] not in (2048, 4096, 6144, 8192)
-            ):
-                raise AssertionError(f"invalid Fish playback geometry: {result}")
-        if all(r["block_frames"][-1] == 8192 for r in (first, second)):
+            if (result["rate"], result["channels"]) != (44100, 1):
+                raise AssertionError(f"invalid Fish audio format: {result}")
+        if all(r["block_frames"][-1] % 8192 == 0 for r in (first, second)):
             raise AssertionError(
                 "neither directed performance exercised a short final block"
             )
         speeds = [0.25, 1, 1.5, 4]
         varied = playback.check_cohort(
-            address, [dict(request, speed=speed) for speed in speeds], clients=4
+            address,
+            [dict(request, speed=speed) for speed in speeds],
+            clients=4,
+            check_blocks=check_blocks,
         )
         for speed, stream in zip(speeds, varied, strict=True):
             if (
