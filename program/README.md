@@ -12,3 +12,5 @@ bytecode providers participate in the same model-card link index as numerical
 providers, so installed tools can use them without a repository build.
 
 [Audio playback](audio/) owns streaming sample clocks, resident waveform history, and pitch-preserving overlap processing for audio producers.
+
+[Speech batch preparation](speech/batch.h) gives a model the selected requests and their work. Its packing function returns the device payload and the plan used to complete the batch.

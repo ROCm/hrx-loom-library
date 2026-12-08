@@ -52,7 +52,8 @@ constexpr unsigned options_at = members_at + 64;
 // The host plan uses the padding after the cohort members for the model's
 // stage ordinals, indexed by their speech role. Device kernels only read members.
 constexpr unsigned stages_at = members_at + slots * sizeof(unsigned);
-static_assert(stages_at + 9 * sizeof(unsigned) <= options_at);
+constexpr unsigned stage_count = 9;
+static_assert(stages_at + stage_count * sizeof(unsigned) <= options_at);
 constexpr unsigned seeds_at = options_at + 64;
 constexpr unsigned dac_members_at = seeds_at + 64;
 // A prompt records the first packed row of each 16-query tile. Starting a tile

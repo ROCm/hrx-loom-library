@@ -3,6 +3,7 @@
 
 #include "batch_layout.h"
 #include "program/audio/playback_plan.h"
+#include "program/speech/batch.h"
 
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
@@ -402,10 +403,11 @@ unsigned fish_execution_role(Read plan, unsigned phase) {
   return full && solo ? buffered_prediction : immediate_prediction;
 }
 
-Bytes fish_cohort(Read ranges, Read offers) {
-  unsigned sequences = bounded<capacity + 1>(unsigned(size(ranges) / 24)), row = 0;
+Bytes fish_cohort(speech::Batch batch) {
+  auto offers = batch.offers;
+  unsigned sequences = bounded<capacity + 1>(unsigned(batch.size())), row = 0;
   // All offers selected by the service have the same stage tag.
-  Size first = load<Size>(ranges, 8);
+  Size first = batch[0].work_offset;
   unsigned phase = load<unsigned>(offers, first);
   // Peers already share waveform weights across their packed rows. A single
   // native-speed voice can share those weights across time instead.
@@ -420,7 +422,7 @@ Bytes fish_cohort(Read ranges, Read offers) {
   bool playback = drain;
   if (predict) {
     for (unsigned s = 0; s < sequences; ++s) {
-      Size off = load<Size>(ranges, s * 24 + 8);
+      Size off = batch[s].work_offset;
       if (!load<unsigned>(offers, off + 12)) width = 1;
       playback |= load<unsigned>(offers, off + 24) != 0;
       if (load<unsigned>(offers, off + 28)) captures |= 1u << s;
@@ -437,8 +439,9 @@ Bytes fish_cohort(Read ranges, Read offers) {
                    playback_rows + (playback ? sequences * sizeof(play::Row) : 0) : fish::batch::rows_at);
   store<unsigned>(work, 8, phase);
   for (unsigned s = 0; s < sequences; ++s) {
-    unsigned slot = bounded<capacity>(unsigned(load<Size>(ranges, s * 24)));
-    Size off = load<Size>(ranges, s * 24 + 8);
+    auto member = batch[s];
+    unsigned slot = bounded<capacity>(unsigned(member.resident_row));
+    Size off = member.work_offset;
     unsigned count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
     unsigned span = fish::batch::spans_at + bounded<capacity>(s) * 16;
     if (phase == transfer_stage) {
@@ -523,6 +526,14 @@ Bytes fish_cohort(Read ranges, Read offers) {
   }
   return work;
 }
+
+LOOM_TEMPLATE_DEF(speech::pack)
+speech::PackedBatch fish_pack(Read model, speech::Batch batch) {
+  auto packet = fish_cohort(batch);
+  copy(model, 0, packet, fish::batch::stages_at, fish::batch::stage_count * sizeof(unsigned));
+  return {packet, packet};
+}
+
 Size fish_playback_position(Read state) {
   return play::ready<hop>(Size(load<unsigned>(state, published_at)) * samples_per_frame, play::unity + load<unsigned>(state, rate_at));
 }

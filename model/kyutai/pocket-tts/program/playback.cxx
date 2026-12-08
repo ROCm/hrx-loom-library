@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "program/audio/playback_plan.h"
+#include "program/speech/batch.h"
 
 namespace p = audio::playback;
 namespace t = loom::type;
@@ -49,10 +50,11 @@ void pocket_offer_audio(Bytes offer, Read state, unsigned tail) {
   write<unsigned>(offer, 44, unsigned(sentinel && last));
 }
 
-t::offset pocket_playback_bytes(unsigned phase, unsigned count, Read ranges, Read offers) {
+t::offset pocket_playback_bytes(unsigned phase, unsigned count, speech::Batch batch) {
+  auto offers = batch.offers;
   if (phase == generation) {
     for (unsigned i = 0; i < count; ++i) {
-      unsigned at = unsigned(read<Size>(ranges, i * 24 + 8));
+      unsigned at = unsigned(batch[i].work_offset);
       if (read<unsigned>(offers, at + 20)) return t::offset{count * unsigned(sizeof(p::Row))};
     }
   }
@@ -61,15 +63,17 @@ t::offset pocket_playback_bytes(unsigned phase, unsigned count, Read ranges, Rea
 
 // The CPU retains phase, membership count, transfer range, and each row's
 // offset and published count. The device needs only the detailed descriptors.
-Bytes pocket_plan_audio(Bytes payload, unsigned rows_at, Size state_stride, unsigned native_stride, unsigned count, Read ranges, Read offers) {
+Bytes pocket_plan_audio(Bytes payload, unsigned rows_at, Size state_stride, unsigned native_stride, unsigned count, speech::Batch batch) {
+  auto offers = batch.offers;
   auto plan = loom::buffer::root(loom::buffer::alloca<loom::memory_space::private_, 8>(t::offset{16u + count * 8}));
   unsigned start = count * native_stride, cursor = start;
   write<unsigned>(plan, 0, generation);
   write<unsigned>(plan, 4, count);
   write<unsigned>(plan, 8, start);
   for (unsigned i = 0; i < count; ++i) {
-    Size slot = read<Size>(ranges, i * 24);
-    unsigned offer = unsigned(read<Size>(ranges, i * 24 + 8));
+    auto member = batch[i];
+    Size slot = member.resident_row;
+    unsigned offer = unsigned(member.work_offset);
     Size history = (slot + 1) * state_stride - p::history_bytes<hop>;
     unsigned at = rows_at + i * sizeof(p::Row);
     write<unsigned>(plan, 16 + i * 8, cursor - start);
