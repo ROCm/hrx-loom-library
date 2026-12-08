@@ -144,12 +144,12 @@ template<bool Publish, class History>
       [[loom::unroll]] for (unsigned delay = 0; delay < 4; ++delay) {
         if (delay <= pos) {
           float x = delay <= within ? qkv[(row - delay) * channels + c]
-               : history[slot * slot_stride + (layer * 3 + (pos - delay) % 3) * channels + c];
+               : history[static_cast<unsigned long long>(slot) * slot_stride + (layer * 3 + (pos - delay) % 3) * channels + c];
           sum += x * float(taps[4 * c + 3 - delay]);
         }
       }
       if constexpr (Publish) {
-        unsigned at = slot * slot_stride + (layer * 3 + pos % 3) * channels + c;
+        auto at = static_cast<unsigned long long>(slot) * slot_stride + (layer * 3 + pos % 3) * channels + c;
         history[at] = qkv[row * channels + c];
       }
       values[i] = a::siluf(sum);
@@ -177,7 +177,7 @@ FISH_KERNEL(rows_xy) void fish_gdn_publish_tail(const unsigned* spans, const flo
   const unsigned* span = spans + k::workgroup::id.y * 4;
   unsigned slot = span[0], absolute = span[1], begin = span[2], count = span[3];
   for (unsigned i = count > 3 ? count - 3 : 0; i < count; ++i) {
-    unsigned target = slot * slot_stride + (layer * 3 + (absolute + i) % 3) * channels;
+    auto target = static_cast<unsigned long long>(slot) * slot_stride + (layer * 3 + (absolute + i) % 3) * channels;
     history[target + channel] = qkv[(begin + i) * channels + channel];
   }
 }

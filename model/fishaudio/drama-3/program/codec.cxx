@@ -67,7 +67,7 @@ template<bool Transpose, bool Depthwise>
     for (unsigned tap = phase; tap < taps; tap += Transpose ? spacing : 1) {
       int source = Transpose ? source_frame : int(frame) - int((taps - 1 - tap) * spacing);
       if (source >= 0 || (retained && unsigned(-source) <= position)) {
-        const float* samples = source >= 0 ? input : history + members[2 * packed] * slot_stride;
+        const float* samples = source >= 0 ? input : history + static_cast<unsigned long long>(members[2 * packed]) * slot_stride;
         unsigned row = source >= 0 ? packed * frames + unsigned(source)
                                    : (position - unsigned(-source)) % retained;
         if (Depthwise) {
@@ -124,7 +124,8 @@ FISH_KERNEL void dac_remember(Buffer input, const unsigned* members, Buffer hist
   unsigned count = frames < retained ? frames : retained;
   unsigned first_slot = (position + (frames - count)) % retained;
   Offset input_origin{(input_sample_offset + packed * frames * width) * sizeof(float)};
-  Offset history_origin{members[2 * packed] * slot_stride * sizeof(float)};
+  Offset row_stride = loom::index::scale(Index{slot_stride}, Offset{sizeof(float)});
+  Offset history_origin = loom::index::scale(Index{members[2 * packed]}, row_stride);
   publish_history(Index{unsigned(kernel::workgroup::id.y)}, Index{unsigned(kernel::workgroup::count.y)}, Index{frames}, Index{retained},
                   Index{width}, Index{channel}, Index{first_slot}, input, input_origin, history, history_origin);
 }
@@ -174,7 +175,7 @@ extern "C" [[loom::kernel(pcm_grid), loom::fastmath]] void fish_pcm(const float*
           value = input[(row * frames + source - pcm_history) * pcm_channels + c];
         } else if (position >= pcm_history - source) {
           unsigned previous = (position - (pcm_history - source)) % pcm_history;
-          value = history[slot * slot_stride + previous * pcm_channels + c];
+          value = history[static_cast<unsigned long long>(slot) * slot_stride + previous * pcm_channels + c];
         }
         window[t * pcm_pitch + c] = value;
       }
@@ -284,7 +285,7 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention
       unsigned j = base + key;
       bool past = j < position;
       unsigned src = past ? j % window_history : packed * frames + j - position;
-      const float* keys_row = (past ? past_keys + resident * slot_stride : keys) + src * channels + head * head_size;
+      const float* keys_row = (past ? past_keys + static_cast<unsigned long long>(resident) * slot_stride : keys) + src * channels + head * head_size;
       partial[lane] = codec_key_partial(query_part, keys_row + part);
     }
     kernel::workgroup::barrier();
@@ -301,7 +302,7 @@ extern "C" [[loom::kernel(fish::frames_xyz), loom::fastmath]] void dac_attention
       float score = partial[t * lanes_per_key] * 0.125f;
       float next = math::maxnumf(maximum, score);
       float previous = math::expf(maximum - next), current = math::expf(score - next);
-      numerator = numerator * previous + (past ? past_values[resident * slot_stride + i] : values[i]) * current;
+      numerator = numerator * previous + (past ? past_values[static_cast<unsigned long long>(resident) * slot_stride + i] : values[i]) * current;
       denominator = denominator * previous + current;
       maximum = next;
     }

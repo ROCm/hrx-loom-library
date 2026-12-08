@@ -6,7 +6,7 @@ The predictor keeps a sixteen-frame ring of acoustic codes with each live stream
 
 ## Synthesize speech
 
-Use a Loom SDK with speech service version 3. From this checkout, fetch the streaming preset and start the service.
+Use a Loom SDK with speech service version 5. From this checkout, fetch the streaming preset and start the service.
 
 ```sh
 loom-fetch model/fishaudio/drama-3/model.json --preset=streaming --output=./drama-3
@@ -14,6 +14,14 @@ loom-serve --model=./drama-3/model.json --device=rdna://0 --workers=12 --listen=
 ```
 
 The default `streaming` preset selects `english-acoustic-q8`. At model load the GPU packs the acoustic predictor's projection weights into Q8_0 blocks. This reduces resident weight memory and speeds up synthesis. For the checkpoint's original F16 acoustic projections, select `--variant=english`. Both variants use the same GGUF, tokenizer, voice references, and portable takes. Switching acoustic precision can change how the speaker delivers a line, even with the same seed.
+
+The streaming preset admits eight active synthesis requests by default. To change it, set `fish.request_capacity` in the installed card under `variants.<variant>.services.speech.config` and reload the model. For example, the following config admits sixteen readers with the Q8 acoustic profile.
+
+```json
+{"fish.acoustic.q8": true, "fish.request_capacity": 16}
+```
+
+A free row can start speaking while other requests continue. Additional requests wait for a row. A larger capacity can shorten the wait for first audio during a burst and reserves more GPU workspace. The registered voice collection has its own lifetime and can serve any of these requests.
 
 Both profiles store the expert routing weights, learned normalization gains, and recurrent decay and bias coefficients in BF16. All 21,369,984 values are exactly representable in the pinned checkpoint. This saves 40.76 MiB of weight payload while preserving the F32 inputs to scoring, normalization, and recurrence.
 
@@ -55,6 +63,6 @@ A client can save a completed take and pass it in `history` on a later request, 
 
 ## Implementation
 
-The service owns request admission, output credit, and stream delivery. The model supplies the prompt and acoustic programs, source-specified launch sizes, and persistent state for four live performances. A shared recurrent and attention backbone processes packed prompt rows and generates one new acoustic frame per active performance. The learned waveform decoder and reference encoder use the library's temporal filters. Sampling, gated-delta updates, quantized matrix tiles, PCM channel mixing, and sample-rate conversion also come from library components.
+The service owns request admission, output credit, and stream delivery. The model supplies the prompt and acoustic programs, source-specified launch sizes, and persistent state for each live performance. A shared recurrent and attention backbone processes packed prompt rows and generates one new acoustic frame per active performance. The learned waveform decoder and reference encoder use the library's temporal filters. Sampling, gated-delta updates, quantized matrix tiles, PCM channel mixing, and sample-rate conversion also come from library components.
 
 The preset pins the text tokenizer and a GGUF with Q8 dense backbone projections, routed Q4_K experts, and F16 acoustic weights. The acquisition lock records both asset identities. The original model and this GGUF carry the Fish Audio Community License 1.0. [Model card](https://huggingface.co/fishaudio/drama-3) · [Checkpoint](https://huggingface.co/Jmica/Drama-3-GGUF)

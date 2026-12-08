@@ -71,14 +71,14 @@ extern "C" [[loom::kernel(window_grid), loom::fastmath]] void fish_snake_window(
   for (unsigned i = first_lane(); i < count; i += threads * k::workgroup::count.x) {
     unsigned row = i / width, channel = i % width;
     unsigned frame = row % workers, member = row / workers;
-    unsigned cell = 0;
+    unsigned long long cell = 0;
     if (frame >= tail) {
       unsigned prefix = frame % retained;
       unsigned position = members[2 * member + 1] * input_rate;
       unsigned lookback = retained - prefix;
       bool valid = position >= lookback;
       unsigned slot = valid ? (position - lookback) % retained : position + prefix;
-      cell = members[2 * member] * slot_stride + slot * width + channel;
+      cell = static_cast<unsigned long long>(members[2 * member]) * slot_stride + slot * width + channel;
       window[(member * span + prefix) * width + channel] = valid ? history[cell] : static_cast<_Float16>(0);
     }
     if (frame < frames) {

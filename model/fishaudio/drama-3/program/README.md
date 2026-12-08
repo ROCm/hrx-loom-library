@@ -10,6 +10,8 @@ The semantic output head loads the end token and the 4,096 acoustic rows directl
 
 Activations have shape `[packed row, time, channel]`. A membership entry contains the resident row and its absolute starting acoustic frame. For example, a chunk with `[(3, 128), (0, 0)]` continues the stream in slot three and starts a new stream in slot zero. Rows may be packed in a different order for every chunk. Completed slots can immediately start new streams at frame zero.
 
+The model card's `fish.request_capacity` sizes the resident table. A submission can include at most one request per available work unit, so its temporary buffers use the smaller of that capacity and the shared work budget. The control VM and device commands link the same packet layout. Occupancy can change at every submission without compiling another program.
+
 Prefill and batched prediction read the packed row count at entry. The recurrent scan also needs the number of requests. Two requests contributing prompt fragments of 24 tokens and one token give 25 packed rows and two spans. Kernels receive those counts as launch workload values. This lets Loom prepare the grids together while numerical kernels still receive the views they need for membership, positions, and state.
 
 Prompt prefill packs up to 384 rows across the admitted requests. Longer prompts resume from their previous position. The budget bounds one shared workspace and lets each dense projection reuse its weights across a typical voice reference in one dispatch. Channel-wise kernels divide work among the live rows and stride over channels. Each recurrent filter publishes only the last three rows of its stream.

@@ -115,13 +115,13 @@ FISH_KERNEL(row_panels) void fish_frame_input(const unsigned* frames, const std:
 FISH_KERNEL(row_panels) void fish_prediction_input(const unsigned* work, const unsigned short* stream,
     unsigned origin, unsigned stride, const std::bfloat16_t* words, const _Float16* acoustic, float* backbone, float* side) {
   unsigned row = k::workgroup::id.y;
-  unsigned slot = work[batch::members_at / 4 + row];
-  unsigned frame = work[batch::seeds_at / 4 + slot * 4 + 2];
+  unsigned slot = work[batch::members_at() / 4 + row];
+  unsigned frame = work[batch::seeds_at() / 4 + slot * 4 + 2];
   if (frame) {
     const unsigned short* codes = stream + origin + batch::code_index(slot, frame - 1, stride);
     embed_frame(speech_start + codes[0], [=](unsigned book) { return unsigned(codes[book]); }, words, acoustic, backbone, side);
   } else {
-    const unsigned* prompt = work + batch::current_at(batch::slots) / 4 + row * (books + 1);
+    const unsigned* prompt = work + batch::current_at(batch::batch_rows()) / 4 + row * (books + 1);
     embed_frame(prompt[0], [=](unsigned book) { return prompt[book + 1]; }, words, acoustic, backbone, side);
   }
 }

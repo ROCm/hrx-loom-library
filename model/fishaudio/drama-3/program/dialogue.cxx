@@ -55,14 +55,12 @@ constexpr unsigned initial_frames = 1 + fish::batch::waveform_frames;
 constexpr unsigned hop = fish::state::playback_hop;
 constexpr unsigned samples_per_frame = fish::batch::samples_per_frame;
 namespace play = audio::playback;
-constexpr unsigned playback_rows = fish::batch::prediction_bytes;
 using Delivery = fish::batch::Delivery;
 constexpr unsigned voice_offset_at = 56;
 constexpr unsigned prefix_rows_at = 44;
 // An enrollment keeps the true count even when its transcript exceeds the window.
 // These two words are used for completion and publication only in synthesis state.
 constexpr unsigned voice_label_count_at = 32;
-constexpr unsigned capacity = fish::batch::slots;
 constexpr unsigned max_rows = fish::batch::prompt_rows;
 constexpr unsigned row_bytes = fish::batch::label_bytes;
 constexpr unsigned header = 64;
@@ -598,7 +596,9 @@ unsigned fish_execution_role(Read plan, unsigned phase) {
 
 Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
   auto offers = batch.offers;
-  unsigned sequences = bounded<capacity + 1>(unsigned(batch.size())), row = 0;
+  const unsigned capacity = fish::batch::request_capacity;
+  unsigned sequences = unsigned(batch.size()), row = 0;
+  loom::assume(sequences <= capacity);
   // All offers selected by the service have the same stage tag.
   Size first = batch[0].work_offset;
   unsigned phase = load<unsigned>(offers, first);
@@ -606,41 +606,43 @@ Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
   // native-speed voice can share those weights across time instead.
   if (sequences == 1 && phase == immediate_prediction && load<unsigned>(offers, first + 12) >= initial_frames &&
       !load<unsigned>(offers, first + 24)) phase = buffered_prediction;
-  unsigned rows = phase == 0 ? max_rows : capacity;
+  unsigned rows = phase == 0 ? max_rows : fish::batch::batch_rows();
   unsigned tiles = 0;
   bool predict = phase == immediate_prediction || phase == buffered_prediction, drain = phase == playback_stage;
   bool waveform = phase == waveform_stage;
   unsigned width = waveform ? fish::batch::waveform_frames : predict ? quantum : 0;
-  unsigned captures = 0;
+  bool captures = false;
   bool playback = drain;
   if (predict) {
     for (unsigned s = 0; s < sequences; ++s) {
       Size off = batch[s].work_offset;
       if (!load<unsigned>(offers, off + 12)) width = 1;
       playback |= load<unsigned>(offers, off + 24) != 0;
-      if (load<unsigned>(offers, off + 28)) captures |= 1u << s;
+      captures |= load<unsigned>(offers, off + 28) != 0;
     }
   }
   unsigned native_samples = width * samples_per_frame;
   unsigned native_stride = unsigned(play::native_row_bytes(native_samples));
   unsigned record = predict ? fish::batch::result_header + (captures ? width * frame_bytes : 0u) : 0u;
   unsigned metadata = sequences * record;
-  unsigned native_end = fish::batch::pcm_at + sequences * native_stride;
-  unsigned start = drain ? 0 : playback ? native_end : fish::batch::pcm_at - metadata;
+  unsigned native_end = fish::batch::pcm_at() + sequences * native_stride;
+  unsigned start = drain ? 0 : playback ? native_end : fish::batch::pcm_at() - metadata;
   unsigned cursor = playback || phase == buffered_prediction ? start + metadata : native_end;
-  auto work = make(phase == 0 ? fish::batch::prompt_bytes : predict || drain ?
-                   playback_rows + (playback ? sequences * sizeof(play::Row) : 0) : phase == 2 ? fish::batch::rows_at + sequences * fish::batch::reference_tile_bytes : fish::batch::rows_at);
+  auto work = make(phase == 0 ? fish::batch::prompt_bytes() : predict || drain ?
+                   fish::batch::prediction_bytes() + (playback ? sequences * sizeof(play::Row) : 0) : phase == 2 ? fish::batch::rows_at() + sequences * fish::batch::reference_tile_bytes : fish::batch::rows_at());
   store<unsigned>(work, 8, phase);
+  unsigned capture_word = 0;
   for (unsigned s = 0; s < sequences; ++s) {
     auto member = batch[s];
-    unsigned slot = bounded<capacity>(unsigned(member.resident_row));
+    unsigned slot = unsigned(member.resident_row);
+    loom::assume(slot < capacity);
     Size off = member.work_offset;
     unsigned count = bounded<max_rows + 1>(load<unsigned>(offers, off + 4));
     unsigned context = unsigned(member.state_length / fish::state::kv_position_bytes);
-    unsigned cache_entry = fish::batch::cache_at + slot * sizeof(fish::batch::Cache);
+    unsigned cache_entry = fish::batch::cache_at() + slot * sizeof(fish::batch::Cache);
     store<Size>(work, cache_entry, member.state_offset);
     store<Size>(work, cache_entry + sizeof(Size), context);
-    unsigned span = fish::batch::spans_at + bounded<capacity>(s) * 16;
+    unsigned span = fish::batch::spans_at() + s * sizeof(fish::batch::VoiceTransfer);
     if (phase == transfer_stage) {
       using Transfer = fish::batch::VoiceTransfer;
       store<Size>(work, span + __builtin_offsetof(Transfer, voice_offset), load<Size>(offers, off + 8));
@@ -656,8 +658,8 @@ Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
     if (playback) {
       Size history = Size(slot) * fish::state::stream_bytes + fish::state::playback_at;
       unsigned rate = load<unsigned>(offers, off + 24) + play::unity;
-      cursor += play::plan512(work, playback_rows + s * sizeof(play::Row), history,
-                              fish::batch::pcm_at + s * native_stride, native_samples, native_samples,
+      cursor += play::plan512(work, fish::batch::prediction_bytes() + s * sizeof(play::Row), history,
+                              fish::batch::pcm_at() + s * native_stride, native_samples, native_samples,
                               cursor, Size(frame) * samples_per_frame, rate, drain);
     }
     if (drain) {
@@ -666,24 +668,29 @@ Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
     }
     if (phase == 2) {
       Size bytes = member.work_length - 24;
-      Size output = fish::batch::rows_at + Size(s) * fish::batch::reference_tile_bytes;
+      Size output = fish::batch::rows_at() + Size(s) * fish::batch::reference_tile_bytes;
       copy(offers, off + 24, work, output, bytes);
       b::fill(static_cast<unsigned char>(0), work, extent(output + bytes), extent(fish::batch::reference_tile_bytes - bytes));
     }
     if (waveform || phase == 2) {
       store<unsigned>(work, span + 8, waveform ? s : frame);
       store<unsigned>(work, span + 12, waveform ? frame : load<unsigned>(offers, off + 16));
-      store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
-      store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, absolute);
+      store<unsigned>(work, fish::batch::dac_members_at() + s * 8, slot);
+      store<unsigned>(work, fish::batch::dac_members_at() + s * 8 + 4, absolute);
       ++row;
       continue;
     }
     if (predict) {
+      if (load<unsigned>(offers, off + 28)) capture_word |= 1u << (s % 32);
+      if (s % 32 == 31 || s + 1 == sequences) {
+        store<unsigned>(work, fish::batch::capture_at() + (s / 32) * sizeof(unsigned), capture_word);
+        capture_word = 0;
+      }
       unsigned until_context = context_limit - 1 - absolute;
       unsigned limit = width < until_context ? width : until_context;
 
       store<unsigned>(work, fish::batch::limits_at + s * 4, limit);
-      store<unsigned>(work, fish::batch::accepted_counts_at + s * 4, 0u);
+      store<unsigned>(work, fish::batch::accepted_counts_at() + s * 4, 0u);
     }
     store<unsigned>(work, span + 8, row);
     store<unsigned>(work, span + 12, count);
@@ -691,36 +698,35 @@ Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
     if (!phase) {
       copy(offers, off + 24 + row_bytes, work, fish::batch::next_at(rows) + bounded<max_rows>(row) * row_bytes, count * row_bytes);
       for (unsigned j = 0; j < count; j += fish::batch::query_tile_rows)
-        store<unsigned>(work, fish::batch::query_tiles_at + 4 * tiles++, row + j);
+        store<unsigned>(work, fish::batch::query_tiles_at() + 4 * tiles++, row + j);
     }
     for (unsigned j = 0; j < count; ++j) {
-      unsigned addr = fish::batch::rows_at + bounded<max_rows>(row + j) * fish::batch::row_bytes;
+      unsigned addr = fish::batch::rows_at() + bounded<max_rows>(row + j) * fish::batch::row_bytes;
       store<unsigned>(work, addr, slot);
       store<unsigned>(work, addr + 4, absolute + j);
       store<unsigned>(work, addr + 8, j);
       store<unsigned>(work, addr + 12, count);
     }
-    store<unsigned>(work, fish::batch::members_at + s * 4, slot);
-    store<float>(work, fish::batch::options_at + slot * 12, 0.7f);
-    store<float>(work, fish::batch::options_at + slot * 12 + 4, 0.8f);
-    store<unsigned>(work, fish::batch::options_at + slot * 12 + 8, 30);
-    store<Size>(work, fish::batch::seeds_at + slot * 16, load<Size>(offers, off + 16));
-    store<Size>(work, fish::batch::seeds_at + slot * 16 + 8, frame);
-    store<unsigned>(work, fish::batch::dac_members_at + s * 8, slot);
-    store<unsigned>(work, fish::batch::dac_members_at + s * 8 + 4, frame);
+    store<unsigned>(work, fish::batch::members_at() + s * 4, slot);
+    store<float>(work, fish::batch::options_at() + slot * 12, 0.7f);
+    store<float>(work, fish::batch::options_at() + slot * 12 + 4, 0.8f);
+    store<unsigned>(work, fish::batch::options_at() + slot * 12 + 8, 30);
+    store<Size>(work, fish::batch::seeds_at() + slot * 16, load<Size>(offers, off + 16));
+    store<Size>(work, fish::batch::seeds_at() + slot * 16 + 8, frame);
+    store<unsigned>(work, fish::batch::dac_members_at() + s * 8, slot);
+    store<unsigned>(work, fish::batch::dac_members_at() + s * 8 + 4, frame);
     row += count;
   }
   store<unsigned>(work, 0, row);
   store<unsigned>(work, 4, sequences);
   store<unsigned>(work, 12, tiles);
   if (predict || drain || waveform) {
-    constexpr unsigned at = fish::batch::delivery_at;
+    const unsigned at = fish::batch::delivery_at();
     store<unsigned>(work, at + __builtin_offsetof(Delivery, width), width);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, playback), unsigned(playback));
     store<unsigned>(work, at + __builtin_offsetof(Delivery, record_bytes), record);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, origin), start);
     store<unsigned>(work, at + __builtin_offsetof(Delivery, length), cursor - start);
-    store<unsigned>(work, at + __builtin_offsetof(Delivery, take_mask), captures);
   }
   if (predict) {
     store<unsigned>(work, fish::batch::steps_at, width);
@@ -733,13 +739,13 @@ Bytes fish_cohort(speech::ContextBatch batch, unsigned context_limit) {
 LOOM_TEMPLATE_DEF(speech::pack_context)
 speech::PackedBatch fish_pack(Read model, speech::ContextBatch batch) {
   auto packet = fish_cohort(batch, load<unsigned>(model, model_window_at));
-  copy(model, 0, packet, fish::batch::stages_at, fish::batch::stage_count * sizeof(unsigned));
+  copy(model, 0, packet, fish::batch::stages_at(), fish::batch::stage_count * sizeof(unsigned));
   return {packet, packet};
 }
 
 LOOM_TEMPLATE_DEF(speech::forward)
 void fish_forward(Read plan, speech::Execution execution) {
-  auto stages = b::view<fish::batch::stage_count>(b::cast<const unsigned>(plan), t::offset{fish::batch::stages_at}, {});
+  auto stages = b::view<fish::batch::stage_count>(b::cast<const unsigned>(plan), t::offset{fish::batch::stages_at()}, {});
   unsigned phase = load<unsigned>(plan, 8);
   unsigned role = fish_execution_role(plan, phase);
   unsigned stage = stages[bounded<fish::batch::stage_count>(role)];
@@ -755,7 +761,7 @@ void fish_forward(Read plan, speech::Execution execution) {
 
   bool predicts = phase == immediate_prediction || phase == buffered_prediction;
   if (predicts || phase == playback_stage || phase == waveform_stage) {
-    constexpr unsigned at = fish::batch::delivery_at;
+    const unsigned at = fish::batch::delivery_at();
     if (predicts && load<unsigned>(plan, at + __builtin_offsetof(Delivery, playback)))
       execution.dispatch(stages[playback_stage]);
     execution.feedback(load<unsigned>(plan, at + __builtin_offsetof(Delivery, origin)),
@@ -769,10 +775,10 @@ Size fish_playback_position(Read state) {
   return play::ready<hop>(Size(load<unsigned>(state, published_at)) * samples_per_frame, play::unity + load<unsigned>(state, rate_at));
 }
 unsigned fish_playback_count(Read work, unsigned ordinal) {
-  return load<unsigned>(work, playback_rows + ordinal * sizeof(play::Row) + __builtin_offsetof(play::Row, count));
+  return load<unsigned>(work, fish::batch::prediction_bytes() + ordinal * sizeof(play::Row) + __builtin_offsetof(play::Row, count));
 }
 unsigned fish_playback_status_offset(Read work, unsigned ordinal) {
-  return load<unsigned>(work, playback_rows + ordinal * sizeof(play::Row) + __builtin_offsetof(play::Row, destination)) - load<unsigned>(work, fish::batch::delivery_at + __builtin_offsetof(Delivery, origin));
+  return load<unsigned>(work, fish::batch::prediction_bytes() + ordinal * sizeof(play::Row) + __builtin_offsetof(play::Row, destination)) - load<unsigned>(work, fish::batch::delivery_at() + __builtin_offsetof(Delivery, origin));
 }
 unsigned fish_finish(Bytes state, bool final) {
   if (final && load<unsigned>(state, rate_at) && load<unsigned>(state, 8)) {
@@ -782,7 +788,7 @@ unsigned fish_finish(Bytes state, bool final) {
   return unsigned(final);
 }
 unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
-  unsigned count = load<unsigned>(work, fish::batch::spans_at + 16 * ordinal + 12);
+  unsigned count = load<unsigned>(work, fish::batch::spans_at() + 16 * ordinal + 12);
   unsigned phase = load<unsigned>(work, 8);
   if (phase == waveform_stage) {
     unsigned generated = load<unsigned>(state, 8);
@@ -812,7 +818,7 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
       store<unsigned>(state, 12, saving_prefix);
     return 0;
   }
-  unsigned bytes = load<unsigned>(work, fish::batch::delivery_at + __builtin_offsetof(Delivery, record_bytes));
+  unsigned bytes = load<unsigned>(work, fish::batch::delivery_at() + __builtin_offsetof(Delivery, record_bytes));
   unsigned record = ordinal * bytes;
   unsigned accepted = load<unsigned>(result, record);
   unsigned frame = load<unsigned>(state, 8);

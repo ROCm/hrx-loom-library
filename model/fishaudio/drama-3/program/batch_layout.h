@@ -5,15 +5,21 @@
 
 #include "program/audio/playback.h"
 #include <loomcxx/index.h>
+#include <loomcxx/predicate.h>
 
 namespace fish::batch {
 
-// The fixed prefix is shared by reference encoding, prediction, and PCM.
-// Prompt rows follow it as three contiguous arrays. A prediction omits the
-// successor array, and the codec phases transfer only the fixed prefix.
-constexpr unsigned slots = 4;
+// The model card selects the maximum number of resident requests.
+// A saved voice transfer represents its resident stream ordinal in 16 bits.
+[[loom::config("fish.request_capacity"), loom::where(loom::predicate::range(1u, 65536u))]]
+extern const unsigned request_capacity;
 // All live requests share one prompt workspace and submission budget.
 constexpr unsigned prompt_rows = 384;
+// Every request contributes at least one row to a submission. A wider service
+// can retain more requests than its per-submission work budget.
+[[loom::inline]] inline unsigned batch_rows() {
+  return request_capacity < prompt_rows ? request_capacity : prompt_rows;
+}
 constexpr unsigned row_bytes = 16;
 constexpr unsigned books = 10;
 constexpr unsigned words_per_label = 1 + books;
@@ -32,9 +38,10 @@ constexpr unsigned original_rows_at = 24;
 // Each original request keeps its step limit as completed rows leave the batch.
 constexpr unsigned limits_at = 32;
 // Accepted frames per original row, including rows that already emitted EOS.
-constexpr unsigned accepted_counts_at = limits_at + slots * sizeof(unsigned);
+[[loom::inline]] inline unsigned accepted_counts_at() { return limits_at + request_capacity * sizeof(unsigned); }
 constexpr unsigned end_token = 248046;
-constexpr unsigned spans_at = 64;
+[[loom::inline]] constexpr unsigned align_packet(unsigned end) { return (end + 63u) & ~63u; }
+[[loom::inline]] inline unsigned spans_at() { return align_packet(accepted_counts_at() + request_capacity * sizeof(unsigned)); }
 // A prefix transfer shares the 16-byte span record used by the other stages.
 // Each active stream addresses its own checkpoint in the bound arena.
 struct VoiceTransfer {
@@ -48,23 +55,20 @@ struct VoiceTransfer {
   unsigned prefix_rows;
 };
 static_assert(sizeof(VoiceTransfer) == 16);
-constexpr unsigned members_at = spans_at + 64;
-constexpr unsigned options_at = members_at + 64;
-// The host plan uses the padding after the cohort members for the model's
-// stage ordinals, indexed by their speech role. Device kernels only read members.
-constexpr unsigned stages_at = members_at + slots * sizeof(unsigned);
+[[loom::inline]] inline unsigned members_at() { return spans_at() + request_capacity * sizeof(VoiceTransfer); }
+// Only the host plan reads the stage ordinals following the cohort members.
+[[loom::inline]] inline unsigned stages_at() { return members_at() + request_capacity * sizeof(unsigned); }
 constexpr unsigned stage_count = 9;
-static_assert(stages_at + stage_count * sizeof(unsigned) <= options_at);
-constexpr unsigned seeds_at = options_at + 64;
-constexpr unsigned dac_members_at = seeds_at + 64;
+[[loom::inline]] inline unsigned options_at() { return align_packet(stages_at() + stage_count * sizeof(unsigned)); }
+[[loom::inline]] inline unsigned seeds_at() { return align_packet(options_at() + request_capacity * 3 * sizeof(unsigned)); }
+[[loom::inline]] inline unsigned dac_members_at() { return seeds_at() + request_capacity * 2 * sizeof(unsigned long long); }
 // A prompt records the first packed row of each 16-query tile. Starting a tile
 // at each span boundary keeps attention reductions independent of its peers.
 constexpr unsigned query_tile_rows = 16;
-constexpr unsigned query_tiles = (prompt_rows + query_tile_rows - 1) / query_tile_rows + slots - 1;
-constexpr unsigned query_tiles_at = dac_members_at + 64;
+[[loom::inline]] inline unsigned query_tiles() { return (prompt_rows + query_tile_rows - 1) / query_tile_rows + batch_rows() - 1; }
 // The DAC reads two words per original ordinal. The remaining words before
 // the prompt tile table describe this batch's contiguous completion.
-constexpr unsigned delivery_at = dac_members_at + slots * 2 * sizeof(unsigned);
+[[loom::inline]] inline unsigned delivery_at() { return dac_members_at() + request_capacity * 2 * sizeof(unsigned); }
 struct Delivery {
   // One, four, or sixteen acoustic frames per waveform row.
   unsigned width;
@@ -76,22 +80,24 @@ struct Delivery {
   unsigned origin;
   // Number of bytes covering every completion record and its PCM.
   unsigned length;
-  // Bit for each original ordinal whose caller requested a portable take.
-  unsigned take_mask;
 };
-static_assert(sizeof(Delivery) <= query_tiles_at - delivery_at);
+// Each original ordinal owns one bit across compaction and early completion.
+[[loom::inline]] inline unsigned capture_at() { return delivery_at() + sizeof(Delivery); }
+[[loom::inline]] inline unsigned query_tiles_at() {
+  return align_packet(capture_at() + (request_capacity + 31u) / 32u * sizeof(unsigned));
+}
 // A result begins with the accepted frame count and delivered sample count.
 constexpr unsigned result_header = 2 * sizeof(unsigned);
 constexpr unsigned max_result = result_header + frames_per_chunk * code_bytes;
 // The predictor writes compact metadata immediately before native or processed
 // PCM. The constant native origin keeps the DAC's output binding direct.
-constexpr unsigned pcm_at = (slots * max_result + 63u) & ~63u;
+[[loom::inline]] inline unsigned pcm_at() { return align_packet(batch_rows() * max_result); }
 constexpr unsigned samples_per_frame = 2048;
 // PCM tile processed per reference-encoder submission.
 constexpr unsigned reference_tile_bytes = 16 * samples_per_frame * sizeof(float);
 
 // Per-resident-row cache locations, refreshed when the service packs a batch.
-constexpr unsigned cache_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;
+[[loom::inline]] inline unsigned cache_at() { return (query_tiles_at() + query_tiles() * sizeof(unsigned) + 15u) & ~15u; }
 struct Cache {
   // Byte origin in the shared stream binding.
   unsigned long long offset;
@@ -100,17 +106,17 @@ struct Cache {
 };
 // Decode the service-provided alignment and address width at the packet boundary.
 loom::type::offset cache_origin(unsigned long long bytes);
-constexpr unsigned rows_at = cache_at + slots * sizeof(Cache);
+[[loom::inline]] inline unsigned rows_at() { return cache_at() + request_capacity * sizeof(Cache); }
 
 // A prediction publishes a packet once. Prediction and waveform consumers
 // address it by its chronological frame and resident stream across cohort cuts.
-constexpr unsigned code_index(unsigned slot, unsigned frame, unsigned stride) {
-  return slot * stride + (frame % waveform_frames) * books;
+[[loom::inline]] inline unsigned long long code_index(unsigned slot, unsigned frame, unsigned stride) {
+  return static_cast<unsigned long long>(slot) * stride + (frame % waveform_frames) * books;
 }
-constexpr unsigned current_at(unsigned rows) { return rows_at + rows * row_bytes; }
-constexpr unsigned next_at(unsigned rows) { return current_at(rows) + rows * label_bytes; }
-constexpr unsigned prompt_bytes = next_at(prompt_rows) + prompt_rows * label_bytes;
-constexpr unsigned prediction_bytes = next_at(slots);
+[[loom::inline]] inline unsigned current_at(unsigned rows) { return rows_at() + rows * row_bytes; }
+[[loom::inline]] inline unsigned next_at(unsigned rows) { return current_at(rows) + rows * label_bytes; }
+[[loom::inline]] inline unsigned prompt_bytes() { return next_at(prompt_rows) + prompt_rows * label_bytes; }
+[[loom::inline]] inline unsigned prediction_bytes() { return next_at(batch_rows()); }
 
 }  // namespace fish::batch
 
