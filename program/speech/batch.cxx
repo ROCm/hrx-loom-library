@@ -25,8 +25,3 @@ static_assert(sizeof(Member) == 3 * sizeof(Size));
 }
 
 }  // namespace speech
-
-// Models using this entry retain their registered stage choices in model state.
-speech::PackedBatch speech_prepare_batch_v3(speech::Read model, speech::Read, speech::Batch batch) {
-  return speech::pack(model, batch);
-}

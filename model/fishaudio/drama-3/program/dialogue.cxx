@@ -4,6 +4,7 @@
 #include "batch_layout.h"
 #include "program/audio/playback_plan.h"
 #include "program/speech/batch.h"
+#include "program/speech/execution.h"
 
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
@@ -29,6 +30,8 @@ namespace {
 constexpr unsigned context = fish::state::context;
 enum RequestKind : unsigned { synthesis, encoding_voice = 2, preparing_prefix, saving_prefix, restoring_prefix, ready_voice, draining_playback, draining_codes };
 constexpr unsigned immediate_prediction = 1;
+constexpr unsigned onset_stage = 3;
+constexpr unsigned continued_stage = 4;
 constexpr unsigned transfer_stage = 5;
 constexpr unsigned playback_stage = 6;
 constexpr unsigned waveform_stage = 7;
@@ -54,6 +57,8 @@ constexpr unsigned accepted_at = header + context * row_bytes;
 constexpr unsigned audio_limit = 1024;
 constexpr unsigned quantum = fish::batch::frames_per_chunk;
 constexpr unsigned frame_bytes = fish::batch::code_bytes;
+// The reference encoder returns room for sixteen acoustic frames per row.
+constexpr unsigned voice_row_bytes = 16 * frame_bytes;
 constexpr unsigned text_at = accepted_at + audio_limit * frame_bytes;
 
 constexpr unsigned semantic = 248099;
@@ -534,6 +539,34 @@ speech::PackedBatch fish_pack(Read model, speech::Batch batch) {
   return {packet, packet};
 }
 
+LOOM_TEMPLATE_DEF(speech::forward)
+void fish_forward(Read plan, speech::Execution execution) {
+  auto stages = b::view<fish::batch::stage_count>(b::cast<const unsigned>(plan), t::offset{fish::batch::stages_at}, {});
+  unsigned phase = load<unsigned>(plan, 8);
+  unsigned role = fish_execution_role(plan, phase);
+  unsigned stage = stages[bounded<fish::batch::stage_count>(role)];
+  execution.dispatch(stage);
+  if (role == immediate_prediction) {
+    unsigned steps = load<unsigned>(plan, fish::batch::steps_at);
+    for (unsigned step = 1; step < steps; ++step) execution.dispatch(stage);
+  }
+  if (phase == immediate_prediction) {
+    auto wave = load<unsigned>(plan, fish::batch::steps_at) == 1 ? onset_stage : continued_stage;
+    execution.dispatch(stages[wave]);
+  }
+
+  bool predicts = phase == immediate_prediction || phase == buffered_prediction;
+  if (predicts || phase == playback_stage || phase == waveform_stage) {
+    constexpr unsigned at = fish::batch::delivery_at;
+    if (predicts && load<unsigned>(plan, at + __builtin_offsetof(Delivery, playback)))
+      execution.dispatch(stages[playback_stage]);
+    execution.feedback(load<unsigned>(plan, at + __builtin_offsetof(Delivery, origin)),
+                       load<unsigned>(plan, at + __builtin_offsetof(Delivery, length)));
+  } else if (phase == encoding_voice) {
+    execution.feedback(0, Size(load<unsigned>(plan, 4)) * voice_row_bytes);
+  }
+}
+
 Size fish_playback_position(Read state) {
   return play::ready<hop>(Size(load<unsigned>(state, published_at)) * samples_per_frame, play::unity + load<unsigned>(state, rate_at));
 }
@@ -566,7 +599,7 @@ unsigned fish_retire(Bytes state, Read work, unsigned ordinal, Read result) {
   if (phase == 2) {
     unsigned at = load<unsigned>(state, 4), frames = load<unsigned>(state, 0);
     unsigned labels = load<unsigned>(state, label_count_at);
-    unsigned source = ordinal * 16 * frame_bytes;
+    unsigned source = ordinal * voice_row_bytes;
     copy(result, source, state, voice_codes_at(ro(state)) + at * frame_bytes, count * frame_bytes);
     if (labels < context) acoustic_rows(result, source, state, labels - frames + at, count);
     bool encoded = at + count == frames;

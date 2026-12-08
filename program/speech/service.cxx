@@ -1,0 +1,14 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+#include "batch.h"
+#include "execution.h"
+
+// Models using this entry retain their registered stage choices in model state.
+speech::PackedBatch speech_prepare_batch_v3(speech::Read model, speech::Read, speech::Batch batch) {
+  return speech::pack(model, batch);
+}
+
+void speech_generate_v3(loom::type::buffer<const unsigned char> plan, speech::Execution execution) {
+  speech::forward(plan, execution);
+}
