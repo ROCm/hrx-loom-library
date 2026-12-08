@@ -87,6 +87,8 @@ constexpr unsigned max_result = result_header + frames_per_chunk * code_bytes;
 // PCM. The constant native origin keeps the DAC's output binding direct.
 constexpr unsigned pcm_at = (slots * max_result + 63u) & ~63u;
 constexpr unsigned samples_per_frame = 2048;
+// PCM tile processed per reference-encoder submission.
+constexpr unsigned reference_tile_bytes = 16 * samples_per_frame * sizeof(float);
 
 // Per-resident-row cache locations, refreshed when the service packs a batch.
 constexpr unsigned cache_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;

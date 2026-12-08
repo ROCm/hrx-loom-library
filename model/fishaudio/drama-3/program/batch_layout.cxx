@@ -17,7 +17,6 @@ namespace batch = fish::batch;
 [[loom::inline]] t::offset fish_playback_rows_offset() { return t::offset{batch::prediction_bytes}; }
 [[loom::inline]] t::index fish_prediction_quantum() { return t::index{batch::frames_per_chunk}; }
 [[loom::inline]] t::index fish_batch_slots() { return t::index{batch::slots}; }
-[[loom::inline]] unsigned long long fish_prompt_bytes() { return batch::prompt_bytes; }
 [[loom::inline]] t::offset fish_span_offset() { return t::offset{batch::spans_at}; }
 [[loom::inline]] t::offset fish_member_offset() { return t::offset{batch::members_at}; }
 [[loom::inline]] t::offset fish_original_rows_offset() { return t::offset{batch::original_rows_at}; }
@@ -45,6 +44,11 @@ namespace batch = fish::batch;
 [[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_bytes}; }
 [[loom::inline]] t::offset fish_upsample_history_offset() { return t::offset{fish::state::upsample_history_at}; }
 [[loom::inline]] t::offset fish_cache_table_offset() { return t::offset{batch::cache_at}; }
+[[loom::inline]] unsigned long long fish_kv_planes() { return fish::state::kv_planes; }
+[[loom::inline]] unsigned long long fish_batch_bytes() {
+  return batch::rows_at + batch::slots * batch::reference_tile_bytes;
+}
+[[loom::inline]] unsigned fish_reference_pcm_at() { return batch::rows_at / sizeof(float); }
 [[loom::inline]] unsigned long long fish_kv_bytes(unsigned long long positions) { return positions * fish::state::kv_position_bytes; }
 [[loom::inline]] unsigned fish_stream_halfs() { return fish::state::stream_bytes / 2; }
 [[loom::inline]] unsigned fish_stream_floats() { return fish::state::stream_bytes / 4; }

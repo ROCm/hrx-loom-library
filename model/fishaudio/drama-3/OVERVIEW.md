@@ -39,6 +39,10 @@ curl -N --fail-with-body http://127.0.0.1:8080/v1/audio/speech \
 
 Set `speed` between 0.25 and 4 to change playback duration while retaining pitch. For example, `"speed": 1.5` emits two thirds as many samples at the same 44.1 kHz. Each request chooses its own speed. Stage directions still control how the model performs the line, and the returned take preserves that original performance.
 
+The deployment's `context_capacity` defaults to 16,384 positions and can be set up to the checkpoint's 262,144. The prompt shares this window with generated audio. It includes the selected voices, prior takes, directions, and input text. Each generated position adds 2,048 samples at 44.1 kHz before playback speed adjustment. An utterance can use the remaining window until Fish emits its end token. Device-backed KV storage grows as the request uses it.
+
+The final SSE event reports `usage.prompt_positions`, `usage.generated_positions`, and `usage.context_capacity`. A completed performance reports `finish_reason: "stop"` and can return a take. When generation fills the window, the stream delivers the available audio and reports `"length"`. An incomplete performance has no replayable take. A prompt that already fills the window is rejected before synthesis with the measured prompt size and configured capacity.
+
 For a dialogue, pass the registered IDs in the order used by the script. Both speakers perform in one continuous stream.
 
 ```json

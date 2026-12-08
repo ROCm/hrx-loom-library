@@ -11,18 +11,6 @@ constexpr unsigned width = 1024;
 constexpr unsigned books = 10;
 }  // namespace
 
-// A new upload can occupy any resident slot. Only the samples in the actual
-// recording are present. The last acoustic frame uses a zero-padded suffix.
-static fish::Configuration input_grid(unsigned groups) { return {{groups, 1, 1}, {64, 1, 1}}; }
-
-extern "C" [[loom::kernel(input_grid)]] void fish_voice_read(const float* request, const unsigned* spans, const unsigned* cohort, float* pcm, unsigned frames, unsigned row_stride) {
-  for (unsigned i = k::workgroup::id.x * 64 + k::workitem::id.x; i < cohort[0] * frames; i += 64 * k::workgroup::count.x) {
-    unsigned ordinal = i / frames, sample = i % frames;
-    unsigned at = spans[ordinal * 4 + 1] * 2048 + sample;
-    pcm[i] = at < spans[ordinal * 4 + 2] ? request[spans[ordinal * 4] * row_stride + at] : 0.0f;
-  }
-}
-
 // The input projection has eight dimensions. Search normalized codewords and
 // choose the lowest ordinal on ties. The unnormalized embedding still supplies
 // the residual update for the next book. Each frame can finish independently.

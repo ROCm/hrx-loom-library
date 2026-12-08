@@ -108,21 +108,24 @@ template<bool Transpose, bool Depthwise>
   extern "C" [[loom::kernel(grid), loom::fastmath]] void name(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride) { \
     convolution<transpose, depthwise>(input, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate, slot_stride); \
   }
-FISH_CONVOLUTION(dac_conv, fish::filter_grid, false, false)
+// The encoder's first input is a waveform tile inside its cohort packet.
+FISH_KERNEL void dac_conv(const float* input, const _Float16* weights, const float* bias, const unsigned* members, const float* history, float* output, unsigned frames, unsigned inputs, unsigned outputs, unsigned taps, unsigned spacing, unsigned has_bias, unsigned retained, unsigned input_rate, unsigned slot_stride, unsigned input_sample_offset) {
+  convolution<false, false>(input + input_sample_offset, weights, bias, members, history, output, frames, inputs, outputs, taps, spacing, has_bias, retained, input_rate, slot_stride);
+}
 FISH_CONVOLUTION(dac_up, upsample_grid, true, false)
 FISH_CONVOLUTION(dac_depthwise, fish::filter_grid, false, true)
 #undef FISH_CONVOLUTION
 
 // Publish at most one full ring. Each destination is written by exactly one
 // invocation. The same operation maintains convolution tails and attention KV.
-FISH_KERNEL void dac_remember(Buffer input, const unsigned* members, Buffer history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate, unsigned slot_stride) {
+FISH_KERNEL void dac_remember(Buffer input, const unsigned* members, Buffer history, unsigned frames, unsigned width, unsigned retained, unsigned input_rate, unsigned slot_stride, unsigned input_sample_offset) {
   unsigned channel = channel_id();
   if (channel >= width || !retained) return;
   unsigned packed = kernel::workgroup::id.z;
   unsigned position = members[2 * packed + 1] * input_rate;
   unsigned count = frames < retained ? frames : retained;
   unsigned first_slot = (position + (frames - count)) % retained;
-  Offset input_origin{packed * frames * width * sizeof(float)};
+  Offset input_origin{(input_sample_offset + packed * frames * width) * sizeof(float)};
   Offset history_origin{members[2 * packed] * slot_stride * sizeof(float)};
   publish_history(Index{unsigned(kernel::workgroup::id.y)}, Index{unsigned(kernel::workgroup::count.y)}, Index{frames}, Index{retained},
                   Index{width}, Index{channel}, Index{first_slot}, input, input_origin, history, history_origin);
