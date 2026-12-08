@@ -74,10 +74,9 @@ extern "C" [[loom::kernel(attention_grid), loom::fastmath]] void fish_attention_
   } else {
     using Index = loom::type::index;
     using Offset = loom::type::offset;
-    auto origin = spans[slot].offset;
-    loom::assume(loom::predicate::range(origin, 0ULL, 0x7fffffffffffffffULL));
+    auto origin = fish::batch::cache_origin(spans[slot].offset);
     unsigned cell = layer * static_cast<unsigned>(spans[slot].positions) + position;
-    Offset at = Offset{origin} + loom::index::scale(Index{cell}, Offset{fish::state::kv_row_bytes});
+    Offset at = origin + loom::index::scale(Index{cell}, Offset{fish::state::kv_row_bytes});
     auto cells = loom::buffer::view<2 * kv_width>(cache, at, {});
     unsigned target = h * dim + channel;
     loom::assume(loom::predicate::range(target, 0u, kv_width - 1));

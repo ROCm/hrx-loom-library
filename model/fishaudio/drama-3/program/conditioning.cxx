@@ -50,9 +50,8 @@ extern "C" [[loom::kernel(fish::rows_xy)]] void fish_voice_prefix(Buffer stream,
   Offset voice_at{origin};
   unsigned worker = 64 * k::workgroup::id.x + k::workitem::id.x;
   auto cache = caches[transfer_row.stream_row];
-  auto cache_origin = cache.offset;
-  loom::assume(loom::predicate::range(cache_origin, 0ULL, 0x7fffffffffffffffULL));
+  auto cache_origin = fish::batch::cache_origin(cache.offset);
   Offset pitch = loom::index::scale(Index{static_cast<unsigned>(cache.positions)}, Offset{state::kv_row_bytes});
   transfer(Index{worker}, Index{64u * k::workgroup::count.x}, transfer_row.prefix_rows,
-           stream_at, voice_at, Offset{cache_origin}, pitch, stream, voices, transfer_row.save != 0);
+           stream_at, voice_at, cache_origin, pitch, stream, voices, transfer_row.save != 0);
 }

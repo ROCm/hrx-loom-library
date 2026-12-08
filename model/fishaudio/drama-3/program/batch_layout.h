@@ -4,6 +4,7 @@
 #pragma once
 
 #include "program/audio/playback.h"
+#include <loomcxx/index.h>
 
 namespace fish::batch {
 
@@ -95,6 +96,8 @@ struct Cache {
   // Number of positions in each contiguous attention plane.
   unsigned long long positions;
 };
+// Decode the service-provided alignment and address width at the packet boundary.
+loom::type::offset cache_origin(unsigned long long bytes);
 constexpr unsigned rows_at = cache_at + slots * sizeof(Cache);
 
 // A prediction publishes a packet once. Prediction and waveform consumers

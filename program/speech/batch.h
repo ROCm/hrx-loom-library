@@ -43,7 +43,7 @@ struct ContextMember {
   Size work_offset;
   // Number of bytes in the offer.
   Size work_length;
-  // Byte origin of this request's variable device state in this batch.
+  // 16-byte-aligned origin of this request's variable device state in this batch.
   Size state_offset;
   // Exact length requested during preparation.
   Size state_length;

@@ -68,16 +68,24 @@ namespace batch = fish::batch;
 // The layer number and position count fit in a native index. Scale only the
 // resulting byte address to device width, including for caches above 4 GiB.
 struct FishCachePlane {
+  // Byte origin of this attention layer in the stream binding.
   t::offset origin;
+  // Number of addressable rows per layer in this request.
   t::index positions;
 };
+
+[[loom::inline]] t::offset fish::batch::cache_origin(unsigned long long bytes) {
+  loom::assume(loom::predicate::range(bytes, 0ULL, 0x7fffffffffffffffULL));
+  t::offset origin{bytes};
+  loom::assume(loom::predicate::multiple_of(origin, t::offset{16}));
+  return origin;
+}
 
 [[loom::inline]] FishCachePlane fish_cache_plane(t::buffer<const unsigned long long> table, unsigned slot, unsigned layer) {
   loom::assume(loom::predicate::range(slot, 0u, fish::batch::slots - 1));
   auto entries = loom::buffer::view<fish::batch::slots, 2>(table, t::offset{0}, {});
-  auto origin = entries[slot, 0];
-  loom::assume(loom::predicate::range(origin, 0ULL, 0x7fffffffffffffffULL));
+  auto origin = fish::batch::cache_origin(entries[slot, 0]);
   unsigned positions = static_cast<unsigned>(entries[slot, 1]);
-  return {t::offset{origin} + loom::index::scale(t::index{layer * positions}, t::offset{fish::state::kv_row_bytes}),
+  return {origin + loom::index::scale(t::index{layer * positions}, t::offset{fish::state::kv_row_bytes}),
           t::index{positions}};
 }
