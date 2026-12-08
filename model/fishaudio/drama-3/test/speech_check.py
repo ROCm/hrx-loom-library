@@ -28,7 +28,7 @@ def reference_audio(frames):
     return storage.getvalue()
 
 
-def enroll(address, model, voice_id="guide", frames=4):
+def enroll(address, model, voice_id="guide", frames=4, transcript="Hello."):
     # No external recordings are needed. Keep exactly what a client can save.
     boundary = "loom-fish-reference"
     parts = [
@@ -36,7 +36,7 @@ def enroll(address, model, voice_id="guide", frames=4):
         for name, value in (
             ("model", model),
             ("id", voice_id),
-            ("transcript", "Hello."),
+            ("transcript", transcript),
             ("return_take", "true"),
         )
     ]
@@ -67,7 +67,7 @@ def enroll(address, model, voice_id="guide", frames=4):
     if (
         data[:8] != b"FISHD3T1"
         or struct.unpack_from("<Q", data, 8)[0] != frames * 20
-        or data[16 + frames * 20 :] != b"Hello."
+        or data[16 + frames * 20 :] != transcript.encode()
     ):
         raise AssertionError(
             "enrollment lost the partial reference frame or transcript"
@@ -97,6 +97,63 @@ def check_blocks(request, blocks):
             raise AssertionError(f"invalid native Fish delivery: {blocks}")
     elif any(frames % 512 for frames in blocks[:-1]):
         raise AssertionError(f"time-stretched Fish delivery split a playback hop: {blocks}")
+
+
+def check_named_dialogue(address, request, first_take):
+    model = request["model"]
+    # An enrollment can already have speaker tags. Both occurrences must
+    # follow this recording when it moves to a different request position.
+    transcript = "<|speaker:12|> Goodbye.\n<|speaker:12|> See you."
+    second_take = enroll(address, model, "reply", frames=5, transcript=transcript)
+    header_and_codes = base64.b64decode(second_take)[: -len(transcript.encode())]
+
+    def rebound(ordinal):
+        text = transcript.replace("speaker:12", f"speaker:{ordinal}").encode()
+        return base64.b64encode(header_and_codes + text).decode()
+
+    dialogue = dict(request, input="<|speaker:0|> Hello.\n<|speaker:1|> Goodbye.")
+    portable = dict(dialogue)
+    del portable["voice"]
+    hashes = []
+    for names, takes in (
+        (["guide", {"id": "reply"}], [first_take, rebound(1)]),
+        (["reply", "guide"], [rebound(0), first_take]),
+    ):
+        selected = playback.render(address, dict(dialogue, voice=names))
+        expected = playback.render(address, dict(portable, references=takes))
+        if any(
+            selected[key] != expected[key]
+            for key in ("frames", "take_sha256", "pcm_sha256")
+        ):
+            raise AssertionError("registered speaker order changed the acoustic codes or PCM")
+        hashes.append(selected["pcm_sha256"])
+    if hashes[0] == hashes[1]:
+        raise AssertionError("reversing distinct speakers did not change the dialogue")
+    # References and names share this package's sixteen speaker positions.
+    # Repeating a name selects the same immutable recording in each position.
+    full = dict(dialogue, input="<|speaker:15|> Good morning.")
+    named = playback.render(address, dict(full, voice=["guide"] * 15 + ["reply"]))
+    full.pop("voice")
+    portable = playback.render(address, dict(full, references=[first_take] * 15 + [rebound(2)]))
+    if named["pcm_sha256"] != portable["pcm_sha256"]:
+        raise AssertionError("the sixteenth speaker lost its request-local tag")
+    for invalid, diagnostic in (
+        (dict(voice=["guide", "reply"], input="<|speaker:2|> Hello."), b"speaker tag"),
+        (dict(voice=["guide"] * 16, references=[second_take]), b"sixteen"),
+    ):
+        body = dict(dialogue, response_format="pcm_native", stream_format="sse") | invalid
+        call = Request(
+            address.geturl() + "/v1/audio/speech",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(call) as response:
+                raise AssertionError(f"invalid voice selection returned HTTP {response.status}")
+        except HTTPError as error:
+            if error.code != 400 or diagnostic not in error.read():
+                raise
+
 
 
 def check_long_voice(address, request):
@@ -138,6 +195,7 @@ def qualify(start, document, output):
     }
     with start("fish") as address:
         reference = enroll(address, model)
+        check_named_dialogue(address, request, reference)
         # With no performance on the server, reconstruct the prefix from the
         # client's take. The named path can reuse its device checkpoint.
         portable = dict(request, references=[reference])

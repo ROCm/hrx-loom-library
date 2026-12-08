@@ -56,6 +56,12 @@ def check(address, model, voices, output):
     reference = {
         voice: speech(address, {**request, "voice": voice}) for voice in voices
     }
+    singleton = speech(address, {**request, "voice": [{"id": voices[0]}]})
+    if singleton != reference[voices[0]]:
+        raise AssertionError("singleton voice selection changed Pocket PCM")
+    rejected = speech(address, {**request, "voice": [voices[0], voices[-1]]}, status=400)
+    if "one voice" not in str(rejected):
+        raise AssertionError(f"expected a single-voice diagnostic: {rejected}")
     for voice, pcm in reference.items():
         (output / f"{voice}.pcm").write_bytes(pcm)
 
@@ -132,7 +138,7 @@ def check(address, model, voices, output):
         "cohort_replay": True,
         "chunk_replay": True,
         "cancellation_retired": True,
-        "invalid_requests_rejected": 5,
+        "invalid_requests_rejected": 6,
     }
 
 

@@ -5,6 +5,7 @@
 #include "program/audio/playback_plan.h"
 #include "program/speech/batch.h"
 #include "program/speech/execution.h"
+#include "program/speech/request.h"
 
 #include <loomcxx/buffer.h>
 #include <loomcxx/index.h>
@@ -22,7 +23,7 @@ using Size = unsigned long long;
 
 [[loom::import("input", "require")]] void fish_require(unsigned accepted, Read message);
 int fish_prompt_tokens(Read piece, Bytes target, int start, int limit);
-int fish_valid_line(Read line);
+int fish_line_speakers(Read line);
 Size fish_open_record(Read records, Size origin, Size length);
 Bytes fish_seal(Read text, Read acoustic);
 
@@ -127,6 +128,34 @@ unsigned whitespace(Read text, unsigned at) {
   }
   return 0;
 }
+// A reference with a single explicit identity follows its request position.
+// Multi-speaker performances retain their authored turns when reused as a
+// portable reference. The original transcript always stays in the saved take.
+Read bind_reference_tags(Read text, unsigned speaker, unsigned mask) {
+  if (!mask || (mask & (mask - 1)) || mask == (1u << speaker)) return text;
+  unsigned old_digits = mask >= (1u << 10) ? 2 : 1;
+  unsigned new_digits = speaker >= 10 ? 2 : 1;
+  Size length = size(text), count = 0;
+  if (old_digits != new_digits) {
+    for (Size i = 0; i < length; ++i) {
+      if (load<unsigned char>(text, i) == '<' && starts(text, i, literal("<|speaker:"))) ++count;
+    }
+  }
+  auto result = make(length - count * old_digits + count * new_digits);
+  Size start = 0, written = 0;
+  for (Size i = 0; i < length; ++i) {
+    if (load<unsigned char>(text, i) != '<' || !starts(text, i, literal("<|speaker:"))) continue;
+    Size digits = i + 10;
+    copy(text, start, result, written, digits - start);
+    written += digits - start;
+    if (new_digits == 2) store<unsigned char>(result, written++, '1');
+    store<unsigned char>(result, written++, '0' + speaker % 10);
+    start = digits + old_digits;
+    i = start + 1;
+  }
+  copy(text, start, result, written, length - start);
+  return ro(result);
+}
 Read tagged(Read text, unsigned speaker, bool reference) {
   unsigned initial = 0;
   while (initial < size(text)) {
@@ -158,7 +187,8 @@ int append(Bytes state, int row, Read text) {
   check(end < int(context), literal("Fish prompt leaves no room for the next acoustic frame"));
   return end;
 }
-Read reference_text(Read line, unsigned speaker) {
+Read reference_text(Read line, unsigned speaker, unsigned mask) {
+  line = bind_reference_tags(line, speaker, mask);
   unsigned number = speaker + 1;
   auto digits = make(number < 10 ? 1 : 2);
   if (number >= 10) store<unsigned char>(digits, 0, '1');
@@ -186,7 +216,20 @@ int user(Bytes state, int row, Read text) {
   row = append(state, row, literal("<|im_end|>\n"));
   return append(state, row, literal("<|im_start|>assistant\n<|voice|>"));
 }
-int records(Bytes dst, int row, Read packed, bool is_reference, unsigned which) {
+int append_reference(Bytes state, int row, Read transcript, unsigned speaker, Read codes, Size origin, unsigned frames) {
+  check(speaker < 16, literal("Drama accepts at most sixteen ordered voice references"));
+  row = append(state, row, reference_text(transcript, speaker, unsigned(fish_line_speakers(transcript))));
+  check(frames <= context - 1 - unsigned(row), literal("Fish prompt exceeds acoustic context capacity"));
+  acoustic_rows(codes, origin, state, unsigned(row), frames);
+  return row + int(frames);
+}
+struct PromptEnd {
+  // First free prompt row after all records.
+  int row;
+  // Number of bound references available to the directed line.
+  unsigned speakers;
+};
+PromptEnd records(Bytes dst, int row, Read packed, bool is_reference, unsigned which) {
   Size pos = 0;
   while (pos < size(packed)) {
     check(size(packed) - pos >= 8, literal("incomplete Fish take length"));
@@ -195,20 +238,18 @@ int records(Bytes dst, int row, Read packed, bool is_reference, unsigned which) 
     check(len <= size(packed) - pos, literal("truncated Fish take"));
     Size txt = fish_open_record(packed, pos, len);
     Read line = ro(slice(packed, txt, pos + len - txt));
+    unsigned frames = unsigned((txt - pos - 16) / frame_bytes);
     if (is_reference) {
-      check(which < 16, literal("Drama accepts at most sixteen ordered voice references"));
-      row = append(dst, row, reference_text(line, which));
-    } else
+      row = append_reference(dst, row, line, which++, packed, pos + 16, frames);
+    } else {
       row = user(dst, row, line);
-    unsigned frames = unsigned((txt - pos - 16) / 20);
-    check(frames <= context - 1 - unsigned(row), literal("Fish prompt exceeds acoustic context capacity"));
-    acoustic_rows(packed, pos + 16, dst, unsigned(row), frames);
-    row += int(frames);
-    ++which;
+      check(frames <= context - 1 - unsigned(row), literal("Fish prompt exceeds acoustic context capacity"));
+      acoustic_rows(packed, pos + 16, dst, unsigned(row), frames);
+      row = append(dst, row + int(frames), literal("<|im_end|>\n"));
+    }
     pos += len;
-    if (!is_reference) row = append(dst, row, literal("<|im_end|>\n"));
   }
-  return row;
+  return {row, which};
 }
 // A voice whose transcript fills the context can still be exported as a take.
 // Its resident state contains just the portable codes and text in that case.
@@ -219,8 +260,10 @@ unsigned voice_codes_at(Read state) {
 }  // namespace
 
 Bytes fish_open_voice(Read transcript, Size samples) {
-  check(size(transcript) && size(transcript) <= 65536 && fish_valid_line(transcript),
+  int speakers = size(transcript) <= 65536 ? fish_line_speakers(transcript) : -1;
+  check(speakers >= 0,
         literal("Fish voice preparation requires the directed transcript of the recording"));
+  check(!(unsigned(speakers) & (unsigned(speakers) - 1)), literal("register one speaker per Fish voice recording"));
   check(samples && samples <= Size(audio_limit) * 2048,
         literal("Fish references must contain 1 through 2097152 samples at 44100 Hz"));
   unsigned frames = unsigned((samples + 2047) / 2048);
@@ -228,7 +271,7 @@ Bytes fish_open_voice(Read transcript, Size samples) {
   auto text_labels = make(header + unsigned(limit) * row_bytes);
   int row = fish_prompt_tokens(literal("<|im_start|>system\n"), text_labels, 0, limit);
   if (row <= limit) row = fish_prompt_tokens(introduction(true), text_labels, row, limit);
-  if (row <= limit) row = fish_prompt_tokens(reference_text(transcript, 0), text_labels, row, limit);
+  if (row <= limit) row = fish_prompt_tokens(reference_text(transcript, 0, unsigned(speakers)), text_labels, row, limit);
   unsigned labels = row <= limit ? unsigned(row) + frames : context;
   unsigned codes_at = header + (labels < context ? labels * row_bytes : 0);
   auto state = make(codes_at + frames * frame_bytes + size(transcript));
@@ -277,12 +320,19 @@ Bytes fish_reference(Read state) {
   return fish_seal(ro(slice(state, at + bytes, load<unsigned>(state, 20))), ro(slice(state, at, bytes)));
 }
 
-Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float speed, Read references, Read history,
-                        unsigned capture) {
+speech::PreparedRequest speech_prepare_request_v3(Read, Read text, [[loom::access("read")]] speech::Voices voices,
+                                                   Read direction, Size seed, float speed, Read references, Read history,
+                                                   unsigned capture) {
+  auto count = loom::view::dim<0>(voices);
+  check(count <= t::index{16}, literal("Drama accepts at most sixteen ordered voice references"));
+  unsigned named = static_cast<unsigned>(static_cast<long long>(count));
   check(speed >= 0.25f && speed <= 4.f, literal("playback speed must be between 0.25 and 4"));
-  check(fish_valid_line(text), literal("invalid directed Fish line or reserved prompt token"));
+  int speakers = fish_line_speakers(text);
+  check(speakers >= 0, literal("invalid directed Fish line or reserved prompt token"));
   if (size(direction)) {
-    check(fish_valid_line(direction), literal("invalid Fish stage direction"));
+    int cues = fish_line_speakers(direction);
+    check(cues >= 0, literal("invalid Fish stage direction"));
+    speakers |= cues;
     auto cue = join(join(literal("["), direction), literal("] "));
     unsigned begin = 0;
     while (begin < size(text)) {
@@ -313,26 +363,37 @@ Bytes fish_open_request(Read text, Read voice, Read direction, Size seed, float 
   store<unsigned>(state, published_at, 0);
   unsigned prefix = 0;
   int row;
-  if (size(voice)) {
+  if (named) {
+    Read voice = speech::voice(t::index{0}, voices);
     unsigned labels = load<unsigned>(voice, label_count_at);
     check(labels < context, literal("Fish voice transcript and codes exceed the acoustic context capacity"));
     prefix = load<unsigned>(voice, prefix_rows_at);
     store<unsigned>(state, prefix_rows_at, prefix);
     unsigned tail_at = header + prefix * row_bytes;
     copy(voice, tail_at, state, tail_at, (labels - prefix) * row_bytes);
-    row = records(state, int(labels), references, true, 1);
+    row = int(labels);
+    // Only the first speaker occupies its enrollment prompt position. Later
+    // speakers contribute their saved acoustic codes under their new tags.
+    for (unsigned i = 1; i < named; ++i) {
+      Read next = speech::voice(t::index{static_cast<long long>(i)}, voices);
+      unsigned at = voice_codes_at(next), frames = load<unsigned>(next, 0);
+      Read transcript = ro(slice(next, at + frames * frame_bytes, load<unsigned>(next, 20)));
+      row = append_reference(state, row, transcript, i, next, at, frames);
+    }
   } else {
     row = append(state, 0, literal("<|im_start|>system\n"));
     row = append(state, row, introduction(size(references) != 0));
-    row = records(state, row, references, true, 0);
   }
+  auto cast = records(state, row, references, true, named);
+  check(unsigned(speakers) < (1u << cast.speakers), literal("Fish speaker tag is outside this request's ordered voice references"));
+  row = cast.row;
   store<unsigned>(state, 4, prefix);
   store<unsigned>(state, 12, prefix ? restoring_prefix : synthesis);
   row = append(state, row, literal("<|im_end|>\n"));
-  row = records(state, row, history, false, 0);
+  row = records(state, row, history, false, 0).row;
   row = user(state, row, text);
   store<unsigned>(state, 0, unsigned(row));
-  return state;
+  return {state, literal(""), named ? 0LL : -1LL};
 }
 
 // The first prediction consumes the final prompt row. Later offers carry

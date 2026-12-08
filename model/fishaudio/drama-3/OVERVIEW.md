@@ -39,6 +39,14 @@ curl -N --fail-with-body http://127.0.0.1:8080/v1/audio/speech \
 
 Set `speed` between 0.25 and 4 to change playback duration while retaining pitch. For example, `"speed": 1.5` emits two thirds as many samples at the same 44.1 kHz. Each request chooses its own speed. Stage directions still control how the model performs the line, and the returned take preserves that original performance.
 
+For a dialogue, pass the registered IDs in the order used by the script. Both speakers perform in one continuous stream.
+
+```json
+{"model":"fishaudio/drama-3","voice":["guide","reader"],"input":"<|speaker:0|> Ready?\n<|speaker:1|> Let's go.","response_format":"pcm_native"}
+```
+
+Each request can choose a new order. Registered voices occupy the first positions, followed by portable `references`, up to sixteen in total. The registry can hold a larger cast. A tag in a registered speaker's transcript follows that speaker when it moves. Saved multi-speaker dialogue in `history` keeps its authored turns, so replay it with the corresponding speaker order.
+
 A client can save a completed take and pass it in `history` on a later request, including after a server restart. The `references` list supplies portable speaker references in order. A registered voice ID belongs to its running service instance. Concurrent requests own their own RNG, acoustic state, and waveform filter history. A short performance can finish while a longer one continues.
 
 ## Implementation
