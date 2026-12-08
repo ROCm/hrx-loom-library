@@ -4,6 +4,8 @@
 #include "batch_layout.h"
 
 #include <loomcxx/index.h>
+#include <loomcxx/view.h>
+#include <loomcxx/predicate.h>
 
 // The VM packer and the inlined command programs use the same byte layout.
 namespace t = loom::type;
@@ -33,9 +35,17 @@ namespace batch = fish::batch;
   return fish_current_offset(capacity) + loom::index::scale(capacity, t::offset{batch::label_bytes});
 }
 
-[[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_at + fish::state::recurrent_bytes}; }
+[[loom::inline]] t::offset fish_recurrent_history_offset() { return t::offset{fish::state::recurrent_matrix_bytes}; }
+[[loom::inline]] t::offset fish_codec_attention_offset(t::index layer) {
+  return t::offset{fish::state::codec_attention_at} + loom::index::scale(layer, t::offset{fish::state::codec_attention_stride});
+}
+[[loom::inline]] t::offset fish_codec_norm_offset(t::index layer) {
+  return t::offset{fish::state::codec_norm_at} + loom::index::scale(layer, t::offset{fish::state::codec_norm_stride});
+}
+[[loom::inline]] t::offset fish_history_offset() { return t::offset{fish::state::recurrent_bytes}; }
 [[loom::inline]] t::offset fish_upsample_history_offset() { return t::offset{fish::state::upsample_history_at}; }
-[[loom::inline]] unsigned fish_context_capacity() { return fish::state::context; }
+[[loom::inline]] t::offset fish_cache_table_offset() { return t::offset{batch::cache_at}; }
+[[loom::inline]] unsigned long long fish_kv_bytes(unsigned long long positions) { return positions * fish::state::kv_position_bytes; }
 [[loom::inline]] unsigned fish_stream_halfs() { return fish::state::stream_bytes / 2; }
 [[loom::inline]] unsigned fish_stream_floats() { return fish::state::stream_bytes / 4; }
 [[loom::inline]] t::offset fish_stream_stride() { return t::offset{fish::state::stream_bytes}; }
@@ -53,4 +63,21 @@ namespace batch = fish::batch;
   // 64 samples fit in the same readback reserved for variable-speed playback.
   static_assert(sustained + sustained / 64 <= capacity);
   return capacity;
+}
+
+// The layer number and position count fit in a native index. Scale only the
+// resulting byte address to device width, including for caches above 4 GiB.
+struct FishCachePlane {
+  t::offset origin;
+  t::index positions;
+};
+
+[[loom::inline]] FishCachePlane fish_cache_plane(t::buffer<const unsigned long long> table, unsigned slot, unsigned layer) {
+  loom::assume(loom::predicate::range(slot, 0u, fish::batch::slots - 1));
+  auto entries = loom::buffer::view<fish::batch::slots, 2>(table, t::offset{0}, {});
+  auto origin = entries[slot, 0];
+  loom::assume(loom::predicate::range(origin, 0ULL, 0x7fffffffffffffffULL));
+  unsigned positions = static_cast<unsigned>(entries[slot, 1]);
+  return {t::offset{origin} + loom::index::scale(t::index{layer * positions}, t::offset{fish::state::kv_row_bytes}),
+          t::index{positions}};
 }

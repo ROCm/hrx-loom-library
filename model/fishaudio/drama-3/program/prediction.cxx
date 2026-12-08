@@ -37,6 +37,11 @@ void fish_following_row(const unsigned* work, const unsigned* labels, unsigned* 
     unsigned slot = work[batch::members_at / 4];
     unsigned position = work[batch::rows_at / 4 + 1] + 1;
     write_prediction_row(following, 0, slot, position);
+    // The overlapping backbone reads this private packet before the next
+    // host cohort. Its row still belongs to the same resident cache.
+    auto* incoming = reinterpret_cast<const batch::Cache*>(work + batch::cache_at / sizeof(unsigned));
+    auto* successor = reinterpret_cast<batch::Cache*>(following + batch::cache_at / sizeof(unsigned));
+    successor[slot] = incoming[slot];
   }
 }
 

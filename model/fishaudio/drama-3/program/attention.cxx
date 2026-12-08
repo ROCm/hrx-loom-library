@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 #include "cohort.h"
+#include "batch_layout.h"
+#include <loomcxx/view.h>
+#include <loomcxx/index.h>
+#include <loomcxx/predicate.h>
 #include <stdfloat>
 #include <loomcxx/scalar.h>
 
@@ -39,11 +43,11 @@ static inline fish::Configuration attention_grid(unsigned rows, unsigned heads, 
 // all queries before all gates. Publish Q and K after normalization and rotary,
 // V as supplied, and preserve the gate for the attention output. Each attention
 // layer owns a slice of the shared KV store. The first two row fields are slot
-// and absolute position. slot_stride counts F16 elements between resident slots.
+// and absolute position. Every resident slot supplies its own base and plane pitch.
 extern "C" [[loom::kernel(attention_grid), loom::fastmath]] void fish_attention_prepare(const float* q_projection, const float* k_projection,
     const float* v_projection, const std::bfloat16_t* q_scale, const std::bfloat16_t* k_scale,
-    const unsigned* rows, float* queries_and_gate, _Float16* cache,
-    unsigned context, unsigned slot_stride, unsigned layer, unsigned acoustic) {
+    const unsigned* rows, float* queries_and_gate, loom::type::buffer<_Float16> cache,
+    const fish::batch::Cache* spans, unsigned layer, unsigned acoustic) {
   unsigned head = k::workgroup::id.x;
   unsigned row = k::workgroup::id.y;
   unsigned channel = k::workitem::id.x;
@@ -68,9 +72,17 @@ extern "C" [[loom::kernel(attention_grid), loom::fastmath]] void fish_attention_
     queries_and_gate[target] = value;
     queries_and_gate[target + query_width] = q_projection[q_at + (acoustic ? query_width : dim) + channel];
   } else {
-    unsigned target = slot * slot_stride + (layer * context + position) * (2 * kv_width) + h * dim + channel;
-    cache[target] = _Float16(value);
+    using Index = loom::type::index;
+    using Offset = loom::type::offset;
+    auto origin = spans[slot].offset;
+    loom::assume(loom::predicate::range(origin, 0ULL, 0x7fffffffffffffffULL));
+    unsigned cell = layer * static_cast<unsigned>(spans[slot].positions) + position;
+    Offset at = Offset{origin} + loom::index::scale(Index{cell}, Offset{fish::state::kv_row_bytes});
+    auto cells = loom::buffer::view<2 * kv_width>(cache, at, {});
+    unsigned target = h * dim + channel;
+    loom::assume(loom::predicate::range(target, 0u, kv_width - 1));
+    cells[target] = _Float16(value);
     unsigned v_at = acoustic ? key_at + kv_width : key_at;
-    cache[target + kv_width] = _Float16(v_projection[v_at + channel]);
+    cells[target + kv_width] = _Float16(v_projection[v_at + channel]);
   }
 }

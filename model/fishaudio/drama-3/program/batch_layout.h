@@ -87,7 +87,15 @@ constexpr unsigned max_result = result_header + frames_per_chunk * code_bytes;
 constexpr unsigned pcm_at = (slots * max_result + 63u) & ~63u;
 constexpr unsigned samples_per_frame = 2048;
 
-constexpr unsigned rows_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;
+// Per-resident-row cache locations, refreshed when the service packs a batch.
+constexpr unsigned cache_at = (query_tiles_at + query_tiles * sizeof(unsigned) + 15u) & ~15u;
+struct Cache {
+  // Byte origin in the shared stream binding.
+  unsigned long long offset;
+  // Number of positions in each contiguous attention plane.
+  unsigned long long positions;
+};
+constexpr unsigned rows_at = cache_at + slots * sizeof(Cache);
 
 // A prediction publishes a packet once. Prediction and waveform consumers
 // address it by its chronological frame and resident stream across cohort cuts.
@@ -104,17 +112,23 @@ constexpr unsigned prediction_bytes = next_at(slots);
 // Persistent state at a completed teacher-forced row. Both attention towers
 // use the same KV layout. Only the 30 gated-delta layers have recurrent state.
 namespace fish::state {
-constexpr unsigned context = 2048;
 constexpr unsigned kv_planes = 10 + 4 + 9;
 constexpr unsigned kv_row_bytes = 2 * 2 * 256 * 2;
-constexpr unsigned kv_pitch = context * kv_row_bytes;
-constexpr unsigned recurrent_at = kv_planes * kv_pitch;
+constexpr unsigned kv_position_bytes = kv_planes * kv_row_bytes;
 constexpr unsigned recurrent_layers = 30;
-constexpr unsigned recurrent_bytes = recurrent_layers * (32 * 128 * 128 + 3 * 8192) * sizeof(float);
+constexpr unsigned recurrent_matrix_bytes = recurrent_layers * 32 * 128 * 128 * sizeof(float);
+constexpr unsigned recurrent_bytes = recurrent_matrix_bytes + recurrent_layers * 3 * 8192 * sizeof(float);
+// The sampler retains sixteen recent semantic IDs. The decoder's eight
+// attention layers each retain 127 keys and values of width 1024.
+constexpr unsigned codec_attention_at = recurrent_bytes + 16 * sizeof(unsigned);
+constexpr unsigned codec_attention_stride = 2 * 127 * 1024 * sizeof(float);
+// Each of the three decoder projections retains six 1024-channel inputs.
+constexpr unsigned codec_norm_at = codec_attention_at + 8 * codec_attention_stride;
+constexpr unsigned codec_norm_stride = 6 * 1024 * sizeof(float);
 // The first upsampler reads F32. The subsequent matrix filters consume F16
 // windows at 768, 384, 192, and 96 channels. Each stage retains 6, 18, and
 // 54 frames for its dilated filters and one for the next upsampler, if any.
-constexpr unsigned upsample_history_at = 170729536;
+constexpr unsigned upsample_history_at = codec_norm_at + 3 * codec_norm_stride;
 constexpr unsigned packed_filters_at = upsample_history_at + 1536 * sizeof(float);
 constexpr unsigned filter_samples = (768 + 384 + 192 + 96) * (6 + 18 + 54) + (768 + 384 + 192);
 constexpr unsigned pcm_history_at = packed_filters_at + filter_samples * sizeof(_Float16);
@@ -123,7 +137,7 @@ constexpr unsigned playback_at = pcm_history_at + 6 * 96 * sizeof(float);
 constexpr unsigned playback_hop = 512;
 constexpr unsigned codes_at = playback_at + audio::playback::history_bytes<playback_hop>;
 constexpr unsigned stream_bytes = (codes_at + batch::waveform_frames * batch::code_bytes + 63u) & ~63u;
-constexpr unsigned voice_bytes(unsigned prefix_rows) {
-  return prefix_rows ? recurrent_bytes + kv_planes * prefix_rows * kv_row_bytes : 0;
+constexpr unsigned long long voice_bytes(unsigned prefix_rows) {
+  return prefix_rows ? recurrent_bytes + static_cast<unsigned long long>(prefix_rows) * kv_position_bytes : 0;
 }
 }  // namespace fish::state

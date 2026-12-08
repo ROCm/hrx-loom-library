@@ -25,4 +25,15 @@ struct PreparedRequest {
   long long checkpoint_voice;
 };
 
+struct ContextRequest {
+  // Model-owned host state for the lifetime of the synthesis.
+  loom::type::buffer<unsigned char> state;
+  // Device input submitted on admission.
+  loom::type::buffer<const unsigned char> payload;
+  // Optional source speaker checkpoint ordinal, or -1.
+  long long checkpoint_voice;
+  // Mutable device bytes needed for this input and its output allowance.
+  unsigned long long state_length;
+};
+
 }  // namespace speech
