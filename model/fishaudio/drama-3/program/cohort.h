@@ -11,6 +11,8 @@ using Configuration = loom::kernel::configuration;
 
 [[loom::inline]] static inline unsigned bounded(unsigned groups, unsigned planes) {
   unsigned limit = 4096 / (planes ? planes : 1);
+  // Every nonempty plane needs a workgroup to start its grid-stride loop.
+  if (!limit) limit = 1;
   return groups < limit ? groups : limit;
 }
 

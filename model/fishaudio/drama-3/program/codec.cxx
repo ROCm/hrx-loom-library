@@ -44,8 +44,6 @@ static inline fish::Configuration upsample_grid(unsigned rows, unsigned frames, 
   unsigned columns = outputs / group_size + (outputs % group_size != 0);
   unsigned planes = rows * phases;
   unsigned groups = fish::bounded(frames, columns * planes);
-  // A panel with live samples needs one group even if the planes exhaust the budget.
-  if (frames && !groups) groups = 1;
   return {{groups, columns, planes}, {group_size, 1, 1}};
 }
 
