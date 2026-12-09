@@ -152,6 +152,19 @@ class RequestCheckTest(unittest.TestCase):
             **options,
         }
 
+    def tool_call(self, name, arguments):
+        parameters = "".join(
+            f"<parameter={key}>\n{value}\n</parameter>\n"
+            for key, value in arguments
+        )
+        return (
+            "<tool_call>\n"
+            f"<function={name}>\n"
+            f"{parameters}"
+            "</function>\n"
+            "</tool_call>"
+        )
+
     def test_production_prompt_and_plain_completion(self):
         request = self.request()
         value = self.success(self.execute(request))
@@ -834,6 +847,94 @@ class RequestCheckTest(unittest.TestCase):
         self.assertEqual(function["name"], "read")
         self.assertEqual(json.loads(function["arguments"]), {"path": "a.txt"})
         self.assertTrue(value["reusable"])
+
+    def test_tool_identifier_boundary_is_accepted(self):
+        name = "n" * 128
+        key = "k" * 128
+        value = self.success(
+            self.execute(
+                self.request(tools=TOOLS),
+                self.tool_call(name, [(key, "value")]),
+            )
+        )
+        function = value["tool_calls"][0]["function"]
+        self.assertEqual(function["name"], name)
+        self.assertEqual(json.loads(function["arguments"]), {key: "value"})
+
+    def test_tool_identifier_rejections_report_owner_and_cause(self):
+        overlong_name = "private_name_canary_".ljust(129, "n")
+        invalid_name = "bad/function-canary"
+        overlong_key = "private_key_canary_".ljust(129, "k")
+        invalid_key = "bad/key-canary"
+        cases = (
+            (
+                "empty function name",
+                self.tool_call("", []),
+                "tool function name must be 1 to 128 bytes",
+                None,
+            ),
+            (
+                "overlong function name",
+                self.tool_call(overlong_name, []),
+                "tool function name must be 1 to 128 bytes",
+                "private_name_canary",
+            ),
+            (
+                "invalid function name character",
+                self.tool_call(invalid_name, []),
+                "tool function name must contain only ASCII letters, digits, "
+                "'_', '-', or '.'",
+                "function-canary",
+            ),
+            (
+                "empty argument key",
+                self.tool_call("read", [("", "value")]),
+                "tool argument key must be 1 to 128 bytes",
+                None,
+            ),
+            (
+                "overlong argument key",
+                self.tool_call("read", [(overlong_key, "value")]),
+                "tool argument key must be 1 to 128 bytes",
+                "private_key_canary",
+            ),
+            (
+                "invalid argument key character",
+                self.tool_call("read", [(invalid_key, "value")]),
+                "tool argument key must contain only ASCII letters, digits, "
+                "'_', '-', or '.'",
+                "key-canary",
+            ),
+        )
+        for label, response, diagnostic, rejected in cases:
+            with self.subTest(label=label):
+                result = self.execute(self.request(tools=TOOLS), response)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(
+                    f"source render_tool failed for tool call 0: {diagnostic}",
+                    result.stderr,
+                )
+                if rejected:
+                    self.assertNotIn(rejected, result.stderr)
+
+    def test_later_tool_identifier_rejection_is_atomic(self):
+        invalid_key = "private/bad-key-canary"
+        response = "\n".join(
+            (
+                self.tool_call("read", [("path", "a.txt")]),
+                self.tool_call("write", [(invalid_key, "secret")]),
+            )
+        )
+        result = self.execute(self.request(tools=TOOLS), response)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(
+            "source render_tool failed for tool call 1: tool argument key must "
+            "contain only ASCII letters, digits, '_', '-', or '.'",
+            result.stderr,
+        )
+        self.assertNotIn("bad-key-canary", result.stderr)
 
     def test_token_limit_omits_only_the_unfinished_tool_and_disables_reuse(self):
         call = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"
