@@ -24,6 +24,12 @@ Given gated attention, `muse_prompt_finish_block` projects it back to the hidden
 
 The output head uses the final learned RMS gain, the Q8_0 vocabulary matrix, and the checkpoint's scale and cap. A raw dot product `d` becomes `20 * tanh(0.1961161345243454 * d / 20)` before sampling. This preserves the ranking of distinct unsaturated logits while changing the probabilities a temperature sampler sees. [Vocabulary scores](program/vocabulary.loom)
 
-The complete decoder uses the library’s 32-lane RDNA matrix attention. Its tiled provider operates on per-lane accumulator elements. Vulkan cooperative matrices require a provider that preserves their opaque representation through the update. Embedding, head preparation, residual updates, and vocabulary scoring have independent AMDGPU and Vulkan checks.
+The complete decoder carries logical 16 × 16 matrix fragments across attention
+tiles. Their source carrier contains `256 / subgroup_size` values per lane, so
+32- and 64-lane subgroups use different cohort schedules without selecting a
+backend. Native AMD lowering expands those logical values into its physical
+register layout, while SPIR-V lowering retains opaque cooperative matrices.
+The paged-attention oracle and the independent embedding, head-preparation,
+residual-update, and vocabulary checks exercise both lowering paths.
 
 Build the linked bytecode with `bazel build //model/meta-models/Muse-Glimmer-30B:decoder`. The numerical checks under `//model/meta-models/Muse-Glimmer-30B/test/...` run without checkpoint files.
