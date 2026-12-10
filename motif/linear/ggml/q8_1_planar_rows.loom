@@ -1,0 +1,51 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Each lane supplies one 32-code group from every activation row. A group
+// loads its weights once for the whole row bank. Lanes outside the weight
+// record participate in the reduction with zero coefficients. Logical lane L
+// receives row floor((L % 32) * tile_rows / 32), replicated across its
+// 32 / tile_rows neighbors. The caller chooses which lanes publish and how
+// to combine partial results across logical groups.
+
+template.decl @ggml.q8_1_planar.weight_group(%format: index, %weight: buffer, %width: index, %channel: index, %group: index) -> (vector<32xi8>, f32, f32)
+
+template.decl @ggml.q8_1_planar.group_dot(%format: index, %weights: vector<32xi8>, %first_coefficient: f32, %second_coefficient: f32, %codes: vector<32xi8>, %scale: f32, %code_sum: f32) -> (f32)
+
+template.decl @tensor.sum_rows_f32.lanes32(%rows: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
+
+// Dot one decoded weight group against each activation row held by this lane.
+// The result retains the caller's row order. A fused projection can reuse
+// the activation registers for both weights and reduce each bank in turn.
+template.decl @ggml.q8_1_planar.dot_rows32(%format: index, %tile_rows: index, %weight_codes: vector<32xi8>, %first_coefficient: f32, %second_coefficient: f32, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]xf32>)
+
+template.def<@ggml.q8_1_planar.dot_rows32> device @dot_rows32(%format: index, %tile_rows: index, %weight_codes: vector<32xi8>, %first_coefficient: f32, %second_coefficient: f32, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %empty_rows = vector.splatf 0.0 : vector<[%tile_rows]xf32>
+  %values = scf.for %t = [%c0 to %tile_rows step %c1](%a = %empty_rows : vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]xf32>) unroll {
+    %q = vector.extract %activation[%t] : vector<[%tile_rows]x32xi8> -> vector<32xi8>
+    %d = vector.extract %scales[%t] : vector<[%tile_rows]xf32> -> f32
+    %code_sum = vector.extract %code_sums[%t] : vector<[%tile_rows]xf32> -> f32
+    %product = template.apply<@ggml.q8_1_planar.group_dot>(%format, %weight_codes, %first_coefficient, %second_coefficient, %q, %d, %code_sum) : (index, vector<32xi8>, f32, f32, vector<32xi8>, f32, f32) -> (f32)
+    %next = vector.insert %product into %a[%t] : f32, vector<[%tile_rows]xf32>
+    scf.yield %next : vector<[%tile_rows]xf32>
+  }
+  template.return %values : vector<[%tile_rows]xf32>
+}
+
+func.def public inline @ggml_q8_1_planar_project_rows32(%format: index, %width: index, %tile_rows: index, %group: index, %channel: index, %load_weight: i1, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>, %weight: buffer) -> (f32) {
+  %lanes = index.constant 32 : index
+  %lane = index.rem %group, %lanes : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %zero_codes = vector.splati 0 : vector<32xi8>
+  %weight_codes, %first_coefficient, %second_coefficient = scf.if %load_weight -> (vector<32xi8>, f32, f32) {
+    %codes, %first, %second = template.apply<@ggml.q8_1_planar.weight_group>(%format, %weight, %width, %channel, %group) : (index, buffer, index, index, index) -> (vector<32xi8>, f32, f32)
+    scf.yield %codes, %first, %second : vector<32xi8>, f32, f32
+  } else {
+    scf.yield %zero_codes, %c0_f32, %c0_f32 : vector<32xi8>, f32, f32
+  }
+  %values = template.apply<@ggml.q8_1_planar.dot_rows32>(%format, %tile_rows, %weight_codes, %first_coefficient, %second_coefficient, %activation, %scales, %code_sums) : (index, index, vector<32xi8>, f32, f32, vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]xf32>)
+  %sum = template.apply<@tensor.sum_rows_f32.lanes32>(%tile_rows, %lane, %values) : (index, index, vector<[%tile_rows]xf32>) -> (f32)
+  func.return %sum : f32
+}

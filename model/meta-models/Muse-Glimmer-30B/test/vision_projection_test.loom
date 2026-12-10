@@ -1,0 +1,166 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+command.decl @muse_vision_patch_features(%with_video: i1) launch(%shape: view<2xi32>, %frame_info: buffer, %pixels: buffer, %still_filter: buffer, %video_filter: buffer, %positions: buffer, %features: buffer)
+
+command.def @embed() launch(%grid: buffer, %pixels: buffer, %filter: buffer, %positions: buffer, %features: buffer) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<2xi32>
+  %no = scalar.constant false : i1
+  %none = buffer.null : buffer
+  command.launch @muse_vision_patch_features[%no](%shape, %none, %pixels, %filter, %none, %positions, %features) : [i1](view<2xi32>, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// The final blue pixel is the last coefficient of a 588-wide filter. It
+// falls inside a partial matrix tile. Each input patch has a different value
+// there, and each output channel assigns it a different weight.
+func.def @last_pixel(%input: buffer, %filter: buffer) {
+  %origin = index.constant 0 : offset
+  %pixels = buffer.view %input[%origin] : buffer -> view<4x588xf16>
+  %weights = buffer.view %filter[%origin] : buffer -> view<1536x588xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %channels = index.constant 1536 : index
+  scf.for %r = [%c0 to %c4 step %c1] {
+    %i = index.add %r, %c1 : index
+    %word = index.cast %i : index to i32
+    %value = scalar.sitofp %word : i32 to f16
+    view.store %value, %pixels[%r, 587] : f16, view<4x588xf16>
+  }
+  scf.for %c = [%c0 to %channels step %c1] {
+    %i = index.add %c, %c1 : index
+    %word = index.cast %i : index to i32
+    %value = scalar.sitofp %word : i32 to f32
+    view.store %value, %weights[%c, 587] : f32, view<1536x588xf32>
+  }
+  func.return
+}
+
+func.def @oracle(%shape: buffer, %pixels: buffer, %filter: buffer, %positions: buffer, %features: buffer) {
+  %origin = index.constant 0 : offset
+  %output = buffer.view %features[%origin] : buffer -> view<4x1536xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %channels = index.constant 1536 : index
+  scf.for %r = [%c0 to %c4 step %c1] {
+    %pixel = index.add %r, %c1 : index
+    scf.for %c = [%c0 to %channels step %c1] {
+      %weight = index.add %c, %c1 : index
+      %feature = index.madd %pixel, %weight, %c1 : index
+      %word = index.cast %feature : index to i32
+      %value = scalar.sitofp %word : i32 to f32
+      view.store %value, %output[%r, %c] : f32, view<4x1536xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @last_pixel_reaches_every_channel {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %shape = check.generate.fill value(2) : tensor<2xi32>
+    %pixels = check.generate.fill value(0.0) : tensor<2352xf16>
+    %filter = check.generate.fill value(0.0) : tensor<903168xf32>
+    check.generate<@last_pixel>(%pixels, %filter) : (tensor<2352xf16>, tensor<903168xf32>) -> ()
+    %positions = check.generate.fill value(1.0) : tensor<1572864xf32>
+    %features = check.generate.fill value(-1.0) : tensor<6145xf32>
+    check.compare<@embed, @oracle>(%shape, %pixels, %filter, %positions, %features) : (tensor<2xi32>, tensor<2352xf16>, tensor<903168xf32>, tensor<1572864xf32>, tensor<6145xf32>) -> () {
+      check.expect.bitwise actual(%features) expected(%features) : tensor<6145xf32>
+    }
+  }
+  check.return
+}
+
+// One repeated frame uses the sum of both filters. A distinct pair puts a
+// different value at the final tap of each 588-value time slice.
+func.def @frame_pair(%grid: buffer, %pixels: buffer, %still: buffer, %original: buffer, %trial: index) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<3xi32>
+  %first = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %channels = index.constant 1536 : index
+  %c2 = index.constant 2 : index
+  %paired = index.cmp eq, %trial, %c1 : index
+  %frames = scf.select %paired, %c2, %c1 : index
+  %word = index.cast %frames : index to i32
+  view.store %word, %shape[2] : i32, view<3xi32>
+  %patch = index.constant 588 : index
+  %tail = index.constant 587 : index
+  %stride = index.mul %frames, %patch : index
+  %input = buffer.view %pixels[%origin] : buffer -> view<4704xf16>
+  scf.for %r = [%first to %c4 step %c1] {
+    %i = index.add %r, %c1 : index
+    %value = index.cast %i : index to i32
+    %half = scalar.sitofp %value : i32 to f16
+    %end = index.madd %r, %stride, %tail : index
+    view.store %half, %input[%end] : f16, view<4704xf16>
+    scf.if %paired {
+      %difference = scalar.constant 4.0 : f16
+      %next = scalar.addf %half, %difference : f16
+      %second = index.add %end, %patch : index
+      view.store %next, %input[%second] : f16, view<4704xf16>
+    }
+  }
+  %sum = buffer.view %still[%origin] : buffer -> view<1536x588xf32>
+  %both = buffer.view %original[%origin] : buffer -> view<1536x1176xbf16>
+  %combined = scalar.constant 3.0 : f32
+  %early = scalar.constant 1.0 : bf16
+  %late = scalar.constant 2.0 : bf16
+  scf.for %c = [%first to %channels step %c1] {
+    view.store %combined, %sum[%c, 587] : f32, view<1536x588xf32>
+    view.store %early, %both[%c, 587] : bf16, view<1536x1176xbf16>
+    view.store %late, %both[%c, 1175] : bf16, view<1536x1176xbf16>
+  }
+  func.return
+}
+
+command.def @embed_frames() launch(%grid: buffer, %pixels: buffer, %still: buffer, %original: buffer, %positions: buffer, %features: buffer) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<2xi32>
+  %enabled = scalar.constant true : i1
+  command.launch @muse_vision_patch_features[%enabled](%shape, %grid, %pixels, %still, %original, %positions, %features) : [i1](view<2xi32>, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @frame_reference(%grid: buffer, %pixels: buffer, %still: buffer, %original: buffer, %positions: buffer, %features: buffer) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<3xi32>
+  %count = view.load %shape[2] : view<3xi32> -> i32
+  %c2 = scalar.constant 2 : i32
+  %paired = scalar.cmpi eq, %count, %c2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c11 = scalar.constant 11 : i32
+  %base = scf.select %paired, %c11, %c3 : i32
+  %first = index.constant 0 : index
+  %step = index.constant 1 : index
+  %end = index.constant 4 : index
+  %bytes = index.constant 6144 : offset
+  scf.for %r = [%first to %end step %step] {
+    %row = index.cast %r : index to i32
+    %change = scalar.muli %row, %c3 : i32
+    %word = scalar.addi %base, %change : i32
+    %expected = scalar.sitofp %word : i32 to f32
+    %start = index.scale %r, %bytes : index, offset -> offset
+    buffer.fill %expected, %features[%start], %bytes : f32
+  }
+  func.return
+}
+
+check.scenario public @collapsed_and_distinct_temporal_filters {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %grid = check.generate.fill value(2) : tensor<3xi32>
+    %pixels = check.generate.fill value(0.0) : tensor<4704xf16>
+    %still = check.generate.fill value(0.0) : tensor<903168xf32>
+    %original = check.generate.fill value(0.0) : tensor<1806336xbf16>
+    check.generate<@frame_pair>(%grid, %pixels, %still, %original, %trial) : (tensor<3xi32>, tensor<4704xf16>, tensor<903168xf32>, tensor<1806336xbf16>, index) -> ()
+    %positions = check.generate.fill value(0.0) : tensor<1572864xf32>
+    %features = check.generate.fill value(-1.0) : tensor<6145xf32>
+    check.compare<@embed_frames, @frame_reference>(%grid, %pixels, %still, %original, %positions, %features) : (tensor<3xi32>, tensor<4704xf16>, tensor<903168xf32>, tensor<1806336xbf16>, tensor<1572864xf32>, tensor<6145xf32>) -> () {
+      check.expect.bitwise actual(%features) expected(%features) : tensor<6145xf32>
+    }
+  }
+  check.return
+}

@@ -1,0 +1,380 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @text.epoch.output_capacity : i32
+
+// Rows, including anchors, shared by a cohort of trained proposals.
+config.def @text.epoch.verification_rows = 32 : %value: i32 where [range(%value, 1, 8192)]
+
+// Protect prompt latency when prefill, ordinary decode, or external proposals
+// share the epoch. A confident resident may still spend its individual credit.
+config.def @text.epoch.mixed_verification_rows = 16 : %value: i32 where [range(%value, 1, 8192)]
+
+// Number of token positions evaluated together by a trained proposer, including
+// the anchor. One leaves proposal depth entirely to per-resident feedback.
+config.def @text.epoch.proposal_block_size = 1 : %positions: i32 where [range(%positions, 1, 16)]
+
+func.decl readonly @text.plan.span(%count: index, %plan: view<[%count]x9xi32>, %record: index) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+
+func.decl readonly @text.plan.reservation(%count: index, %plan: view<[%count]x9xi32>, %record: index) -> (i32, i32, i32, i32)
+
+func.decl pure @text.epoch.resident_count(%state: buffer) -> (index)
+
+func.decl pure @text.epoch.request_offset(%row: index) -> (offset)
+
+func.decl pure @text.epoch.feature_word(%address: i32) -> (i32)
+
+// The public plan grants a maximum number of outputs. A model may verify
+// a shorter prefix, including when the plan already supplies the token IDs.
+func.def pure inline @verification_rows(%length: i32, %credit: i32) -> (i32) {
+  %capacity = config.get @text.epoch.output_capacity : i32
+  %credited = scalar.minui %length, %credit : i32
+  %rows = scalar.minui %credited, %capacity : i32
+  func.return %rows : i32
+}
+
+// Reserve mandatory inputs before sharing the remaining verifier rows. An
+// all-draft cohort whose anchors fit the mixed budget uses the cohort budget.
+func.def readonly inline @forecast_budget(%count: index, %source: view<[%count]x9xi32>) -> (i32, i32, i1) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %eligible_sessions, %fixed_rows = scf.for %j = [%begin to %count step %step](%owners = %c0 : i32, %fixed = %c0 : i32) -> (i32, i32) {
+    %length, %input_count, %flags, %limit = func.call readonly @text.plan.reservation(%count, %source, %j) : (index, view<[%count]x9xi32>, index) -> (i32, i32, i32, i32)
+    %bits = scalar.andi %flags, %c2 : i32
+    %generate = scalar.cmpi ne, %bits, %c0 : i32
+    %requested = func.call pure @verification_rows(%length, %limit) : (i32, i32) -> (i32)
+    %more = scalar.cmpi ugt, %requested, %c1 : i32
+    %live = scalar.andi %generate, %more : i1
+    %eligible = scalar.extui %live : i1 to i32
+    %has_credit = scalar.cmpi ne, %limit, %c0 : i32
+    %verified_rows = scf.select %has_credit, %requested, %length : i32
+    %required_rows = scf.select %generate, %c1, %verified_rows : i32
+    %next = scalar.addi %owners, %eligible : i32
+    %total = scalar.addi %fixed, %required_rows : i32
+    scf.yield %next, %total : i32, i32
+  }
+  %mixed_rows = config.get @text.epoch.mixed_verification_rows : i32
+  %cohort_rows = config.get @text.epoch.verification_rows : i32
+  %anchor_limit = scalar.minui %mixed_rows, %cohort_rows : i32
+  %sessions = index.cast %count : index to i32
+  %all_drafting = scalar.cmpi eq, %eligible_sessions, %sessions : i32
+  %multiple = scalar.cmpi ugt, %sessions, %c1 : i32
+  %fits = scalar.cmpi ule, %sessions, %anchor_limit : i32
+  %cohort = scalar.andi %multiple, %fits : i1
+  %paired = scalar.andi %all_drafting, %cohort : i1
+  %rows = scf.select %paired, %cohort_rows, %mixed_rows : i32
+  %reserved = scalar.minui %fixed_rows, %rows : i32
+  %budget = scalar.subi %rows, %reserved : i32
+  %divisor = scalar.maxui %eligible_sessions, %c1 : i32
+  %share = scalar.divui %budget, %divisor : i32
+  %remainder = scalar.remui %budget, %divisor : i32
+  func.return %share, %remainder, %paired : i32, i32, i1
+}
+
+// Width includes the anchor. A confident session or periodic probe can use
+// spare work on a mixed epoch. In an all-draft cohort each request gets
+// at most its share, including when its learned depth could use more.
+func.def pure inline @forecast_width(%history: i32, %sessions: i32, %ordinal: i32, %share: i32, %remainder: i32, %probe_round: i1, %paired: i1) -> (i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %mask = scalar.constant 15 : i32
+  %prior_depth = scalar.andi %history, %mask : i32
+  %c3 = scalar.constant 3 : i32
+  %init = scalar.cmpi eq, %prior_depth, %c0 : i32
+  %learned = scf.select %init, %c3, %prior_depth : i32
+  %width_limit = config.get @text.epoch.output_capacity : i32
+  %maximum_guesses = scalar.subi %width_limit, %c1 : i32
+  %single = scalar.cmpi eq, %sessions, %c1 : i32
+  %depth = scf.select %single, %maximum_guesses, %learned : i32
+  %has_extra = scalar.cmpi ult, %ordinal, %remainder : i32
+  %extra_row = scalar.extui %has_extra : i1 to i32
+  %allowance = scalar.addi %share, %extra_row : i32
+  %confidence_shift = scalar.constant 4 : i32
+  %confidence = scalar.shrui %history, %confidence_shift : i32
+  %threshold = scalar.constant 176 : i32
+  %confident = scalar.cmpi uge, %confidence, %threshold : i32
+  %probe = scalar.ori %init, %probe_round : i1
+  %confident_depth = scalar.maxui %depth, %c3 : i32
+  %probe_depth = scf.select %probe, %c3, %depth : i32
+  %wanted = scf.select %confident, %confident_depth, %probe_depth : i32
+  %bounded = scalar.minui %wanted, %allowance : i32
+  %can_extend = scalar.ori %confident, %probe : i1
+  %adaptive = scf.select %can_extend, %wanted, %bounded : i32
+  // A block proposer computes several positions together. Spend its share of
+  // target rows on the block while the third guess succeeds at least once per
+  // block on average. Poorly predicted residents retry on their ordinary probe.
+  %block_size = config.get @text.epoch.proposal_block_size : i32
+  %block_proposer = scalar.cmpi ugt, %block_size, %c1 : i32
+  %cohort_guesses = scf.if %block_proposer -> (i32) {
+    %block_guesses = scalar.subi %block_size, %c1 : i32
+    %block_depth = scalar.minui %block_guesses, %maximum_guesses : i32
+    %offered = scalar.maxui %wanted, %block_depth : i32
+    %full_score = scalar.constant 256 : i32
+    %weighted_score = scalar.muli %confidence, %block_size : i32
+    %likely = scalar.cmpi uge, %weighted_score, %full_score : i32
+    %try_block = scalar.ori %probe, %likely : i1
+    %target = scf.select %try_block, %offered, %wanted : i32
+    %shared = scalar.minui %target, %allowance : i32
+    scf.yield %shared : i32
+  } else {
+    scf.yield %bounded : i32
+  }
+  %guesses = scf.select %paired, %cohort_guesses, %adaptive : i32
+  %width = scalar.addi %guesses, %c1 : i32
+  func.return %width : i32
+}
+
+// Encode live text spans into one device packet. The VM owns policy and offsets.
+func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %first_count: i32, %next_count: i32, %input_count: i32, %first_media_count: i32, %next_media_count: i32, %first_token_count: i32, %next_token_count: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64) {
+  %origin = index.constant 0 : offset
+  %header_bytes = index.constant 40 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %word = index.constant 4 : offset
+  %stride = index.constant 72 : offset
+  %count = index.cast %first_count : i32 to index
+  %plan_rows = buffer.view %plan[%origin] : buffer -> view<[%count]x9xi32>
+  %spans = buffer.view %metadata[%header_bytes] : buffer -> view<[%count]x18xi32>
+  %header = buffer.view %metadata[%origin] : buffer -> view<10xi32>
+  view.store %c0, %header[8] : i32, view<10xi32>
+  %sampler_offset = index.constant 8 : offset
+  %option_offset = index.constant 88 : offset
+  %option_bytes = index.constant 24 : offset
+  %policy_at = func.call pure @text.epoch.request_offset(%begin) : (index) -> (offset)
+  %residents = func.call pure @text.epoch.resident_count(%control_state) : (buffer) -> (index)
+  %policies = buffer.view %control_state[%policy_at] : buffer -> view<[%residents]x8xi32>
+  %share, %remainder, %paired = func.call readonly @forecast_budget(%count, %plan_rows) : (index, view<[%count]x9xi32>) -> (i32, i32, i1)
+  %period_mask = scalar.constant 15 : i32
+  %ordinal_end, %rows, %max_position_end, %outputs, %owners, %max_draft_depth, %score_rows = scf.for %i = [%begin to %count step %step](%ordinal = %c0 : i32, %input_row = %c0 : i32, %max_position = %c0 : i32, %score_row = %c0 : i32, %draft_owner = %c0 : i32, %max_depth = %c0 : i32, %draft_row = %c0 : i32) -> (i32, i32, i32, i32, i32, i32, i32) {
+    %length, %pos, %source_position, %slot, %start, %known, %flags, %limit = func.call readonly @text.plan.span(%count, %plan_rows, %i) : (index, view<[%count]x9xi32>, index) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+    %bits = scalar.andi %flags, %c2 : i32
+    %generate = scalar.cmpi ne, %bits, %c0 : i32
+    %selected = scalar.andi %flags, %c1 : i32
+    %verify = scalar.cmpi ne, %limit, %c0 : i32
+    %id = index.cast %slot : i32 to index
+    %slot_id = index.assume %id [range(%id, 0, 2147483647), lt(%id, %residents)] : index
+    // Sampling options follow the forecast state in each resident record.
+    %resident_byte = func.call pure @text.epoch.request_offset(%slot_id) : (index) -> (offset)
+    %options_origin = index.add %resident_byte, %sampler_offset : offset
+    %span_byte = index.scale %i, %stride : index, offset -> offset
+    %packed_options_origin = index.add %span_byte, %option_offset : offset
+    buffer.copy %control_state[%options_origin], %metadata[%packed_options_origin], %option_bytes
+    %options_f = buffer.view %control_state[%options_origin] : buffer -> view<6xf32>
+    %options_i = buffer.view %control_state[%options_origin] : buffer -> view<6xi32>
+    %temperature = view.load %options_f[0] : view<6xf32> -> f32
+    %top_k = view.load %options_i[2] : view<6xi32> -> i32
+    %c0_f32 = scalar.constant 0.0 : f32
+    %positive = scalar.cmpf ogt, %temperature, %c0_f32 : f32
+    %multiple = scalar.cmpi ne, %top_k, %c1 : i32
+    %sampled = scalar.andi %positive, %multiple : i1
+    scf.if %sampled {
+      view.store %first_count, %header[8] : i32, view<10xi32>
+    }
+    %history = view.load %policies[%slot_id, 0] : view<[%residents]x8xi32> -> i32
+    %trained_rounds = view.load %policies[%slot_id, 1] : view<[%residents]x8xi32> -> i32
+    %phase = scalar.andi %trained_rounds, %period_mask : i32
+    %sample = scalar.cmpi eq, %phase, %c0 : i32
+    %width = func.call pure @forecast_width(%history, %first_count, %ordinal, %share, %remainder, %sample, %paired) : (i32, i32, i32, i32, i32, i1, i1) -> (i32)
+    %requested = func.call pure @verification_rows(%length, %limit) : (i32, i32) -> (i32)
+    %drafted = scalar.minui %requested, %width : i32
+    %checked = scf.select %generate, %drafted, %requested : i32
+    %live = scf.select %verify, %checked, %length : i32
+    %used = scalar.minui %known, %live : i32
+    %add_heads = scf.select %verify, %live, %selected : i32
+    %extra_rows = scalar.subi %live, %c1 : i32
+    %depth = scf.select %generate, %extra_rows, %c0 : i32
+    %active = scalar.cmpi ne, %depth, %c0 : i32
+    %owner = scalar.extui %active : i1 to i32
+    // Each span records offsets into the packed input, scored rows, and draft owners.
+    view.store %live, %spans[%i, 0] : i32, view<[%count]x18xi32>
+    view.store %pos, %spans[%i, 1] : i32, view<[%count]x18xi32>
+    view.store %score_row, %spans[%i, 2] : i32, view<[%count]x18xi32>
+    view.store %slot, %spans[%i, 3] : i32, view<[%count]x18xi32>
+    view.store %input_row, %spans[%i, 4] : i32, view<[%count]x18xi32>
+    view.store %used, %spans[%i, 5] : i32, view<[%count]x18xi32>
+    view.store %flags, %spans[%i, 6] : i32, view<[%count]x18xi32>
+    view.store %limit, %spans[%i, 7] : i32, view<[%count]x18xi32>
+    view.store %draft_owner, %spans[%i, 9] : i32, view<[%count]x18xi32>
+    view.store %draft_row, %spans[%i, 10] : i32, view<[%count]x18xi32>
+    %source_index = index.cast %start : i32 to index
+    %packed_index = index.cast %input_row : i32 to index
+    %known_count = index.cast %used : i32 to index
+    %from = index.scale %source_index, %word : index, offset -> offset
+    %to = index.scale %packed_index, %word : index, offset -> offset
+    %bytes = index.scale %known_count, %word : index, offset -> offset
+    buffer.copy %inputs[%from], %tokens[%to], %bytes
+    %next_input = scalar.addi %input_row, %live : i32
+    %end = scalar.addi %pos, %live : i32
+    %next_max_position = scalar.maxui %max_position, %end : i32
+    %next_score = scalar.addi %score_row, %add_heads : i32
+    %next_owner = scalar.addi %draft_owner, %owner : i32
+    %next_max_depth = scalar.maxui %max_depth, %depth : i32
+    %next_draft_row = scalar.addi %draft_row, %depth : i32
+    %more = scalar.cmpi ugt, %requested, %c1 : i32
+    %eligible = scalar.andi %generate, %more : i1
+    %eligible_count = scalar.extui %eligible : i1 to i32
+    %next_ordinal = scalar.addi %ordinal, %eligible_count : i32
+    scf.yield %next_ordinal, %next_input, %next_max_position, %next_score, %next_owner, %next_max_depth, %next_draft_row : i32, i32, i32, i32, i32, i32, i32
+  }
+  view.store %rows, %header[0] : i32, view<10xi32>
+  view.store %max_position_end, %header[1] : i32, view<10xi32>
+  view.store %first_count, %header[2] : i32, view<10xi32>
+  view.store %outputs, %header[3] : i32, view<10xi32>
+  view.store %owners, %header[4] : i32, view<10xi32>
+  view.store %max_draft_depth, %header[5] : i32, view<10xi32>
+  view.store %score_rows, %header[6] : i32, view<10xi32>
+  view.store %eos, %header[7] : i32, view<10xi32>
+  %n_at = index.constant 4 : offset
+  %submitted = buffer.view %control_state[%n_at] : buffer -> view<1xi32>
+  view.store %owners, %submitted[0] : i32, view<1xi32>
+  %packed = index.cast %rows : i32 to index
+  // A known input is either its vocabulary ID or an aligned feature address
+  // in this epoch's immutable device payload. A generated prefix may shrink
+  // and shift later spans; moving the word preserves its embedding source.
+  %images = scalar.cmpi ne, %first_media_count, %c0 : i32
+  scf.if %images {
+    %records = index.cast %first_media_count : i32 to index
+    %desc = buffer.view %media_plan[%origin] : buffer -> view<[%records]x7xi32>
+    %capacity = index.cast %first_token_count : i32 to index
+    %words = buffer.view %tokens[%origin] : buffer -> view<[%capacity]xi32>
+    scf.for %i = [%begin to %records step %step] {
+      %plan_index = view.load %desc[%i, 0] : view<[%records]x7xi32> -> i32
+      %relative = view.load %desc[%i, 1] : view<[%records]x7xi32> -> i32
+      %address = view.load %desc[%i, 2] : view<[%records]x7xi32> -> i32
+      %ordinal_value = index.cast %plan_index : i32 to index
+      %ordinal = index.assume %ordinal_value [range(%ordinal_value, 0, 2147483647), lt(%ordinal_value, %count)] : index
+      %first = view.load %spans[%ordinal, 4] : view<[%count]x18xi32> -> i32
+      %position = scalar.addi %first, %relative : i32
+      %row_value = index.cast %position : i32 to index
+      %row = index.assume %row_value [range(%row_value, 0, 2147483647), lt(%row_value, %capacity)] : index
+      %tag = func.call pure @text.epoch.feature_word(%address) : (i32) -> (i32)
+      view.store %tag, %words[%row] : i32, view<[%capacity]xi32>
+    }
+  }
+  %token_bytes = index.scale %packed, %word : index, offset -> offset
+  %descriptor_bytes = index.scale %count, %stride : index, offset -> offset
+  %metadata_bytes = index.add %descriptor_bytes, %header_bytes : offset
+  %metadata_length = index.cast %metadata_bytes : offset to i64
+  %input_length = index.cast %token_bytes : offset to i64
+  %c0_i64 = scalar.constant 0 : i64
+  %c1_i64 = scalar.constant 1 : i64
+  // The service uploads the used prefixes of the metadata and token buffers.
+  %upload_offset = index.constant 8 : offset
+  %table = buffer.view %control_state[%upload_offset] : buffer -> view<2x5xi64>
+  view.store %c0_i64, %table[0, 0] : i64, view<2x5xi64>
+  view.store %c1_i64, %table[1, 0] : i64, view<2x5xi64>
+  view.store %c0_i64, %table[0, 2] : i64, view<2x5xi64>
+  view.store %c1_i64, %table[1, 2] : i64, view<2x5xi64>
+  view.store %metadata_length, %table[0, 4] : i64, view<2x5xi64>
+  view.store %input_length, %table[1, 4] : i64, view<2x5xi64>
+  %upload_begin = scalar.constant 8 : i64
+  %upload_bytes = scalar.constant 80 : i64
+  func.return %first_count, %control_state, %upload_begin, %upload_bytes : i32, buffer, i64, i64
+}
+
+// Publish the verified prefix and update confidence only for trained guesses.
+func.def public @text_publish_epoch_v2(%control_state: buffer, %plan: buffer, %media_plan: buffer, %count: i32, %first_media_count: i32, %next_media_count: i32, %verified: i32, %continues: i32, %next_speculative: buffer, %ordinary: buffer, %first_results: buffer, %next_results: buffer, %progress: buffer, %proposal_counts: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %step = scalar.constant 1 : i32
+  %width_limit = config.get @text.epoch.output_capacity : i32
+  %maximum_guesses = scalar.subi %width_limit, %step : i32
+  %counts = scalar.constant 3 : i32
+  %record_words = scalar.addi %width_limit, %counts : i32
+  %stride = index.cast %record_words : i32 to index
+  %bytes = buffer.length %progress
+  buffer.fill %c0_i32, %progress[%origin], %bytes : i32
+  %span_count = index.cast %count : i32 to index
+  // The selected feedback bank contains three counts followed by target IDs.
+  %banked = scalar.cmpi ne, %verified, %c0_i32 : i32
+  %feedback = scf.select %banked, %first_results, %ordinary : buffer
+  %records = buffer.view %feedback[%origin] : buffer -> view<[%span_count]x[%stride]xi32>
+  %plans = buffer.view %plan[%origin] : buffer -> view<[%span_count]x9xi32>
+  %published = buffer.view %progress[%origin] : buffer -> view<[%span_count]x21xi32>
+  %proposals = buffer.view %proposal_counts[%origin] : buffer -> view<[%span_count]xi32>
+  %policy_origin = func.call pure @text.epoch.request_offset(%c0) : (index) -> (offset)
+  %residents = func.call pure @text.epoch.resident_count(%control_state) : (buffer) -> (index)
+  %histories = buffer.view %control_state[%policy_origin] : buffer -> view<[%residents]x8xi32>
+  scf.for %i = [%c0 to %span_count step %c1] {
+    %consumed = view.load %records[%i, 0] : view<[%span_count]x[%stride]xi32> -> i32
+    %outputs = view.load %records[%i, 1] : view<[%span_count]x[%stride]xi32> -> i32
+    %guessed = view.load %records[%i, 2] : view<[%span_count]x[%stride]xi32> -> i32
+    %source = view.load %plans[%i, 2] : view<[%span_count]x9xi32> -> i32
+    %credit = view.load %plans[%i, 7] : view<[%span_count]x9xi32> -> i32
+    %checked = scalar.cmpi ne, %credit, %c0_i32 : i32
+    %known = scf.select %checked, %c0_i32, %consumed : i32
+    %verify = scalar.extui %checked : i1 to i32
+    %end = scalar.addi %source, %consumed : i32
+    view.store %consumed, %published[%i, 0] : i32, view<[%span_count]x21xi32>
+    view.store %known, %published[%i, 1] : i32, view<[%span_count]x21xi32>
+    view.store %outputs, %published[%i, 2] : i32, view<[%span_count]x21xi32>
+    view.store %verify, %published[%i, 3] : i32, view<[%span_count]x21xi32>
+    view.store %end, %published[%i, 4] : i32, view<[%span_count]x21xi32>
+    view.store %guessed, %proposals[%i] : i32, view<[%span_count]xi32>
+    %published_count = scalar.assume %outputs [ge(%outputs, 0), le(%outputs, %width_limit)] : i32
+    %limit = index.cast %published_count : i32 to index
+    %c3 = index.constant 3 : index
+    %c5 = index.constant 5 : index
+    scf.for %k = [%c0 to %limit step %c1] {
+      %feedback_word = index.add %k, %c3 : index
+      %dst_at = index.add %k, %c5 : index
+      %token = view.load %records[%i, %feedback_word] : view<[%span_count]x[%stride]xi32> -> i32
+      view.store %token, %published[%i, %dst_at] : i32, view<[%span_count]x21xi32>
+    }
+    %flags = view.load %plans[%i, 6] : view<[%span_count]x9xi32> -> i32
+    %generate_bit = scalar.constant 2 : i32
+    %source_bits = scalar.andi %flags, %generate_bit : i32
+    %generated = scalar.cmpi ne, %source_bits, %c0_i32 : i32
+    %offered = scalar.cmpi ne, %guessed, %c0_i32 : i32
+    %trained = scalar.andi %generated, %offered : i1
+    scf.if %trained {
+      %all = scalar.cmpi ugt, %outputs, %guessed : i32
+      %resident = view.load %plans[%i, 3] : view<[%span_count]x9xi32> -> i32
+      %id = index.cast %resident : i32 to index
+      %slot = index.assume %id [ge(%id, 0), lt(%id, %residents)] : index
+      %history = view.load %histories[%slot, 0] : view<[%residents]x8xi32> -> i32
+      %mask = scalar.constant 15 : i32
+      %shift = scalar.constant 4 : i32
+      %previous_depth = scalar.andi %history, %mask : i32
+      %new_slot = scalar.cmpi eq, %previous_depth, %c0_i32 : i32
+      %prior_bits = scalar.shrui %history, %shift : i32
+      %starting = scalar.constant 176 : i32
+      %prior = scf.select %new_slot, %starting, %prior_bits : i32
+      %c3_i32 = scalar.constant 3 : i32
+      %full_score = scalar.constant 256 : i32
+      %accepted_three = scalar.cmpi ugt, %outputs, %c3_i32 : i32
+      %known_rejection = scalar.cmpi ule, %outputs, %guessed : i32
+      // Full acceptance of one or two guesses gives no evidence about the third.
+      %observed = scalar.ori %accepted_three, %known_rejection : i1
+      %weight = scalar.constant 7 : i32
+      %weighted = scalar.muli %prior, %weight : i32
+      %evidence = scf.select %accepted_three, %full_score, %c0_i32 : i32
+      %next_score = scalar.addi %weighted, %evidence : i32
+      %smoothed = scalar.shrui %next_score, %c3_i32 : i32
+      %score = scf.select %observed, %smoothed, %prior : i32
+      %threshold = scalar.constant 176 : i32
+      %reliable = scalar.cmpi uge, %score, %threshold : i32
+      %ceiling = scf.select %reliable, %maximum_guesses, %c3_i32 : i32
+      %up = scalar.addi %guessed, %step : i32
+      %down = scalar.subi %guessed, %step : i32
+      %floor = scalar.maxui %down, %step : i32
+      %candidate = scf.select %all, %up, %floor : i32
+      %depth = scalar.minui %candidate, %ceiling : i32
+      %confidence_bits = scalar.shli %score, %shift : i32
+      %next_history = scalar.ori %confidence_bits, %depth : i32
+      view.store %next_history, %histories[%slot, 0] : i32, view<[%residents]x8xi32>
+      %rounds = view.load %histories[%slot, 1] : view<[%residents]x8xi32> -> i32
+      %next_rounds = scalar.addi %rounds, %step : i32
+      view.store %next_rounds, %histories[%slot, 1] : i32, view<[%residents]x8xi32>
+    }
+  }
+  func.return
+}

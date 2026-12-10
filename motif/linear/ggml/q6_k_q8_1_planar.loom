@@ -1,0 +1,64 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Q6_K (GGUF type 14) scales the two 16-code halves independently.
+// The low product rounds before the high product is fused into it.
+
+template.decl @ggml.q8_1_planar.weight_group(%format: index, %weight: buffer, %width: index, %channel: index, %group: index) -> (vector<32xi8>, f32, f32)
+
+template.decl @ggml.q8_1_planar.group_dot(%format: index, %weights: vector<32xi8>, %first_coefficient: f32, %second_coefficient: f32, %codes: vector<32xi8>, %scale: f32, %code_sum: f32) -> (f32)
+
+func.decl @ggml_q6_k_load_group32(%weight: buffer, %row_origin: offset, %block: index, %group_value: index) -> (vector<32xi8>, vector<2xi8>, f32)
+
+func.decl pure @ggml_q6_k_q8_1_half_dots(%weight_codes: vector<32xi8>, %input_codes: vector<32xi8>) -> (i32, i32)
+
+template.decl pure @ggml.q6k.q8_1_planar.widen_product() -> (i1)
+
+template.def<@ggml.q6k.q8_1_planar.widen_product> pure @native_product() -> (i1) {
+  %no = scalar.constant false : i1
+  template.return %no : i1
+}
+
+template.def<@ggml.q8_1_planar.weight_group> device @q6_k_weight_group(%format: index, %weight: buffer, %width: index, %channel: index, %group: index) -> (vector<32xi8>, f32, f32) where [eq(%format, 14), multiple_of(%width, 256)] {
+  %block_width = index.constant 256 : index
+  %record_bytes = index.constant 210 : offset
+  %blocks = index.div %width, %block_width : index
+  %row_bytes = index.scale %blocks, %record_bytes : index, offset -> offset
+  %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
+  %groups_per_block = index.constant 8 : index
+  %block = index.div %group, %groups_per_block : index
+  %within = index.rem %group, %groups_per_block : index
+  %codes, %scales, %factor = func.call @ggml_q6_k_load_group32(%weight, %row_origin, %block, %within) : (buffer, offset, index, index) -> (vector<32xi8>, vector<2xi8>, f32)
+  %low = vector.extract %scales[0] : vector<2xi8> -> i8
+  %high = vector.extract %scales[1] : vector<2xi8> -> i8
+  %low_f32 = scalar.sitofp %low : i8 to f32
+  %high_f32 = scalar.sitofp %high : i8 to f32
+  %low_scale = scalar.mulf %low_f32, %factor : f32
+  %high_scale = scalar.mulf %high_f32, %factor : f32
+  template.return %codes, %low_scale, %high_scale : vector<32xi8>, f32, f32
+}
+
+template.def<@ggml.q8_1_planar.group_dot> device @q6_k_group_dot(%format: index, %weights: vector<32xi8>, %low_scale: f32, %high_scale: f32, %activation_codes: vector<32xi8>, %activation_scale: f32, %unused_sum: f32) -> (f32) where [eq(%format, 14)] {
+  %low_integer, %high_integer = func.call pure @ggml_q6_k_q8_1_half_dots(%weights, %activation_codes) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)
+  %low_dot = scalar.sitofp %low_integer : i32 to f32
+  %high_dot = scalar.sitofp %high_integer : i32 to f32
+  %first = scalar.mulf %low_dot, %low_scale : f32
+  %wide = template.apply<@ggml.q6k.q8_1_planar.widen_product>() pure : () -> (i1)
+  %sum = scf.if %wide -> (f32) {
+    // Both products lie on the same F16 block scale's binary grid. The
+    // integer dot, signed scale, and F16 significand use at most 17, 8,
+    // and 11 bits. Adding the rounded low product is exact in F64.
+    %dot = scalar.extf %high_dot : f32 to f64
+    %scale_f64 = scalar.extf %high_scale : f32 to f64
+    %low = scalar.extf %first : f32 to f64
+    %product = scalar.mulf %dot, %scale_f64 : f64
+    %both = scalar.addf %product, %low : f64
+    %rounded = scalar.fptrunc %both : f64 to f32
+    scf.yield %rounded : f32
+  } else {
+    %fused = scalar.fmaf %high_dot, %high_scale, %first : f32
+    scf.yield %fused : f32
+  }
+  %value = scalar.mulf %sum, %activation_scale : f32
+  template.return %value : f32
+}

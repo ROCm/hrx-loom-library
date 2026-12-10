@@ -1,0 +1,81 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %value: index where [range(%value, 1, 1048576)]
+
+func.decl pure @inkling_draft_history_layout(%layer: index) -> (i1, i32, i32)
+
+config.decl @inkling.epoch.lookahead : i32
+
+func.decl pure @inkling_history_geometry(%lookahead: i32) -> (i32, i32, i32, i32)
+
+kernel.decl @inkling_draft_context(%rows: index, %units: i32) launch(%epoch: buffer, %visit5: buffer, %visit23: buffer, %visit41: buffer, %final: buffer, %mixing: buffer, %norm_a: buffer, %norm_b: buffer, %norm_c: buffer, %norm_anchor: buffer, %context_a: buffer, %context_b: buffer, %context_c: buffer, %anchor: buffer)
+
+kernel.decl @inkling_draft_positions(%rows: index, %units: i32) launch(%epoch: buffer, %coordinates: buffer, %origins: buffer, %phases: buffer, %destinations: buffer)
+
+kernel.decl @inkling_draft_project(%rows: index, %columns: index) launch(%epoch: buffer, %width: index, %split: index, %total: index, %input: buffer, %keys: buffer, %values: buffer, %output: buffer)
+
+kernel.decl @inkling_draft_store_context(%rows: index, %units: i32) launch(%epoch: buffer, %paged: i1, %field: i32, %stride: i32, %destinations: buffer, %coordinates: buffer, %origins: buffer, %phases: buffer, %projected: buffer, %norm: buffer, %history: buffer)
+
+kernel.decl @inkling_draft_put_markov(%rows: index, %units: i32) launch(%epoch: buffer, %coordinates: buffer, %origins: buffer, %anchor: buffer, %history: buffer, %field: i32)
+
+// Each input position supplies the outputs of target visits 5, 23, and 41
+// (counting from one) and the final normalized row. Read those rows once to
+// form three learned attention mixtures and the recurrent anchor.
+command.def public @inkling_capture_draft_history(%rows: index, %units: i32) launch(%draft: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %visit5: buffer, %visit23: buffer, %visit41: buffer, %final: buffer) {
+  %capacity = config.get @inkling.tokens : index
+  %row_stride = index.constant 4608 : offset
+  %phase_stride = index.constant 512 : offset
+  %position_stride = index.constant 4 : offset
+  %projection_stride = index.constant 4096 : offset
+  %row_bytes = index.scale %capacity, %row_stride : index, offset -> offset
+  %phase_bytes = index.scale %capacity, %phase_stride : index, offset -> offset
+  %position_bytes = index.scale %capacity, %position_stride : index, offset -> offset
+  %projection_bytes = index.scale %capacity, %projection_stride : index, offset -> offset
+
+  %fusion_view = command.parameter %draft, "dspark_fuse.weight" : view<4x4xf32>
+  %fusion = command.parameter.base %fusion_view : view<4x4xf32> -> buffer
+  %norm_a_view = command.parameter %draft, "blk.0.dflare_norm.weight" : view<2304xf32>
+  %norm_a = command.parameter.base %norm_a_view : view<2304xf32> -> buffer
+  %norm_b_view = command.parameter %draft, "blk.1.dflare_norm.weight" : view<2304xf32>
+  %norm_b = command.parameter.base %norm_b_view : view<2304xf32> -> buffer
+  %norm_c_view = command.parameter %draft, "blk.2.dflare_norm.weight" : view<2304xf32>
+  %norm_c = command.parameter.base %norm_c_view : view<2304xf32> -> buffer
+  %norm_anchor_view = command.parameter %draft, "dspark_norm.weight" : view<2304xf32>
+  %norm_anchor = command.parameter.base %norm_anchor_view : view<2304xf32> -> buffer
+  %context_a = buffer.alloca<global> align(256) %row_bytes : buffer
+  %context_b = buffer.alloca<global> align(256) %row_bytes : buffer
+  %context_c = buffer.alloca<global> align(256) %row_bytes : buffer
+  %anchor = buffer.alloca<global> align(256) %row_bytes : buffer
+  kernel.launch @inkling_draft_context[%rows, %units](%epoch, %visit5, %visit23, %visit41, %final, %fusion, %norm_a, %norm_b, %norm_c, %norm_anchor, %context_a, %context_b, %context_c, %anchor) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+
+  %phases = buffer.alloca<global> align(256) %phase_bytes : buffer
+  %destinations = buffer.alloca<global> align(256) %position_bytes : buffer
+  kernel.launch @inkling_draft_positions[%rows, %units](%epoch, %coordinates, %origins, %phases, %destinations) : [index, i32](buffer, buffer, buffer, buffer, buffer)
+  %projected = buffer.alloca<global> align(256) %projection_bytes : buffer
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %layers = index.constant 3 : index
+  %width = index.constant 2304 : index
+  %kv = index.constant 1024 : index
+  %columns = index.constant 2048 : index
+  scf.for %layer = [%c0 to %layers step %c1] unroll {
+    %keys_view = command.parameter %draft, "blk.{}.attn_k_ctx.weight"[%layer] : view<1024x2448xi8>
+    %keys = command.parameter.base %keys_view : view<1024x2448xi8> -> buffer
+    %values_view = command.parameter %draft, "blk.{}.attn_v_ctx.weight"[%layer] : view<1024x2448xi8>
+    %values = command.parameter.base %values_view : view<1024x2448xi8> -> buffer
+    %gamma_view = command.parameter %draft, "blk.{}.attn_k_ctx_norm.weight"[%layer] : view<128xf32>
+    %gamma = command.parameter.base %gamma_view : view<128xf32> -> buffer
+    %is_a = index.cmp eq, %layer, %c0 : index
+    %is_b = index.cmp eq, %layer, %c1 : index
+    %later = scf.select %is_b, %context_b, %context_c : buffer
+    %context = scf.select %is_a, %context_a, %later : buffer
+    %paged, %field, %stride = func.call pure @inkling_draft_history_layout(%layer) : (index) -> (i1, i32, i32)
+    kernel.launch @inkling_draft_project[%rows, %columns](%epoch, %width, %kv, %columns, %context, %keys, %values, %projected) : [index, index](buffer, index, index, index, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_draft_store_context[%rows, %units](%epoch, %paged, %field, %stride, %destinations, %coordinates, %origins, %phases, %projected, %gamma, %history) : [index, i32](buffer, i1, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  %lookahead = config.get @inkling.epoch.lookahead : i32
+  %page_stride, %first_window, %second_window, %anchor_field = func.call pure @inkling_history_geometry(%lookahead) : (i32) -> (i32, i32, i32, i32)
+  kernel.launch @inkling_draft_put_markov[%rows, %units](%epoch, %coordinates, %origins, %anchor, %history, %anchor_field) : [index, i32](buffer, buffer, buffer, buffer, buffer, i32)
+  command.return
+}

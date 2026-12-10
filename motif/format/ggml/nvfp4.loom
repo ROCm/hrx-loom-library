@@ -1,0 +1,68 @@
+// Each 36-byte GGML record stores four UE4M3 scales followed by four
+// eight-byte payloads. Each scale and payload describe sixteen NVFP4 weights.
+// https://github.com/ggml-org/llama.cpp/blob/5676dfbe01e7ebe0387913680eee0ed39bf4a363/ggml/src/ggml-quants.c#L592-L614
+
+// A row begins at any byte origin. Chunk ordinals count sixteen weights
+// continuously across records. Keeping the scale and payload in their stored
+// form lets a consumer prefetch both before choosing how to apply the scale.
+func.def public readonly inline @ggml_nvfp4_load_chunk16(%weights: buffer, %row_origin: offset, %chunk: index) -> (i8, vector<8xi8>) {
+  %chunks_per_block = index.constant 4 : index
+  %block_bytes = index.constant 36 : offset
+  %header_bytes = index.constant 4 : offset
+  %chunk_bytes = index.constant 8 : offset
+  %block = index.div %chunk, %chunks_per_block : index
+  %part = index.rem %chunk, %chunks_per_block : index
+  %block_delta = index.scale %block, %block_bytes : index, offset -> offset
+  %block_origin = index.add %row_origin, %block_delta : offset
+  %header = buffer.view %weights[%block_origin] : buffer -> view<4xi8>
+  %scale = view.load %header[%part] : view<4xi8> -> i8
+  %payload_origin = index.add %block_origin, %header_bytes : offset
+  %chunk_delta = index.scale %part, %chunk_bytes : index, offset -> offset
+  %chunk_origin = index.add %payload_origin, %chunk_delta : offset
+  %bytes = buffer.view %weights[%chunk_origin] : buffer -> view<8xi8>
+  %packed = vector.load %bytes[0] : view<8xi8> -> vector<8xi8>
+  func.return %scale, %packed : i8, vector<8xi8>
+}
+
+// The low nibbles encode the first eight weights, the high nibbles the next
+// eight. Each index retains the original E2M1 sign and magnitude bits.
+func.def public pure inline @ggml_nvfp4_unpack_indices(%packed: vector<8xi8>) -> (vector<16xi8>) {
+  %mask = vector.splati 15 : vector<8xi8>
+  %shift = vector.splati 4 : vector<8xi8>
+  %low = vector.andi %packed, %mask : vector<8xi8>
+  %high = vector.shrui %packed, %shift : vector<8xi8>
+  %indices = vector.concat<0> %low, %high : vector<8xi8>, vector<8xi8> -> vector<16xi8>
+  func.return %indices : vector<16xi8>
+}
+
+// GGML's integer codebook contains twice each E2M1 value. The returned
+// coefficient includes the compensating factor of one half, so the product
+// is the original weight. GGML decodes byte 0x7f to zero and otherwise
+// ignores bit seven of the scale, including for byte 0xff.
+func.def public pure inline @ggml_nvfp4_decode_chunk16(%scale: i8, %packed: vector<8xi8>) -> (vector<16xi8>, f32) {
+  // Shifting the scale bits into F16 preserves all three fraction bits.
+  // The F16 exponent bias contributes 2^-8, hence 128 for the half scale.
+  %mask = scalar.constant 127 : i8
+  %raw = scalar.andi %scale, %mask : i8
+  %wide = scalar.extui %raw : i8 to i16
+  %shift = scalar.constant 7 : i16
+  %moved = scalar.shli %wide, %shift : i16
+  %reserved = scalar.cmpi eq, %scale, %mask : i8
+  %c0 = scalar.constant 0 : i16
+  %bits = scf.select %reserved, %c0, %moved : i16
+  %half = scalar.bitcast %bits : i16 to f16
+  %expanded = scalar.extf %half : f16 to f32
+  %factor = scalar.constant 128.0 : f32
+  %coefficient = scalar.mulf %expanded, %factor : f32
+  %indices = func.call pure @ggml_nvfp4_unpack_indices(%packed) : (vector<8xi8>) -> (vector<16xi8>)
+  %book = vector.constanti [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12] : vector<16xi8>
+  %codes = vector.table.lookup %book[%indices] : vector<16xi8>, vector<16xi8> -> vector<16xi8>
+  func.return %codes, %coefficient : vector<16xi8>, f32
+}
+
+// A scalar projection consumes sixteen signed codes and one FP32 block scale.
+func.def public readonly inline @ggml_nvfp4_load_codes16(%weights: buffer, %row_origin: offset, %chunk: index) -> (vector<16xi8>, f32) {
+  %scale, %packed = func.call readonly @ggml_nvfp4_load_chunk16(%weights, %row_origin, %chunk) : (buffer, offset, index) -> (i8, vector<8xi8>)
+  %codes, %factor = func.call pure @ggml_nvfp4_decode_chunk16(%scale, %packed) : (i8, vector<8xi8>) -> (vector<16xi8>, f32)
+  func.return %codes, %factor : vector<16xi8>, f32
+}

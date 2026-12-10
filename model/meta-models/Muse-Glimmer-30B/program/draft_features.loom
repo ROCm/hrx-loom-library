@@ -1,0 +1,75 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The draft encoder consumes the input residual of target layers 2, 14, 26,
+// 38, and 50 in that order. Consecutive taps of one token form one row of
+// fc.weight. The caller can release the bank as soon as the encoder runs.
+kernel.def @muse_dflash_capture(%live: i32) {
+  %bounded = scalar.assume %live [range(%live, 0, 8192)] : i32
+  %count = index.cast %bounded : i32 to index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%count, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tap: index, %residual: buffer, %features: buffer) {
+  %row = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %origin = index.constant 0 : offset
+  %threads = index.constant 128 : index
+  %packets = index.constant 1664 : index
+  %input = buffer.view %residual[%origin] : buffer -> view<[%rows]x1664x4xf32>
+  %target = buffer.view %features[%origin] : buffer -> view<[%rows]x5x1664x4xf32>
+  scf.for %packet = [%lane to %packets step %threads] {
+    %channels = vector.load %input[%row, %packet, %c0] : view<[%rows]x1664x4xf32> -> vector<4xf32>
+    vector.store %channels, %target[%row, %tap, %packet, %c0] : vector<4xf32>, view<[%rows]x5x1664x4xf32>
+  }
+  kernel.return
+}
+
+template.decl @normalization.rms_row_f32(%width: index, %threads: index, %input_origin: offset, %output_origin: offset, %output_f16: i1, %epsilon: f32, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.def @muse_dflash_norm(%live: i32) {
+  %bounded = scalar.assume %live [range(%live, 0, 8192)] : i32
+  %count = index.cast %bounded : i32 to index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%count, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %gain: buffer, %output: buffer) {
+  %row = kernel.workgroup.id<x> : index
+  %stride = index.constant 26624 : offset
+  %origin = index.scale %row, %stride : index, offset -> offset
+  %width = index.constant 6656 : index
+  %threads = index.constant 128 : index
+  %half = scalar.constant false : i1
+  %epsilon = scalar.constant 1.0000000000000001e-05 : f32
+  template.apply<@normalization.rms_row_f32>(%width, %threads, %origin, %origin, %half, %epsilon, %input, %gain, %output) : (index, index, offset, offset, i1, f32, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.decl @ggml_pack_scaled_f16_prompt(%padded: i32) launch(%live: view<1xi32>, %width: index, %input: buffer, %scales: buffer, %packed: buffer)
+
+command.decl @ggml_project_scaled_f16_store_indirect(%tile: index, %format: index, %contract: i1, %width: index, %outputs: index, %grid: i32) launch(%rows: view<1xi32>, %input: buffer, %scales: buffer, %weight: buffer, %out: buffer)
+
+// The encoder contracts all five target features in a single matrix multiply.
+// Its output is the shared input to every draft layer's retained K/V projections.
+command.def public @muse_dflash_encode(%capacity: index, %live_rows: i32, %tile_rows: i32) launch(%live: view<1xi32>, %padded: view<1xi32>, %features: buffer, %weight: buffer, %gain: buffer, %encoded: buffer) {
+  %input_width = index.constant 33280 : index
+  %hidden = index.constant 6656 : index
+  %q4k = index.constant 12 : index
+  %tile = index.constant 64 : index
+  %contract = scalar.constant true : i1
+  %scale_stride = index.constant 8 : offset
+  %half_stride = index.constant 66560 : offset
+  %hidden_stride = index.constant 26624 : offset
+  %scale_bytes = index.scale %capacity, %scale_stride : index, offset -> offset
+  %half_bytes = index.scale %capacity, %half_stride : index, offset -> offset
+  %hidden_bytes = index.scale %capacity, %hidden_stride : index, offset -> offset
+  %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
+  %packed = buffer.alloca<global> align(256) %half_bytes : buffer
+  %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  kernel.launch @ggml_pack_scaled_f16_prompt[%tile_rows](%live, %input_width, %features, %scales, %packed) : [i32](view<1xi32>, index, buffer, buffer, buffer)
+  command.launch @ggml_project_scaled_f16_store_indirect[%tile, %q4k, %contract, %input_width, %hidden, %tile_rows](%padded, %packed, %scales, %weight, %projected) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+  kernel.launch @muse_dflash_norm[%live_rows](%projected, %gain, %encoded) : [i32](buffer, buffer, buffer)
+  command.return
+}

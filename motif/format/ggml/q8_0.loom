@@ -5,9 +5,9 @@
 // https://github.com/ggml-org/llama.cpp/blob/030ebb558a5820b444a8f836ed5cdd46c9b4bd7a/ggml/src/ggml-common.h
 //
 // Each 34-byte record contains one little-endian F16 scale followed by
-// 32 signed I8 codes. A logical value is scale * code. Readers return exact
-// signed codes and the F32-expanded scale separately; consumers own scale
-// application and rounding. The caller owns buffer bounds and packet extents.
+// 32 signed I8 codes. A logical value is scale * code. Dot products can read
+// codes and scale separately. Row consumers can request the exact F32 values
+// and choose their own rounding. The caller supplies an in-bounds packet.
 //
 // Full and half-block readers accept independent scale and code byte origins,
 // so original records and prepared scale/code planes share one representation.
@@ -15,6 +15,77 @@
 // of the requested packet. The raw word reader instead accepts a row origin,
 // record ordinal, and four-code word in 0..7. Raw row origins need only F16
 // alignment; successive records alternate the alignment of their code words.
+
+// Locate one block's F16 scale and first I8 code. Original records use the
+// physical row stride. Four prepared rows share a group with one scale plane
+// followed by one code plane. Both offsets include the matrix origin.
+func.def public pure inline @ggml.q8_0.block_offsets(%split_scales: i1, %blocks: index, %row_bytes: offset, %matrix_origin: offset, %row: index, %block: index) -> (offset, offset) {
+  %channels = index.constant 4 : index
+  %scale_bytes = index.constant 2 : offset
+  %record_bytes = index.constant 34 : offset
+  %block_delta = index.scale %block, %record_bytes : index, offset -> offset
+  %scale, %codes = scf.if %split_scales -> (offset, offset) {
+    %channel_group = index.div %row, %channels : index
+    %within_group = index.rem %row, %channels : index
+    %scale_stride = index.constant 8 : offset
+    %code_row_bytes = index.constant 32 : offset
+    %group_bytes = index.scale %channels, %row_bytes : index, offset -> offset
+    %code_plane_bytes = index.scale %blocks, %scale_stride : index, offset -> offset
+    %group_delta = index.scale %channel_group, %group_bytes : index, offset -> offset
+    %group_origin = index.add %matrix_origin, %group_delta : offset
+    %code_plane = index.add %group_origin, %code_plane_bytes : offset
+    %block_row = index.madd %block, %channels, %within_group : index
+    %scale_delta = index.scale %block_row, %scale_bytes : index, offset -> offset
+    %scale_origin = index.add %group_origin, %scale_delta : offset
+    %code_delta = index.scale %block_row, %code_row_bytes : index, offset -> offset
+    %code_origin = index.add %code_plane, %code_delta : offset
+    scf.yield %scale_origin, %code_origin : offset, offset
+  } else {
+    %row_delta = index.scale %row, %row_bytes : index, offset -> offset
+    %row_origin = index.add %matrix_origin, %row_delta : offset
+    %scale_origin = index.add %row_origin, %block_delta : offset
+    %code_origin = index.add %scale_origin, %scale_bytes : offset
+    scf.yield %scale_origin, %code_origin : offset, offset
+  }
+  func.return %scale, %codes : offset, offset
+}
+
+// Byte steps between consecutive blocks of one row: 34/34 in original
+// records, or four halfwords and four 32-code packets in prepared storage.
+func.def public pure inline @ggml.q8_0.block_strides(%split_scales: i1) -> (offset, offset) {
+  %record_bytes = index.constant 34 : offset
+  %scale_stride = index.constant 8 : offset
+  %code_stride = index.constant 128 : offset
+  %scale = scf.select %split_scales, %scale_stride, %record_bytes : offset
+  %codes = scf.select %split_scales, %code_stride, %record_bytes : offset
+  func.return %scale, %codes : offset, offset
+}
+
+template.decl @ggml.q8_0.decode_row_packet(%width: index, %input: buffer, %row_origin: offset, %packet: index) -> (vector<[%width]xf32>)
+
+// Packet ordinals run across the entire row. Each packet lies in one record
+// and shares its scale. Every finite F16 scale times an I8 code is exact in F32.
+template.def<@ggml.q8_0.decode_row_packet> @decode_row_packet(%width: index, %input: buffer, %row_origin: offset, %packet: index) -> (vector<[%width]xf32>) where [range(%width, 1, 32), power_of_two(%width)] {
+  %record_values = index.constant 32 : index
+  %record_bytes = index.constant 34 : offset
+  %header_bytes = index.constant 2 : offset
+  %packets_per_record = index.div %record_values, %width : index
+  %record = index.div %packet, %packets_per_record : index
+  %within = index.rem %packet, %packets_per_record : index
+  %record_delta = index.scale %record, %record_bytes : index, offset -> offset
+  %scale_origin = index.add %row_origin, %record_delta : offset
+  %payload_origin = index.add %scale_origin, %header_bytes : offset
+  %scale_view = buffer.view %input[%scale_origin] : buffer -> view<1xf16>
+  %payload = buffer.view %input[%payload_origin] : buffer -> view<32xi8>
+  %half = view.load %scale_view[0] : view<1xf16> -> f16
+  %scale = scalar.extf %half : f16 to f32
+  %first = index.mul %within, %width : index
+  %codes = vector.load %payload[%first] : view<32xi8> -> vector<[%width]xi8>
+  %values = vector.sitofp %codes : vector<[%width]xi8> to vector<[%width]xf32>
+  %factors = vector.splat %scale : vector<[%width]xf32>
+  %expanded = vector.mulf %values, %factors : vector<[%width]xf32>
+  template.return %expanded : vector<[%width]xf32>
+}
 
 // Retains one complete block for reuse across activation rows. No consumer
 // format or arithmetic is imposed on the exact signed integer codes.
@@ -29,12 +100,44 @@ func.def public inline @ggml_q8_0_load_block(%input: buffer, %scale_origin: offs
 
 // Loads only the selected 16-code packet. The caller chooses its code origin
 // independently of the block scale, including a lane-owned half-block.
-func.def public inline @ggml_q8_0_load_chunk16(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<16xi8>, f32) {
+func.def inline @load_half_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<16xi8>, f16) {
   %scale_view = buffer.view %input[%scale_origin] : buffer -> view<1xf16>
   %code_view = buffer.view %input[%code_origin] : buffer -> view<16xi8>
   %scale_half = view.load %scale_view[0] : view<1xf16> -> f16
-  %scale = scalar.extf %scale_half : f16 to f32
   %codes = vector.load %code_view[0] : view<16xi8> -> vector<16xi8>
+  func.return %codes, %scale_half : vector<16xi8>, f16
+}
+
+func.def public inline @ggml_q8_0_load_chunk16(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<16xi8>, f32) {
+  %codes, %factor = func.call @load_half_block(%input, %scale_origin, %code_origin) : (buffer, offset, offset) -> (vector<16xi8>, f16)
+  %scale = scalar.extf %factor : f16 to f32
+  func.return %codes, %scale : vector<16xi8>, f32
+}
+
+// The column counts elements from the row origin in multiples of 16.
+// Each 32-element block supplies two packets and one stored F16 scale.
+func.def public inline @ggml_q8_0_load_column16(%input: buffer, %row_origin: offset, %column: index) -> (vector<16xi8>, f16) {
+  %record_size = index.constant 32 : index
+  %record_bytes = index.constant 34 : offset
+  %header_bytes = index.constant 2 : offset
+  %record = index.div %column, %record_size : index
+  %within = index.rem %column, %record_size : index
+  %delta = index.scale %record, %record_bytes : index, offset -> offset
+  %scale_origin = index.add %row_origin, %delta : offset
+  %within_bytes = index.cast %within : index to offset
+  %payload = index.add %scale_origin, %header_bytes : offset
+  %code_origin = index.add %payload, %within_bytes : offset
+  %codes, %factor = func.call @load_half_block(%input, %scale_origin, %code_origin) : (buffer, offset, offset) -> (vector<16xi8>, f16)
+  func.return %codes, %factor : vector<16xi8>, f16
+}
+
+// For an original GGUF row, a packet ordinal selects either half of a
+// 34-byte record. The row origin may be any halfword-aligned buffer offset.
+func.def public inline @ggml_q8_0_load_row_chunk16(%input: buffer, %row_origin: offset, %packet: index) -> (vector<16xi8>, f32) {
+  %packet_size = index.constant 16 : index
+  %column = index.mul %packet, %packet_size : index
+  %codes, %factor = func.call @ggml_q8_0_load_column16(%input, %row_origin, %column) : (buffer, offset, index) -> (vector<16xi8>, f16)
+  %scale = scalar.extf %factor : f16 to f32
   func.return %codes, %scale : vector<16xi8>, f32
 }
 

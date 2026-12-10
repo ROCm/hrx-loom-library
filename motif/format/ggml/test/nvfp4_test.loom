@@ -1,0 +1,162 @@
+// Each scale byte occurs once across 64 original-format GGML records starting
+// at byte three. Every packet contains every E2M1 code, with independent
+// ordering in the low and high halves. Scaled products are compared as BF16
+// bits so that a sign lost on zero is observable.
+
+func.decl readonly @ggml_nvfp4_load_chunk16(%weights: buffer, %row_origin: offset, %chunk: index) -> (i8, vector<8xi8>)
+
+func.decl pure @ggml_nvfp4_unpack_indices(%packed: vector<8xi8>) -> (vector<16xi8>)
+
+func.decl pure @ggml_nvfp4_decode_chunk16(%scale: i8, %packed: vector<8xi8>) -> (vector<16xi8>, f32)
+
+func.decl @ggml_nvfp4_bf16_codebook() -> (buffer)
+
+func.decl @ggml_nvfp4_scaled_bf16(%codebook: buffer, %scale: i8, %packed: vector<8xi8>) -> (vector<16xbf16>)
+
+func.def @fill(%input: buffer, %codebook: buffer) {
+  %source = func.call @ggml_nvfp4_bf16_codebook() : () -> (buffer)
+  %table_origin = index.constant 0 : offset
+  %table_bytes = index.constant 2048 : offset
+  buffer.copy %source[%table_origin], %codebook[%table_origin], %table_bytes
+  %origin = index.constant 3 : offset
+  %bytes = buffer.view %input[%origin] : buffer -> view<64x36xi8>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %mask = index.constant 15 : index
+  %blocks = index.constant 64 : index
+  scf.for %block = [%c0 to %blocks step %c1] {
+    scf.for %part = [%c0 to %c4 step %c1] {
+      %packet = index.madd %block, %c4, %part : index
+      %scale = index.cast %packet : index to i8
+      view.store %scale, %bytes[%block, %part] : i8, view<64x36xi8>
+      %base = index.madd %part, %c8, %c4 : index
+      scf.for %i = [%c0 to %c8 step %c1] {
+        %low = index.add %packet, %i : index
+        %lo = index.andi %low, %mask : index
+        %reverse = index.sub %mask, %i : index
+        %high = index.add %packet, %reverse : index
+        %hi = index.shli %high, %c4 : index
+        %pair = index.ori %hi, %lo : index
+        %byte = index.cast %pair : index to i8
+        %at = index.add %base, %i : index
+        view.store %byte, %bytes[%block, %at] : i8, view<64x36xi8>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def @decode() {
+  %groups = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %codebook: buffer, %indices_output: buffer, %codes_output: buffer, %scale_output: buffer, %weight_output: buffer) {
+  %start = index.constant 0 : offset
+  %origin = index.constant 3 : offset
+  %width = index.constant 64 : index
+  %group = kernel.workgroup.id<x> : index
+  %local = kernel.workitem.id<x> : index
+  %packet = index.madd %group, %width, %local : index
+  %indices_view = buffer.view %indices_output[%start] : buffer -> view<256x16xi8>
+  %codes_view = buffer.view %codes_output[%start] : buffer -> view<256x16xi8>
+  %scales = buffer.view %scale_output[%start] : buffer -> view<256xf32>
+  %weights = buffer.view %weight_output[%start] : buffer -> view<256x16xi16>
+  %scale, %packed = func.call readonly @ggml_nvfp4_load_chunk16(%input, %origin, %packet) : (buffer, offset, index) -> (i8, vector<8xi8>)
+  %indices = func.call pure @ggml_nvfp4_unpack_indices(%packed) : (vector<8xi8>) -> (vector<16xi8>)
+  %codes, %coefficient = func.call pure @ggml_nvfp4_decode_chunk16(%scale, %packed) : (i8, vector<8xi8>) -> (vector<16xi8>, f32)
+  %values = func.call @ggml_nvfp4_scaled_bf16(%codebook, %scale, %packed) : (buffer, i8, vector<8xi8>) -> (vector<16xbf16>)
+  %bits = vector.bitcast %values : vector<16xbf16> to vector<16xi16>
+  vector.store %bits, %weights[%packet, 0] : vector<16xi16>, view<256x16xi16>
+  vector.store %indices, %indices_view[%packet, 0] : vector<16xi8>, view<256x16xi8>
+  vector.store %codes, %codes_view[%packet, 0] : vector<16xi8>, view<256x16xi8>
+  view.store %coefficient, %scales[%packet] : f32, view<256xf32>
+  kernel.return
+}
+
+global.rodata.def @doubled_e2m1 = bytes("000102030406080c00fffefdfcfaf8f4")
+
+func.def @reference(%input: buffer, %codebook: buffer, %indices_output: buffer, %codes_output: buffer, %scale_output: buffer, %weight_output: buffer) {
+  %start = index.constant 0 : offset
+  %indices = buffer.view %indices_output[%start] : buffer -> view<256x16xi8>
+  %codes = buffer.view %codes_output[%start] : buffer -> view<256x16xi8>
+  %scales = buffer.view %scale_output[%start] : buffer -> view<256xf32>
+  %weights = buffer.view %weight_output[%start] : buffer -> view<256x16xi16>
+  %table = global.load @doubled_e2m1 : buffer
+  %book = buffer.view %table[%start] : buffer -> view<16xi8>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c15 = index.constant 15 : index
+  %width = index.constant 16 : index
+  %last = index.constant 23 : index
+  %reserved = index.constant 127 : index
+  %limit = index.constant 256 : index
+  %bf16_shift = scalar.constant 16 : i32
+  %unit = scalar.constant 0.00048828125 : f32
+  scf.for %p = [%c0 to %limit step %c1] {
+    // Half the UE4M3 value as an integer numerator over 2048. This covers
+    // subnormals directly, independently of any floating-point bit layout.
+    %shifted = index.shrui %p, %c3 : index
+    %exponent = index.andi %shifted, %c15 : index
+    %mantissa = index.andi %p, %c7 : index
+    %subnormal = index.cmp eq, %exponent, %c0 : index
+    %implicit = index.add %c8, %mantissa : index
+    %doubled = index.add %mantissa, %mantissa : index
+    %significand = scf.select %subnormal, %doubled, %implicit : index
+    %numerator = index.shli %significand, %exponent : index
+    %special = index.cmp eq, %p, %reserved : index
+    %actual = scf.select %special, %c0, %numerator : index
+    %integer = index.cast %actual : index to i32
+    %converted = scalar.uitofp %integer : i32 to f32
+    %coefficient = scalar.mulf %converted, %unit : f32
+    view.store %coefficient, %scales[%p] : f32, view<256xf32>
+    scf.for %i = [%c0 to %width step %c1] {
+      %first_half = index.cmp ult, %i, %c8 : index
+      %descending = index.sub %last, %i : index
+      %delta = scf.select %first_half, %i, %descending : index
+      %id = index.add %p, %delta : index
+      %nibble = index.rem %id, %width : index
+      %raw = index.cast %nibble : index to i8
+      %code = view.load %book[%nibble] : view<16xi8> -> i8
+      %magnitude_index = index.andi %nibble, %c7 : index
+      %positive = view.load %book[%magnitude_index] : view<16xi8> -> i8
+      %expanded = scalar.uitofp %positive : i8 to f32
+      %absolute = scalar.mulf %expanded, %coefficient : f32
+      %negative = index.cmp uge, %nibble, %c8 : index
+      %negated = scalar.negf %absolute : f32
+      %signed = scf.select %negative, %negated, %absolute : f32
+      %f32_bits = scalar.bitcast %signed : f32 to i32
+      %upper = scalar.shrui %f32_bits, %bf16_shift : i32
+      %weight = scalar.trunci %upper : i32 to i16
+      view.store %weight, %weights[%p, %i] : i16, view<256x16xi16>
+      view.store %raw, %indices[%p, %i] : i8, view<256x16xi8>
+      view.store %code, %codes[%p, %i] : i8, view<256x16xi8>
+    }
+  }
+  func.return
+}
+
+check.scenario public @every_scale_and_code {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(-53) : tensor<2310xi8>
+    %codebook = check.generate.fill value(0) : tensor<2048xi8>
+    check.generate<@fill>(%input, %codebook) : (tensor<2310xi8>, tensor<2048xi8>) -> ()
+    %indices = check.generate.fill value(-23) : tensor<256x16xi8>
+    %codes = check.generate.fill value(42) : tensor<256x16xi8>
+    %scales = check.generate.fill value(-1.0) : tensor<256xf32>
+    %weights = check.generate.fill value(-1) : tensor<256x16xi16>
+    check.compare<@decode, @reference>(%input, %codebook, %indices, %codes, %scales, %weights) : (tensor<2310xi8>, tensor<2048xi8>, tensor<256x16xi8>, tensor<256x16xi8>, tensor<256xf32>, tensor<256x16xi16>) -> () {
+      check.expect.bitwise actual(%indices) expected(%indices) : tensor<256x16xi8>
+      check.expect.bitwise actual(%codes) expected(%codes) : tensor<256x16xi8>
+      check.expect.bitwise actual(%scales) expected(%scales) : tensor<256xf32>
+      check.expect.bitwise actual(%weights) expected(%weights) : tensor<256x16xi16>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<2310xi8>
+    }
+  }
+  check.return
+}

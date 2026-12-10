@@ -2,15 +2,16 @@
 // A scalar logical-element oracle independently addresses both code planes,
 // signed group scales, and the F16 factor. Halfword-aligned row origins and
 // 210-byte blocks exercise the alternating word alignment of real weights.
-
-amdgpu.target<gfx11-generic> @native
+// Each complete code window has its own output, including overlapping windows.
 
 // Both scalar-uniform and per-lane addresses must preserve packed alignment.
 config.decl @q6_buffer_test.uniform_packets : i1
 
+config.decl @q6_buffer_test.words : %words: index where [range(%words, 1, 8), power_of_two(%words)]
+
 func.decl @ggml_q6_k_load_values4_f16(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf16>)
 
-func.decl @ggml_q6_k_load_codes4(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+template.decl @ggml.q6_k.load_packed_codes(%words: index, %weight: buffer, %row_origin: offset, %block: index, %group: index, %first_word: index) -> (vector<[%words]xi32>)
 
 func.decl @ggml_q6_k_load_scale_pair(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>)
 
@@ -82,7 +83,7 @@ func.def @initialize_scale_extrema(%input: buffer) {
   func.return
 }
 
-kernel.def target(@native) @materialize() {
+kernel.def @materialize() {
   %blocks = index.constant 3 : index
   %rows = index.constant 2 : index
   %unit = index.constant 1 : index
@@ -123,9 +124,24 @@ kernel.def target(@native) @materialize() {
   %view = buffer.view %output[%output_origin] : buffer -> view<2x3x256xf16>
   %column = index.mul %thread, %packet_width : index
   vector.store %values, %view[%row, %block, %column] : vector<4xf16>, view<2x3x256xf16>
-  %codes = func.call @ggml_q6_k_load_codes4(%input, %row_origin, %block, %group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
-  %codes_view = buffer.view %codes_output[%wide_origin] : buffer -> view<2x3x256xf32>
-  vector.store %codes, %codes_view[%row, %block, %column] : vector<4xf32>, view<2x3x256xf32>
+  %words = config.get @q6_buffer_test.words : index
+  %last_start = index.sub %packets_per_group, %words : index
+  %publishes_codes = index.cmp ule, %packet, %last_start : index
+  scf.if %publishes_codes {
+    %codes = template.apply<@ggml.q6_k.load_packed_codes>(%words, %input, %row_origin, %block, %group, %packet) : (index, buffer, offset, index, index, index) -> (vector<[%words]xi32>)
+    %codes_view = buffer.view %codes_output[%wide_origin] : buffer -> view<2x3x8x8x32xf32>
+    %step = index.constant 1 : index
+    scf.for %word = [%first_packet to %words step %step] unroll {
+      %packed = vector.extract %codes[%word] : vector<[%words]xi32> -> i32
+      %carrier = vector.from_elements %packed : vector<1xi32>
+      %bytes = vector.bitcast %carrier : vector<1xi32> to vector<4xi8>
+      %wide = vector.uitofp %bytes : vector<4xi8> to vector<4xf32>
+      %bias = vector.splatf 32.0 : vector<4xf32>
+      %values = vector.subf %wide, %bias : vector<4xf32>
+      %destination = index.mul %word, %packet_width : index
+      vector.store %values, %codes_view[%row, %block, %group, %packet, %destination] : vector<4xf32>, view<2x3x8x8x32xf32>
+    }
+  }
   %publishes_scales = index.cmp eq, %packet, %first_packet : index
   scf.if %publishes_scales {
     %scales = func.call @ggml_q6_k_load_scale_pair(%input, %row_origin, %block, %group) : (buffer, offset, index, index) -> (vector<2xf32>)
@@ -163,13 +179,19 @@ func.def @reference(%input: buffer, %output: buffer, %codes_output: buffer, %sca
   %factor_offset = index.constant 208 : offset
   %output_origin = index.constant 10 : offset
   %wide_origin = index.constant 20 : offset
+  %words = config.get @q6_buffer_test.words : index
+  %codes_per_word = index.constant 4 : index
+  %words_per_group = index.constant 8 : index
+  %last_start = index.sub %words_per_group, %words : index
+  %start_count = index.add %last_start, %step : index
+  %window_channels = index.mul %words, %codes_per_word : index
   %mask_low = scalar.constant 15 : i32
   %mask_high = scalar.constant 3 : i32
   %low_bits = scalar.constant 4 : i32
   %high_bits = scalar.constant 2 : i32
   %zero_point = scalar.constant 32 : i32
   %outputs = buffer.view %output[%output_origin] : buffer -> view<2x3x256xf16>
-  %codes_view = buffer.view %codes_output[%wide_origin] : buffer -> view<2x3x256xf32>
+  %codes_view = buffer.view %codes_output[%wide_origin] : buffer -> view<2x3x8x8x32xf32>
   %scales_view = buffer.view %scales_output[%wide_origin] : buffer -> view<2x3x16xf32>
   %groups_view = buffer.view %groups_output[%wide_origin] : buffer -> view<2x3x8x35xf32>
   scf.for %row = [%begin to %rows step %step] {
@@ -220,9 +242,19 @@ func.def @reference(%input: buffer, %output: buffer, %codes_output: buffer, %sca
         %scale = scalar.sitofp %scale_byte : i8 to f64
         %coefficient = scalar.mulf %scale, %factor : f64
         %code_f32 = scalar.sitofp %signed_code : i32 to f32
-        view.store %code_f32, %codes_view[%row, %block, %value] : f32, view<2x3x256xf32>
         %group = index.div %value, %quarter_width : index
         %within_group = index.rem %value, %quarter_width : index
+        scf.for %start = [%begin to %start_count step %step] {
+          %first_channel = index.mul %start, %codes_per_word : index
+          %end_channel = index.add %first_channel, %window_channels : index
+          %after_first = index.cmp uge, %within_group, %first_channel : index
+          %before_end = index.cmp ult, %within_group, %end_channel : index
+          %inside = scalar.andi %after_first, %before_end : i1
+          scf.if %inside {
+            %column = index.sub %within_group, %first_channel : index
+            view.store %code_f32, %codes_view[%row, %block, %group, %start, %column] : f32, view<2x3x8x8x32xf32>
+          }
+        }
         view.store %code_f32, %groups_view[%row, %block, %group, %within_group] : f32, view<2x3x8x35xf32>
         %publishes_group = index.cmp eq, %within_group, %begin : index
         scf.if %publishes_group {
@@ -248,18 +280,17 @@ func.def @reference(%input: buffer, %output: buffer, %codes_output: buffer, %sca
 }
 
 check.scenario public @records_random {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
   check.trial[4](%trial: index, %entropy: check.entropy) {
     %seed = check.entropy.read %entropy[0] : check.entropy -> i64
     %input = check.generate.random.uniform seed(%seed) range(-128 to 127) : tensor<1276xi8>
     check.generate<@initialize_factors>(%input) : (tensor<1276xi8>) -> ()
     %output = check.generate.fill value(-99.0) : tensor<1544xf16>
-    %codes = check.generate.fill value(-99.0) : tensor<1544xf32>
+    %codes = check.generate.fill value(-99.0) : tensor<12296xf32>
     %scales = check.generate.fill value(-99.0) : tensor<104xf32>
     %groups = check.generate.fill value(-99.0) : tensor<1688xf32>
-    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<1544xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
+    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<12296xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<1544xf16>
-      check.expect.bitwise actual(%codes) expected(%codes) : tensor<1544xf32>
+      check.expect.bitwise actual(%codes) expected(%codes) : tensor<12296xf32>
       check.expect.bitwise actual(%scales) expected(%scales) : tensor<104xf32>
       check.expect.bitwise actual(%groups) expected(%groups) : tensor<1688xf32>
       check.expect.bitwise actual(%input) expected(%input) : tensor<1276xi8>
@@ -269,17 +300,16 @@ check.scenario public @records_random {
 }
 
 check.scenario public @records_zero {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %input = check.generate.fill value(0) : tensor<1276xi8>
     check.generate<@initialize_factors>(%input) : (tensor<1276xi8>) -> ()
     %output = check.generate.fill value(-99.0) : tensor<1544xf16>
-    %codes = check.generate.fill value(-99.0) : tensor<1544xf32>
+    %codes = check.generate.fill value(-99.0) : tensor<12296xf32>
     %scales = check.generate.fill value(-99.0) : tensor<104xf32>
     %groups = check.generate.fill value(-99.0) : tensor<1688xf32>
-    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<1544xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
+    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<12296xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<1544xf16>
-      check.expect.bitwise actual(%codes) expected(%codes) : tensor<1544xf32>
+      check.expect.bitwise actual(%codes) expected(%codes) : tensor<12296xf32>
       check.expect.bitwise actual(%scales) expected(%scales) : tensor<104xf32>
       check.expect.bitwise actual(%groups) expected(%groups) : tensor<1688xf32>
       check.expect.bitwise actual(%input) expected(%input) : tensor<1276xi8>
@@ -289,17 +319,16 @@ check.scenario public @records_zero {
 }
 
 check.scenario public @records_ones {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %input = check.generate.fill value(-1) : tensor<1276xi8>
     check.generate<@initialize_factors>(%input) : (tensor<1276xi8>) -> ()
     %output = check.generate.fill value(-99.0) : tensor<1544xf16>
-    %codes = check.generate.fill value(-99.0) : tensor<1544xf32>
+    %codes = check.generate.fill value(-99.0) : tensor<12296xf32>
     %scales = check.generate.fill value(-99.0) : tensor<104xf32>
     %groups = check.generate.fill value(-99.0) : tensor<1688xf32>
-    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<1544xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
+    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<12296xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<1544xf16>
-      check.expect.bitwise actual(%codes) expected(%codes) : tensor<1544xf32>
+      check.expect.bitwise actual(%codes) expected(%codes) : tensor<12296xf32>
       check.expect.bitwise actual(%scales) expected(%scales) : tensor<104xf32>
       check.expect.bitwise actual(%groups) expected(%groups) : tensor<1688xf32>
       check.expect.bitwise actual(%input) expected(%input) : tensor<1276xi8>
@@ -309,17 +338,16 @@ check.scenario public @records_ones {
 }
 
 check.scenario public @records_scale_extrema {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
   check.trial[1](%trial: index, %entropy: check.entropy) {
     %input = check.generate.fill value(85) : tensor<1276xi8>
     check.generate<@initialize_scale_extrema>(%input) : (tensor<1276xi8>) -> ()
     %output = check.generate.fill value(-99.0) : tensor<1544xf16>
-    %codes = check.generate.fill value(-99.0) : tensor<1544xf32>
+    %codes = check.generate.fill value(-99.0) : tensor<12296xf32>
     %scales = check.generate.fill value(-99.0) : tensor<104xf32>
     %groups = check.generate.fill value(-99.0) : tensor<1688xf32>
-    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<1544xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
+    check.compare<@materialize, @reference>(%input, %output, %codes, %scales, %groups) : (tensor<1276xi8>, tensor<1544xf16>, tensor<12296xf32>, tensor<104xf32>, tensor<1688xf32>) -> () {
       check.expect.bitwise actual(%output) expected(%output) : tensor<1544xf16>
-      check.expect.bitwise actual(%codes) expected(%codes) : tensor<1544xf32>
+      check.expect.bitwise actual(%codes) expected(%codes) : tensor<12296xf32>
       check.expect.bitwise actual(%scales) expected(%scales) : tensor<104xf32>
       check.expect.bitwise actual(%groups) expected(%groups) : tensor<1688xf32>
       check.expect.bitwise actual(%input) expected(%input) : tensor<1276xi8>

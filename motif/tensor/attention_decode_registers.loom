@@ -1,0 +1,98 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Read a physical span of F16 cache rows once for all query heads that share
+// its KV head and visibility interval. Each logical group of 32 lanes covers
+// one head. Lane L owns channels [L * width, (L + 1) * width).
+// The caller resolves the first physical row and supplies its logical position.
+// The entire span must be readable. Only rows in [begin, end) contribute.
+// Excluded values are zeroed before widening, even if the cache holds NaNs.
+// The score mask travels with the keys so a hidden NaN key is harmless too.
+template.decl @attention.load_decode_f16(%rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %position: index, %begin: index, %end: index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+
+template.decl @tensor.sum_rows_f32.lanes32(%rows: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
+
+template.decl @tensor.gather_rows_f32.lanes32(%rows: index, %lane: index, %local: f32) -> (vector<[%rows]xf32>)
+
+template.decl pure @softmax.accumulate_f32(%keys: index, %channels: index, %scores: vector<[%keys]xf32>, %values: vector<[%keys]x[%channels]xf32>, %origin: f32, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%channels]xf32>) -> (f32, vector<[%channels]xf32>)
+
+template.def<@attention.load_decode_f16> device @load_decode_f16(%rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %position: index, %begin: index, %end: index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %hidden_value = vector.splatf 0.0 : vector<[%width]xf16>
+  %inactive_row = scalar.constant false : i1
+  %hidden = vector.splat %inactive_row : vector<[%rows]xi1>
+  %empty = vector.splatf 0.0 : vector<[%rows]x[%width]xf32>
+  %visible, %key_bank, %value_bank = scf.for %row = [%c0 to %rows step %c1](%valid = %hidden : vector<[%rows]xi1>, %stored_keys = %empty : vector<[%rows]x[%width]xf32>, %stored_values = %empty : vector<[%rows]x[%width]xf32>) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>) unroll {
+    %absolute = index.add %position, %row : index
+    %after_first = index.cmp uge, %absolute, %begin : index
+    %before_end = index.cmp ult, %absolute, %end : index
+    %live = scalar.andi %after_first, %before_end : i1
+    %key = vector.load %keys[%row, %head, %lane, %c0] : view<[%rows]x[%heads]x32x[%width]xf16> -> vector<[%width]xf16>
+    %value = vector.load %values[%row, %head, %lane, %c0] : view<[%rows]x[%heads]x32x[%width]xf16> -> vector<[%width]xf16>
+    %safe = scf.select %live, %value, %hidden_value : vector<[%width]xf16>
+    %wide_key = vector.extf %key : vector<[%width]xf16> to vector<[%width]xf32>
+    %wide_value = vector.extf %safe : vector<[%width]xf16> to vector<[%width]xf32>
+    %next_valid = vector.insert %live into %valid[%row] : i1, vector<[%rows]xi1>
+    %next_keys = vector.insert %wide_key into %stored_keys[%row] : vector<[%width]xf32>, vector<[%rows]x[%width]xf32>
+    %next_values = vector.insert %wide_value into %stored_values[%row] : vector<[%width]xf32>, vector<[%rows]x[%width]xf32>
+    scf.yield %next_valid, %next_keys, %next_values : vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>
+  }
+  template.return %visible, %key_bank, %value_bank : vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>
+}
+
+// Advance one scaled query head over the retained keys and values. A panel
+// has 1, 2, 4, 8, 16, or 32 rows. The request length and the number of heads
+// sharing the panel are independent of this register tile. The output peak
+// and mass are replicated across the 32 lanes. Each lane keeps its own
+// channels of the unnormalized F32 numerator. An empty incoming state is
+// (-infinity, 0, zero numerator).
+template.decl @attention.decode_rows_f32(%rows: index, %width: index, %lane: index, %query: vector<[%width]xf32>, %visible: vector<[%rows]xi1>, %keys: vector<[%rows]x[%width]xf32>, %values: vector<[%rows]x[%width]xf32>, %old_peak: f32, %old_mass: f32, %old_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.def<@attention.decode_rows_f32> device @decode_rows_f32(%rows: index, %width: index, %lane: index, %query: vector<[%width]xf32>, %visible: vector<[%rows]xi1>, %keys: vector<[%rows]x[%width]xf32>, %values: vector<[%rows]x[%width]xf32>, %old_peak: f32, %old_mass: f32, %old_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>) where [range(%rows, 1, 32), power_of_two(%rows)] {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<[%rows]xf32>
+  %dots = scf.for %row = [%c0 to %rows step %c1](%prior = %empty : vector<[%rows]xf32>) -> (vector<[%rows]xf32>) unroll {
+    %key = vector.extract %keys[%row] : vector<[%rows]x[%width]xf32> -> vector<[%width]xf32>
+    %products = vector.mulf %query, %key : vector<[%width]xf32>
+    %partial = vector.reduce<addf> %products, %c0_f32 : vector<[%width]xf32>, f32
+    %next = vector.insert %partial into %prior[%row] : f32, vector<[%rows]xf32>
+    scf.yield %next : vector<[%rows]xf32>
+  }
+  %owned = template.apply<@tensor.sum_rows_f32.lanes32>(%rows, %lane, %dots) : (index, index, vector<[%rows]xf32>) -> (f32)
+  %scores = template.apply<@tensor.gather_rows_f32.lanes32>(%rows, %lane, %owned) : (index, index, f32) -> (vector<[%rows]xf32>)
+  %inactive = vector.splatf -inf : vector<[%rows]xf32>
+  %live_scores = vector.select %visible, %scores, %inactive : vector<[%rows]xf32>
+  %peak = vector.reduce<maxnumf> %live_scores, %old_peak : vector<[%rows]xf32>, f32
+  // With an empty incoming state an entirely hidden panel has peak -inf.
+  // A finite origin gives its rows zero weight and preserves the empty state.
+  %floor = scalar.constant -3.4028234663852886e+38 : f32
+  %origin = scalar.maxnumf %peak, %floor : f32
+  %mass, %sum = template.apply<@softmax.accumulate_f32>(%rows, %width, %live_scores, %values, %origin, %old_peak, %old_mass, %old_sum) pure : (index, index, vector<[%rows]xf32>, vector<[%rows]x[%width]xf32>, f32, f32, f32, vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+  template.return %peak, %mass, %sum : f32, f32, vector<[%width]xf32>
+}
+
+// Advance a group of scaled queries that share one KV head and visibility
+// interval. The subgroup reads each key and value tile once. Each query
+// retains its own softmax peak, mass, and weighted values across tiles.
+template.decl @attention.decode_queries_f16(%queries: index, %rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%queries]x[%width]xf32>, %position: index, %begin: index, %end: index, %peaks: vector<[%queries]xf32>, %masses: vector<[%queries]xf32>, %sums: vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>)
+
+template.def<@attention.decode_queries_f16> device @decode_queries_f16(%queries: index, %rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%queries]x[%width]xf32>, %position: index, %begin: index, %end: index, %peaks: vector<[%queries]xf32>, %masses: vector<[%queries]xf32>, %sums: vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>) {
+  %visible, %key_rows, %value_rows = template.apply<@attention.load_decode_f16>(%rows, %heads, %width, %keys, %values, %head, %lane, %position, %begin, %end) : (index, index, index, view<[%rows]x[%heads]x32x[%width]xf16>, view<[%rows]x[%heads]x32x[%width]xf16>, index, index, index, index, index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %next_peaks, %next_masses, %next_sums = scf.for %i = [%c0 to %queries step %c1](%peak_bank = %peaks : vector<[%queries]xf32>, %mass_bank = %masses : vector<[%queries]xf32>, %sum_bank = %sums : vector<[%queries]x[%width]xf32>) -> (vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>) unroll {
+    %query_row = vector.extract %query[%i] : vector<[%queries]x[%width]xf32> -> vector<[%width]xf32>
+    %peak = vector.extract %peaks[%i] : vector<[%queries]xf32> -> f32
+    %mass = vector.extract %masses[%i] : vector<[%queries]xf32> -> f32
+    %sum = vector.extract %sums[%i] : vector<[%queries]x[%width]xf32> -> vector<[%width]xf32>
+    %head_peak, %head_mass, %head_sum = template.apply<@attention.decode_rows_f32>(%rows, %width, %lane, %query_row, %visible, %key_rows, %value_rows, %peak, %mass, %sum) : (index, index, index, vector<[%width]xf32>, vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+    %updated_peaks = vector.insert %head_peak into %peak_bank[%i] : f32, vector<[%queries]xf32>
+    %updated_masses = vector.insert %head_mass into %mass_bank[%i] : f32, vector<[%queries]xf32>
+    %updated_sums = vector.insert %head_sum into %sum_bank[%i] : vector<[%width]xf32>, vector<[%queries]x[%width]xf32>
+    scf.yield %updated_peaks, %updated_masses, %updated_sums : vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>
+  }
+  template.return %next_peaks, %next_masses, %next_sums : vector<[%queries]xf32>, vector<[%queries]xf32>, vector<[%queries]x[%width]xf32>
+}

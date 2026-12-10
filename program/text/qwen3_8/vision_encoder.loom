@@ -1,0 +1,348 @@
+// Private device entries of the Qwen3.8 projector command. The request stage
+// supplies the processed height and width, the number of images or frame
+// pairs, and one or two planes per pair. The composing checkpoint supplies
+// matrix precision, patch storage, and language feature width once at link.
+// Each 16x16 patch contributes one F32 residual row; the merger publishes
+// one F32 feature per 2x2 patch group. The command owns all intermediate
+// lifetimes and selects the attention schedule for its available K/V banks.
+
+config.def @qwen38.vision.image_height = 256 : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
+
+config.def @qwen38.vision.image_width = 256 : %value: index where [range(%value, 32, 6400), multiple_of(%value, 32)]
+
+config.def @qwen38.vision.group_count = 1 : %value: index where [range(%value, 1, 16384)]
+
+config.def @qwen38.vision.plane_count = 1 : %value: index where [range(%value, 1, 2)]
+
+func.decl pure @qwen38_vision_checkpoint() -> (i1, i1, index)
+
+// Request admission bounds the combined patch extent before specialization.
+func.def public pure inline @qwen38_vision_rows() -> (index) {
+  %height = config.get @qwen38.vision.image_height : index
+  %width = config.get @qwen38.vision.image_width : index
+  %groups = config.get @qwen38.vision.group_count : index
+  %area = index.mul %height, %width : index
+  %patch_area = index.constant 256 : index
+  %pair_rows = index.div %area, %patch_area : index
+  %total = index.mul %groups, %pair_rows : index
+  %rows = index.assume %total [range(%total, 4, 65536), multiple_of(%total, 4)] : index
+  func.return %rows : index
+}
+
+template.decl @vision.resize.workspace() -> (buffer, buffer)
+
+template.decl @vision.resize.bands(%fixed: i1, %patch_side: index, %patch_frames: index, %tile_x: index, %first_tile_y: index, %tile_count: index, %image: index, %plane: index, %output_offset: offset, %input: buffer, %output: buffer, %panel_buffer: buffer, %accumulator_buffer: buffer)
+
+template.decl pure @qwen38.vision.group_budget(%units: index) -> (index)
+
+func.decl pure @qwen38_vision_resize_grid(%columns: index, %rows: index, %planes: index, %budget: index) -> (index, index, index, index)
+
+func.def pure inline @qwen38_vision_resize_tiles() -> (index, index, index) {
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %height = config.get @qwen38.vision.image_height : index
+  %width = config.get @qwen38.vision.image_width : index
+  %images = config.get @qwen38.vision.group_count : index
+  %planes = config.get @qwen38.vision.plane_count : index
+  %columns = index.div %width, %c32 : index
+  %rows = index.div %height, %c16 : index
+  %plane_count = index.mul %images, %planes : index
+  func.return %columns, %rows, %plane_count : index, index, index
+}
+
+kernel.def @qwen38_vision_resize() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %budget = template.apply<@qwen38.vision.group_budget>(%units) pure : (index) -> (index)
+  %columns, %rows, %plane_count = func.call pure @qwen38_vision_resize_tiles() : () -> (index, index, index)
+  %groups_y, %groups_z, %rounds_y, %rounds_z = func.call pure @qwen38_vision_resize_grid(%columns, %rows, %plane_count, %budget) : (index, index, index, index) -> (index, index, index, index)
+  kernel.launch.config workgroups(%columns, %groups_y, %groups_z) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %height = config.get @qwen38.vision.image_height : index
+  %width = config.get @qwen38.vision.image_width : index
+  %planes = config.get @qwen38.vision.plane_count : index
+  %area = index.mul %height, %width : index
+  %channels = index.constant 3 : offset
+  %plane_bytes = index.scale %area, %channels : index, offset -> offset
+  %units = target.execution.unit.count : index
+  %budget = template.apply<@qwen38.vision.group_budget>(%units) pure : (index) -> (index)
+  %columns, %rows, %plane_count = func.call pure @qwen38_vision_resize_tiles() : () -> (index, index, index)
+  %groups_y, %groups_z, %rounds_y, %rounds_z = func.call pure @qwen38_vision_resize_grid(%columns, %rows, %plane_count, %budget) : (index, index, index, index) -> (index, index, index, index)
+  %tile_x = kernel.workgroup.id<x> : index
+  %id_y = kernel.workgroup.id<y> : index
+  %id_z = kernel.workgroup.id<z> : index
+  %group_y = index.assume %id_y [lt(%id_y, %groups_y)] : index
+  %group_z = index.assume %id_z [lt(%id_z, %groups_z)] : index
+  %first_y = index.mul %group_y, %rounds_y : index
+  // The last group starts before the end and may own a shorter run.
+  %remaining0 = index.sub %rows, %first_y : index
+  %remaining = index.assume %remaining0 [ge(%remaining0, 1)] : index
+  %tile_count = index.min %remaining, %rounds_y : index
+  %panel, %sums = template.apply<@vision.resize.workspace>() : () -> (buffer, buffer)
+  %floating = scalar.constant false : i1
+  %rgb = index.constant 0 : index
+  scf.for %round_z = [%c0 to %rounds_z step %c1] {
+    %plane_index = index.madd %round_z, %groups_z, %group_z : index
+    %active_plane = index.cmp ult, %plane_index, %plane_count : index
+    scf.if %active_plane {
+      %image = index.div %plane_index, %planes : index
+      %plane = index.rem %plane_index, %planes : index
+      %output_offset = index.scale %plane_index, %plane_bytes : index, offset -> offset
+      template.apply<@vision.resize.bands>(%floating, %rgb, %c1, %tile_x, %first_y, %tile_count, %image, %plane, %output_offset, %input, %output, %panel, %sums) : (i1, index, index, index, index, index, index, index, offset, buffer, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
+template.decl @qwen38.vision.patch_embedding(%image_height: index, %image_width: index, %bf16: i1, %weights_f32: i1, %first_row: index, %source_offset: offset, %source1_offset: offset, %source: buffer, %weight0: buffer, %weight1: buffer, %bias: buffer, %output: buffer)
+
+kernel.def @qwen38_vision_patch_embedding() {
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c18 = index.constant 18 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %image_height = config.get @qwen38.vision.image_height : index
+  %image_width = config.get @qwen38.vision.image_width : index
+  %patch_height = index.div %image_height, %c16 : index
+  %patch_width = index.div %image_width, %c16 : index
+  %rows = index.mul %patch_height, %patch_width : index
+  %c63 = index.constant 63 : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_groups = index.div %rounded_rows, %c64 : index
+  %groups = config.get @qwen38.vision.group_count : index
+  kernel.launch.config workgroups(%row_groups, %c18, %groups) workgroup_size(%c256, %c1, %c1) : index
+} launch(%source: buffer, %weight0: buffer, %weight1: buffer, %bias: buffer, %output: buffer) {
+  %image_height = config.get @qwen38.vision.image_height : index
+  %image_width = config.get @qwen38.vision.image_width : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  %group = kernel.workgroup.id<z> : index
+  %planes = config.get @qwen38.vision.plane_count : index
+  %area = index.mul %image_height, %image_width : index
+  %patch_area = index.constant 256 : index
+  %pair_rows = index.div %area, %patch_area : index
+  %first_row = index.mul %group, %pair_rows : index
+  %c1 = index.constant 1 : index
+  %second_plane = index.sub %planes, %c1 : index
+  %channels = index.constant 3 : offset
+  %plane_bytes = index.scale %area, %channels : index, offset -> offset
+  %plane_index = index.mul %group, %planes : index
+  %source_offset = index.scale %plane_index, %plane_bytes : index, offset -> offset
+  %second_delta = index.scale %second_plane, %plane_bytes : index, offset -> offset
+  %source1_offset = index.add %source_offset, %second_delta : offset
+  template.apply<@qwen38.vision.patch_embedding>(%image_height, %image_width, %bf16, %patch_f32, %first_row, %source_offset, %source1_offset, %source, %weight0, %weight1, %bias, %output) : (index, index, i1, i1, index, offset, offset, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+func.decl pure @qwen38_vision_row_grid(%rows: index, %units: index) -> (index, index)
+
+template.decl @qwen38.vision.position_statistics(%image_height: index, %image_width: index, %first_row: index, %logical_row: index, %position_table: buffer, %residual: buffer, %statistics: buffer)
+
+kernel.def @qwen38_vision_position_layernorm_statistics() {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%position_table: buffer, %residual: buffer, %statistics: buffer) {
+  %image_height = config.get @qwen38.vision.image_height : index
+  %image_width = config.get @qwen38.vision.image_width : index
+  %area = index.mul %image_height, %image_width : index
+  %patch_area = index.constant 256 : index
+  %pair_rows = index.div %area, %patch_area : index
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %id = kernel.workgroup.id<x> : index
+  %group = index.assume %id [lt(%id, %groups)] : index
+  scf.for %round = [%c0 to %rounds step %c1] {
+    %row = index.madd %round, %groups, %group : index
+    %active = index.cmp ult, %row, %rows : index
+    scf.if %active {
+      %image_row = index.rem %row, %pair_rows : index
+      %first_row = index.sub %row, %image_row : index
+      template.apply<@qwen38.vision.position_statistics>(%image_height, %image_width, %first_row, %image_row, %position_table, %residual, %statistics) : (index, index, index, index, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
+template.decl @qwen38.vision.statistics(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer)
+
+kernel.def @qwen38_vision_statistics() {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%residual: buffer, %statistics: buffer) {
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %id = kernel.workgroup.id<x> : index
+  %group = index.assume %id [lt(%id, %groups)] : index
+  scf.for %round = [%c0 to %rounds step %c1] {
+    %row = index.madd %round, %groups, %group : index
+    %active = index.cmp ult, %row, %rows : index
+    scf.if %active {
+      template.apply<@qwen38.vision.statistics>(%rows, %row, %residual, %statistics) : (index, index, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
+template.decl @qwen38.vision.layernorm_apply(%rows_value: index, %logical_row: index, %residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+kernel.def @qwen38_vision_layernorm_apply() {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%residual: buffer, %statistics: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %units = target.execution.unit.count : index
+  %groups, %rounds = func.call pure @qwen38_vision_row_grid(%rows, %units) : (index, index) -> (index, index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %id = kernel.workgroup.id<x> : index
+  %group = index.assume %id [lt(%id, %groups)] : index
+  scf.for %round = [%c0 to %rounds step %c1] {
+    %row = index.madd %round, %groups, %group : index
+    %active = index.cmp ult, %row, %rows : index
+    scf.if %active {
+      template.apply<@qwen38.vision.layernorm_apply>(%rows, %row, %residual, %statistics, %weight, %bias, %output) : (index, index, buffer, buffer, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
+
+template.decl @qwen38.vision.attention_output(%rows_value: index, %bf16: i1, %context: buffer, %weight: buffer, %bias: buffer, %residual: buffer, %output: buffer)
+
+kernel.def @qwen38_vision_attention_output() {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %rows0 = func.call pure @qwen38_vision_rows() : () -> (index)
+  %rows = index.assume %rows0 [range(%rows0, 4, 65536), multiple_of(%rows0, 4)] : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %rounded_rows, %c64 : index
+  %c9 = index.constant 9 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%row_tiles, %c9, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%context: buffer, %weight: buffer, %bias: buffer, %residual: buffer, %output: buffer) {
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.attention_output>(%rows, %bf16, %context, %weight, %bias, %residual, %output) : (index, i1, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl @qwen38.vision.ffn_up(%rows_value: index, %bf16: i1, %residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %up_weight: buffer, %up_bias: buffer, %activation: buffer)
+
+kernel.def @qwen38_vision_ffn_up() {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %rows0 = func.call pure @qwen38_vision_rows() : () -> (index)
+  %rows = index.assume %rows0 [range(%rows0, 4, 65536), multiple_of(%rows0, 4)] : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %rounded_rows, %c64 : index
+  %c23 = index.constant 23 : index
+  %c384 = index.constant 384 : index
+  kernel.launch.config workgroups(%row_tiles, %c23, %c1) workgroup_size(%c384, %c1, %c1) : index
+} launch(%residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %up_weight: buffer, %up_bias: buffer, %activation: buffer) {
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.ffn_up>(%rows, %bf16, %residual, %statistics, %layernorm_weight, %layernorm_bias, %up_weight, %up_bias, %activation) : (index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl @qwen38.vision.ffn_down(%rows_value: index, %bf16: i1, %activation: buffer, %down_weight: buffer, %down_bias: buffer, %residual: buffer)
+
+kernel.def @qwen38_vision_ffn_down() {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %rows0 = func.call pure @qwen38_vision_rows() : () -> (index)
+  %rows = index.assume %rows0 [range(%rows0, 4, 65536), multiple_of(%rows0, 4)] : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %rounded_rows, %c64 : index
+  %c9 = index.constant 9 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%row_tiles, %c9, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%activation: buffer, %down_weight: buffer, %down_bias: buffer, %residual: buffer) {
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.ffn_down>(%rows, %bf16, %activation, %down_weight, %down_bias, %residual) : (index, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl @qwen38.vision.merger_up(%rows_value: index, %bf16: i1, %input: buffer, %weight: buffer, %bias: buffer, %activation: buffer)
+
+kernel.def @qwen38_vision_merger_up() {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %patch_rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %merge_rows = index.constant 4 : index
+  %rows0 = index.div %patch_rows, %merge_rows : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 16384)] : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %rounded_rows, %c64 : index
+  %c36 = index.constant 36 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%row_tiles, %c36, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%input: buffer, %weight: buffer, %bias: buffer, %activation: buffer) {
+  %patch_rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %merge_rows = index.constant 4 : index
+  %rows = index.div %patch_rows, %merge_rows : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.merger_up>(%rows, %bf16, %input, %weight, %bias, %activation) : (index, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl @qwen38.vision.merger_down(%rows_value: index, %bf16: i1, %output_columns: index, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+kernel.def @qwen38_vision_merger_down() {
+  %c1 = index.constant 1 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %patch_rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %merge_rows = index.constant 4 : index
+  %rows0 = index.div %patch_rows, %merge_rows : index
+  %rows = index.assume %rows0 [range(%rows0, 1, 16384)] : index
+  %rounded_rows = index.add %rows, %c63 : index
+  %row_tiles = index.div %rounded_rows, %c64 : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  %tile_columns = index.constant 128 : index
+  %column_tiles = index.div %feature_columns, %tile_columns : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%row_tiles, %column_tiles, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%activation: buffer, %weight: buffer, %bias: buffer, %output: buffer) {
+  %patch_rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %merge_rows = index.constant 4 : index
+  %rows = index.div %patch_rows, %merge_rows : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.merger_down>(%rows, %bf16, %feature_columns, %activation, %weight, %bias, %output) : (index, i1, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl @qwen38.vision.postnorm(%parameters: buffer, %rows: index, %residual: view<[%rows]x1152xf32>, %statistics: buffer, %output: buffer)
+
+template.def<@qwen38.vision.postnorm> @qwen38_vision_postnorm(%parameters: buffer, %rows: index, %residual: view<[%rows]x1152xf32>, %statistics: buffer, %output: buffer) {
+  %weight = command.parameter %parameters, "v.post_ln.weight" : view<1152xf32>
+  %bias = command.parameter %parameters, "v.post_ln.bias" : view<1152xf32>
+  kernel.launch @qwen38_vision_statistics(%residual, %statistics) : (view<[%rows]x1152xf32>, buffer)
+  kernel.launch @qwen38_vision_layernorm_apply(%residual, %statistics, %weight, %bias, %output) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, buffer)
+  template.return
+}

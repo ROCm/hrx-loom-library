@@ -4,11 +4,11 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-amdgpu.target<gfx11-generic> @flash_next_hc_matrix_wave32 {subgroup_size = 32}
-
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
 
@@ -30,10 +30,11 @@ func.def inline @hc_up_stage_store(%stage: buffer, %row: index, %chunk: index, %
 }
 
 // A wave supplies a 16-row-aligned block and lane%16 separately. The XOR
-// permutation depends only on the lane, so every matrix row shares it. Both
-// half-waves receive the same K16 operand, as required by gfx11 wave32 WMMA.
-func.def inline @hc_up_stage_fragment(%stage: buffer, %block_row: index, %lane: index, %first_chunk: index) -> (vector<16xi16>) {
+// permutation depends only on the row lane. A replicated operand reads both
+// K8 packets. A split operand reads the packet owned by its half-wave.
+func.def inline @hc_up_stage_fragment(%elements: index, %stage: buffer, %block_row: index, %lane: index, %half: index, %first_chunk: index) -> (vector<[%elements]xi16>) {
   %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
   %c8 = index.constant 8 : index
@@ -42,15 +43,24 @@ func.def inline @hc_up_stage_fragment(%stage: buffer, %block_row: index, %lane: 
   %row = index.add %block_row, %lane : index
   %row_pair = index.shrui %lane, %c1 : index
   %rotation = index.andi %row_pair, %c3 : index
-  %second_chunk = index.add %first_chunk, %c1 : index
-  %physical0 = index.xori %first_chunk, %rotation : index
-  %physical1 = index.xori %second_chunk, %rotation : index
-  %column0 = index.mul %physical0, %c8 : index
-  %column1 = index.mul %physical1, %c8 : index
-  %first = vector.load %view[%row, %column0] : view<384x32xi16> -> vector<8xi16>
-  %second = vector.load %view[%row, %column1] : view<384x32xi16> -> vector<8xi16>
-  %values = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
-  func.return %values : vector<16xi16>
+  %split = index.cmp eq, %elements, %c8 : index
+  %half_offset = scf.select %split, %half, %c0 : index
+  %first_owned = index.add %first_chunk, %half_offset : index
+  %physical = index.xori %first_owned, %rotation : index
+  %column = index.mul %physical, %c8 : index
+  %values = scf.if %split -> (vector<[%elements]xi16>) {
+    %owned = vector.load %view[%row, %column] : view<384x32xi16> -> vector<[%elements]xi16>
+    scf.yield %owned : vector<[%elements]xi16>
+  } else {
+    %next_chunk = index.add %first_chunk, %c1 : index
+    %next_physical = index.xori %next_chunk, %rotation : index
+    %next_column = index.mul %next_physical, %c8 : index
+    %first = vector.load %view[%row, %column] : view<384x32xi16> -> vector<8xi16>
+    %second = vector.load %view[%row, %next_column] : view<384x32xi16> -> vector<8xi16>
+    %joined = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<[%elements]xi16>
+    scf.yield %joined : vector<[%elements]xi16>
+  }
+  func.return %values : vector<[%elements]xi16>
 }
 
 // Whole-block producers share 256 original weight rows across 128 tokens.
@@ -76,7 +86,9 @@ func.def inline @hc_up_wide_contract(%capacity: index, %first: index, %end: inde
   %workitem = kernel.workitem.id<x> : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %sub_lane = index.rem %lane, %c16 : index
+  %half = index.div %lane, %c16 : index
   %wave_column_group = index.rem %wave, %c4 : index
   %wave_row_group = index.div %wave, %c4 : index
   %wave_column = index.mul %wave_column_group, %c64 : index
@@ -144,15 +156,15 @@ func.def inline @hc_up_wide_contract(%capacity: index, %first: index, %end: inde
         %local_row = index.madd %row_fragment, %c16, %wave_row : index
         %local_column = index.madd %column_fragment, %c16, %wave_column : index
         %input_block_row = index.add %local_row, %c256 : index
-        %lhs_bits = func.call @hc_up_stage_fragment(%stage, %input_block_row, %sub_lane, %first_chunk) : (buffer, index, index, index) -> (vector<16xi16>)
-        %rhs_bits = func.call @hc_up_stage_fragment(%stage, %local_column, %sub_lane, %first_chunk) : (buffer, index, index, index) -> (vector<16xi16>)
-        %lhs_values = vector.bitcast %lhs_bits : vector<16xi16> to vector<16xf16>
-        %rhs_values = vector.bitcast %rhs_bits : vector<16xi16> to vector<16xf16>
-        %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<16xf16>
-        %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<16xf16>
+        %lhs_bits = func.call @hc_up_stage_fragment(%elements, %stage, %input_block_row, %sub_lane, %half, %first_chunk) : (index, buffer, index, index, index, index) -> (vector<[%elements]xi16>)
+        %rhs_bits = func.call @hc_up_stage_fragment(%elements, %stage, %local_column, %sub_lane, %half, %first_chunk) : (index, buffer, index, index, index, index) -> (vector<[%elements]xi16>)
+        %lhs_values = vector.bitcast %lhs_bits : vector<[%elements]xi16> to vector<[%elements]xf16>
+        %rhs_values = vector.bitcast %rhs_bits : vector<[%elements]xi16> to vector<[%elements]xf16>
+        %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<[%elements]xf16>
+        %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<[%elements]xf16>
         %accumulator = vector.extract %partial[%ordinal] : vector<16x8xf32> -> vector<8xf32>
         %fragment = vector.fragment<init> %accumulator shape [%c16, %c16] : vector<8xf32>
-        %updated = vector.mma %lhs, %rhs, %fragment : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %updated = vector.mma %lhs, %rhs, %fragment : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
         %next = vector.insert %updated into %partial[%ordinal] : vector<8xf32>, vector<16x8xf32>
         scf.yield %next : vector<16x8xf32>
       }
@@ -197,7 +209,9 @@ func.def inline @hc_matrix_up_body(%span_arg: buffer, %normalized_arg: buffer, %
     %wave_column_group = index.rem %wave, %c4 : index
     %wave_row_group = index.div %wave, %c4 : index
     %lane_column = index.rem %lane, %c16 : index
-    %lane_row = index.div %lane, %c16 : index
+    %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+    %half = index.div %lane, %c16 : index
+    %lane_row = index.mul %half, %half_stride : index
     %gate_feature = index.madd %wave_column_group, %c16, %lane_column : index
     %local_token = index.div %workitem, %c16 : index
     %feature_group = index.rem %workitem, %c16 : index
@@ -214,7 +228,7 @@ func.def inline @hc_matrix_up_body(%span_arg: buffer, %normalized_arg: buffer, %
             %ordinal = index.madd %row_fragment, %c4, %stream : index
             %dots = vector.extract %tile[%ordinal] : vector<16x8xf32> -> vector<8xf32>
             scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
-              %gate_token = index.madd %element, %c2, %lane_row : index
+              %gate_token = index.madd %element, %element_stride, %lane_row : index
               %value = vector.extract %dots[%element] : vector<8xf32> -> f32
               view.store %value, %gates[%stream, %gate_token, %gate_feature] : f32, view<4x16x65xf32>
             }
@@ -255,7 +269,7 @@ func.def inline @hc_matrix_up_body(%span_arg: buffer, %normalized_arg: buffer, %
 // each keeps an F32 accumulator until the final sum and quarter-scaled SiLU.
 // Eight waves divide reconstruction evenly, and the next packed input/weight
 // reads overlap the current matrix work without a global prepared-weight copy.
-kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%active_rows: index) {
+kernel.def @hc_matrix_down(%active_rows: index) {
   %c1 = index.constant 1 : index
   %rounding = index.constant 63 : index
   %tile = index.constant 64 : index
@@ -267,6 +281,7 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%active_rows: in
 } launch(%epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -364,17 +379,17 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%active_rows: in
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
       %next_high, %next_low = scf.for %part = [%c0 to %c4 step %c1](%high_partial = %high_accumulators : vector<2x8xf32>, %low_partial = %low_accumulators : vector<2x8xf32>) -> (vector<2x8xf32>, vector<2x8xf32>) unroll schedule(linear) {
         %fragment_k = index.mul %part, %c16 : index
-        %lhs = vector.fragment.load<lhs> %input_view_stage[%wave_token, %fragment_k] shape [%c16, %c16] : view<64x72xbf16> -> vector<16xbf16>
+        %lhs = vector.fragment.load<lhs> %input_view_stage[%wave_token, %fragment_k] shape [%c16, %c16] : view<64x72xbf16> -> vector<[%elements]xbf16>
         %high_tile, %low_tile = scf.for %ordinal = [%c0 to %c2 step %c1](%high_current = %high_partial : vector<2x8xf32>, %low_current = %low_partial : vector<2x8xf32>) -> (vector<2x8xf32>, vector<2x8xf32>) unroll schedule(linear) {
           %column = index.madd %ordinal, %c16, %wave_channel : index
-          %rhs_high = vector.fragment.load<rhs> %high_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xbf16, %layout> -> vector<16xbf16>
-          %rhs_low = vector.fragment.load<rhs> %low_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xbf16, %layout> -> vector<16xbf16>
+          %rhs_high = vector.fragment.load<rhs> %high_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xbf16, %layout> -> vector<[%elements]xbf16>
+          %rhs_low = vector.fragment.load<rhs> %low_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xbf16, %layout> -> vector<[%elements]xbf16>
           %high_values = vector.extract %high_current[%ordinal] : vector<2x8xf32> -> vector<8xf32>
           %low_values = vector.extract %low_current[%ordinal] : vector<2x8xf32> -> vector<8xf32>
           %high_accumulator = vector.fragment<result> %high_values shape [%c16, %c16] : vector<8xf32>
           %low_accumulator = vector.fragment<result> %low_values shape [%c16, %c16] : vector<8xf32>
-          %high_contracted = vector.mma %lhs, %rhs_high, %high_accumulator : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-          %low_contracted = vector.mma %lhs, %rhs_low, %low_accumulator : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+          %high_contracted = vector.mma %lhs, %rhs_high, %high_accumulator : vector<[%elements]xbf16>, vector<[%elements]xbf16>, vector<8xf32>
+          %low_contracted = vector.mma %lhs, %rhs_low, %low_accumulator : vector<[%elements]xbf16>, vector<[%elements]xbf16>, vector<8xf32>
           %high_updated = vector.insert %high_contracted into %high_current[%ordinal] : vector<8xf32>, vector<2x8xf32>
           %low_updated = vector.insert %low_contracted into %low_current[%ordinal] : vector<8xf32>, vector<2x8xf32>
           scf.yield %high_updated, %low_updated : vector<2x8xf32>, vector<2x8xf32>
@@ -407,7 +422,7 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down(%active_rows: in
   kernel.return
 }
 
-kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_up(%active_rows: index) {
+kernel.def @hc_matrix_up(%active_rows: index) {
   %c1 = index.constant 1 : index
   %rounding = index.constant 127 : index
   %tile_rows = index.constant 128 : index
@@ -425,7 +440,7 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_up(%active_rows: inde
 
 // Large cohorts reconstruct Q8 coefficients into F16 K64 panels and retain
 // F32 accumulators through the complete contraction and quarter-scaled SiLU.
-kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down_half(%active_rows: index) {
+kernel.def @hc_matrix_down_half(%active_rows: index) {
   %tile_rows = index.constant 64 : index
   %c1 = index.constant 1 : index
   %rounding = index.sub %tile_rows, %c1 : index
@@ -437,6 +452,7 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down_half(%active_row
 } launch(%epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %tile_rows = index.constant 64 : index
   %end = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
   %c0 = index.constant 0 : index
@@ -533,11 +549,11 @@ kernel.def target(@flash_next_hc_matrix_wave32) @hc_matrix_down_half(%active_row
           %column_fragment = index.rem %ordinal, %c2 : index
           %row = index.madd %row_fragment, %c16, %wave_token : index
           %column = index.madd %column_fragment, %c16, %wave_channel : index
-          %lhs = vector.fragment.load<lhs> %input_view_stage[%row, %fragment_k] shape [%c16, %c16] : view<[%tile_rows]x72xf16> -> vector<16xf16>
-          %rhs = vector.fragment.load<rhs> %weight_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xf16, %layout> -> vector<16xf16>
+          %lhs = vector.fragment.load<lhs> %input_view_stage[%row, %fragment_k] shape [%c16, %c16] : view<[%tile_rows]x72xf16> -> vector<[%elements]xf16>
+          %rhs = vector.fragment.load<rhs> %weight_fragment[%fragment_k, %column] shape [%c16, %c16] : view<64x64xf16, %layout> -> vector<[%elements]xf16>
           %values = vector.extract %current[%ordinal] : vector<[%fragment_count]x8xf32> -> vector<8xf32>
           %accumulator = vector.fragment<result> %values shape [%c16, %c16] : vector<8xf32>
-          %result = vector.mma %lhs, %rhs, %accumulator : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %result = vector.mma %lhs, %rhs, %accumulator : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
           %updated = vector.insert %result into %current[%ordinal] : vector<8xf32>, vector<[%fragment_count]x8xf32>
           scf.yield %updated : vector<[%fragment_count]x8xf32>
         }

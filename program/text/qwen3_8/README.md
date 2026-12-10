@@ -8,13 +8,14 @@ contains no checkpoint paths.
 
 ## Service ownership
 
-The host service calls three separate providers around each queued epoch.
+The host service updates [resident origins](../resident_storage.loom) on ownership changes
+and calls three providers around each queued epoch.
 Their boundary is storage ownership and completion, independent of the model's
 proposal algorithm or numerical stages.
 
 | Provider | Inputs and ownership | Result |
 | --- | --- | --- |
-| `encode` | Validated ownership events, host plans, and retained host packet storage. `text_encode_state_v2` updates resident origins; `text_encode_epoch_v2` packs the first and continuation cohorts. | Borrowed, exact upload ranges. The caller retains their backing until transfer completion. |
+| `encode` | Host plans and retained host packet storage. `text_encode_epoch_v2` packs the first and continuation cohorts. | Borrowed, exact upload ranges. The caller retains their backing until transfer completion. |
 | `epoch` | Prepared stage IDs and retained device bindings. `text_step_v2` submits an isolated step; `text_epoch_v2` composes proposal, verification, and accepted-state catch-up for one or two cohorts. | Work completion. Feedback transfer has its own completion and can overlap catch-up. |
 | `publish` | Immutable completed feedback banks, their original host plans, and caller-owned progress arrays. `text_publish_epoch_v2` resolves continuation owner tags. | Consumed/output counts, accepted tokens, source positions, and actual proposal counts in original-request order. |
 
@@ -57,6 +58,10 @@ remain withheld during streaming and are resolved at completion. Returned
 buffers have VM ownership; request-local scalar state remains opaque to the
 service caller.
 
+Dense and Flash use the common [tagged response reader](../output.loom) with an empty separator. This preserves every answer byte preceding `<tool_call>`, including newlines. The Qwen history renderer supplies its own blank line when placing tools after an answer in a later prompt.
+
+Both cards render prior function calls with a single newline between calls and require literal ASCII identifiers for the function and its parameters. A string parameter is decoded into the prompt. A nested object or array keeps its compact JSON spelling so client whitespace changes preserve the checkpoint prefix. [XML history writer](../tool_xml.loom)
+
 Clients compacting a conversation can count its full Qwen prompt even when
 it exceeds the deployment's execution window. The reported positions include
 ChatML framing, tools, and image or video features. A text-only measurement
@@ -76,27 +81,30 @@ role `system` or `developer`; both render the same Qwen system tokens. A second
 instruction message or one after user/assistant history is rejected, since the
 checkpoint template has no corresponding role or priority boundary.
 
-`reasoning_effort` selects the checkpoint's trained prompt policy: `none` closes
-the thinking prefix, `low` requests brief reasoning, `medium` opens thinking
-without an extra instruction, and `xhigh` requests careful reasoning. The common
-client values `minimal`, `high`, and `max` alias `low`, `xhigh`, and `xhigh`,
-respectively; they do not introduce additional token budgets. Omitting both
-thinking controls keeps reasoning off. `enable_thinking=true` alone retains the
-checkpoint's xhigh policy. Explicit effort and enable/disable controls must
-agree. The sampling packet and device execution are independent of this prompt
-selection.
+`reasoning_effort` selects the checkpoint's trained prompt policy. `none`
+closes the thinking prefix, `low` requests brief reasoning, `medium` opens
+thinking without an extra instruction, and `xhigh` requests careful reasoning.
+The client aliases `minimal`, `high`, and `max` select `low`, `xhigh`, and
+`xhigh`, respectively. With only `enable_thinking` set, true selects `xhigh`
+and false selects `none`. Explicit effort and enable/disable controls must agree.
 
-The cold `text_chat_reasoning_v2` declaration advertises `none`, `low`, `medium`,
-and `xhigh` for model discovery, with `none` as the omission default. Accepted
-aliases do not appear as distinct trained policies in the client selector.
+When the request omits both controls, ordinary Qwen chat selects `none`.
+The Flash-Next coding preset sets `qwen38.chat.publisher_defaults` and selects
+`xhigh`. The `text_chat_reasoning_v2` export advertises the four trained
+levels and the selected preset's default for model discovery. Prompt
+rendering and input-token counting use that same selection.
 
-`preserve_thinking` defaults to true. False removes thinking envelopes from
-completed exchanges while keeping them in the current tool cycle, independently
-of whether the next response enables reasoning. User-form `<tool_response>`
-wrappers continue the current cycle; an ordinary user message starts a new one.
-Both plain and ordered multimodal content use this boundary. The optional
-history scan follows ranges in the original request without copying history or
-image payloads, and normal preserving requests skip that scan.
+`preserve_thinking` defaults to true and skips the history scan. Setting it to
+false removes thinking envelopes from completed exchanges while keeping them
+in the current tool cycle, even when reasoning is off for the next response.
+An ordinary user message starts a new cycle. A user message enclosed in
+`<tool_response>…</tool_response>` continues the current cycle.
+
+The scan reads ordinary strings and literal wrapper boundaries directly from
+the request. A JSON escape can spell any delimiter character or surrounding
+whitespace, so ambiguous boundaries are checked after decoding. Ordered
+content parts can split a delimiter. The scan joins their visible text and
+media markers while leaving image payloads in the original request.
 
 `chat_template_kwargs` consumes the same three controls. Top-level, nested,
 and repeated values must agree after effort alias resolution; member order
@@ -109,17 +117,18 @@ Nullable request controls inherit the omission defaults. This includes
 top-level or nested value. A null `model_options` leaves the image budget at its
 default.
 
-Sampling consumes `temperature`, `top_p`, `top_k`, and `seed`. Request nulls
-preserve the deployment's sampling defaults, including an explicit default
-seed; otherwise the normal request nonce supplies the seed. Deployment sampling
-configuration remains strict. Invalid numeric values and duplicate sampling
-members are rejected before admission.
+Sampling consumes `temperature`, `top_p`, `top_k`, and `seed`. Ordinary chat
+defaults to greedy decoding. With `qwen38.chat.publisher_defaults` enabled,
+thinking uses temperature 1.0, top-p 0.95, and top-k 20. Instruct mode uses
+0.7, 0.8, and 20. A deployment default overrides the corresponding profile
+field, and an explicit request value overrides both. A null request field
+inherits. The request nonce supplies the seed when both levels omit it.
+Duplicate sampling fields and out-of-range values fail at admission.
 
-Other client fields pass through without adding generation behavior. In
-particular, this policy does not implement `stop`, presence/frequency penalties,
-or `response_format` constraints. The server's
-[HTTP profile](https://rocm.github.io/hrx-system/loom/serving/http-profiles/#request-compatibility)
-documents native controls, nullable defaults, and accepted compatibility fields.
+The sampler accepts the neutral values for `min_p` (0), `presence_penalty` (0),
+`frequency_penalty` (0), and `repetition_penalty` (1). Other values receive a
+diagnostic before generation. The Qwen policy ignores the `stop` and
+`response_format` compatibility fields. [HTTP request compatibility](https://rocm.github.io/hrx-system/loom/serving/http-profiles/#request-compatibility)
 
 Tool declarations are prompt data, not an execution allowlist. The string
 `tool_choice: "none"` suppresses the tool token through the model's sampling
@@ -149,10 +158,7 @@ speculation catalog past the enlarged policy directory, preserves existing
 policies, and leaves newly admitted policies empty. A zero-byte payload keeps
 the ordinary layout. This adds no device allocation or runtime-side model schema.
 
-Shared storage writers describe allocations and row views in caller-owned
-tables. Model preparation computes extents, and the native materializer owns
-the actual allocations. Each source documents its record layout and update
-contract; descriptor-only tests cover large extents without creating payloads.
+Qwen preparation describes device allocations in its allocation table. It passes the byte ranges for control, attention, input tokens, and progress to the shared resident storage writer. The native materializer creates the device allocations and views. [Resident storage](../resident_storage.loom)
 
 Runner imports enqueue target, proposal, verification, catch-up, and feedback
 work. Completion edges determine when mutable work has retired and when
@@ -228,16 +234,72 @@ height, width, plane count, and cohort size to the composing model's
 `qwen38_vision_projector` command. The prepare host owns stage compilation and
 reuse. `vision_prepare.loom` binds the `vision` parameter scope through the
 model's `weights.loom` placement policy and returns exact service ceilings.
-The model supplies its name and feature width.
+Preparation reads the component name and feature width from the same checkpoint
+provider that the device command uses. That width travels in the component state
+to forecasting and batch planning.
 
-`vision_control.loom` tags compatible projections, consumes the native packer's
-canonical directory, describes disjoint F32 feature ranges, and hands execution
-to the runner. Cohort admission accounts for both patch rows and prepared upload
-bytes. Compatible projections share linear and feed-forward weight reads while
-attention stays within each image or frame pair. Forecasting uses the same
-workspace query as the device command and includes retained features plus one
-shared output root. Native serving keeps those roots alive until their consumers
-finish. These providers add no extra upload copy or completion wait.
+A model using the 27-layer GGUF encoder supplies three constants in
+`qwen38_vision_checkpoint()` and selects an attention schedule when it
+composes the projector. The family command binds the named weights at their
+original element types and extents, resizes the input planes, alternates the
+F32 residuals through all 27 blocks, and writes the trained merger output.
+The request supplies the image geometry. Each resize workgroup filters 32
+adjacent columns across one or more 16-row bands. Larger batches assign more
+bands or planes to each group. Within a plane, the group reuses its filter
+tables and the same on-chip panel for both filter axes.
+
+For small images, one workgroup normalizes each patch row. Larger images and
+batches reuse those groups across rows, preserving the 256-thread reduction
+order within each row. Learned positions restart at each image boundary.
+[Projector command](vision_projector.loom), [encoder entries](vision_encoder.loom), [workgroup grids](vision_grid.loom)
+
+| Checkpoint | Matrix and activation storage | Patch weight storage | F32 features per merged row | Head groups |
+| --- | --- | --- | ---: | --- |
+| Qwen3.8-27B | F16 | F16 | 5,120 | Serial |
+| Qwen3.8-Flash-Next | BF16 | F32 | 2,560 | Parallel |
+
+Each schedule processes four groups of four attention heads per image or
+frame pair. Serial execution reuses one K/V bank after each group finishes.
+Parallel execution gives the groups separate banks and launches them together.
+Either schedule accepts F16 or BF16 matrices. Both retain the output order
+and share weights across the independent images in a cohort. [Serial schedule](vision_attention_serial.loom), [parallel schedule](vision_attention_parallel.loom)
+
+The encoder consumes two temporal patch weights for 16×16 spatial patches and
+27 blocks with 16 heads of 72 channels and a 4,304-channel feed-forward
+layer. The final projection maps four 1,152-channel patches to one feature
+row. Its weight shape is `[feature_width, 4608]`, with one F32 bias per
+output channel. Feature widths divisible by 128 fit the same tiled launch.
+The F16 Qwen3.5-35B-A3B and BF16 Qwen3.6-35B-A3B projectors use 2,048
+output channels. The same command runs the Ornith 1.5 122B and 9B GGUF
+projectors at their trained widths of 3,072 and 4,096. A decoder that
+consumes intermediate vision layers also needs its command to publish those
+trained outputs.
+
+Feature width determines one storage choice. For example, a 2,048-channel
+output holds 2,048 floats per merged row, while its four patch residuals
+occupy 4,608 floats. The command uses a second private residual buffer of
+the size returned by the workspace query. At widths of 4,608 or greater,
+the output allocation can host those residuals until the merger writes its
+final features. [Workspace calculation](../../../motif/vision/qwen3_8/workspace.loom)
+
+`vision_control.loom` tags compatible projections and consumes the native
+packer's directory. A packed cohort uses the shared image provider to describe
+contiguous F32 feature rows, submit the device work, and release the completed
+batch. [Image provider](../image.loom)
+
+A cohort groups pictures by their processed height, width, and plane count.
+Their source sizes, pixel formats, and orientations can differ. For example,
+three pictures resized to 288 × 416 each yield 468 patch rows and 117 decoder
+rows. The linear and feed-forward layers can use one weight tile across the
+boundary between two pictures. Attention stays inside each picture. Its
+features begin at rows 0, 117, and 234 in request order. Pictures with
+different processed shapes enter separate cohorts and keep their place in the
+conversation.
+
+Admission accounts for patch rows and prepared upload bytes. Forecasting
+uses the same workspace query as the device command and includes retained
+features plus one shared output root. Native serving keeps those roots alive
+until their consumers finish.
 
 The [tests](test/) use the real native chat caller, small tokenizers, and VM
 checks for source-defined packet and streaming contracts. Learned service

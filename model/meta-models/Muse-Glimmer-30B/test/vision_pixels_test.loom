@@ -1,0 +1,147 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl readonly @text.image.resize.shape(%request: buffer) -> (i32, i32, i32)
+
+template.decl @text.image.resize.packet(%filter: index, %request: buffer, %plane_count: index, %width: i32, %height: i32) -> (buffer)
+
+kernel.decl @muse_vision_pixels() launch(%with_video: i1, %input: buffer, %grid: view<3xi32>, %patches: buffer)
+
+// Prefix the VM planner's packet with its native finite upload range.
+func.def @pack(%request: buffer, %output: buffer) {
+  %planes, %width, %height = func.call readonly @text.image.resize.shape(%request) : (buffer) -> (i32, i32, i32)
+  %count = index.cast %planes : i32 to index
+  %lanczos = index.constant 3 : index
+  %packet = template.apply<@text.image.resize.packet>(%lanczos, %request, %count, %width, %height) : (index, buffer, index, i32, i32) -> (buffer)
+  %origin = index.constant 0 : offset
+  %c16 = index.constant 16 : offset
+  %start = scalar.constant 16 : i64
+  %length = buffer.length %packet
+  %bytes = index.cast %length : offset to i64
+  %range = buffer.view %output[%origin] : buffer -> view<2xi64>
+  view.store %start, %range[0] : i64, view<2xi64>
+  view.store %bytes, %range[1] : i64, view<2xi64>
+  buffer.copy %packet[%origin], %output[%c16], %length
+  func.return
+}
+
+// A two-pixel RGBA plane has an invisible red pixel and an opaque cyan one.
+func.def @prepare(%output: buffer) {
+  %request = buffer.constant bytes("01000000010000000100000050000000080000002000000060000000700000000100000002000000010000000200000001000000010000006000000008000000040000000000000000000000000000001c0000001c0000000000000000000000c82850000080ffff0000000000000000") : buffer
+  func.call @pack(%request, %output) : (buffer, buffer)
+  func.return
+}
+
+// Two one-pixel RGBA frames in one native projection, opaque red then green.
+func.def @prepare_pair(%output: buffer) {
+  %request = buffer.constant bytes("01000000020000000100000080000000080000002000000090000000b0000000010000000100000001000000010000000100000001000000900000000400000004000000000000000000000000000000010000000100000001000000010000000100000001000000a000000004000000040000000000000000000000000000001c0000001c0000000000000000000000ff0000ff00000000000000000000000000ff00ff000000000000000000000000") : buffer
+  func.call @pack(%request, %output) : (buffer, buffer)
+  func.return
+}
+
+command.def @resize() launch(%packet: buffer, %grid: buffer, %patches: buffer) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<3xi32>
+  %enabled = scalar.constant true : i1
+  kernel.launch @muse_vision_pixels(%enabled, %packet, %shape, %patches) : (i1, buffer, view<3xi32>, buffer)
+  command.return
+}
+
+// Independent Pillow Lanczos rows after compositing on white. Each row is
+// constant vertically. Check every F16 sample in checkpoint patch order.
+func.def @reference(%packet: buffer, %grid: buffer, %patches: buffer) {
+  %expected = buffer.constant bytes("fffffffffffffff7e7d6c4b19d8976624e3b29180800000000000000fffffffffffffffbf3eae1d8cec4bbb1a79e958c847c756f6a65615dffffffffffffffffffffffffffffffffffffffffffffffffffffffff") : buffer
+  %origin = index.constant 0 : offset
+  %rows = buffer.view %expected[%origin] : buffer -> view<3x28xi8>
+  %output = buffer.view %patches[%origin] : buffer -> view<2x2x3x14x14xf16>
+  %shape = buffer.view %grid[%origin] : buffer -> view<3xi32>
+  %grid_size = scalar.constant 2 : i32
+  view.store %grid_size, %shape[0] : i32, view<3xi32>
+  view.store %grid_size, %shape[1] : i32, view<3xi32>
+  %single = scalar.constant 1 : i32
+  view.store %single, %shape[2] : i32, view<3xi32>
+  %first = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %side = index.constant 14 : index
+  %count = index.constant 2352 : index
+  %scale = scalar.constant 127.5 : f32
+  %unit = scalar.constant 1.0 : f32
+  scf.for %index = [%first to %count step %c1] {
+    %x = index.rem %index, %side : index
+    %row = index.div %index, %side : index
+    %y = index.rem %row, %side : index
+    %plane = index.div %row, %side : index
+    %channel = index.rem %plane, %c3 : index
+    %patch = index.div %plane, %c3 : index
+    %column = index.rem %patch, %c2 : index
+    %band = index.div %patch, %c2 : index
+    %global_x = index.madd %column, %side, %x : index
+    %byte = view.load %rows[%channel, %global_x] : view<3x28xi8> -> i8
+    %word = scalar.extui %byte : i8 to i32
+    %sample = scalar.uitofp %word : i32 to f32
+    %scaled = scalar.divf %sample, %scale : f32
+    %normalized = scalar.subf %scaled, %unit : f32
+    %half = scalar.fptrunc %normalized : f32 to f16
+    view.store %half, %output[%band, %column, %channel, %y, %x] : f16, view<2x2x3x14x14xf16>
+  }
+  func.return
+}
+
+check.scenario public @transparent_pixels_to_patches {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %packet = check.generate.fill value(0) : tensor<4096xi8>
+    check.generate<@prepare>(%packet) : (tensor<4096xi8>) -> ()
+    %grid = check.generate.fill value(-1) : tensor<3xi32>
+    %patches = check.generate.fill value(-7.0) : tensor<2353xf16>
+    check.compare<@resize, @reference>(%packet, %grid, %patches) : (tensor<4096xi8>, tensor<3xi32>, tensor<2353xf16>) -> () {
+      check.expect.bitwise actual(%grid) expected(%grid) : tensor<3xi32>
+      check.expect.bitwise actual(%patches) expected(%patches) : tensor<2353xf16>
+    }
+  }
+  check.return
+}
+
+// Every 14x14 patch contains the first RGB triplet followed by the second.
+// Each pure color survives filtering at any scale.
+func.def @pair_reference(%packet: buffer, %grid: buffer, %patches: buffer) {
+  %origin = index.constant 0 : offset
+  %shape = buffer.view %grid[%origin] : buffer -> view<3xi32>
+  %c2 = scalar.constant 2 : i32
+  view.store %c2, %shape[0] : i32, view<3xi32>
+  view.store %c2, %shape[1] : i32, view<3xi32>
+  view.store %c2, %shape[2] : i32, view<3xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %green = index.constant 4 : index
+  %channels = index.constant 6 : index
+  %planes = index.constant 24 : index
+  %plane_bytes = index.constant 392 : offset
+  %high = scalar.constant 1.0 : f16
+  %low = scalar.constant -1.0 : f16
+  scf.for %plane = [%c0 to %planes step %c1] {
+    %channel = index.rem %plane, %channels : index
+    %first_red = index.cmp eq, %channel, %c0 : index
+    %second_green = index.cmp eq, %channel, %green : index
+    %full = scalar.ori %first_red, %second_green : i1
+    %value = scf.select %full, %high, %low : f16
+    %start = index.scale %plane, %plane_bytes : index, offset -> offset
+    buffer.fill %value, %patches[%start], %plane_bytes : f16
+  }
+  func.return
+}
+
+check.scenario public @two_frames_per_patch {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %packet = check.generate.fill value(0) : tensor<4096xi8>
+    check.generate<@prepare_pair>(%packet) : (tensor<4096xi8>) -> ()
+    %grid = check.generate.fill value(-1) : tensor<3xi32>
+    %patches = check.generate.fill value(-7.0) : tensor<4705xf16>
+    check.compare<@resize, @pair_reference>(%packet, %grid, %patches) : (tensor<4096xi8>, tensor<3xi32>, tensor<4705xf16>) -> () {
+      check.expect.bitwise actual(%grid) expected(%grid) : tensor<3xi32>
+      check.expect.bitwise actual(%patches) expected(%patches) : tensor<4705xf16>
+    }
+  }
+  check.return
+}

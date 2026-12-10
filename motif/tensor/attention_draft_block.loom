@@ -1,0 +1,138 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Compute one 128-channel query against a 2,048-position sliding history and
+// its entire noncausal proposal block (one to sixteen rows). Each of the
+// 32 query heads shares an F16 K/V head with three others. Retained context
+// uses the caller's page map. The proposal-private planes are densely packed.
+// The 256-thread workgroup covers one query head and one proposal position.
+func.decl @sequence_resident_physical_token(%page: index, %logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
+
+template.decl @attention.draft_block_f16(%capacity: index, %begin: index, %block_length: index, %token: index, %head: index, %position: index, %absolute: index, %logical: index, %pool: index, %page: index, %map_origin: offset, %key_origin: offset, %rows: buffer, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer)
+
+template.def<@attention.draft_block_f16> device @draft_block_f16(%capacity: index, %begin: index, %block_length: index, %token: index, %head: index, %position: index, %absolute: index, %logical: index, %pool: index, %page: index, %map_origin: offset, %key_origin: offset, %rows: buffer, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer) {
+  %thread = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %head_channels = index.constant 128 : index
+  %threads = index.constant 256 : index
+  %width = target.subgroup.size : index
+  %channels_per_lane = index.div %head_channels, %width : index
+  %subgroups = index.div %threads, %width : index
+  %window_tail = index.constant 2047 : index
+  %c0_0 = scalar.constant 0.0 : f32
+  %c0_0_2 = vector.splatf 0.0 : vector<[%channels_per_lane]xf32>
+  %negative = scalar.constant -inf : f32
+  %scale = scalar.constant 0.088388347648318447 : f32
+  %origin = index.constant 0 : offset
+  %channel = index.mul %lane, %channels_per_lane : index
+  %kv_head = index.div %head, %c4 : index
+  %earliest = index.max %absolute, %window_tail : index
+  %start = index.sub %earliest, %window_tail : index
+  %history = index.sub %position, %start : index
+  %visible_value = index.add %history, %block_length : index
+  %visible = index.assume %visible_value [range(%visible_value, 1, 2063)] : index
+  %paged = index.cmp ne, %pool, %c0 : index
+  %storage = scf.select %paged, %pool, %logical : index
+  %token_bytes = index.constant 2048 : offset
+  %plane_bytes = index.scale %storage, %token_bytes : index, offset -> offset
+  %value_origin = index.add %key_origin, %plane_bytes : offset
+  %block_value_origin = index.scale %capacity, %token_bytes : index, offset -> offset
+  %q = buffer.view %query[%origin] : buffer -> view<[%capacity]x32x128xf32>
+  %block_k = buffer.view %block_cache[%origin] : buffer -> view<[%capacity]x8x128xf16>
+  %block_v = buffer.view %block_cache[%block_value_origin] : buffer -> view<[%capacity]x8x128xf16>
+  %context_k = buffer.view %context[%key_origin] : buffer -> view<[%storage]x8x128xf16>
+  %context_v = buffer.view %context[%value_origin] : buffer -> view<[%storage]x8x128xf16>
+  %y = buffer.view %output[%origin] : buffer -> view<[%capacity]x32x128xf32>
+  %query_values = vector.load %q[%token, %head, %channel] : view<[%capacity]x32x128xf32> -> vector<[%channels_per_lane]xf32>
+  %score_bytes = index.constant 8256 : offset
+  %head_bytes = index.constant 512 : offset
+  %partial_bytes = index.scale %subgroups, %head_bytes : index, offset -> offset
+  %scores = buffer.alloca<workgroup> align(16) %score_bytes : buffer
+  %partials = buffer.alloca<workgroup> align(16) %partial_bytes : buffer
+  %score_view = buffer.view %scores[%origin] : buffer -> view<2064xf32>
+  %partial_view = buffer.view %partials[%origin] : buffer -> view<[%subgroups]x128xf32>
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.for %key = [%wave to %visible step %subgroups] {
+    %old = index.cmp ult, %key, %history : index
+    %key_values = scf.if %old -> (vector<[%channels_per_lane]xf16>) {
+      %logical_value = index.add %start, %key : index
+      %logical_position = index.assume %logical_value [ge(%logical_value, 0), lt(%logical_value, %logical)] : index
+      %physical_value = func.call @sequence_resident_physical_token(%page, %logical, %rows, %map_origin, %logical_position, %pool) : (index, index, buffer, offset, index, index) -> (index)
+      %physical = index.assume %physical_value [ge(%physical_value, 0), lt(%physical_value, %storage)] : index
+      %values = vector.load %context_k[%physical, %kv_head, %channel] : view<[%storage]x8x128xf16> -> vector<[%channels_per_lane]xf16>
+      scf.yield %values : vector<[%channels_per_lane]xf16>
+    } else {
+      %within = index.sub %key, %history : index
+      %block_token_value = index.add %begin, %within : index
+      %block_token = index.assume %block_token_value [ge(%block_token_value, 0), lt(%block_token_value, %capacity)] : index
+      %values = vector.load %block_k[%block_token, %kv_head, %channel] : view<[%capacity]x8x128xf16> -> vector<[%channels_per_lane]xf16>
+      scf.yield %values : vector<[%channels_per_lane]xf16>
+    }
+    %key_f32 = vector.extf %key_values : vector<[%channels_per_lane]xf16> to vector<[%channels_per_lane]xf32>
+    %products = vector.mulf %query_values, %key_f32 : vector<[%channels_per_lane]xf32>
+    %partial = vector.reduce<addf> %products, %c0_0 : vector<[%channels_per_lane]xf32>, f32
+    %dot = kernel.subgroup.reduce<addf> %partial : f32
+    %score = scalar.mulf %dot, %scale : f32
+    scf.if %leader {
+      view.store %score, %score_view[%key] : f32, view<2064xf32>
+    }
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %local_max = scf.for %key = [%thread to %visible step %threads](%maximum = %negative : f32) -> (f32) {
+    %score = view.load %score_view[%key] : view<2064xf32> -> f32
+    %next = scalar.maxnumf %score, %maximum : f32
+    scf.yield %next : f32
+  }
+  %maximum = kernel.workgroup.reduce<maxnumf> %local_max : f32
+  %local_sum = scf.for %key = [%thread to %visible step %threads](%sum = %c0_0 : f32) -> (f32) {
+    %score = view.load %score_view[%key] : view<2064xf32> -> f32
+    %centered = scalar.subf %score, %maximum : f32
+    %weight = scalar.expf<afn> %centered : f32
+    view.store %weight, %score_view[%key] : f32, view<2064xf32>
+    %next = scalar.addf %sum, %weight : f32
+    scf.yield %next : f32
+  }
+  %sum = kernel.workgroup.reduce<addf> %local_sum : f32
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %accumulated = scf.for %key = [%wave to %visible step %subgroups](%acc = %c0_0_2 : vector<[%channels_per_lane]xf32>) -> (vector<[%channels_per_lane]xf32>) {
+    %old = index.cmp ult, %key, %history : index
+    %value_values = scf.if %old -> (vector<[%channels_per_lane]xf16>) {
+      %logical_value = index.add %start, %key : index
+      %logical_position = index.assume %logical_value [ge(%logical_value, 0), lt(%logical_value, %logical)] : index
+      %physical_value = func.call @sequence_resident_physical_token(%page, %logical, %rows, %map_origin, %logical_position, %pool) : (index, index, buffer, offset, index, index) -> (index)
+      %physical = index.assume %physical_value [ge(%physical_value, 0), lt(%physical_value, %storage)] : index
+      %values = vector.load %context_v[%physical, %kv_head, %channel] : view<[%storage]x8x128xf16> -> vector<[%channels_per_lane]xf16>
+      scf.yield %values : vector<[%channels_per_lane]xf16>
+    } else {
+      %within = index.sub %key, %history : index
+      %block_token_value = index.add %begin, %within : index
+      %block_token = index.assume %block_token_value [ge(%block_token_value, 0), lt(%block_token_value, %capacity)] : index
+      %values = vector.load %block_v[%block_token, %kv_head, %channel] : view<[%capacity]x8x128xf16> -> vector<[%channels_per_lane]xf16>
+      scf.yield %values : vector<[%channels_per_lane]xf16>
+    }
+    %values_f32 = vector.extf %value_values : vector<[%channels_per_lane]xf16> to vector<[%channels_per_lane]xf32>
+    %weight = view.load %score_view[%key] : view<2064xf32> -> f32
+    %weight_vector = vector.splat %weight : vector<[%channels_per_lane]xf32>
+    %product = vector.mulf<contract> %values_f32, %weight_vector : vector<[%channels_per_lane]xf32>
+    %next = vector.addf<contract> %product, %acc : vector<[%channels_per_lane]xf32>
+    scf.yield %next : vector<[%channels_per_lane]xf32>
+  }
+  vector.store %accumulated, %partial_view[%wave, %channel] : vector<[%channels_per_lane]xf32>, view<[%subgroups]x128xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %first_wave = index.cmp eq, %wave, %c0 : index
+  scf.if %first_wave {
+    %total = scf.for %part = [%c0 to %subgroups step %c1](%acc = %c0_0_2 : vector<[%channels_per_lane]xf32>) -> (vector<[%channels_per_lane]xf32>) unroll {
+      %partial = vector.load %partial_view[%part, %channel] : view<[%subgroups]x128xf32> -> vector<[%channels_per_lane]xf32>
+      %next = vector.addf %acc, %partial : vector<[%channels_per_lane]xf32>
+      scf.yield %next : vector<[%channels_per_lane]xf32>
+    }
+    %normalizer = vector.splat %sum : vector<[%channels_per_lane]xf32>
+    %normalized = vector.divf %total, %normalizer : vector<[%channels_per_lane]xf32>
+    vector.store %normalized, %y[%token, %head, %channel] : vector<[%channels_per_lane]xf32>, view<[%capacity]x32x128xf32>
+  }
+  template.return
+}

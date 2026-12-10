@@ -1,0 +1,140 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Project a tile of selected activation rows against one vocabulary chunk.
+// Each slot names an input row or carries the input row count to skip that
+// destination. A live slot writes its scores and one (F32 bits, I32 token ID)
+// pair. Ties choose the lowest vocabulary ID. An empty chunk or one with
+// only NaNs yields (-inf, INT_MAX). Physical columns beyond the vocabulary
+// receive the padding score and never participate in selection.
+//
+// The caller supplies the first output span and a chunk in [0, chunks). Each workgroup
+// contains ceil(width / 1024) logical groups of 32 lanes. The input width is
+// in elements. Chunk rows and stripe rows specialize at preparation, with
+// whole stripes per chunk. The two output views can have nonzero origins.
+
+template.decl @ggml.q8_1_planar.gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+
+func.decl @ggml_q8_1_planar_project_rows32(%format: index, %width: index, %tile_rows: index, %group: index, %channel: index, %load_weight: i1, %activation: vector<[%tile_rows]x32xi8>, %scales: vector<[%tile_rows]xf32>, %code_sums: vector<[%tile_rows]xf32>, %weight: buffer) -> (f32)
+
+func.decl pure @selection_argmax_f32_pair(%best_score: f32, %best_id: i32, %score: f32, %id: i32) -> (f32, i32)
+
+template.decl @ggml.q8_1_planar.vocabulary(%format: index, %width: index, %vocabulary: index, %chunks: index, %chunk_rows: index, %stripe: index, %tile: index, %spans: index, %tokens: index, %pitch: index, %input_rows: vector<[%tile]xindex>, %first_span: index, %chunk: index, %input: buffer, %weights: buffer, %partials: view<[%spans]x[%chunks]x2xi32>, %logits: view<[%spans]x[%pitch]xf32>)
+
+template.def<@ggml.q8_1_planar.vocabulary> device @project_vocabulary(%format: index, %width: index, %vocabulary: index, %chunks: index, %chunk_rows: index, %stripe: index, %tile: index, %spans: index, %tokens: index, %pitch: index, %input_rows: vector<[%tile]xindex>, %first_span: index, %chunk: index, %input: buffer, %weights: buffer, %partials: view<[%spans]x[%chunks]x2xi32>, %logits: view<[%spans]x[%pitch]xf32>) where [range(%width, 32, 32768), multiple_of(%width, 32), range(%tile, 1, 32), power_of_two(%tile), gt(%stripe, 0), le(%stripe, %chunk_rows), multiple_of(%chunk_rows, %stripe)] {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %lanes = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %f32_bytes = index.constant 4 : offset
+  %initial_sum = scalar.constant 0.0 : f32
+  %padding_score = scalar.constant -3.0000000000000001e+38 : f32
+  %empty_score = scalar.constant -inf : f32
+  %empty_id = scalar.constant 2147483647 : i32
+  %item = kernel.workitem.id<x> : index
+  %lane = index.rem %item, %lanes : index
+  %wave = index.div %item, %lanes : index
+  %items = kernel.workgroup.size<x> : index
+  %waves = index.div %items, %lanes : index
+  %first_row = index.mul %chunk, %chunk_rows : index
+  %groups = index.div %width, %lanes : index
+  %live_group = index.cmp ult, %item, %groups : index
+  %lanes_per_span = index.div %lanes, %tile : index
+  %local_span = index.div %lane, %lanes_per_span : index
+  %within = index.rem %lane, %lanes_per_span : index
+  %publishes = index.cmp eq, %within, %c0 : index
+  // One extra F32 per span offsets neighboring rows in workgroup memory.
+  %ld_pitch = index.add %stripe, %c1 : index
+  %slots = index.mul %ld_pitch, %tile : index
+  %elements = index.mul %waves, %slots : index
+  %storage_bytes = index.scale %elements, %f32_bytes : index, offset -> offset
+  %storage = buffer.alloca<workgroup> align(16) %storage_bytes : buffer
+  %parts = buffer.view %storage[%origin] : buffer -> view<[%waves]x[%tile]x[%ld_pitch]xf32>
+  // Keep the activation bank in registers across every stripe of this chunk.
+  %activation, %scales, %sums = template.apply<@ggml.q8_1_planar.gather_rows32>(%tile, %tokens, %input_rows, %groups, %item, %input) : (index, index, vector<[%tile]xindex>, index, index, buffer) -> (vector<[%tile]x32xi8>, vector<[%tile]xf32>, vector<[%tile]xf32>)
+  %stripes = index.div %chunk_rows, %stripe : index
+  %winner_count = index.mul %stripes, %tile : index
+  %pair_bytes = index.constant 8 : offset
+  %winner_bytes = index.scale %winner_count, %pair_bytes : index, offset -> offset
+  %winner_scratch = buffer.alloca<workgroup> align(16) %winner_bytes : buffer
+  %stripe_winners = buffer.view %winner_scratch[%origin] : buffer -> view<[%stripes]x[%tile]x2xi32>
+  scf.for %base = [%c0 to %chunk_rows step %stripe] {
+    %first = index.add %first_row, %base : index
+    scf.for %r = [%c0 to %stripe step %c1] {
+      %channel = index.add %first, %r : index
+      %in_vocab = index.cmp ult, %channel, %vocabulary : index
+      %load = scalar.andi %in_vocab, %live_group : i1
+      %reduced = func.call @ggml_q8_1_planar_project_rows32(%format, %width, %tile, %item, %channel, %load, %activation, %scales, %sums, %weights) : (index, index, index, index, index, i1, vector<[%tile]x32xi8>, vector<[%tile]xf32>, vector<[%tile]xf32>, buffer) -> (f32)
+      scf.if %publishes {
+        %wave_index, %span_index = index.assume %wave, %local_span [lt(%wave, %waves), lt(%local_span, %tile)] : index, index
+        view.store %reduced, %parts[%wave_index, %span_index, %r] : f32, view<[%waves]x[%tile]x[%ld_pitch]xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Each logical group publishes contiguous vocabulary scores for one span.
+    scf.for %slot = [%wave to %tile step %waves] {
+      %source_row = vector.extract %input_rows[%slot] : vector<[%tile]xindex> -> index
+      %selected = index.cmp ult, %source_row, %tokens : index
+      %destination = index.add %first_span, %slot : index
+      %has_span = index.cmp ult, %destination, %spans : index
+      %live = scalar.andi %selected, %has_span : i1
+      %local_max, %local_id = scf.for %r = [%lane to %stripe step %lanes](%high = %empty_score : f32, %high_id = %empty_id : i32) -> (f32, i32) {
+        %total = scf.for %w = [%c0 to %waves step %c1](%acc = %initial_sum : f32) -> (f32) {
+          %part = view.load %parts[%w, %slot, %r] : view<[%waves]x[%tile]x[%ld_pitch]xf32> -> f32
+          %next = scalar.addf %acc, %part : f32
+          scf.yield %next : f32
+        }
+        %row = index.add %first, %r : index
+        %valid = index.cmp ult, %row, %vocabulary : index
+        %has_column = index.cmp ult, %row, %pitch : index
+        %write_score = scalar.andi %live, %has_column : i1
+        scf.if %write_score {
+          %span, %column = index.assume %destination, %row [lt(%destination, %spans), lt(%row, %pitch)] : index, index
+          %score = scf.select %valid, %total, %padding_score : f32
+          view.store %score, %logits[%span, %column] : f32, view<[%spans]x[%pitch]xf32>
+        }
+        %row_id = index.cast %row : index to i32
+        %value = scf.select %valid, %total, %empty_score : f32
+        %id = scf.select %valid, %row_id, %empty_id : i32
+        %next_value, %next_id = func.call pure @selection_argmax_f32_pair(%high, %high_id, %value, %id) : (f32, i32, f32, i32) -> (f32, i32)
+        scf.yield %next_value, %next_id : f32, i32
+      }
+      %maximum = kernel.subgroup.reduce<maxnumf> %local_max {cluster_size = 32} : f32
+      %equal = scalar.cmpf oeq, %local_max, %maximum : f32
+      %eligible = scf.select %equal, %local_id, %empty_id : i32
+      %winner = kernel.subgroup.reduce<minsi> %eligible {cluster_size = 32} : i32
+      %leader = index.cmp eq, %lane, %c0 : index
+      scf.if %leader {
+        %bits = scalar.bitcast %maximum : f32 to i32
+        %record = vector.from_elements %bits, %winner : vector<2xi32>
+        %stripe_value = index.div %base, %stripe : index
+        %position = index.assume %stripe_value [lt(%stripe_value, %stripes)] : index
+        vector.store %record, %stripe_winners[%position, %slot, %c0] : vector<2xi32>, view<[%stripes]x[%tile]x2xi32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  %owned_slot = index.rem %item, %tile : index
+  %owned_row = vector.extract %input_rows[%owned_slot] : vector<[%tile]xindex> -> index
+  %selected = index.cmp ult, %owned_row, %tokens : index
+  %my_span = index.add %first_span, %owned_slot : index
+  %has_span = index.cmp ult, %my_span, %spans : index
+  %live = scalar.andi %selected, %has_span : i1
+  %owner = index.cmp ult, %item, %tile : index
+  %writer = scalar.andi %owner, %live : i1
+  scf.if %writer {
+    %slot, %span, %chunk_index = index.assume %item, %my_span, %chunk [lt(%item, %tile), lt(%my_span, %spans), lt(%chunk, %chunks)] : index, index, index
+    %best, %id = scf.for %position = [%c0 to %stripes step %c1](%high = %empty_score : f32, %high_id = %empty_id : i32) -> (f32, i32) {
+      %record = vector.load %stripe_winners[%position, %slot, %c0] : view<[%stripes]x[%tile]x2xi32> -> vector<2xi32>
+      %bits = vector.extract %record[0] : vector<2xi32> -> i32
+      %row_id = vector.extract %record[1] : vector<2xi32> -> i32
+      %score = scalar.bitcast %bits : i32 to f32
+      %next_value, %next_id = func.call pure @selection_argmax_f32_pair(%high, %high_id, %score, %row_id) : (f32, i32, f32, i32) -> (f32, i32)
+      scf.yield %next_value, %next_id : f32, i32
+    }
+    %bits = scalar.bitcast %best : f32 to i32
+    %result = vector.from_elements %bits, %id : vector<2xi32>
+    vector.store %result, %partials[%span, %chunk_index, %c0] : vector<2xi32>, view<[%spans]x[%chunks]x2xi32>
+  }
+  template.return
+}

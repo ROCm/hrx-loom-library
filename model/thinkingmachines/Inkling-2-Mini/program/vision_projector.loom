@@ -1,0 +1,110 @@
+kernel.decl @inkling_vision_patch_pixels(%rows: i32, %units: i32) launch(%batch: buffer, %normalized: buffer)
+
+kernel.decl @inkling_vision_patch_position(%rows: i32, %units: i32) launch(%batch: buffer, %positions: buffer, %class_embedding: buffer, %class_position: buffer, %output: buffer)
+
+kernel.decl @inkling_vision_patch_linear(%rows: i32) launch(%shape: buffer, %patches: buffer, %filter: buffer, %output: buffer)
+
+kernel.decl @inkling_vision_linear(%rows: i32, %grid_columns: index) launch(%shape: buffer, %encoder: i32, %inputs: index, %output_columns: index, %activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @inkling_vision_residual(%values: i32, %units: i32) launch(%merged: buffer, %hidden: buffer, %update: buffer, %scale: buffer)
+
+kernel.decl @inkling_vision_gelu(%values: i32, %units: i32) launch(%merged: buffer, %encoder: i32, %x: buffer)
+
+kernel.decl @inkling_vision_merge(%values: i32, %units: i32) launch(%count: buffer, %hidden: buffer, %packed: buffer, %out: buffer)
+
+kernel.decl @inkling_vision_pack(%pairs: i32, %units: i32) launch(%merged: buffer, %batch: buffer, %query: buffer, %key: buffer, %value: buffer, %packed: buffer)
+
+kernel.decl @inkling_vision_matrix_attention(%rows: i32, %units: i32) launch(%merged: buffer, %packed: buffer, %output: buffer)
+
+kernel.decl @inkling_vision_norm(%rows: i32) launch(%input: buffer, %gain: buffer, %bias: buffer, %output: buffer)
+
+// Every input resolution uses the same command and trained weights.
+// All 23 encoder layers reuse the same activation workspace.
+command.def public @inkling_project_pixels() launch(%weights: buffer, %input: buffer, %out: buffer) {
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+  %channels_per_row = index.constant 1024 : index
+  %feature_width = index.constant 2304 : index
+  %expansion = index.constant 4096 : index
+  %row_offset = index.constant 24 : offset
+  %shape = buffer.view %input[%row_offset] : buffer -> view<1xi32>
+  %merged_rows = view.load %shape[0] : view<1xi32> -> i32
+  %quad = scalar.constant 4 : i32
+  %encoder = scalar.constant 1 : i32
+  %merger = scalar.constant 0 : i32
+  %patches = scalar.muli %merged_rows, %quad : i32
+  %patch_rows = scalar.addi %patches, %encoder : i32
+  %pairs_per_row = scalar.constant 512 : i32
+  %rotations = scalar.muli %patch_rows, %pairs_per_row : i32
+  %narrow = scalar.constant 1024 : i32
+  %intermediate = scalar.constant 4096 : i32
+  %channels = scalar.muli %patch_rows, %narrow : i32
+  %ffn = scalar.muli %patch_rows, %intermediate : i32
+  %merged_columns = scalar.muli %merged_rows, %intermediate : i32
+  // A full 256-token image has 1,024 patches and one class row. Each narrow
+  // buffer holds 1,025 x 1,024 F32 values. The FFN expands by four.
+  %row_bytes = index.constant 4198400 : offset
+  %hidden = buffer.alloca<global> align(256) %row_bytes : buffer
+  %norm = buffer.alloca<global> align(256) %row_bytes : buffer
+  %q = buffer.alloca<global> align(256) %row_bytes : buffer
+  %k = buffer.alloca<global> align(256) %row_bytes : buffer
+  %v = buffer.alloca<global> align(256) %row_bytes : buffer
+  %tmp = buffer.alloca<global> align(256) %row_bytes : buffer
+  %ffn_bytes = index.constant 16793600 : offset
+  %wide = buffer.alloca<global> align(256) %ffn_bytes : buffer
+  %patch_embd_weight = command.parameter %weights, "v.patch_embd.weight" : view<1024x3x20x20xf32>
+  %position_embd_weight = command.parameter %weights, "v.position_embd.weight" : view<1024x1024xf32>
+  %class_embd = command.parameter %weights, "v.class_embd" : view<1024xf32>
+  %class_position_embd_weight = command.parameter %weights, "v.class_position_embd.weight" : view<1024xf32>
+  kernel.launch @inkling_vision_patch_pixels[%patch_rows, %units](%input, %wide) : [i32, i32](buffer, buffer)
+  kernel.launch @inkling_vision_patch_linear[%patch_rows](%shape, %wide, %patch_embd_weight, %tmp) : [i32](view<1xi32>, buffer, view<1024x3x20x20xf32>, buffer)
+  kernel.launch @inkling_vision_patch_position[%patch_rows, %units](%input, %position_embd_weight, %class_embd, %class_position_embd_weight, %tmp) : [i32, i32](buffer, view<1024x1024xf32>, view<1024xf32>, view<1024xf32>, buffer)
+  %pre_ln_weight = command.parameter %weights, "v.pre_ln.weight" : view<1024xf32>
+  %pre_ln_bias = command.parameter %weights, "v.pre_ln.bias" : view<1024xf32>
+  kernel.launch @inkling_vision_norm[%patch_rows](%tmp, %pre_ln_weight, %pre_ln_bias, %hidden) : [i32](buffer, view<1024xf32>, view<1024xf32>, buffer)
+
+  %first = index.constant 0 : index
+  %layers = index.constant 23 : index
+  %c1 = index.constant 1 : index
+  scf.for %layer = [%first to %layers step %c1] unroll {
+    %ln1_weight = command.parameter %weights, "v.blk.{}.ln1.weight"[%layer] : view<1024xf32>
+    %ln1_bias = command.parameter %weights, "v.blk.{}.ln1.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_norm[%patch_rows](%hidden, %ln1_weight, %ln1_bias, %norm) : [i32](buffer, view<1024xf32>, view<1024xf32>, buffer)
+    %attn_q_weight = command.parameter %weights, "v.blk.{}.attn_q.weight"[%layer] : view<1024x1024xbf16>
+    %attn_q_bias = command.parameter %weights, "v.blk.{}.attn_q.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %channels_per_row](%shape, %encoder, %channels_per_row, %channels_per_row, %norm, %attn_q_weight, %attn_q_bias, %q) : [i32, index](view<1xi32>, i32, index, index, buffer, view<1024x1024xbf16>, view<1024xf32>, buffer)
+    %attn_k_weight = command.parameter %weights, "v.blk.{}.attn_k.weight"[%layer] : view<1024x1024xbf16>
+    %attn_k_bias = command.parameter %weights, "v.blk.{}.attn_k.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %channels_per_row](%shape, %encoder, %channels_per_row, %channels_per_row, %norm, %attn_k_weight, %attn_k_bias, %k) : [i32, index](view<1xi32>, i32, index, index, buffer, view<1024x1024xbf16>, view<1024xf32>, buffer)
+    %attn_v_weight = command.parameter %weights, "v.blk.{}.attn_v.weight"[%layer] : view<1024x1024xbf16>
+    %attn_v_bias = command.parameter %weights, "v.blk.{}.attn_v.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %channels_per_row](%shape, %encoder, %channels_per_row, %channels_per_row, %norm, %attn_v_weight, %attn_v_bias, %v) : [i32, index](view<1xi32>, i32, index, index, buffer, view<1024x1024xbf16>, view<1024xf32>, buffer)
+    kernel.launch @inkling_vision_pack[%rotations, %units](%shape, %input, %q, %k, %v, %wide) : [i32, i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_vision_matrix_attention[%patch_rows, %units](%shape, %wide, %tmp) : [i32, i32](view<1xi32>, buffer, buffer)
+    %attn_out_weight = command.parameter %weights, "v.blk.{}.attn_out.weight"[%layer] : view<1024x1024xbf16>
+    %attn_out_bias = command.parameter %weights, "v.blk.{}.attn_out.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %channels_per_row](%shape, %encoder, %channels_per_row, %channels_per_row, %tmp, %attn_out_weight, %attn_out_bias, %norm) : [i32, index](view<1xi32>, i32, index, index, buffer, view<1024x1024xbf16>, view<1024xf32>, buffer)
+    %ls1_weight = command.parameter %weights, "v.blk.{}.ls1.weight"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_residual[%channels, %units](%shape, %hidden, %norm, %ls1_weight) : [i32, i32](view<1xi32>, buffer, buffer, view<1024xf32>)
+    %ln2_weight = command.parameter %weights, "v.blk.{}.ln2.weight"[%layer] : view<1024xf32>
+    %ln2_bias = command.parameter %weights, "v.blk.{}.ln2.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_norm[%patch_rows](%hidden, %ln2_weight, %ln2_bias, %norm) : [i32](buffer, view<1024xf32>, view<1024xf32>, buffer)
+    %ffn_up_weight = command.parameter %weights, "v.blk.{}.ffn_up.weight"[%layer] : view<4096x1024xbf16>
+    %ffn_up_bias = command.parameter %weights, "v.blk.{}.ffn_up.bias"[%layer] : view<4096xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %expansion](%shape, %encoder, %channels_per_row, %expansion, %norm, %ffn_up_weight, %ffn_up_bias, %wide) : [i32, index](view<1xi32>, i32, index, index, buffer, view<4096x1024xbf16>, view<4096xf32>, buffer)
+    kernel.launch @inkling_vision_gelu[%ffn, %units](%shape, %encoder, %wide) : [i32, i32](view<1xi32>, i32, buffer)
+    %ffn_down_weight = command.parameter %weights, "v.blk.{}.ffn_down.weight"[%layer] : view<1024x4096xbf16>
+    %ffn_down_bias = command.parameter %weights, "v.blk.{}.ffn_down.bias"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_linear[%patch_rows, %channels_per_row](%shape, %encoder, %expansion, %channels_per_row, %wide, %ffn_down_weight, %ffn_down_bias, %tmp) : [i32, index](view<1xi32>, i32, index, index, buffer, view<1024x4096xbf16>, view<1024xf32>, buffer)
+    %ls2_weight = command.parameter %weights, "v.blk.{}.ls2.weight"[%layer] : view<1024xf32>
+    kernel.launch @inkling_vision_residual[%channels, %units](%shape, %hidden, %tmp, %ls2_weight) : [i32, i32](view<1xi32>, buffer, buffer, view<1024xf32>)
+  }
+
+  kernel.launch @inkling_vision_merge[%merged_columns, %units](%shape, %hidden, %input, %norm) : [i32, i32](view<1xi32>, buffer, buffer, buffer)
+  %mm_1_weight = command.parameter %weights, "mm.1.weight" : view<4096x4096xbf16>
+  kernel.launch @inkling_vision_linear[%merged_rows, %expansion](%shape, %merger, %expansion, %expansion, %norm, %mm_1_weight, %mm_1_weight, %tmp) : [i32, index](view<1xi32>, i32, index, index, buffer, view<4096x4096xbf16>, view<4096x4096xbf16>, buffer)
+  kernel.launch @inkling_vision_gelu[%merged_columns, %units](%shape, %merger, %tmp) : [i32, i32](view<1xi32>, i32, buffer)
+  %mm_2_weight = command.parameter %weights, "mm.2.weight" : view<2304x4096xbf16>
+  kernel.launch @inkling_vision_linear[%merged_rows, %feature_width](%shape, %merger, %expansion, %feature_width, %tmp, %mm_2_weight, %mm_2_weight, %out) : [i32, index](view<1xi32>, i32, index, index, buffer, view<2304x4096xbf16>, view<2304x4096xbf16>, buffer)
+  command.return
+}

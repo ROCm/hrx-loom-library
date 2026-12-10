@@ -1,0 +1,167 @@
+// Resident half-bit panel layouts for wave32 matrix projections.
+//
+// The input panel is 64x64 I16. Four-value stores use rows 0..63 and columns
+// 0..60 divisible by four, at column XOR ((row & 7)*8).
+// block_row is a multiple of 16, lane_row is 0..15, and fragment column is
+// one of 0,16,32,48. Matrix interpretation belongs to the precision provider.
+//
+// Weight panels have stage_rows rows and 64 I16 columns. Producers rotate each
+// row by (row % 8)*8 modulo 64. Actual callers use 128 or 192 rows. Every fetched
+// panel is reused across the caller's row/output tile before being overwritten.
+// Both layouts preserve the original half bits and use no padded global tensor.
+//
+// Callers provide workgroup-local storage, complete panel publication before
+// reads, and a barrier before reuse. These helpers allocate no memory and do
+// not introduce barriers, conversion, or a launch ABI.
+
+func.def public inline @tensor_matrix_panel_input_store(%stage: buffer, %row: index, %column: index, %values: vector<4xi16>) {
+  %origin = index.constant 0 : offset
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %local = buffer.assume.memory_space<workgroup> %stage : buffer
+  %view = buffer.view %local[%origin] : buffer -> view<64x64xi16>
+  %row_lane = index.andi %row, %c7 : index
+  %rotation = index.mul %row_lane, %c8 : index
+  %physical = index.xori %column, %rotation : index
+  vector.store %values, %view[%row, %physical] : vector<4xi16>, view<64x64xi16>
+  func.return
+}
+
+// The two columns locate the aligned halves of one logical K interval after
+// the caller's row swizzle. A replicated-K lane reads both. A split-K lane
+// reads its half once and can supply it in either half of the product carrier.
+func.def inline @tensor_matrix_panel_read_fragment(%elements: index, %rows: index, %stage: buffer, %row: index, %low_column: index, %high_column: index) -> (vector<16xi16>) {
+  %origin = index.constant 0 : offset
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %local = buffer.assume.memory_space<workgroup> %stage : buffer
+  %view = buffer.view %local[%origin] : buffer -> view<[%rows]x64xi16>
+  %split = index.cmp eq, %elements, %c8 : index
+  %first, %second = scf.if %split -> (vector<8xi16>, vector<8xi16>) {
+    %lane = kernel.subgroup.lane.id : index
+    %upper = index.cmp uge, %lane, %c16 : index
+    %column = scf.select %upper, %high_column, %low_column : index
+    %half = vector.load %view[%row, %column] : view<[%rows]x64xi16> -> vector<8xi16>
+    scf.yield %half, %half : vector<8xi16>, vector<8xi16>
+  } else {
+    %low = vector.load %view[%row, %low_column] : view<[%rows]x64xi16> -> vector<8xi16>
+    %high = vector.load %view[%row, %high_column] : view<[%rows]x64xi16> -> vector<8xi16>
+    scf.yield %low, %high : vector<8xi16>, vector<8xi16>
+  }
+  %values = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+  func.return %values : vector<16xi16>
+}
+
+func.def public inline @tensor_matrix_panel_input_fragment(%elements: index, %stage: buffer, %block_row: index, %lane_row: index, %column: index) -> (vector<16xi16>) {
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %rows = index.constant 64 : index
+  %row = index.add %block_row, %lane_row : index
+  %row_lane = index.andi %lane_row, %c7 : index
+  %rotation = index.mul %row_lane, %c8 : index
+  %second = index.add %column, %c8 : index
+  %physical0 = index.xori %column, %rotation : index
+  %physical1 = index.xori %second, %rotation : index
+  %values = func.call @tensor_matrix_panel_read_fragment(%elements, %rows, %stage, %row, %physical0, %physical1) : (index, index, buffer, index, index, index) -> (vector<16xi16>)
+  func.return %values : vector<16xi16>
+}
+
+// Load a complete 16x16 left tile from resident row-major half values.
+// The typed fragment load selects the native K interval and its memory layout.
+// Split-K lanes repeat their eight values in the fixed panel_product carrier.
+func.def public inline @tensor_matrix_panel_load_lhs(%elements: index, %bf16: i1, %rows: index, %columns: index, %stage: buffer, %row: index, %column: index) -> (vector<16xi16>) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %local = buffer.assume.memory_space<workgroup> %stage : buffer
+  %bits = scf.if %bf16 -> (vector<[%elements]xi16>) {
+    %view = buffer.view %local[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+    %loaded = vector.fragment.load<lhs> %view[%row, %column] shape [%tile, %tile] : view<[%rows]x[%columns]xbf16> -> vector<[%elements]xbf16>
+    %payload = vector.bitcast %loaded : vector<[%elements]xbf16> to vector<[%elements]xi16>
+    scf.yield %payload : vector<[%elements]xi16>
+  } else {
+    %view = buffer.view %local[%origin] : buffer -> view<[%rows]x[%columns]xf16>
+    %loaded = vector.fragment.load<lhs> %view[%row, %column] shape [%tile, %tile] : view<[%rows]x[%columns]xf16> -> vector<[%elements]xf16>
+    %payload = vector.bitcast %loaded : vector<[%elements]xf16> to vector<[%elements]xi16>
+    scf.yield %payload : vector<[%elements]xi16>
+  }
+  %split = index.cmp eq, %elements, %c8 : index
+  %values = scf.if %split -> (vector<16xi16>) {
+    %half = vector.slice %bits[%c0] : vector<[%elements]xi16> -> vector<8xi16>
+    %packet = vector.concat<0> %half, %half : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+    scf.yield %packet : vector<16xi16>
+  } else {
+    %packet = vector.slice %bits[%c0] : vector<[%elements]xi16> -> vector<16xi16>
+    scf.yield %packet : vector<16xi16>
+  }
+  func.return %values : vector<16xi16>
+}
+
+func.def public inline @tensor_matrix_panel_weight_fragment(%elements: index, %stage_rows: index, %stage: buffer, %row: index, %fragment_column: index) -> (vector<16xi16>) {
+  %c8 = index.constant 8 : index
+  %c64 = index.constant 64 : index
+  %row_lane = index.rem %row, %c8 : index
+  %rotation = index.mul %row_lane, %c8 : index
+  %low_column0 = index.add %fragment_column, %rotation : index
+  %low_column_raw = index.rem %low_column0, %c64 : index
+  %low_column = index.assume %low_column_raw [range(%low_column_raw, 0, 56), multiple_of(%low_column_raw, 8)] : index
+  %logical_high_column = index.add %fragment_column, %c8 : index
+  %high_column0 = index.add %logical_high_column, %rotation : index
+  %high_column_raw = index.rem %high_column0, %c64 : index
+  %high_column = index.assume %high_column_raw [range(%high_column_raw, 0, 56), multiple_of(%high_column_raw, 8)] : index
+  %values = func.call @tensor_matrix_panel_read_fragment(%elements, %stage_rows, %stage, %row, %low_column, %high_column) : (index, index, buffer, index, index, index) -> (vector<16xi16>)
+  func.return %values : vector<16xi16>
+}
+
+// Round four F32 activation values as they enter the resident panel.
+func.def public inline @tensor_matrix_round_packet(%bf16: i1, %values: vector<4xf32>) -> (vector<4xi16>) {
+  %bits = scf.if %bf16 -> (vector<4xi16>) {
+    %rounded = vector.fptrunc %values : vector<4xf32> to vector<4xbf16>
+    %result = vector.bitcast %rounded : vector<4xbf16> to vector<4xi16>
+    scf.yield %result : vector<4xi16>
+  } else {
+    %rounded = vector.fptrunc %values : vector<4xf32> to vector<4xf16>
+    %result = vector.bitcast %rounded : vector<4xf16> to vector<4xi16>
+    scf.yield %result : vector<4xi16>
+  }
+  func.return %bits : vector<4xi16>
+}
+
+// Each carrier has sixteen half-width slots. Split-K waves consume the lower
+// eight in lanes 0..15 and the upper eight in lanes 16..31. Replicated-K waves
+// consume all sixteen. The target layout supplies the native operand width.
+func.def public inline @tensor_matrix_panel_product(%elements: index, %bf16: i1, %left: vector<16xi16>, %right: vector<16xi16>, %accumulator: vector<8xf32>) -> (vector<8xf32>) {
+  %tile = index.constant 16 : index
+  %c0 = index.constant 0 : index
+  %lane = kernel.subgroup.lane.id : index
+  %upper_half = index.cmp uge, %lane, %tile : index
+  %half_offset = index.sub %tile, %elements : index
+  %a, %b = scf.if %upper_half -> (vector<[%elements]xi16>, vector<[%elements]xi16>) {
+    %a = vector.slice %left[%half_offset] : vector<16xi16> -> vector<[%elements]xi16>
+    %b = vector.slice %right[%half_offset] : vector<16xi16> -> vector<[%elements]xi16>
+    scf.yield %a, %b : vector<[%elements]xi16>, vector<[%elements]xi16>
+  } else {
+    %a = vector.slice %left[%c0] : vector<16xi16> -> vector<[%elements]xi16>
+    %b = vector.slice %right[%c0] : vector<16xi16> -> vector<[%elements]xi16>
+    scf.yield %a, %b : vector<[%elements]xi16>, vector<[%elements]xi16>
+  }
+  %result = scf.if %bf16 -> (vector<8xf32>) {
+    %left_values = vector.bitcast %a : vector<[%elements]xi16> to vector<[%elements]xbf16>
+    %right_values = vector.bitcast %b : vector<[%elements]xi16> to vector<[%elements]xbf16>
+    %lhs = vector.fragment<lhs> %left_values shape [%tile, %tile] : vector<[%elements]xbf16>
+    %rhs = vector.fragment<rhs> %right_values shape [%tile, %tile] : vector<[%elements]xbf16>
+    %initial = vector.fragment<init> %accumulator shape [%tile, %tile] : vector<8xf32>
+    %product = vector.mma %lhs, %rhs, %initial : vector<[%elements]xbf16>, vector<[%elements]xbf16>, vector<8xf32>
+    scf.yield %product : vector<8xf32>
+  } else {
+    %left_values = vector.bitcast %a : vector<[%elements]xi16> to vector<[%elements]xf16>
+    %right_values = vector.bitcast %b : vector<[%elements]xi16> to vector<[%elements]xf16>
+    %lhs = vector.fragment<lhs> %left_values shape [%tile, %tile] : vector<[%elements]xf16>
+    %rhs = vector.fragment<rhs> %right_values shape [%tile, %tile] : vector<[%elements]xf16>
+    %initial = vector.fragment<init> %accumulator shape [%tile, %tile] : vector<8xf32>
+    %product = vector.mma %lhs, %rhs, %initial : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+    scf.yield %product : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}

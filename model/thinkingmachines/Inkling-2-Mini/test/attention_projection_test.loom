@@ -1,0 +1,164 @@
+config.decl @inkling.weights.publisher : i1
+
+func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
+
+kernel.decl @inkling_attention_project(%rows: index) launch(%live: buffer, %q: buffer, %k: buffer, %v: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %gw: buffer, %rw: buffer, %out: buffer)
+
+kernel.decl @inkling_attention_bf16_rows(%rows: index) launch(%live: buffer, %q: buffer, %k: buffer, %v: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %gw: buffer, %rw: buffer, %out: buffer)
+
+kernel.decl @inkling_attention_bf16_matrix(%rows: index) launch(%live: buffer, %q: buffer, %k: buffer, %v: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %gw: buffer, %rw: buffer, %out: buffer)
+
+command.def @project() launch(%live: buffer, %q: buffer, %k: buffer, %v: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %gw: buffer, %rw: buffer, %out: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %publisher = config.get @inkling.weights.publisher : i1
+  scf.if %publisher {
+    kernel.launch @inkling_attention_bf16_rows[%rows](%live, %q, %k, %v, %qw, %kw, %vw, %gw, %rw, %out) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_attention_bf16_matrix[%rows](%live, %q, %k, %v, %qw, %kw, %vw, %gw, %rw, %out) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @inkling_attention_project[%rows](%live, %q, %k, %v, %qw, %kw, %vw, %gw, %rw, %out) : [index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+// Four K32-spaced impulses make the same exactly representable projection in
+// each encoding. A 78,336-byte shift advances by 32 Q8_0 or 17 BF16 rows,
+// so the five weight windows may overlap while remaining distinguishable.
+// Compare every live output and the sentinel tail for 0, 1, 4, 5, and 17 rows.
+func.def @make_impulses(%trial: index, %live: buffer, %weights: buffer) {
+  %o = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %scale_stride = index.constant 17 : index
+  %byte_stride = index.constant 34 : index
+  %period = index.constant 5 : index
+  %count = index.constant 3200 : index
+  %small = index.cmp ult, %trial, %c2 : index
+  %many = index.add %trial, %c2 : index
+  %last = index.cmp eq, %trial, %c4 : index
+  %two_tiles = index.constant 17 : index
+  %matrix_rows = scf.select %last, %two_tiles, %many : index
+  %rows = scf.select %small, %trial, %matrix_rows : index
+  %word = index.cast %rows : index to i32
+  %extent = buffer.view %live[%o] : buffer -> view<1xi32>
+  view.store %word, %extent[0] : i32, view<1xi32>
+  %publisher = config.get @inkling.weights.publisher : i1
+  %block_width = index.constant 32 : index
+  %unit = scalar.constant 1 : i8
+  scf.for %row = [%c0 to %count step %c1] {
+    %within = index.rem %row, %period : index
+    %scale = index.add %within, %c1 : index
+    %integer = index.cast %scale : index to i32
+    %f = scalar.sitofp %integer : i32 to f16
+    scf.for %block = [%c0 to %c4 step %c1] {
+      scf.if %publisher {
+        %table = buffer.view %weights[%o] : buffer -> view<3200x2304xbf16>
+        %column = index.mul %block, %block_width : index
+        %gain = scalar.sitofp %integer : i32 to bf16
+        view.store %gain, %table[%row, %column] : bf16, view<3200x2304xbf16>
+      } else {
+        %scales = buffer.view %weights[%o] : buffer -> view<3200x1224xf16>
+        %bytes = buffer.view %weights[%o] : buffer -> view<3200x2448xi8>
+        %scale_index = index.mul %block, %scale_stride : index
+        %code_index = index.madd %block, %byte_stride, %c2 : index
+        view.store %f, %scales[%row, %scale_index] : f16, view<3200x1224xf16>
+        view.store %unit, %bytes[%row, %code_index] : i8, view<3200x2448xi8>
+      }
+    }
+  }
+  func.return
+}
+
+func.def inline @expect_segment(%live: index, %base: index, %length: index, %origin_row: index, %input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %x = buffer.view %input[%origin] : buffer -> view<18x2304xbf16>
+  %y = buffer.view %output[%origin] : buffer -> view<18x8576xbf16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %period = index.constant 5 : index
+  %blocks = index.constant 4 : index
+  %block_width = index.constant 32 : index
+  %initial_sum = scalar.constant 0.0 : f32
+  %rows = index.assume %live [range(%live, 0, 18)] : index
+  scf.for %r = [%c0 to %rows step %c1] {
+    %activation = scf.for %block = [%c0 to %blocks step %c1](%sum = %initial_sum : f32) -> (f32) {
+      %k = index.mul %block, %block_width : index
+      %word = view.load %x[%r, %k] : view<18x2304xbf16> -> bf16
+      %coefficient = scalar.extf %word : bf16 to f32
+      %next = scalar.addf %sum, %coefficient : f32
+      scf.yield %next : f32
+    }
+    scf.for %j = [%c0 to %length step %c1] {
+      %row = index.add %origin_row, %j : index
+      %residue = index.rem %row, %period : index
+      %gain = index.add %residue, %c1 : index
+      %int_gain = index.cast %gain : index to i32
+      %scale = scalar.sitofp %int_gain : i32 to f32
+      %product = scalar.mulf %activation, %scale : f32
+      %bf = scalar.fptrunc %product : f32 to bf16
+      %column = index.add %base, %j : index
+      view.store %bf, %y[%r, %column] : bf16, view<18x8576xbf16>
+    }
+  }
+  func.return
+}
+
+func.def @reference(%live: buffer, %q: buffer, %k: buffer, %v: buffer, %qw: buffer, %kw: buffer, %vw: buffer, %gw: buffer, %rw: buffer, %out: buffer) {
+  %o = index.constant 0 : offset
+  %extent = buffer.view %live[%o] : buffer -> view<1xi32>
+  %word = view.load %extent[0] : view<1xi32> -> i32
+  %n = index.cast %word : i32 to index
+  %q_start = index.constant 0 : index
+  %k_start = index.constant 3072 : index
+  %v_start = index.constant 4096 : index
+  %gate_start = index.constant 5120 : index
+  %relative_start = index.constant 8192 : index
+  %wide = index.constant 3072 : index
+  %kv = index.constant 1024 : index
+  %rel = index.constant 384 : index
+  %c0 = index.constant 0 : index
+  %publisher = config.get @inkling.weights.publisher : i1
+  %bf16_rows = index.constant 17 : index
+  %q8_rows = index.constant 32 : index
+  %window1 = scf.select %publisher, %bf16_rows, %q8_rows : index
+  %window2 = index.add %window1, %window1 : index
+  %window3 = index.add %window2, %window1 : index
+  %window4 = index.add %window3, %window1 : index
+  func.call @expect_segment(%n, %q_start, %wide, %c0, %q, %out) : (index, index, index, index, buffer, buffer)
+  func.call @expect_segment(%n, %k_start, %kv, %window1, %k, %out) : (index, index, index, index, buffer, buffer)
+  func.call @expect_segment(%n, %v_start, %kv, %window2, %v, %out) : (index, index, index, index, buffer, buffer)
+  func.call @expect_segment(%n, %gate_start, %wide, %window3, %q, %out) : (index, index, index, index, buffer, buffer)
+  func.call @expect_segment(%n, %relative_start, %rel, %window4, %q, %out) : (index, index, index, index, buffer, buffer)
+  func.return
+}
+
+func.def @weight_pitch() -> (index) {
+  %publisher = config.get @inkling.weights.publisher : i1
+  %bf16_bytes = index.constant 4608 : index
+  %q8_bytes = index.constant 2448 : index
+  %pitch = scf.select %publisher, %bf16_bytes, %q8_bytes : index
+  func.return %pitch : index
+}
+
+check.scenario public @attention_inputs {
+  check.trial[5](%trial: index, %entropy: check.entropy) {
+    %live = check.generate.fill value(-1) : tensor<1xi32>
+    %q = check.generate.iota offset(1.0) step(1.0) period(7) : tensor<18x2304xbf16>
+    %k = check.generate.iota offset(11.0) step(-1.0) period(7) : tensor<18x2304xbf16>
+    %v = check.generate.iota offset(-9.0) step(1.0) period(7) : tensor<18x2304xbf16>
+    %pitch = check.generate<@weight_pitch>() : () -> (index)
+    %table = check.generate.fill value(0) : tensor<3200x[%pitch]xi8>
+    check.generate<@make_impulses>(%trial, %live, %table) : (index, tensor<1xi32>, tensor<3200x[%pitch]xi8>) -> ()
+    %qw = check.tensor.view %table offset(0) : tensor<3200x[%pitch]xi8> -> tensor<3072x[%pitch]xi8>
+    %kw = check.tensor.view %table offset(78336) : tensor<3200x[%pitch]xi8> -> tensor<1024x[%pitch]xi8>
+    %vw = check.tensor.view %table offset(156672) : tensor<3200x[%pitch]xi8> -> tensor<1024x[%pitch]xi8>
+    %gw = check.tensor.view %table offset(235008) : tensor<3200x[%pitch]xi8> -> tensor<3072x[%pitch]xi8>
+    %rw = check.tensor.view %table offset(313344) : tensor<3200x[%pitch]xi8> -> tensor<384x[%pitch]xi8>
+    %out = check.generate.fill value(-512.0) : tensor<18x8576xbf16>
+    check.compare<@project, @reference>(%live, %q, %k, %v, %qw, %kw, %vw, %gw, %rw, %out) : (tensor<1xi32>, tensor<18x2304xbf16>, tensor<18x2304xbf16>, tensor<18x2304xbf16>, tensor<3072x[%pitch]xi8>, tensor<1024x[%pitch]xi8>, tensor<1024x[%pitch]xi8>, tensor<3072x[%pitch]xi8>, tensor<384x[%pitch]xi8>, tensor<18x8576xbf16>) -> () {
+      check.expect.bitwise actual(%out) expected(%out) : tensor<18x8576xbf16>
+    }
+  }
+  check.return
+}

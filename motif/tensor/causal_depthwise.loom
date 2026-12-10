@@ -1,0 +1,126 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Four-tap depthwise convolution followed by SiLU. One x workgroup row
+// owns a token. Within its span the input supplies earlier samples. A
+// resumed span takes missing samples from three saved rows, oldest first.
+// A fresh span uses zero. The caller selects the history and publishes any
+// new history after all readers finish. Input and output are disjoint.
+// The caller supplies 0 <= position <= token < tokens, with position zero
+// at the first row of each span.
+//
+// Launch 256 threads along x and channel_workers workgroups along y.
+// Channels specialize to a positive multiple of 2,048. Short packets put
+// one channel on each lane. Longer packets amortize the span lookup across
+// eight channels per lane and distribute the strips across available groups.
+func.def public pure inline @convolution.causal_silu4.channel_workers(%tokens: index, %channels: index) -> (index) {
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %lanes = index.constant 256 : index
+  %threshold = index.constant 64 : index
+  %channel_groups = index.div %channels, %lanes : index
+  %strips = index.div %channel_groups, %c8 : index
+  %budget = index.mul %channel_groups, %threshold : index
+  %nonzero = index.max %tokens, %c1 : index
+  %per_token = index.div %budget, %nonzero : index
+  %positive = index.max %per_token, %c1 : index
+  %workers = index.min %strips, %positive : index
+  %short = index.cmp ult, %tokens, %threshold : index
+  %groups = scf.select %short, %channel_groups, %workers : index
+  func.return %groups : index
+}
+
+template.decl @convolution.causal_silu4_f32(%tokens: index, %channels: index, %token: index, %position: index, %fresh: i1, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>)
+
+template.decl @convolution.causal_silu4.channels_f32(%tokens: index, %channels: index, %count: index, %token: index, %position: index, %fresh: i1, %first: index, %stride: index, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>)
+
+template.decl @convolution.causal_silu4.tile_f32(%tokens: index, %channels: index, %count: index, %token: index, %position: index, %fresh: i1, %first: index, %stride: index, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>, %interior: i1)
+
+template.def<@convolution.causal_silu4_f32> device @causal_silu4_f32(%tokens: index, %channels: index, %token: index, %position: index, %fresh: i1, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>) where [gt(%channels, 0), multiple_of(%channels, 2048)] {
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %threshold = index.constant 64 : index
+  %lanes = index.constant 256 : index
+  %id = kernel.workitem.id<x> : index
+  %lane = index.assume %id [range(%id, 0, 255)] : index
+  %group = kernel.workgroup.id<y> : index
+  %short = index.cmp ult, %tokens, %threshold : index
+  scf.if %short {
+    %first = index.madd %group, %lanes, %lane : index
+    template.apply<@convolution.causal_silu4.channels_f32>(%tokens, %channels, %c1, %token, %position, %fresh, %first, %lanes, %input, %history, %weights, %output) : (index, index, index, index, index, i1, index, index, view<[%tokens]x[%channels]xf32>, view<3x[%channels]xf32>, view<[%channels]x4xf32>, view<[%tokens]x[%channels]xf32>)
+  } else {
+    %width = index.mul %c8, %lanes : index
+    %strips = index.div %channels, %width : index
+    %groups = kernel.workgroup.count<y> : index
+    scf.for %strip = [%group to %strips step %groups] {
+      %first = index.madd %strip, %width, %lane : index
+      template.apply<@convolution.causal_silu4.channels_f32>(%tokens, %channels, %c8, %token, %position, %fresh, %first, %lanes, %input, %history, %weights, %output) : (index, index, index, index, index, i1, index, index, view<[%tokens]x[%channels]xf32>, view<3x[%channels]xf32>, view<[%channels]x4xf32>, view<[%tokens]x[%channels]xf32>)
+    }
+  }
+  template.return
+}
+
+// Split once per strip so the interior path loads all four samples directly.
+template.def<@convolution.causal_silu4.channels_f32> device @causal_silu4_channels_f32(%tokens: index, %channels: index, %count: index, %token: index, %position: index, %fresh: i1, %first: index, %stride: index, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>) {
+  %c3 = index.constant 3 : index
+  %interior = index.cmp uge, %position, %c3 : index
+  scf.if %interior {
+    %yes = scalar.constant true : i1
+    template.apply<@convolution.causal_silu4.tile_f32>(%tokens, %channels, %count, %token, %position, %fresh, %first, %stride, %input, %history, %weights, %output, %yes) : (index, index, index, index, index, i1, index, index, view<[%tokens]x[%channels]xf32>, view<3x[%channels]xf32>, view<[%channels]x4xf32>, view<[%tokens]x[%channels]xf32>, i1)
+  } else {
+    %no = scalar.constant false : i1
+    template.apply<@convolution.causal_silu4.tile_f32>(%tokens, %channels, %count, %token, %position, %fresh, %first, %stride, %input, %history, %weights, %output, %no) : (index, index, index, index, index, i1, index, index, view<[%tokens]x[%channels]xf32>, view<3x[%channels]xf32>, view<[%channels]x4xf32>, view<[%tokens]x[%channels]xf32>, i1)
+  }
+  template.return
+}
+
+template.def<@convolution.causal_silu4.tile_f32> device @causal_silu4_tile_f32(%tokens: index, %channels: index, %count: index, %token: index, %position: index, %fresh: i1, %first: index, %stride: index, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>, %interior: i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c0_0 = scalar.constant 0.0 : f32
+  %init = vector.splat %c0_0 : vector<[%count]xf32>
+  %values = scf.for %i = [%c0 to %count step %c1](%bank = %init : vector<[%count]xf32>) -> (vector<[%count]xf32>) unroll {
+    %delta = index.mul %i, %stride : index
+    %address = index.add %first, %delta : index
+    %channel = index.assume %address [ge(%address, 0), lt(%address, %channels)] : index
+    %sum = scf.for %tap = [%c0 to %c3 step %c1](%acc = %c0_0 : f32) -> (f32) unroll {
+      %back = index.sub %c3, %tap : index
+      %available = index.cmp uge, %position, %back : index
+      %in_span = scalar.ori %interior, %available : i1
+      %x = scf.if %in_span -> (f32) {
+        %prior = index.sub %token, %back : index
+        %row = index.assume %prior [ge(%prior, 0), lt(%prior, %tokens)] : index
+        %v = view.load %input[%row, %channel] : view<[%tokens]x[%channels]xf32> -> f32
+        scf.yield %v : f32
+      } else {
+        %prefix = scf.if %fresh -> (f32) {
+          scf.yield %c0_0 : f32
+        } else {
+          %prior = index.add %tap, %position : index
+          %row = index.assume %prior [range(%prior, 0, 2)] : index
+          %v = view.load %history[%row, %channel] : view<3x[%channels]xf32> -> f32
+          scf.yield %v : f32
+        }
+        scf.yield %prefix : f32
+      }
+      %w = view.load %weights[%channel, %tap] : view<[%channels]x4xf32> -> f32
+      %partial = scalar.fmaf %w, %x, %acc : f32
+      scf.yield %partial : f32
+    }
+    %current = view.load %input[%token, %channel] : view<[%tokens]x[%channels]xf32> -> f32
+    %w = view.load %weights[%channel, %c3] : view<[%channels]x4xf32> -> f32
+    %complete = scalar.fmaf %w, %current, %sum : f32
+    %value = scalar.siluf<afn> %complete : f32
+    %next = vector.insert %value into %bank[%i] : f32, vector<[%count]xf32>
+    scf.yield %next : vector<[%count]xf32>
+  }
+  scf.for %i = [%c0 to %count step %c1] unroll {
+    %delta = index.mul %i, %stride : index
+    %address = index.add %first, %delta : index
+    %channel = index.assume %address [ge(%address, 0), lt(%address, %channels)] : index
+    %value = vector.extract %values[%i] : vector<[%count]xf32> -> f32
+    view.store %value, %output[%token, %channel] : f32, view<[%tokens]x[%channels]xf32>
+  }
+  template.return
+}

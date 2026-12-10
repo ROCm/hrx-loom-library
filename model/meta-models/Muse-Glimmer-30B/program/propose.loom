@@ -1,0 +1,152 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @muse.pool : index
+
+config.decl @muse.pages : index
+
+config.decl @muse.proposal_slots : index
+
+config.decl @muse.draft_depth : index
+
+command.decl @muse_dflash_transform(%capacity: index, %owners: index, %width: index, %logical: index, %pool: index, %first_plane: index, %rows: i32, %panel_rows: i32) launch(%embedding_source: buffer, %kv_source: buffer, %draft: buffer, %live: view<1xi32>, %padded: view<1xi32>, %ids: buffer, %destinations: buffer, %phases: buffer, %entries: buffer, %directory: buffer, %cache: buffer, %output: buffer)
+
+command.decl @muse_pack(%schedule: i32, %width: index) launch(%live: view<1xi32>, %input: buffer, %scales: buffer, %packed: buffer)
+
+command.decl @muse_project(%tile: index, %format: index, %contract: i1, %width: index, %columns: index, %grid: i32) launch(%rows: view<1xi32>, %packed: buffer, %scales: buffer, %weight: buffer, %logits: buffer)
+
+kernel.decl @muse_dflash_packet(%spans: i32) launch(%epoch: buffer, %tokens: buffer, %entries: buffer, %anchors: buffer, %ids: buffer, %destinations: buffer, %phases: buffer, %counts: buffer)
+
+kernel.decl @muse_dflash_score_rows(%depth: i32, %owners: i32) launch(%normalized: buffer, %compact: buffer)
+
+kernel.decl @muse_dflash_publish(%owners: i32) launch(%epoch_arg: buffer, %entries: buffer, %selected: buffer, %tokens: buffer)
+
+kernel.decl @muse_dflash_top16_partial(%rows: index) launch(%live: view<1xi32>, %logits: buffer, %partial_scores: buffer, %partial_ids: buffer)
+
+kernel.decl @muse_dflash_top16_merge(%rows: index) launch(%partial_scores: buffer, %partial_ids: buffer, %scores: buffer, %ids: buffer)
+
+kernel.decl @muse_dflash_chain(%owners: index) launch(%header_arg: view<10xi32>, %anchors: buffer, %candidates: buffer, %unary: buffer, %hidden: buffer, %predecessors: buffer, %successors: buffer, %out: buffer)
+
+kernel.decl @muse_shape_logits(%rows: index, %columns: index) launch(%live: view<1xi32>, %columns_arg: index, %logits: buffer)
+
+// The VM queues this program only when the epoch contains trained offers.
+// Every owner receives one anchor and its requested number of guesses. The
+// verification target retains sole authority over which tokens are published.
+command.def public @propose() launch(%embedding_source: buffer, %head_source: buffer, %kv_source: buffer, %draft: buffer, %epoch: buffer, %tokens: buffer, %directory: buffer, %cache: buffer, %counts: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %one32 = scalar.constant 1 : i32
+  %pool = config.get @muse.pool : index
+  %pages = config.get @muse.pages : index
+  %page = index.constant 16 : index
+  %logical = index.mul %pages, %page : index
+  %owner_slots = config.get @muse.proposal_slots : index
+  %maximum_depth = config.get @muse.draft_depth : index
+  %max_width = index.add %maximum_depth, %c1 : index
+  %max_rows = index.mul %owner_slots, %max_width : index
+  %round = index.constant 63 : index
+  %tile = index.constant 64 : index
+  %end = index.add %max_rows, %round : index
+  %tiles = index.div %end, %tile : index
+  %capacity = index.mul %tiles, %tile : index
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %span_count = view.load %header[2] : view<10xi32> -> i32
+  %owner_count = view.load %header[4] : view<10xi32> -> i32
+  %depth = view.load %header[5] : view<10xi32> -> i32
+  %valid_owners = scalar.assume %owner_count [range(%owner_count, 1, 4096)] : i32
+  %valid_depth = scalar.assume %depth [range(%depth, 1, 15)] : i32
+  %width32 = scalar.addi %valid_depth, %one32 : i32
+  %rows = scalar.muli %valid_owners, %width32 : i32
+  %scores = scalar.muli %valid_owners, %valid_depth : i32
+  %limit = scalar.constant 63 : i32
+  %size = scalar.constant 64 : i32
+  %row_end = scalar.addi %rows, %limit : i32
+  %row_tiles = scalar.divui %row_end, %size : i32
+  %panel_rows = scalar.muli %row_tiles, %size : i32
+  %score_end = scalar.addi %scores, %limit : i32
+  %score_tiles = scalar.divui %score_end, %size : i32
+  %panel_scores = scalar.muli %score_tiles, %size : i32
+  %crossover = scalar.constant 32 : i32
+  %narrow = scalar.cmpi ule, %scores, %crossover : i32
+  %scheduled = scf.select %narrow, %scores, %panel_scores : i32
+  %few_rows = scalar.cmpi ule, %rows, %crossover : i32
+  %scheduled_rows = scf.select %few_rows, %rows, %panel_rows : i32
+  %owners = index.cast %valid_owners : i32 to index
+  %steps = index.cast %valid_depth : i32 to index
+  %width = index.cast %width32 : i32 to index
+  %scored = index.cast %scores : i32 to index
+  %second = index.constant 4 : offset
+  %third = index.constant 8 : offset
+  %fourth = index.constant 12 : offset
+  %live = buffer.view %counts[%origin] : buffer -> view<1xi32>
+  %padded = buffer.view %counts[%second] : buffer -> view<1xi32>
+  %live_scores = buffer.view %counts[%third] : buffer -> view<1xi32>
+  %padded_scores = buffer.view %counts[%fourth] : buffer -> view<1xi32>
+  %entries_stride = index.constant 16 : offset
+  %entries_bytes = index.scale %owner_slots, %entries_stride : index, offset -> offset
+  %entries = buffer.alloca<global> align(256) %entries_bytes : buffer
+  %anchors_stride = index.constant 4 : offset
+  %anchors_bytes = index.scale %owner_slots, %anchors_stride : index, offset -> offset
+  %anchors = buffer.alloca<global> align(256) %anchors_bytes : buffer
+  %ids_stride = index.constant 4 : offset
+  %ids_bytes = index.scale %capacity, %ids_stride : index, offset -> offset
+  %ids = buffer.alloca<global> align(256) %ids_bytes : buffer
+  %destinations = buffer.alloca<global> align(256) %ids_bytes : buffer
+  %selected = buffer.alloca<global> align(256) %ids_bytes : buffer
+  %phases_stride = index.constant 512 : offset
+  %phases_bytes = index.scale %capacity, %phases_stride : index, offset -> offset
+  %phases = buffer.alloca<global> align(256) %phases_bytes : buffer
+  %normalized_stride = index.constant 26624 : offset
+  %normalized_bytes = index.scale %capacity, %normalized_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  %compact = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  %packed_stride = index.constant 13312 : offset
+  %packed_bytes = index.scale %capacity, %packed_stride : index, offset -> offset
+  %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+  %scales_stride = index.constant 8 : offset
+  %scales_bytes = index.scale %capacity, %scales_stride : index, offset -> offset
+  %scales = buffer.alloca<global> align(256) %scales_bytes : buffer
+  %hidden_stride = index.constant 1024 : offset
+  %hidden_bytes = index.scale %capacity, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %logits_stride = index.constant 808192 : offset
+  %logits_bytes = index.scale %capacity, %logits_stride : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %logits_bytes : buffer
+  %partial_scores_stride = index.constant 3200 : offset
+  %partial_scores_bytes = index.scale %capacity, %partial_scores_stride : index, offset -> offset
+  %partial_scores = buffer.alloca<global> align(256) %partial_scores_bytes : buffer
+  %partial_ids = buffer.alloca<global> align(256) %partial_scores_bytes : buffer
+  %unary_stride = index.constant 64 : offset
+  %unary_bytes = index.scale %capacity, %unary_stride : index, offset -> offset
+  %unary = buffer.alloca<global> align(256) %unary_bytes : buffer
+  %candidates = buffer.alloca<global> align(256) %unary_bytes : buffer
+  %head_view = command.parameter %head_source, "output.weight" : view<202048x7072xi8>
+  %head = command.parameter.base %head_view : view<202048x7072xi8> -> buffer
+  %gate_view = command.parameter %draft, "selector_hidden.weight" : view<256x3744xi8>
+  %gate = command.parameter.base %gate_view : view<256x3744xi8> -> buffer
+  %previous_view = command.parameter %draft, "selector_predecessor.weight" : view<202048x144xi8>
+  %previous = command.parameter.base %previous_view : view<202048x144xi8> -> buffer
+  %next_view = command.parameter %draft, "selector_successor.weight" : view<202048x144xi8>
+  %next = command.parameter.base %next_view : view<202048x144xi8> -> buffer
+  %first_plane = index.constant 26 : index
+  %columns = index.constant 202048 : index
+  %embedding = index.constant 6656 : index
+  %rank = index.constant 256 : index
+  %q8 = index.constant 8 : index
+  %q4 = index.constant 12 : index
+  %contract = scalar.constant true : i1
+  kernel.launch @muse_dflash_packet[%span_count](%epoch, %tokens, %entries, %anchors, %ids, %destinations, %phases, %counts) : [i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @muse_dflash_transform[%capacity, %owners, %width, %logical, %pool, %first_plane, %rows, %scheduled_rows](%embedding_source, %kv_source, %draft, %live, %padded, %ids, %destinations, %phases, %entries, %directory, %cache, %normalized) : [index, index, index, index, index, index, i32, i32](buffer, buffer, buffer, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @muse_dflash_score_rows[%valid_depth, %valid_owners](%normalized, %compact) : [i32, i32](buffer, buffer)
+  command.launch @muse_pack[%scheduled, %embedding](%live_scores, %compact, %scales, %packed) : [i32, index](view<1xi32>, buffer, buffer, buffer)
+  command.concurrent {
+    command.launch @muse_project[%tile, %q4, %contract, %embedding, %rank, %scheduled](%padded_scores, %packed, %scales, %gate, %hidden) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+    command.launch @muse_project[%tile, %q8, %contract, %embedding, %columns, %scheduled](%padded_scores, %packed, %scales, %head, %logits) : [index, index, i1, index, index, i32](view<1xi32>, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @muse_shape_logits[%scored, %columns](%live_scores, %columns, %logits) : [index, index](view<1xi32>, index, buffer)
+  kernel.launch @muse_dflash_top16_partial[%scored](%live_scores, %logits, %partial_scores, %partial_ids) : [index](view<1xi32>, buffer, buffer, buffer)
+  kernel.launch @muse_dflash_top16_merge[%scored](%partial_scores, %partial_ids, %unary, %candidates) : [index](buffer, buffer, buffer, buffer)
+  kernel.launch @muse_dflash_chain[%owners](%header, %anchors, %candidates, %unary, %hidden, %previous, %next, %selected) : [index](view<10xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @muse_dflash_publish[%valid_owners](%epoch, %entries, %selected, %tokens) : [i32](buffer, buffer, buffer, buffer)
+  command.return
+}

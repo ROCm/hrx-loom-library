@@ -13,7 +13,9 @@ scalar oracle. Three request slots expose partial-vector tails, while poisoned
 storage checks the exact reservation boundary. Empty, mixed, and generated
 cohorts check compact offsets independently of resident rows. Attention checks
 cover short, intermediate, and full blocks against the F64 reference, including
-the retained-context window boundary.
+the retained-context window boundary. The same rotary reference checks both
+proposal-private K/V and accepted K/V in the paged cache. Sentinels in both
+planes expose writes beyond either token range.
 
 Small Q5 matrix arithmetic, physical row bounds, tails, and zero-dispatch
 ownership are checked in the shared GGML package. The model checks its

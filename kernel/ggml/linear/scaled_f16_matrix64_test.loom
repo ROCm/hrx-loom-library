@@ -6,6 +6,8 @@
 // weight streams and its SiLU epilogue. Guarded output storage and immutable
 // inputs make partial publication and accidental mutation visible.
 
+template.decl @ggml.scaled_f16.weight_packet16(%format: index, %contract_weights: i1, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
 kernel.decl @ggml_linear_q4k_scaled_f16_matrix64(%rows: index, %outputs: index) launch(%launch_rows: index, %inputs: index, %launch_outputs: index, %input: buffer, %scales: buffer, %weight: buffer, %output: buffer)
 
 kernel.decl @ggml_linear_q4k_scaled_f16_matrix64_swiglu(%rows: index, %outputs: index) launch(%launch_rows: index, %inputs: index, %launch_outputs: index, %input: buffer, %scales: buffer, %gate: buffer, %up: buffer, %output: buffer)
@@ -150,7 +152,7 @@ func.def @scaled_matrix_reference(%shape: buffer, %input: buffer, %scales: buffe
 }
 
 check.scenario public @scaled_f16_matrix64_plain configure[7](%configuration: index, %configuration_entropy: check.entropy) {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   check.trial[2](%trial: index, %entropy: check.entropy) {
     %format, %rows, %inputs, %outputs, %weight_bytes, %storage_count, %live = check.generate<@scaled_matrix_geometry>(%configuration) : (index) -> (index, index, index, index, index, index, i1)
     %shape = check.generate.fill value(0) : tensor<4xi32>
@@ -192,7 +194,7 @@ func.def @scaled_matrix_swiglu_reference(%input: buffer, %scales: buffer, %gate:
 }
 
 check.scenario public @scaled_f16_matrix64_swiglu {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   %rows = check.literal value(64) : index
   %inputs = check.literal value(512) : index
   %outputs = check.literal value(64) : index
@@ -219,5 +221,64 @@ check.scenario public @scaled_f16_matrix64_swiglu {
       check.expect.bitwise actual(%up) expected(%up) : tensor<18432xi8>
     }
   }
+  check.return
+}
+
+// A Q6_K record filled with 0x33 encodes code 51, group scale 51, and
+// block factor F16(0x3333). The second record starts at byte 210.
+kernel.def @decode_odd_q6_record() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%weights: buffer, %separate: buffer, %fused: buffer) {
+  %q6_k = index.constant 14 : index
+  %row = index.constant 0 : offset
+  %column = index.constant 256 : index
+  %twice = scalar.constant false : i1
+  %once = scalar.constant true : i1
+  %separate_values = template.apply<@ggml.scaled_f16.weight_packet16>(%q6_k, %twice, %weights, %row, %column) : (index, i1, buffer, offset, index) -> (vector<16xf16>)
+  %fused_values = template.apply<@ggml.scaled_f16.weight_packet16>(%q6_k, %once, %weights, %row, %column) : (index, i1, buffer, offset, index) -> (vector<16xf16>)
+  %separate_view = buffer.view %separate[%row] : buffer -> view<16xf16>
+  %fused_view = buffer.view %fused[%row] : buffer -> view<16xf16>
+  vector.store %separate_values, %separate_view[0] : vector<16xf16>, view<16xf16>
+  vector.store %fused_values, %fused_view[0] : vector<16xf16>, view<16xf16>
+  kernel.return
+}
+
+check.case public @q6_packet_rounding {
+  %weights = check.generate.fill value(51) : tensor<420xi8>
+  %separate = check.generate.fill value(0.0) : tensor<16xf16>
+  %fused = check.generate.fill value(0.0) : tensor<16xf16>
+  %expected_separate = check.generate.fill value(218.25) : tensor<16xf16>
+  %expected_fused = check.generate.fill value(218.0) : tensor<16xf16>
+  kernel.launch @decode_odd_q6_record(%weights, %separate, %fused) : (tensor<420xi8>, tensor<16xf16>, tensor<16xf16>)
+  check.expect.equal actual(%separate) expected(%expected_separate) : tensor<16xf16>
+  check.expect.equal actual(%fused) expected(%expected_fused) : tensor<16xf16>
+  check.return
+}
+
+// The second Q8_0 record has scale 0.5, followed by codes +11 and -6
+// in its two halves. Column 48 selects the negative half of that record.
+global.rodata.def @q8_packet_pair = align(2) bytes("0000000000000000000000000000000000000000000000000000000000000000000000380b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0bfafafafafafafafafafafafafafafafa")
+
+kernel.def @decode_odd_q8_record() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%output: buffer) {
+  %weights = global.load @q8_packet_pair : buffer
+  %format = index.constant 8 : index
+  %origin = index.constant 0 : offset
+  %column = index.constant 48 : index
+  %contract = scalar.constant true : i1
+  %values = template.apply<@ggml.scaled_f16.weight_packet16>(%format, %contract, %weights, %origin, %column) : (index, i1, buffer, offset, index) -> (vector<16xf16>)
+  %result = buffer.view %output[%origin] : buffer -> view<16xf16>
+  vector.store %values, %result[0] : vector<16xf16>, view<16xf16>
+  kernel.return
+}
+
+check.case public @q8_packet_record_and_half {
+  %output = check.generate.fill value(0.0) : tensor<16xf16>
+  %expected = check.generate.fill value(-3.0) : tensor<16xf16>
+  kernel.launch @decode_odd_q8_record(%output) : (tensor<16xf16>)
+  check.expect.equal actual(%output) expected(%expected) : tensor<16xf16>
   check.return
 }

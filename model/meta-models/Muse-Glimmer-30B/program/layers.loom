@@ -1,0 +1,152 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @muse_embed_tokens(%count: i32) launch(%live: view<1xi32>, %ids: buffer, %table: buffer, %gain: buffer, %residual: buffer, %attention: buffer)
+
+command.decl @muse_pack(%schedule: i32, %width: index) launch(%live: view<1xi32>, %input: buffer, %scales: buffer, %packed: buffer)
+
+command.decl @muse_prompt_attention_inputs(%panel_rows: i32) launch(%rows: view<1xi32>, %packed: buffer, %scales: buffer, %wq: buffer, %wk: buffer, %wv: buffer, %wg: buffer, %q: buffer, %k: buffer, %v: buffer, %gate: buffer)
+
+kernel.decl @muse_prepare_heads(%live: i32) launch(%rotary: i1, %slots: i32, %layer: i32, %dest: buffer, %phase: buffer, %wq: buffer, %wk: buffer, %q: buffer, %k: buffer, %v: buffer, %prepared: buffer, %cache: buffer)
+
+kernel.decl @muse_classify_attention() launch(%capacity: index, %live: view<1xi32>, %records: buffer, %tiles: buffer, %individual: buffer, %count: buffer)
+
+command.decl @muse_apply_attention(%capacity: index, %slots: index, %pages: index, %layer: index, %history: i32, %tile_count: i32, %row_count: i32) launch(%records: buffer, %tiles: buffer, %ids: buffer, %directory: buffer, %prepared: buffer, %cache: buffer, %gates: buffer, %attended: buffer)
+
+command.decl @muse_prompt_finish_block(%capacity: index, %live_rows: i32, %panel_rows: i32) launch(%live: view<1xi32>, %padded: view<1xi32>, %attention: buffer, %output_weight: buffer, %attention_post: buffer, %feed_pre: buffer, %gate: buffer, %up: buffer, %down: buffer, %feed_post: buffer, %next_gain: buffer, %residual: buffer, %normalized: buffer)
+
+kernel.decl @muse_dflash_capture(%live: i32) launch(%tap: index, %residual: buffer, %features: buffer)
+
+// Run one packed epoch through all 52 decoder layers. The directory maps
+// resident token positions to physical 16-token pages. Records beyond the live
+// prefix have their active bit cleared by the producer. Cache storage belongs
+// to the caller and persists between epochs.
+command.def @muse_run_layers(%capture: i1, %capacity: index, %slots: index, %pages: index) launch(%weights: buffer, %live: view<1xi32>, %padded: view<1xi32>, %tokens: buffer, %records: buffer, %directory: buffer, %destinations: buffer, %phases: buffer, %cache: buffer, %normalized: buffer, %features: buffer) where [range(%capacity, 64, 8192), multiple_of(%capacity, 64)] {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %global_phase = index.constant 3 : index
+  %period = index.constant 4 : index
+  %layers = index.constant 52 : index
+  %width = index.constant 6656 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %scale_pair = index.constant 8 : offset
+  %hidden_stride = index.constant 26624 : offset
+  %packed_stride = index.constant 13312 : offset
+  %query_stride = index.constant 16384 : offset
+  %kv_stride = index.constant 1024 : offset
+  %local_limit = scalar.constant 2047 : i32
+  %global_limit = scalar.constant 131071 : i32
+  %slots32 = index.cast %slots : index to i32
+  %hidden_bytes = index.scale %capacity, %hidden_stride : index, offset -> offset
+  %packed_bytes = index.scale %capacity, %packed_stride : index, offset -> offset
+  %query_bytes = index.scale %capacity, %query_stride : index, offset -> offset
+  %kv_bytes = index.scale %capacity, %kv_stride : index, offset -> offset
+  %scale_bytes = index.scale %capacity, %scale_pair : index, offset -> offset
+  %list_bytes = index.scale %capacity, %word : index, offset -> offset
+  %residual = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %packed = buffer.alloca<global> align(256) %packed_bytes : buffer
+  %scales = buffer.alloca<global> align(256) %scale_bytes : buffer
+  %q = buffer.alloca<global> align(256) %query_bytes : buffer
+  %gates = buffer.alloca<global> align(256) %query_bytes : buffer
+  %prepared = buffer.alloca<global> align(256) %query_bytes : buffer
+  %attended = buffer.alloca<global> align(256) %query_bytes : buffer
+  %k = buffer.alloca<global> align(256) %kv_bytes : buffer
+  %v = buffer.alloca<global> align(256) %kv_bytes : buffer
+  %tiles = buffer.alloca<global> align(64) %list_bytes : buffer
+  %ids = buffer.alloca<global> align(64) %list_bytes : buffer
+  %count = buffer.alloca<global> align(64) %word : buffer
+  %tile_counts = buffer.view %tiles[%origin] : buffer -> view<[%capacity]xi32>
+  %individual_count = buffer.view %count[%origin] : buffer -> view<1xi32>
+  %embedding = command.parameter %weights, "token_embd.weight" : view<202048x7072xi8>
+  %input_gain = command.parameter %weights, "blk.0.attn_norm.weight" : view<6656xf32>
+  %table = command.parameter.base %embedding : view<202048x7072xi8> -> buffer
+  %gain = command.parameter.base %input_gain : view<6656xf32> -> buffer
+  %embedding_rows = view.load %live[0] : view<1xi32> -> i32
+  command.concurrent {
+    kernel.launch @muse_embed_tokens[%embedding_rows](%live, %tokens, %table, %gain, %residual, %normalized) : [i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_classify_attention(%capacity, %live, %records, %tiles, %ids, %count) : (index, view<1xi32>, buffer, buffer, buffer, buffer)
+  }
+  // Observe all layer workloads together after classification. These values
+  // define the same indirect grids for every layer of the epoch.
+  %live_rows = view.load %live[0] : view<1xi32> -> i32
+  %panel_rows = view.load %padded[0] : view<1xi32> -> i32
+  %halves = index.constant 2 : index
+  %partial_base = index.div %capacity, %halves : index
+  %full = view.load %tile_counts[0] : view<[%capacity]xi32> -> i32
+  %partial = view.load %tile_counts[%partial_base] : view<[%capacity]xi32> -> i32
+  %tile_count = scalar.addi %full, %partial : i32
+  %row_count = view.load %individual_count[0] : view<1xi32> -> i32
+  // Each group has three local rotary layers followed by one global layer.
+  scf.for %layer = [%c0 to %layers step %c1] unroll {
+    // GGUF target_layers names the input to each block, before its attention norm.
+    %spacing = index.constant 12 : index
+    %first_tap = index.constant 2 : index
+    %within_spacing = index.rem %layer, %spacing : index
+    %tapped = index.cmp eq, %within_spacing, %first_tap : index
+    %publish = scalar.andi %capture, %tapped : i1
+    scf.if %publish {
+      %tap = index.div %layer, %spacing : index
+      kernel.launch @muse_dflash_capture[%live_rows](%tap, %residual, %features) : [i32](index, buffer, buffer)
+    }
+    %phase = index.rem %layer, %period : index
+    %rotary = index.cmp ne, %phase, %global_phase : index
+    %history = scf.select %rotary, %local_limit, %global_limit : i32
+    %layer_id = index.cast %layer : index to i32
+    %wq_view = command.parameter %weights, "blk.{}.attn_q.weight"[%layer] : view<4096x7072xi8>
+    %wq = command.parameter.base %wq_view : view<4096x7072xi8> -> buffer
+    %wk_view = command.parameter %weights, "blk.{}.attn_k.weight"[%layer] : view<256x7072xi8>
+    %wk = command.parameter.base %wk_view : view<256x7072xi8> -> buffer
+    %wv_view = command.parameter %weights, "blk.{}.attn_v.weight"[%layer] : view<256x7072xi8>
+    %wv = command.parameter.base %wv_view : view<256x7072xi8> -> buffer
+    %wg_view = command.parameter %weights, "blk.{}.attn_gate.weight"[%layer] : view<4096x7072xi8>
+    %wg = command.parameter.base %wg_view : view<4096x7072xi8> -> buffer
+    %q_gain_view = command.parameter %weights, "blk.{}.attn_q_norm.weight"[%layer] : view<128xf32>
+    %q_gain = command.parameter.base %q_gain_view : view<128xf32> -> buffer
+    %k_gain_view = command.parameter %weights, "blk.{}.attn_k_norm.weight"[%layer] : view<128xf32>
+    %k_gain = command.parameter.base %k_gain_view : view<128xf32> -> buffer
+    %wo_view = command.parameter %weights, "blk.{}.attn_output.weight"[%layer] : view<6656x4352xi8>
+    %wo = command.parameter.base %wo_view : view<6656x4352xi8> -> buffer
+    %a_post_view = command.parameter %weights, "blk.{}.post_attention_norm.weight"[%layer] : view<6656xf32>
+    %a_post = command.parameter.base %a_post_view : view<6656xf32> -> buffer
+    %f_pre_view = command.parameter %weights, "blk.{}.ffn_norm.weight"[%layer] : view<6656xf32>
+    %f_pre = command.parameter.base %f_pre_view : view<6656xf32> -> buffer
+    %gate_view = command.parameter %weights, "blk.{}.ffn_gate.weight"[%layer] : view<19968x3744xi8>
+    %gate = command.parameter.base %gate_view : view<19968x3744xi8> -> buffer
+    %up_view = command.parameter %weights, "blk.{}.ffn_up.weight"[%layer] : view<19968x3744xi8>
+    %up = command.parameter.base %up_view : view<19968x3744xi8> -> buffer
+    %down_view = command.parameter %weights, "blk.{}.ffn_down.weight"[%layer] : view<6656x11232xi8>
+    %down = command.parameter.base %down_view : view<6656x11232xi8> -> buffer
+    %f_post_view = command.parameter %weights, "blk.{}.post_ffw_norm.weight"[%layer] : view<6656xf32>
+    %f_post = command.parameter.base %f_post_view : view<6656xf32> -> buffer
+    %next_layer = index.add %layer, %c1 : index
+    %last = index.cmp eq, %next_layer, %layers : index
+    %next_gain = scf.if %last -> (buffer) {
+      %weight = command.parameter %weights, "output_norm.weight" : view<6656xf32>
+      %base = command.parameter.base %weight : view<6656xf32> -> buffer
+      scf.yield %base : buffer
+    } else {
+      %weight = command.parameter %weights, "blk.{}.attn_norm.weight"[%next_layer] : view<6656xf32>
+      %base = command.parameter.base %weight : view<6656xf32> -> buffer
+      scf.yield %base : buffer
+    }
+    command.launch @muse_pack[%panel_rows, %width](%live, %normalized, %scales, %packed) : [i32, index](view<1xi32>, buffer, buffer, buffer)
+    command.launch @muse_prompt_attention_inputs[%panel_rows](%padded, %packed, %scales, %wq, %wk, %wv, %wg, %q, %k, %v, %gates) : [i32](view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @muse_prepare_heads[%live_rows](%rotary, %slots32, %layer_id, %destinations, %phases, %q_gain, %k_gain, %q, %k, %v, %prepared, %cache) : [i32](i1, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @muse_apply_attention[%capacity, %slots, %pages, %layer, %history, %tile_count, %row_count](%records, %tiles, %ids, %directory, %prepared, %cache, %gates, %attended) : [index, index, index, index, i32, i32, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @muse_prompt_finish_block[%capacity, %live_rows, %panel_rows](%live, %padded, %attended, %wo, %a_post, %f_pre, %gate, %up, %down, %f_post, %next_gain, %residual, %normalized) : [index, i32, i32](view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+command.def public @muse_layers(%capacity: index, %slots: index, %pages: index) launch(%weights: buffer, %live: view<1xi32>, %padded: view<1xi32>, %tokens: buffer, %records: buffer, %directory: buffer, %destinations: buffer, %phases: buffer, %cache: buffer, %normalized: buffer) where [range(%capacity, 64, 8192), multiple_of(%capacity, 64)] {
+  %capture = scalar.constant false : i1
+  command.launch @muse_run_layers[%capture, %capacity, %slots, %pages](%weights, %live, %padded, %tokens, %records, %directory, %destinations, %phases, %cache, %normalized, %normalized) : [i1, index, index, index](buffer, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @muse_layers_with_features(%capacity: index, %slots: index, %pages: index) launch(%weights: buffer, %live: view<1xi32>, %padded: view<1xi32>, %tokens: buffer, %records: buffer, %directory: buffer, %destinations: buffer, %phases: buffer, %cache: buffer, %normalized: buffer, %features: buffer) where [range(%capacity, 64, 8192), multiple_of(%capacity, 64)] {
+  %capture = scalar.constant true : i1
+  command.launch @muse_run_layers[%capture, %capacity, %slots, %pages](%weights, %live, %padded, %tokens, %records, %directory, %destinations, %phases, %cache, %normalized, %features) : [i1, index, index, index](buffer, view<1xi32>, view<1xi32>, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -1,0 +1,72 @@
+func.decl pure @linear_bf16_accumulate_pairs(%width: index, %pairs: index, %left: vector<[%width]xbf16>, %right: vector<[%width]xbf16>, %prior: vector<[%pairs]xf32>) -> (vector<[%pairs]xf32>)
+
+// Each subgroup lane accumulates eight adjacent BF16 products from one
+// weight row across a panel of activation rows. Width is a multiple of eight.
+// In a partial panel, padded slots reuse the final live input. The caller
+// reduces across lanes and publishes only the live slots.
+func.def public inline @projection_bf16_panel_dot(%width: index, %panel: index, %first: index, %rows: index, %lane: index, %stride: index, %weight_row: index, %input: buffer, %input_origin: index, %weight: buffer, %weight_origin: index) -> (vector<[%panel]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %unroll = index.constant 3 : index
+  %element_bytes = index.constant 2 : index
+  %row_bytes = index.mul %width, %element_bytes : index
+  %row_origin = index.madd %weight_row, %row_bytes, %weight_origin : index
+  %w = buffer.view %weight[%row_origin] : buffer -> view<[%width]xbf16>
+  %packets = index.div %width, %c8 : index
+  %last_column = index.sub %width, %c8 : index
+  %last_row = index.sub %rows, %c1 : index
+  %initial = vector.splatf 0.0 : vector<[%panel]x4xf32>
+  %accumulated = scf.for %packet = [%lane to %packets step %stride](%prior = %initial : vector<[%panel]x4xf32>) -> (vector<[%panel]x4xf32>) unroll(%unroll) schedule(linear) {
+    %start = index.mul %packet, %c8 : index
+    %column = index.assume %start [ge(%start, 0), le(%start, %last_column)] : index
+    %weights = vector.load %w[%column] : view<[%width]xbf16> -> vector<8xbf16>
+    %next = scf.for %i = [%c0 to %panel step %c1](%state = %prior : vector<[%panel]x4xf32>) -> (vector<[%panel]x4xf32>) unroll schedule(linear) {
+      %ordinal = index.add %first, %i : index
+      %within = index.min %ordinal, %last_row : index
+      %row = index.assume %within [ge(%within, 0), lt(%within, %rows)] : index
+      %base = index.madd %row, %row_bytes, %input_origin : index
+      %x = buffer.view %input[%base] : buffer -> view<[%width]xbf16>
+      %activation = vector.load %x[%column] : view<[%width]xbf16> -> vector<8xbf16>
+      %old = vector.extract %state[%i] : vector<[%panel]x4xf32> -> vector<4xf32>
+      %left = vector.refine %weights : vector<8xbf16> -> vector<[%c8]xbf16>
+      %right = vector.refine %activation : vector<8xbf16> -> vector<[%c8]xbf16>
+      %prior_pairs = vector.refine %old : vector<4xf32> -> vector<[%c4]xf32>
+      %next_pairs = func.call pure @linear_bf16_accumulate_pairs(%c8, %c4, %left, %right, %prior_pairs) : (index, index, vector<[%c8]xbf16>, vector<[%c8]xbf16>, vector<[%c4]xf32>) -> (vector<[%c4]xf32>)
+      %dot = vector.refine %next_pairs : vector<[%c4]xf32> -> vector<4xf32>
+      %updated = vector.insert %dot into %state[%i] : vector<4xf32>, vector<[%panel]x4xf32>
+      scf.yield %updated : vector<[%panel]x4xf32>
+    }
+    scf.yield %next : vector<[%panel]x4xf32>
+  }
+  %result = vector.splatf 0.0 : vector<[%panel]xf32>
+  %zero_sum = scalar.constant 0.0 : f32
+  %partials = scf.for %i = [%c0 to %panel step %c1](%sums = %result : vector<[%panel]xf32>) -> (vector<[%panel]xf32>) unroll schedule(linear) {
+    %chain = vector.extract %accumulated[%i] : vector<[%panel]x4xf32> -> vector<4xf32>
+    %sum = vector.reduce<addf> %chain, %zero_sum : vector<4xf32>, f32
+    %updated = vector.insert %sum into %sums[%i] : f32, vector<[%panel]xf32>
+    scf.yield %updated : vector<[%panel]xf32>
+  }
+  func.return %partials : vector<[%panel]xf32>
+}
+
+func.decl @projection_panel_range(%rows: index, %columns: index, %panel: index, %waves: index) -> (index, index, index)
+
+func.decl @projection_store_panel(%panel: index, %capped: i1, %cap: f32, %rows: index, %columns: index, %first: index, %column: index, %partial: vector<[%panel]xf32>, %output: buffer)
+
+// Contract a dense matrix using one subgroup for each panel and column.
+func.def public inline @projection_bf16_project_panels(%rows: index, %width: index, %columns: index, %panel: index, %capped: i1, %cap: f32, %input: buffer, %input_origin: index, %weights: buffer, %weight_origin: index, %output: buffer) {
+  %waves = index.constant 4 : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave_width = target.subgroup.size : index
+  %start, %tasks, %stride = func.call @projection_panel_range(%rows, %columns, %panel, %waves) : (index, index, index, index) -> (index, index, index)
+  scf.for %task = [%start to %tasks step %stride] {
+    %column = index.rem %task, %columns : index
+    %ordinal = index.div %task, %columns : index
+    %first = index.mul %ordinal, %panel : index
+    %partial = func.call @projection_bf16_panel_dot(%width, %panel, %first, %rows, %lane, %wave_width, %column, %input, %input_origin, %weights, %weight_origin) : (index, index, index, index, index, index, index, buffer, index, buffer, index) -> (vector<[%panel]xf32>)
+    func.call @projection_store_panel(%panel, %capped, %cap, %rows, %columns, %first, %column, %partial, %output) : (index, i1, f32, index, index, index, index, vector<[%panel]xf32>, buffer)
+  }
+  func.return
+}

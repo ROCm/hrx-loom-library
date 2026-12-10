@@ -1,9 +1,19 @@
 # Text transforms
 
 These motifs implement text semantics shared by model preparation and request
-programs. They consume Unicode scalars and valid UTF-8; request parsing or a
-producing tokenizer establishes validity once, before calling them. They make
-no model, target, locale, or tokenization choice.
+programs. Request parsing or a producing tokenizer supplies valid UTF-8 to the
+Unicode transforms. Marker searches operate on bytes.
+
+Search positions range from zero through the byte length of the text.
+`text.marker.find(text, start, marker, streaming)` returns the byte position of
+the first marker, or the text length when none is present. For example, searching
+for `</think>` in `abc</thi` returns 3 while streaming and 8 when the response
+is final. An empty marker matches at `start`. A model with several delimiters
+can find their common first byte with `text.bytes.find` and test the candidate
+spellings with `text.marker.matches`. The model chooses which channel receives
+the bytes and what state follows each marker.
+
+`text.ascii.trim_start` and `text.ascii.trim_end` return byte positions within a caller-supplied range. Chat framing uses them for space and the five ASCII whitespace controls from tab through carriage return. A UTF-8 nonbreaking space remains part of the message. [ASCII byte ranges](ascii.loom)
 
 `utf8.loom` traverses and writes scalars and trims whitespace by returning byte
 bounds into its input. Forward traversal requires a position before the end;

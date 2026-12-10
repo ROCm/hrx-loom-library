@@ -1,0 +1,150 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Publish recurrent heads directly to the row-scaled F16 projection input.
+// The training geometry has 16, 32, 48, or 64 value heads, each 128 F32
+// channels wide. All heads of a row share one packing scale. Each of 16
+// subgroups handles one to four whole heads, depending on the training geometry.
+//
+// The third I32 in each four-word token record marks a live row. Inputs are
+// row-major raw values and gate logits, plus 128 shared channel weights.
+// A live row writes its [scale, inverse] and its entire packed payload. An
+// inactive row either leaves its payload untouched with scales [0, 0], or
+// publishes positive F16 zeros with unit scales for a dense projection.
+// Both outputs are disjoint from each other and from the read-only inputs.
+
+template.decl pure @normalization.weighted_rms_silu_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>, %logits: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+
+func.decl pure @ggml_scaled_f16_scales(%maximum: f32) -> (f32, f32)
+
+template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
+
+func.def pure inline @gated_f16_grid(%requested_rows: index) -> (index, index) {
+  %workers_per_unit = index.constant 4 : index
+  %portable_workers = index.constant 512 : index
+  %units = target.execution.unit.count : index
+  %limit = template.apply<@schedule.workgroup_budget>(%units, %workers_per_unit, %portable_workers) pure : (index, index, index) -> (index)
+  %workers = index.min %requested_rows, %limit : index
+  %subgroups = index.constant 16 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %subgroups, %wave : index
+  func.return %workers, %threads : index, index
+}
+
+func.def device inline @publish_gated_f16_rows(%zero_padding: i1, %head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %heads = index.assume %head_count [range(%head_count, 16, 64), multiple_of(%head_count, 16)] : index
+  %rows = index.assume %row_count [gt(%row_count, 0)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %subgroups = kernel.subgroup.count : index
+  %width = index.constant 128 : index
+  %wave = target.subgroup.size : index
+  %packet = index.div %width, %wave : index
+  %rounds = index.constant 4 : index
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %inverse_width = scalar.constant 0.0078125 : f32
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<[%rounds]x[%packet]xf32>
+  %origin = index.constant 0 : offset
+  %flags = buffer.view %info[%origin] : buffer -> view<[%rows]x4xi32>
+  %inputs = buffer.view %raw[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %logits = buffer.view %gate[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %gamma = buffer.view %weight[%origin] : buffer -> view<128xf32>
+  %pairs = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  %packed = buffer.view %out[%origin] : buffer -> view<[%rows]x[%heads]x128xf16>
+  %subgroup = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %channel0 = index.mul %lane, %packet : index
+  %last_packet = index.sub %width, %packet : index
+  %channel = index.assume %channel0 [ge(%channel0, 0), le(%channel0, %last_packet)] : index
+  %weights = vector.load %gamma[%channel] : view<128xf32> -> vector<[%packet]xf32>
+  %thread = kernel.workitem.id<x> : index
+  %leader = index.cmp eq, %thread, %c0 : index
+  %first = kernel.workgroup.id<x> : index
+  %stride = kernel.workgroup.count<x> : index
+  %head_tiles = index.div %heads, %subgroups : index
+  %inactive = scalar.constant 0 : i32
+  scf.for %cursor = [%first to %rows step %stride] {
+    %row = index.assume %cursor [ge(%cursor, 0), lt(%cursor, %rows)] : index
+    %flag = view.load %flags[%row, 2] : view<[%rows]x4xi32> -> i32
+    %live = scalar.cmpi ne, %flag, %inactive : i32
+    scf.if %live {
+      %values, %local_peak = scf.for %round = [%c0 to %rounds step %c1](%bank = %empty : vector<[%rounds]x[%packet]xf32>, %peak = %c0_f32 : f32) -> (vector<[%rounds]x[%packet]xf32>, f32) unroll {
+        %present = index.cmp ult, %round, %head_tiles : index
+        %tile, %tile_peak = scf.if %present -> (vector<[%rounds]x[%packet]xf32>, f32) {
+          %head_index = index.madd %round, %subgroups, %subgroup : index
+          %head = index.assume %head_index [ge(%head_index, 0), lt(%head_index, %heads)] : index
+          %x = vector.load %inputs[%row, %head, %channel] : view<[%rows]x[%heads]x128xf32> -> vector<[%packet]xf32>
+          %z = vector.load %logits[%row, %head, %channel] : view<[%rows]x[%heads]x128xf32> -> vector<[%packet]xf32>
+          %squares = vector.mulf %x, %x : vector<[%packet]xf32>
+          %local = vector.reduce<addf> %squares, %c0_f32 : vector<[%packet]xf32>, f32
+          %sum = kernel.subgroup.reduce<addf> %local : f32
+          %gated = template.apply<@normalization.weighted_rms_silu_f32>(%packet, %inverse_width, %sum, %epsilon, %x, %weights, %z) pure : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+          %magnitudes = vector.absf %gated : vector<[%packet]xf32>
+          %next_peak = vector.reduce<maxnumf> %magnitudes, %peak : vector<[%packet]xf32>, f32
+          %next = vector.insert %gated into %bank[%round] : vector<[%packet]xf32>, vector<[%rounds]x[%packet]xf32>
+          scf.yield %next, %next_peak : vector<[%rounds]x[%packet]xf32>, f32
+        } else {
+          scf.yield %bank, %peak : vector<[%rounds]x[%packet]xf32>, f32
+        }
+        scf.yield %tile, %tile_peak : vector<[%rounds]x[%packet]xf32>, f32
+      }
+      %maximum = kernel.workgroup.reduce<maxnumf> %local_peak : f32
+      %scale, %inverse = func.call pure @ggml_scaled_f16_scales(%maximum) : (f32) -> (f32, f32)
+      %factors = vector.splat %scale : vector<[%packet]xf32>
+      scf.for %round = [%c0 to %rounds step %c1] unroll {
+        %present = index.cmp ult, %round, %head_tiles : index
+        scf.if %present {
+          %head_index = index.madd %round, %subgroups, %subgroup : index
+          %head = index.assume %head_index [ge(%head_index, 0), lt(%head_index, %heads)] : index
+          %gated = vector.extract %values[%round] : vector<[%rounds]x[%packet]xf32> -> vector<[%packet]xf32>
+          %scaled = vector.mulf %gated, %factors : vector<[%packet]xf32>
+          %half = vector.fptrunc %scaled : vector<[%packet]xf32> to vector<[%packet]xf16>
+          vector.store %half, %packed[%row, %head, %channel] : vector<[%packet]xf16>, view<[%rows]x[%heads]x128xf16>
+        }
+      }
+      scf.if %leader {
+        view.store %scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+        view.store %inverse, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      }
+    } else {
+      scf.if %zero_padding {
+        %padding = vector.splatf 0.0 : vector<[%packet]xf16>
+        scf.for %head_index = [%subgroup to %heads step %subgroups] {
+          %head = index.assume %head_index [ge(%head_index, 0), lt(%head_index, %heads)] : index
+          vector.store %padding, %packed[%row, %head, %channel] : vector<[%packet]xf16>, view<[%rows]x[%heads]x128xf16>
+        }
+      }
+      scf.if %leader {
+        %unit_scale = scalar.constant 1.0 : f32
+        %inactive_scale = scf.select %zero_padding, %unit_scale, %c0_f32 : f32
+        view.store %inactive_scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+        view.store %inactive_scale, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  func.return
+}
+
+// A projection that masks inactive rows may leave their packed bytes untouched.
+kernel.def export("qwen35_gdn_gate_scaled_f16") @qwen35_gdn_gate_scaled_f16(%requested_rows: index) {
+  %c1 = index.constant 1 : index
+  %workers, %threads = func.call pure @gated_f16_grid(%requested_rows) : (index) -> (index, index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %zero_padding = scalar.constant false : i1
+  func.call @publish_gated_f16_rows(%zero_padding, %head_count, %row_count, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A dense projection can read the packed zeros for every padded row.
+kernel.def export("qwen35_gdn_gate_scaled_f16_zero_padded") @qwen35_gdn_gate_scaled_f16_zero_padded(%requested_rows: index) {
+  %c1 = index.constant 1 : index
+  %workers, %threads = func.call pure @gated_f16_grid(%requested_rows) : (index) -> (index, index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %zero_padding = scalar.constant true : i1
+  func.call @publish_gated_f16_rows(%zero_padding, %head_count, %row_count, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

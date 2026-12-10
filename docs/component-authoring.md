@@ -10,6 +10,7 @@ run from the repository root after [selecting an SDK or source checkout](develop
 | --- | --- |
 | `motif/` | Reusable representations, functions, and templates without a launch ABI. |
 | `kernel/` | Launchable operations and their ABI contracts. |
+| `target/` | Concrete identities shared by composition leaves that bind the same external target symbols. |
 | `program/` | Service policy and executable compositions shared by models. |
 | `model/<publisher>/<model>/` | Model-specific parameter interpretation and composition. |
 
@@ -70,6 +71,29 @@ provide workload coverage. Related ABIs can share a source file and helpers.
 The target list above chooses compiled artifact checks for this package;
 execution profiles choose where its test module runs.
 
+## Size work from the lanes that share it
+
+In Flash-Next convolution, one subgroup reads a 128-channel head. Its lane
+count sets the vector width, and four such subgroups form a workgroup. Both
+the launch configuration and the kernel body can query the selected target.
+
+```loom
+%width = index.constant 128 : index
+%lanes = target.subgroup.size : index
+%channels_per_lane = index.div %width, %lanes : index
+%lane = kernel.subgroup.lane.id : index
+%first = index.mul %lane, %channels_per_lane : index
+%values = vector.load %head[%first] : view<128xbf16> -> vector<[%channels_per_lane]xbf16>
+```
+
+On a 32-lane target each lane loads four channels. On a 64-lane target it
+loads two. A schedule with four 32-lane subgroups laid out in shared memory
+can express that requirement on its template with
+`requires [#target.subgroup.size<32>]`. Independent writers covering a fixed
+workgroup can index their elements directly with `kernel.workitem.id<x>`.
+[Convolution and recurrence](../model/Qwen/Qwen3.8-Flash-Next/program/kernel/gdn.loom),
+[shared-memory window](../model/Qwen/Qwen3.8-Flash-Next/program/kernel/gdn_window.loom).
+
 ## Document the owning contract
 
 A directory README explains its purpose, composition boundaries, and rules
@@ -100,6 +124,69 @@ variants, presets, and asset locks remain authored. The
 [model-card guide](model-authoring.md#derive-compiler-files-from-provider-dependencies)
 explains representation selection and publication paths. Other models can
 adopt this declaration incrementally; explicit file mappings remain supported.
+
+## Express repeated layers once
+
+A model command can traverse its checkpoint with an explicitly unrolled
+`scf.for`. Its induction variable can select a named parameter, a layer
+implementation, or a draft feature tap. When the bounds and choices are fixed
+by the checkpoint, preparation resolves them before issuing GPU work. Live
+token and span counts can still drive indirect dispatches within each layer.
+
+The index in a weight name identifies the checkpoint layer. State can have a
+different numbering. In a model with three recurrent layers followed by one
+attention layer, recurrent state slots 0, 1, 2, and 3 belong to checkpoint
+layers 0, 1, 2, and 4. The replay command derives the weight name from the
+state slot.
+
+```loom
+scf.for %slot = [%zero to %state_count step %one] unroll {
+  %preceding_attention = index.div %slot, %recurrent_per_group : index
+  %layer = index.add %slot, %preceding_attention : index
+  %conv = command.parameter %weights, "blk.{}.ssm_conv1d.weight"[%layer] : view<32768xf32>
+  // Replay this slot with its convolution weight.
+}
+```
+
+Mixed-quantization checkpoints introduce another per-layer choice. A variant
+can supply the format from its tensor directory. When some layers use Q4_K
+and others use Q6_K, the command can bind the named byte view once and refine
+it inside the selected projection.
+
+```loom
+%bytes = scf.select %wide_down, %q6_bytes, %q4_bytes : index
+%down = command.parameter %weights, "blk.{}.ffn_down.weight"[%layer] : view<[%bytes]xi8>
+scf.if %wide_down {
+  %q6 = view.refine %down : view<[%bytes]xi8> -> view<19353600xi8>
+  // Use the Q6_K projection.
+} else {
+  %q4 = view.refine %down : view<[%bytes]xi8> -> view<13271040xi8>
+  // Use the Q4_K projection.
+}
+```
+
+The byte counts here come from a particular checkpoint. Two projections in
+the same layer can have different formats. When preserving an existing packed
+parameter layout, keep the named lookups in their original order. Moving a
+lookup to its first dispatch can change its packed offset even if every
+dispatch still selects the same kernel. The prepared command shows the
+parameter names, byte ranges, dispatch operands, and barriers that must agree.
+
+A bound view also carries the logical extent of a tensor. For example, a
+2,304-channel gain occupies 4,608 bytes in BF16 or 9,216 bytes in FP32.
+Inkling’s model command binds the matching view and selects the typed
+normalization kernel when recording the command. The kernel takes a
+`const Gain*` and multiplies in FP32 for either storage type. A helper
+that needs the original extent can take the view directly.
+`command.parameter.base` returns the suffix from the start of the named
+parameter to the end of its binding, even when called on a subview. Two
+views of that binding can overlap.
+
+Qwen uses a group index for its alternating layer types. Inkling uses a visit
+index because multiple visits share checkpoint weights. Both keep this policy
+with the model and call the numerical kernels through ordinary program
+dependencies. [Qwen decode](../model/Qwen/Qwen3.8-27B/program/model_decode.loom),
+[Inkling layer traversal](../model/thinkingmachines/Inkling-2-Mini/program/target_layers.loom).
 
 ## Check the change
 

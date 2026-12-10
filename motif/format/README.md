@@ -16,6 +16,7 @@ inherit the execution contract of the software that originated the encoding.
 | --- | --- |
 | [`ggml/`](ggml/) | Persistent GGUF-carried encodings and transient GGML backend formats. |
 | [`bfp16ebs8/`](bfp16ebs8/) | Native AIE2P leading and residual block-floating operands. |
+| [`block_scaled/`](block_scaled/) | BF16 matrix operands from consecutive NVFP4 or MXFP8 values and a separately stored block scale. |
 
 Algorithms shared across several unrelated representations belong in a sibling
 algorithm motif such as `motif/quantize/`. Representation-specific byte layout

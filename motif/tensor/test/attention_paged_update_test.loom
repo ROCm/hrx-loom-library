@@ -1,0 +1,182 @@
+// Two waves share scores for 16 or 32 keys. Each publishes its own 16 of the 32
+// output channels. Distinct scores in the two key tiles give keys 0–15 half
+// the weight of keys 16–31. Three units of mass precede the staged panel.
+// Raising both tiles by ln(2) halves that prior mass and its numerators.
+// Empty histories and scores below -3e38 exercise the full F32 peak range.
+config.def @test.panel.key_tiles = 2 : %value: index where [range(%value, 1, 2)]
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+template.decl @attention.paged_update_f16(%clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores0: vector<8xf32>, %scores1: vector<8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+template.decl @attention.paged_update_f16.tiles(%key_tiles: index, %clipped: i1, %steps: index, %elements: index, %packet: index, %width: index, %value_pitch: index, %value_tile: view<[%width]x[%value_pitch]xf16>, %value_channel: index, %scores: vector<[%key_tiles]x8xf32>, %scale: f32, %base0: i32, %query_position: i32, %history: i32, %end_i: i32, %bad_segments: i32, %prior_peak: f32, %prior_mass: f32, %prior: vector<[%steps]x8xf32>) -> (f32, f32, vector<[%steps]x8xf32>)
+
+kernel.def @update() {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%bad_segments: i32, %score_shift: f32, %query: i32, %prior_peak: f32, %prior_mass: f32, %prior_value: f32, %values: buffer, %state: buffer, %sums: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %packet = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %width = index.constant 32 : index
+  %pitch = index.constant 40 : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %channel = index.mul %wave, %tile : index
+  %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %panel = buffer.view %values[%origin] : buffer -> view<[%width]x[%pitch]xf16>
+  %log_half = scalar.constant -0.69314718055994529 : f32
+  %first_score = scalar.addf %score_shift, %log_half : f32
+  %first = vector.splat %first_score : vector<8xf32>
+  %second = vector.splat %score_shift : vector<8xf32>
+  %base = scalar.constant 0 : i32
+  %history = scalar.constant 16 : i32
+  %end = scalar.constant 31 : i32
+  %scale = scalar.constant 1.0 : f32
+  %edge = scalar.constant true : i1
+  %prior = vector.splat %prior_value : vector<[%c1]x8xf32>
+  %key_tiles = config.get @test.panel.key_tiles : index
+  %single = index.cmp eq, %key_tiles, %c1 : index
+  %peak, %weight, %bank = scf.if %single -> (f32, f32, vector<[%c1]x8xf32>) {
+    %empty = vector.splatf 0.0 : vector<[%c1]x8xf32>
+    %scores = vector.insert %first into %empty[0] : vector<8xf32>, vector<[%c1]x8xf32>
+    %local_peak, %local_mass, %local_values = template.apply<@attention.paged_update_f16.tiles>(%c1, %edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %scores, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (index, i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<[%c1]x8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+    scf.yield %local_peak, %local_mass, %local_values : f32, f32, vector<[%c1]x8xf32>
+  } else {
+    %local_peak, %local_mass, %local_values = template.apply<@attention.paged_update_f16>(%edge, %c1, %elements, %packet, %width, %pitch, %panel, %channel, %first, %second, %scale, %base, %query, %history, %end, %bad_segments, %prior_peak, %prior_mass, %prior) : (i1, index, index, index, index, index, view<[%width]x[%pitch]xf16>, index, vector<8xf32>, vector<8xf32>, f32, i32, i32, i32, i32, i32, f32, f32, vector<[%c1]x8xf32>) -> (f32, f32, vector<[%c1]x8xf32>)
+    scf.yield %local_peak, %local_mass, %local_values : f32, f32, vector<[%c1]x8xf32>
+  }
+  %first_half = index.cmp ult, %lane, %tile : index
+  scf.if %first_half {
+    %stats = buffer.view %state[%origin] : buffer -> view<2x2x16xf32>
+    view.store %peak, %stats[0, %wave, %lane] : f32, view<2x2x16xf32>
+    view.store %weight, %stats[1, %wave, %lane] : f32, view<2x2x16xf32>
+  }
+  %local = vector.extract %bank[0] : vector<[%c1]x8xf32> -> vector<8xf32>
+  %fragment = vector.fragment<result> %local shape [%tile, %tile] : vector<8xf32>
+  %out = buffer.view %sums[%origin] : buffer -> view<32x16xf32>
+  vector.fragment.store<result> %fragment, %out[%channel, 0] shape [%tile, %tile] : vector<8xf32>, view<32x16xf32>
+  kernel.return
+}
+
+func.def @reference(%bad_segments: i32, %score_shift: f32, %query: i32, %prior_peak: f32, %prior_mass: f32, %prior_value: f32, %values: buffer, %state: buffer, %sums: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %width = index.constant 32 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  %history = scalar.constant 16 : i32
+  %key_tiles = config.get @test.panel.key_tiles : index
+  %count = index.mul %key_tiles, %tile : index
+  %key_count = index.cast %count : index to i32
+  %unit_weight = scalar.constant 1.0 : f32
+  %no_weight = scalar.constant 0.0 : f32
+  %log_half = scalar.constant -0.69314718055994529 : f32
+  %first_score = scalar.addf %score_shift, %log_half : f32
+  %v = buffer.view %values[%origin] : buffer -> view<32x40xf16>
+  %stats = buffer.view %state[%origin] : buffer -> view<2x2x16xf32>
+  %out = buffer.view %sums[%origin] : buffer -> view<32x16xf32>
+  scf.for %column = [%c0 to %tile step %c1] {
+    %offset = index.cast %column : index to i32
+    %position = scalar.addi %query, %offset : i32
+    %start = scalar.subi %position, %history : i32
+    %stop = scalar.addi %position, %c1_i32 : i32
+    %clamped_start = scalar.maxsi %start, %c0_i32 : i32
+    %bounded_stop = scalar.minsi %stop, %key_count : i32
+    %clamped_stop = scalar.maxsi %bounded_stop, %c0_i32 : i32
+    %begin = index.cast %clamped_start : i32 to index
+    %end = index.cast %clamped_stop : i32 to index
+    %visible = index.cmp ult, %begin, %end : index
+    %second_visible = index.cmp ugt, %end, %tile : index
+    %panel_peak = scf.select %second_visible, %score_shift, %first_score : f32
+    %combined = scalar.maxnumf %prior_peak, %panel_peak : f32
+    %peak = scf.select %visible, %combined, %prior_peak : f32
+    %keep, %lower_weight, %upper_weight = scf.if %visible -> (f32, f32, f32) {
+      %shift = scalar.subf %prior_peak, %peak : f32
+      %lower_shift = scalar.subf %first_score, %peak : f32
+      %upper_shift = scalar.subf %score_shift, %peak : f32
+      %prior_weight = scalar.expf %shift : f32
+      %lower = scalar.expf %lower_shift : f32
+      %upper = scalar.expf %upper_shift : f32
+      scf.yield %prior_weight, %lower, %upper : f32, f32, f32
+    } else {
+      scf.yield %unit_weight, %no_weight, %no_weight : f32, f32, f32
+    }
+    %initial_mass = scalar.mulf %prior_mass, %keep : f32
+    %initial_value = scalar.mulf %prior_value, %keep : f32
+    scf.for %channel = [%c0 to %width step %c1] {
+      %weight, %sum = scf.for %key = [%begin to %end step %c1](%m = %initial_mass : f32, %s = %initial_value : f32) -> (f32, f32) {
+        %lower = index.cmp ult, %key, %tile : index
+        %p = scf.select %lower, %lower_weight, %upper_weight : f32
+        %value = view.load %v[%channel, %key] : view<32x40xf16> -> f16
+        %wide = scalar.extf %value : f16 to f32
+        %product = scalar.mulf %p, %wide : f32
+        %next_sum = scalar.addf %s, %product : f32
+        %next_mass = scalar.addf %m, %p : f32
+        scf.yield %next_mass, %next_sum : f32, f32
+      }
+      view.store %sum, %out[%channel, %column] : f32, view<32x16xf32>
+      %wave, %local_channel = index.divrem %channel, %tile : index
+      %first_channel = index.cmp eq, %local_channel, %c0 : index
+      scf.if %first_channel {
+        view.store %peak, %stats[0, %wave, %column] : f32, view<2x2x16xf32>
+        view.store %weight, %stats[1, %wave, %column] : f32, view<2x2x16xf32>
+      }
+    }
+  }
+  func.return
+}
+
+func.def @prepare(%trial: index, %values: buffer) -> (i32, f32, i32, f32, f32, f32) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %value_kind = index.rem %trial, %c2 : index
+  %finite = scalar.constant 0 : i32
+  %exceptional = index.cmp ne, %value_kind, %c0 : index
+  %mask = scf.if %exceptional -> (i32) {
+    %origin = index.constant 0 : offset
+    %v = buffer.view %values[%origin] : buffer -> view<32x40xf16>
+    %nan = scalar.constant nan : f16
+    %inf = scalar.constant inf : f16
+    view.store %nan, %v[21, 13] : f16, view<32x40xf16>
+    view.store %inf, %v[30, 26] : f16, view<32x40xf16>
+    %upper_packets = scalar.constant 12 : i32
+    scf.yield %upper_packets : i32
+  } else {
+    scf.yield %finite : i32
+  }
+  // Trials 4 and 5 start empty. Trial 4 sees only very low finite scores.
+  // Trials 5 and 6 visit a fully masked panel, with an empty or nonempty prior.
+  %shifts = vector.constantf [0.0, 0.0, 0.69314718055994529, 0.69314718055994529, -3.1999999999999999e+38, -3.1999999999999999e+38, -3.1999999999999999e+38] : vector<7xf32>
+  %queries = vector.constanti [24, 24, 24, 24, 24, -16, -16] : vector<7xi32>
+  %peaks = vector.constantf [0.0, 0.0, 0.0, 0.0, -inf, -inf, 0.0] : vector<7xf32>
+  %masses = vector.constantf [3.0, 3.0, 3.0, 3.0, 0.0, 0.0, 3.0] : vector<7xf32>
+  %sums = vector.constantf [7.0, 7.0, 7.0, 7.0, 0.0, 0.0, 7.0] : vector<7xf32>
+  %score_shift = vector.extract %shifts[%trial] : vector<7xf32> -> f32
+  %query = vector.extract %queries[%trial] : vector<7xi32> -> i32
+  %prior_peak = vector.extract %peaks[%trial] : vector<7xf32> -> f32
+  %prior_mass = vector.extract %masses[%trial] : vector<7xf32> -> f32
+  %prior_value = vector.extract %sums[%trial] : vector<7xf32> -> f32
+  func.return %mask, %score_shift, %query, %prior_peak, %prior_mass, %prior_value : i32, f32, i32, f32, f32, f32
+}
+
+check.scenario public @split_values {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[7](%trial: index, %entropy: check.entropy) {
+    %values = check.generate.iota offset(-5.0) step(1.0) period(13) : tensor<32x40xf16>
+    %mask, %score_shift, %query, %prior_peak, %prior_mass, %prior_value = check.generate<@prepare>(%trial, %values) : (index, tensor<32x40xf16>) -> (i32, f32, i32, f32, f32, f32)
+    %state = check.generate.fill value(-999.0) : tensor<2x2x16xf32>
+    %sums = check.generate.fill value(-999.0) : tensor<32x16xf32>
+    check.compare<@update, @reference>(%mask, %score_shift, %query, %prior_peak, %prior_mass, %prior_value, %values, %state, %sums) : (i32, f32, i32, f32, f32, f32, tensor<32x40xf16>, tensor<2x2x16xf32>, tensor<32x16xf32>) -> () {
+      check.expect.approximate actual(%state) expected(%state) atol(0.0001) rtol(0.0) nan(same) : tensor<2x2x16xf32>, tensor<2x2x16xf32>
+      check.expect.approximate actual(%sums) expected(%sums) atol(0.0001) rtol(0.0) nan(same) : tensor<32x16xf32>, tensor<32x16xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@split_values> @split_value_benchmark

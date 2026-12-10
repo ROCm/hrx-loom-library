@@ -1,0 +1,178 @@
+kernel.decl @inkling_draft_put_markov(%rows: index, %units: i32) launch(%epoch: buffer, %coordinates: buffer, %origins: buffer, %source: buffer, %arena: buffer, %anchor_field: i32)
+
+kernel.decl @inkling_draft_packet(%spans: index, %units: i32) launch(%epoch: buffer, %tokens: buffer, %origins: buffer, %arena: buffer, %requests: buffer, %blocks: buffer, %scores: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %recurrent: buffer, %anchor_field: i32)
+
+kernel.decl @inkling_draft_scatter(%spans: index) launch(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer)
+
+// The first and third spans draft. A four-token prompt and a two-token
+// external continuation retain their own inputs and target predictions.
+func.def @make_epoch(%epoch: buffer) {
+  %origin = index.constant 0 : offset
+  %record_origin = index.constant 40 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %records = buffer.view %epoch[%record_origin] : buffer -> view<4x18xi32>
+  %bounds = vector.constanti [13, 302, 4, 10, 2, 3, 5, 200006, 4] : vector<9xi32>
+  vector.store %bounds, %header[0] : vector<9xi32>, view<10xi32>
+  %decode = vector.constanti [4, 16, 0, 2, 0, 4, 3, 4, 0, 0, 0] : vector<11xi32>
+  vector.store %decode, %records[0, 0] : vector<11xi32>, view<4x18xi32>
+  %prompt = vector.constanti [4, 200, 4, 0, 4, 4, 1, 0, 0, 1, 3] : vector<11xi32>
+  vector.store %prompt, %records[1, 0] : vector<11xi32>, view<4x18xi32>
+  %resumed = vector.constanti [3, 18, 5, 1, 8, 3, 3, 3, 0, 1, 3] : vector<11xi32>
+  vector.store %resumed, %records[2, 0] : vector<11xi32>, view<4x18xi32>
+  %external = vector.constanti [2, 300, 8, 3, 11, 2, 0, 2, 0, 2, 5] : vector<11xi32>
+  vector.store %external, %records[3, 0] : vector<11xi32>, view<4x18xi32>
+  func.return
+}
+
+// Two resident slots inherit the first endpoint and write the second.
+// Thirteen positions wrap an eight-row ring. The oldest five expire.
+func.def @make_history(%coordinates: buffer, %origins: buffer) {
+  %origin = index.constant 0 : offset
+  %coords = buffer.view %coordinates[%origin] : buffer -> view<13x4xi32>
+  %directory = buffer.view %origins[%origin] : buffer -> view<3x5xi64>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %rows = index.constant 13 : index
+  %slot = scalar.constant 1 : i32
+  %first = scalar.constant 8 : i32
+  %end = scalar.constant 21 : i32
+  scf.for %row = [%c0 to %rows step %c1] {
+    %r = index.cast %row : index to i32
+    %pos = scalar.addi %r, %first : i32
+    view.store %slot, %coords[%row, 0] : i32, view<13x4xi32>
+    view.store %pos, %coords[%row, 1] : i32, view<13x4xi32>
+    view.store %end, %coords[%row, 3] : i32, view<13x4xi32>
+  }
+  %write_bytes = scalar.constant 36928 : i64
+  %fork = scalar.constant 16 : i64
+  view.store %write_bytes, %directory[1, 1] : i64, view<3x5xi64>
+  view.store %fork, %directory[1, 3] : i64, view<3x5xi64>
+  view.store %write_bytes, %directory[2, 1] : i64, view<3x5xi64>
+  view.store %fork, %directory[2, 3] : i64, view<3x5xi64>
+  func.return
+}
+
+command.def @stage_anchors() launch(%epoch: buffer, %tokens: buffer, %coordinates: buffer, %origins: buffer, %source: buffer, %arena: buffer, %requests: buffer, %blocks: buffer, %scores: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %recurrent: buffer) {
+  %rows = index.constant 13 : index
+  %spans = index.constant 4 : index
+  %unit = scalar.constant 1 : i32
+  %field = scalar.constant 16 : i32
+  kernel.launch @inkling_draft_put_markov[%rows, %unit](%epoch, %coordinates, %origins, %source, %arena, %field) : [index, i32](buffer, buffer, buffer, buffer, buffer, i32)
+  kernel.launch @inkling_draft_packet[%spans, %unit](%epoch, %tokens, %origins, %arena, %requests, %blocks, %scores, %lengths, %depths, %anchors, %recurrent, %field) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, i32)
+  command.return
+}
+
+func.def @expected_anchors(%epoch: buffer, %tokens: buffer, %coordinates: buffer, %origins: buffer, %source: buffer, %arena: buffer, %requests: buffer, %blocks: buffer, %scores: buffer, %lengths: buffer, %depths: buffer, %anchors: buffer, %recurrent: buffer) {
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 4608 : offset
+  %child = index.constant 36960 : offset
+  %parent_last = index.constant 32288 : offset
+  %child_source = index.constant 41472 : offset
+  %first_kept = index.constant 5 : index
+  %end = index.constant 13 : index
+  %slots = index.constant 8 : index
+  %c1 = index.constant 1 : index
+  scf.for %r = [%first_kept to %end step %c1] {
+    %slot = index.rem %r, %slots : index
+    %input = index.scale %r, %row_bytes : index, offset -> offset
+    %ring = index.scale %slot, %row_bytes : index, offset -> offset
+    %output = index.add %child, %ring : offset
+    buffer.copy %source[%input], %arena[%output], %row_bytes
+  }
+  // Position 16 reads its inherited position 15. The resumed position 18
+  // reads position 17, the ninth zero-based source row, from the child.
+  buffer.copy %arena[%parent_last], %recurrent[%origin], %row_bytes
+  buffer.copy %source[%child_source], %recurrent[%row_bytes], %row_bytes
+  %requests_view = buffer.view %requests[%origin] : buffer -> view<4xi32>
+  %requests_words = vector.constanti [2, 3, 4] : vector<3xi32>
+  vector.store %requests_words, %requests_view[0] : vector<3xi32>, view<4xi32>
+  %blocks_view = buffer.view %blocks[%origin] : buffer -> view<2xi32>
+  %blocks_count = scalar.constant 16 : i32
+  view.store %blocks_count, %blocks_view[0] : i32, view<2xi32>
+  %scores_view = buffer.view %scores[%origin] : buffer -> view<2xi32>
+  %scores_count = scalar.constant 5 : i32
+  view.store %scores_count, %scores_view[0] : i32, view<2xi32>
+  %lengths_view = buffer.view %lengths[%origin] : buffer -> view<5xi32>
+  %lengths_words = vector.constanti [16, 18, 2, 1] : vector<4xi32>
+  vector.store %lengths_words, %lengths_view[0] : vector<4xi32>, view<5xi32>
+  %depths_view = buffer.view %depths[%origin] : buffer -> view<5xi32>
+  %depths_words = vector.constanti [3, 2, 0, 3] : vector<4xi32>
+  vector.store %depths_words, %depths_view[0] : vector<4xi32>, view<5xi32>
+  %anchors_view = buffer.view %anchors[%origin] : buffer -> view<3xi32>
+  %anchors_words = vector.constanti [100, 108] : vector<2xi32>
+  vector.store %anchors_words, %anchors_view[0] : vector<2xi32>, view<3xi32>
+  func.return
+}
+
+check.scenario public @forked_and_resumed_proposals {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<82xi32>
+    %tokens = check.generate.iota offset(100) step(1) period(13) : tensor<13xi32>
+    %coordinates = check.generate.fill value(0) : tensor<13x4xi32>
+    %origins = check.generate.fill value(0) : tensor<3x5xi64>
+    %source = check.generate.iota offset(1.0) step(0.25) period(53) : tensor<13x2304xbf16>
+    %arena = check.generate.iota offset(-33.0) step(0.5) period(59) : tensor<36928xbf16>
+    %requests = check.generate.fill value(-77) : tensor<4xi32>
+    %blocks = check.generate.fill value(-77) : tensor<2xi32>
+    %scores = check.generate.fill value(-77) : tensor<2xi32>
+    %lengths = check.generate.fill value(-77) : tensor<5xi32>
+    %depths = check.generate.fill value(-77) : tensor<5xi32>
+    %anchors = check.generate.fill value(-77) : tensor<3xi32>
+    %recurrent = check.generate.fill value(-77.0) : tensor<3x2304xbf16>
+    check.generate<@make_epoch>(%epoch) : (tensor<82xi32>) -> ()
+    check.generate<@make_history>(%coordinates, %origins) : (tensor<13x4xi32>, tensor<3x5xi64>) -> ()
+    check.compare<@stage_anchors, @expected_anchors>(%epoch, %tokens, %coordinates, %origins, %source, %arena, %requests, %blocks, %scores, %lengths, %depths, %anchors, %recurrent) : (tensor<82xi32>, tensor<13xi32>, tensor<13x4xi32>, tensor<3x5xi64>, tensor<13x2304xbf16>, tensor<36928xbf16>, tensor<4xi32>, tensor<2xi32>, tensor<2xi32>, tensor<5xi32>, tensor<5xi32>, tensor<3xi32>, tensor<3x2304xbf16>) -> () {
+      check.expect.equal actual(%arena) expected(%arena) : tensor<36928xbf16>
+      check.expect.equal actual(%requests) expected(%requests) : tensor<4xi32>
+      check.expect.equal actual(%blocks) expected(%blocks) : tensor<2xi32>
+      check.expect.equal actual(%scores) expected(%scores) : tensor<2xi32>
+      check.expect.equal actual(%lengths) expected(%lengths) : tensor<5xi32>
+      check.expect.equal actual(%depths) expected(%depths) : tensor<5xi32>
+      check.expect.equal actual(%anchors) expected(%anchors) : tensor<3xi32>
+      check.expect.equal actual(%recurrent) expected(%recurrent) : tensor<3x2304xbf16>
+    }
+  }
+  check.return
+}
+
+command.def @publish() launch(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer) {
+  %spans = index.constant 4 : index
+  kernel.launch @inkling_draft_scatter[%spans](%epoch, %selections, %tokens, %depths) : [index](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @expected_publication(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer) {
+  %origin = index.constant 0 : offset
+  %record_origin = index.constant 40 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %records = buffer.view %epoch[%record_origin] : buffer -> view<4x18xi32>
+  %ids = buffer.view %tokens[%origin] : buffer -> view<13xi32>
+  %bounds = vector.constanti [9, 302, 4, 6, 1, 1, 1] : vector<7xi32>
+  vector.store %bounds, %header[0] : vector<7xi32>, view<10xi32>
+  %decode = vector.constanti [2, 16, 0, 2, 0, 2] : vector<6xi32>
+  vector.store %decode, %records[0, 0] : vector<6xi32>, view<4x18xi32>
+  %prompt = vector.constanti [4, 200, 2, 0, 2, 4] : vector<6xi32>
+  vector.store %prompt, %records[1, 0] : vector<6xi32>, view<4x18xi32>
+  %resumed = vector.constanti [1, 18, 3, 1, 6, 1] : vector<6xi32>
+  vector.store %resumed, %records[2, 0] : vector<6xi32>, view<4x18xi32>
+  %external = vector.constanti [2, 300, 4, 3, 7, 2] : vector<6xi32>
+  vector.store %external, %records[3, 0] : vector<6xi32>, view<4x18xi32>
+  %words = vector.constanti [100, 901, 104, 105, 106, 107, 108, 111, 112, 109, 110, 111, 112] : vector<13xi32>
+  vector.store %words, %ids[0] : vector<13xi32>, view<13xi32>
+  func.return
+}
+
+check.scenario public @shorten_around_a_prompt_and_external_guesses {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<82xi32>
+    %selections = check.generate.iota offset(901) step(1) period(18) : tensor<18xi32>
+    %tokens = check.generate.iota offset(100) step(1) period(13) : tensor<13xi32>
+    %depths = check.generate.iota offset(1) step(-1) period(2) : tensor<2xi32>
+    check.generate<@make_epoch>(%epoch) : (tensor<82xi32>) -> ()
+    check.compare<@publish, @expected_publication>(%epoch, %selections, %tokens, %depths) : (tensor<82xi32>, tensor<18xi32>, tensor<13xi32>, tensor<2xi32>) -> () {
+      check.expect.equal actual(%epoch) expected(%epoch) : tensor<82xi32>
+      check.expect.equal actual(%tokens) expected(%tokens) : tensor<13xi32>
+    }
+  }
+  check.return
+}

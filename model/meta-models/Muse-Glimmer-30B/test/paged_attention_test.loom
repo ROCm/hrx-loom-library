@@ -1,0 +1,109 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @muse_classify_attention() launch(%capacity: index, %live: view<1xi32>, %records: buffer, %tiles: buffer, %individual: buffer, %count: buffer)
+
+command.decl @muse_apply_attention(%capacity: index, %slots: index, %pages: index, %layer: index, %history: i32, %tile_count: i32, %row_count: i32) launch(%records: buffer, %tiles: buffer, %ids: buffer, %directory: buffer, %prepared: buffer, %cache: buffer, %gates: buffer, %attended: buffer)
+
+command.def @attend() launch(%count: buffer, %records: buffer, %directory: buffer, %zeroes: buffer, %cache: buffer, %out: buffer) {
+  %z = index.constant 0 : offset
+  %rows = index.constant 32 : index
+  %c1 = index.constant 1 : index
+  %history = scalar.constant 2047 : i32
+  %list_bytes = index.constant 128 : offset
+  %word = index.constant 4 : offset
+  %tiles = buffer.alloca<global> align(64) %list_bytes : buffer
+  %ids = buffer.alloca<global> align(64) %list_bytes : buffer
+  %rows_count = buffer.alloca<global> align(64) %word : buffer
+  %live = buffer.view %count[%z] : buffer -> view<1xi32>
+  kernel.launch @muse_classify_attention(%rows, %live, %records, %tiles, %ids, %rows_count) : (index, view<1xi32>, buffer, buffer, buffer, buffer)
+  %list = buffer.view %tiles[%z] : buffer -> view<32xi32>
+  %individual = buffer.view %rows_count[%z] : buffer -> view<1xi32>
+  %full = view.load %list[0] : view<32xi32> -> i32
+  %partial = view.load %list[16] : view<32xi32> -> i32
+  %tile_count = scalar.addi %full, %partial : i32
+  %row_count = view.load %individual[0] : view<1xi32> -> i32
+  command.launch @muse_apply_attention[%rows, %rows, %c1, %c1, %history, %tile_count, %row_count](%records, %tiles, %ids, %directory, %zeroes, %cache, %zeroes, %out) : [index, index, index, index, i32, i32, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// Resident zero maps to the second physical page. Its 16 consecutive queries
+// make one full tile. Resident one has a single query on the first page.
+func.def @setup(%trial: index, %count: buffer, %records: buffer, %directory: buffer, %cache: buffer) {
+  %z = index.constant 0 : offset
+  %first = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %live_rows = index.constant 17 : index
+  %active = scalar.constant 1 : i32
+  %empty = index.cmp eq, %trial, %first : index
+  %extent = scf.select %empty, %first, %live_rows : index
+  %raw = index.cast %extent : index to i32
+  %word = buffer.view %count[%z] : buffer -> view<1xi32>
+  view.store %raw, %word[0] : i32, view<1xi32>
+  %entries = buffer.view %records[%z] : buffer -> view<32x4xi32>
+  scf.for %row = [%first to %extent step %c1] {
+    %resident = index.div %row, %tile : index
+    %position = index.rem %row, %tile : index
+    %id = index.cast %resident : index to i32
+    %pos = index.cast %position : index to i32
+    view.store %id, %entries[%row, 0] : i32, view<32x4xi32>
+    view.store %pos, %entries[%row, 1] : i32, view<32x4xi32>
+    view.store %active, %entries[%row, 2] : i32, view<32x4xi32>
+  }
+  %first_map = index.constant 80 : offset
+  %d0 = scalar.constant 80 : i64
+  %d1 = scalar.constant 84 : i64
+  %residents = buffer.view %directory[%z] : buffer -> view<2x5xi64>
+  view.store %d0, %residents[0, 4] : i64, view<2x5xi64>
+  view.store %d1, %residents[1, 4] : i64, view<2x5xi64>
+  %maps = buffer.view %directory[%first_map] : buffer -> view<2xi32>
+  view.store %active, %maps[0] : i32, view<2xi32>
+  %values = buffer.view %cache[%z] : buffer -> view<4x2x4096xf16>
+  %marked = vector.splatf 8.0 : vector<16xf16>
+  %page = index.constant 4096 : index
+  scf.for %i = [%first to %page step %tile] {
+    vector.store %marked, %values[3, 1, %i] : vector<16xf16>, view<4x2x4096xf16>
+  }
+  func.return
+}
+
+// Q=0 gives uniform attention, and gate=0 halves the constant page value.
+func.def @expected(%count: buffer, %records: buffer, %directory: buffer, %zeroes: buffer, %cache: buffer, %out: buffer) {
+  %z = index.constant 0 : offset
+  %first = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %width = index.constant 4096 : index
+  %word = buffer.view %count[%z] : buffer -> view<1xi32>
+  %raw = view.load %word[0] : view<1xi32> -> i32
+  %bounded = scalar.assume %raw [range(%raw, 0, 17)] : i32
+  %size = index.cast %bounded : i32 to index
+  %values = buffer.view %out[%z] : buffer -> view<32x4096xf32>
+  %a = vector.splatf 4.0 : vector<16xf32>
+  %b = vector.splatf 2.0 : vector<16xf32>
+  scf.for %row = [%first to %size step %c1] {
+    %is_first = index.cmp ult, %row, %tile : index
+    %value = scf.select %is_first, %a, %b : vector<16xf32>
+    scf.for %i = [%first to %width step %tile] {
+      vector.store %value, %values[%row, %i] : vector<16xf32>, view<32x4096xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @resident_attention {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %count = check.generate.fill value(0) : tensor<1xi32>
+    %records = check.generate.fill value(0) : tensor<32x4xi32>
+    %directory = check.generate.fill value(0) : tensor<11xi64>
+    %cache = check.generate.fill value(4.0) : tensor<32768xf16>
+    check.generate<@setup>(%trial, %count, %records, %directory, %cache) : (index, tensor<1xi32>, tensor<32x4xi32>, tensor<11xi64>, tensor<32768xf16>) -> ()
+    %zeroes = check.generate.fill value(0.0) : tensor<32x4096xf32>
+    %out = check.generate.fill value(-7.0) : tensor<32x4096xf32>
+    check.compare<@attend, @expected>(%count, %records, %directory, %zeroes, %cache, %out) : (tensor<1xi32>, tensor<32x4xi32>, tensor<11xi64>, tensor<32x4096xf32>, tensor<32768xf16>, tensor<32x4096xf32>) -> () {
+      check.expect.approximate actual(%out) expected(%out) atol(0.0050000000000000001) rtol(0.0) nan(different) : tensor<32x4096xf32>, tensor<32x4096xf32>
+    }
+  }
+  check.return
+}

@@ -1,0 +1,49 @@
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+
+// A subgroup contracts sixteen token rows with sixteen output columns. The
+// input is staged by token. The logical K-by-column weight view carries its
+// physical strides, so each fragment load reads the elements its lane owns.
+// The caller publishes both panels before entry and retires readers before reuse.
+func.def readonly inline @inkling_expert_mma(%input: view<64x72xbf16>, %layout: encoding<layout>, %weights: view<64x64xbf16, %layout>, %column: index, %row: index, %k: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %size = index.constant 16 : index
+  %elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %lhs = vector.fragment.load<lhs> %input[%row, %k] shape [%size, %size] : view<64x72xbf16> -> vector<[%elements]xbf16>
+  %rhs = vector.fragment.load<rhs> %weights[%k, %column] shape [%size, %size] : view<64x64xbf16, %layout> -> vector<[%elements]xbf16>
+  %sum = vector.fragment<init> %prior shape [%size, %size] : vector<8xf32>
+  %result = vector.mma %lhs, %rhs, %sum : vector<[%elements]xbf16>, vector<[%elements]xbf16>, vector<8xf32>
+  func.return %result : vector<8xf32>
+}
+
+// NVFP4 stages exact BF16 products of the stored codes and scales.
+func.def public readonly inline @inkling_accumulate_nvfp4_fragment(%input: view<64x72xbf16>, %layout: encoding<layout>, %weights: view<64x64xbf16, %layout>, %column: index, %row: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %begin = index.constant 0 : index
+  %width = index.constant 64 : index
+  %fragment = index.constant 16 : index
+  %result = scf.for %k = [%begin to %width step %fragment](%sum = %prior : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %next = func.call readonly @inkling_expert_mma(%input, %layout, %weights, %column, %row, %k, %sum) : (view<64x72xbf16>, encoding<layout>, view<64x64xbf16, %layout>, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+    scf.yield %next : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}
+
+// Q8_0 stages exact signed codes. Apply each block's FP32 scale after
+// both K16 products, preserving the checkpoint's K32 rounding boundary.
+func.def public readonly inline @inkling_accumulate_q8_fragment(%input: view<64x72xbf16>, %layout: encoding<layout>, %weights: view<64x64xbf16, %layout>, %column: index, %scales: vector<2xf32>, %row: index, %prior: vector<8xf32>) -> (vector<8xf32>) {
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %blocks = index.constant 2 : index
+  %block_width = index.constant 32 : index
+  %half = index.constant 16 : index
+  %initial_dot = vector.splatf 0.0 : vector<8xf32>
+  %result = scf.for %block = [%begin to %blocks step %step](%sum = %prior : vector<8xf32>) -> (vector<8xf32>) unroll {
+    %k0 = index.mul %block, %block_width : index
+    %k1 = index.add %k0, %half : index
+    %first = func.call readonly @inkling_expert_mma(%input, %layout, %weights, %column, %row, %k0, %initial_dot) : (view<64x72xbf16>, encoding<layout>, view<64x64xbf16, %layout>, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+    %second = func.call readonly @inkling_expert_mma(%input, %layout, %weights, %column, %row, %k1, %first) : (view<64x72xbf16>, encoding<layout>, view<64x64xbf16, %layout>, index, index, index, vector<8xf32>) -> (vector<8xf32>)
+    %scale = vector.extract %scales[%block] : vector<2xf32> -> f32
+    %broadcast = vector.splat %scale : vector<8xf32>
+    %next = vector.fmaf %second, %broadcast, %sum : vector<8xf32>
+    scf.yield %next : vector<8xf32>
+  }
+  func.return %result : vector<8xf32>
+}

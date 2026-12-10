@@ -1,0 +1,83 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The 64-row schedule writes 64 output channels. The two wider schedules
+// write up to 128 channels, or 64 when each tile contracts two weight banks.
+func.def public pure inline @ggml_scaled_f16_channel_groups(%tile_rows: index, %outputs: index, %wide_columns: index) -> (index) {
+  %columns = index.min %tile_rows, %wide_columns : index
+  %groups = index.div %outputs, %columns : index
+  func.return %groups : index
+}
+
+// Indirect launches and their kernels interpret a producer's count word
+// with the same range. Each reads the word from its own workload or binding.
+func.def public pure inline @ggml_scaled_f16_row_count(%raw: i32) -> (index) {
+  %bounded = scalar.assume %raw [range(%raw, 0, 8192)] : i32
+  %rows = index.cast %bounded : i32 to index
+  func.return %rows : index
+}
+
+// The lowest set bit of a row count is its largest power-of-two divisor.
+// Including the limit bit caps the result and supplies the tile for zero rows.
+func.def public pure inline @ggml_scaled_f16_fit_tile_rows(%padded_rows: index, %limit: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %bounded = index.ori %padded_rows, %limit : index
+  %negative = index.sub %c0, %bounded : index
+  %tile = index.andi %bounded, %negative : index
+  func.return %tile : index
+}
+
+// The producer may zero one more 64-row tile inside its allocation. Pairing
+// the tiles admits the wider projections, which reuse weights across more
+// tokens. Both operands count physical rows in multiples of 64.
+func.def public pure inline @ggml_scaled_f16_panel_extent(%padded_rows: i32, %capacity: i32) -> (i32) {
+  %tile = scalar.constant 64 : i32
+  %tail = scalar.andi %padded_rows, %tile : i32
+  %paired = scalar.addi %padded_rows, %tail : i32
+  %bounded = scalar.minui %paired, %capacity : i32
+  %single = scalar.cmpi ule, %padded_rows, %tile : i32
+  %extent = scf.select %single, %padded_rows, %bounded : i32
+  func.return %extent : i32
+}
+
+template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
+
+func.decl pure @schedule_grid_2d(%rows: index, %columns: index, %budget: index) -> (index, index)
+
+// Each physical Y coordinate identifies a scheduled row tile. The indirect
+// prefix may cover fewer rows than the input view, so only X is strided.
+func.def public pure inline @ggml_scaled_f16_worker_grid(%units: index, %row_tiles: index, %channels: index) -> (index, index) {
+  %per_unit = index.constant 16 : index
+  %portable = index.constant 256 : index
+  %limit = index.constant 8192 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %per_unit, %portable) pure : (index, index, index) -> (index)
+  %bounded = index.min %resident, %limit : index
+  %budget = index.max %row_tiles, %bounded : index
+  %y, %x = func.call pure @schedule_grid_2d(%row_tiles, %channels, %budget) : (index, index, index) -> (index, index)
+  func.return %x, %y : index, index
+}
+
+// The larger schedule is legal only when both extents contain complete tiles.
+// Exactly one result carries the original dispatch count; zero disables either.
+func.def public pure inline @ggml_scaled_f16_split_schedule(%scheduled: i32, %outputs: index, %wide_columns: index, %wide_rows: index) -> (i32, i32) {
+  %rows = func.call pure @ggml_scaled_f16_row_count(%scheduled) : (i32) -> (index)
+  %c0 = index.constant 0 : index
+  %disabled = scalar.constant 0 : i32
+  %row_tail = index.rem %rows, %wide_rows : index
+  %column_tail = index.rem %outputs, %wide_columns : index
+  %tail = index.ori %row_tail, %column_tail : index
+  %complete = index.cmp eq, %tail, %c0 : index
+  %ordinary = scf.select %complete, %disabled, %scheduled : i32
+  %wide = scf.select %complete, %scheduled, %disabled : i32
+  func.return %ordinary, %wide : i32, i32
+}
+
+// Each count is the original scheduled extent for its indirect launch. Pick
+// the largest complete row tile whose kernel also covers whole output tiles.
+func.def public pure inline @ggml_scaled_f16_panel_counts(%scheduled: i32, %outputs: index, %wide_columns: index) -> (i32, i32, i32) {
+  %rows256 = index.constant 256 : index
+  %rows128 = index.constant 128 : index
+  %remaining, %large = func.call pure @ggml_scaled_f16_split_schedule(%scheduled, %outputs, %wide_columns, %rows256) : (i32, index, index, index) -> (i32, i32)
+  %small, %medium = func.call pure @ggml_scaled_f16_split_schedule(%remaining, %outputs, %wide_columns, %rows128) : (i32, index, index, index) -> (i32, i32)
+  func.return %small, %medium, %large : i32, i32, i32
+}

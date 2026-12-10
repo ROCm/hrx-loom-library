@@ -1,0 +1,142 @@
+// A four-row draft shrinks to two immediately before a four-row image prompt.
+// Run the service's real host encoder, device compaction, and embedding lookup.
+// The two projected rows must move together with the prompt's ordinary tokens.
+config.def @vision_epoch_test.adapter = false : i1
+
+func.decl @text.epoch.resize(%previous: buffer, %residents: index) -> (buffer)
+
+func.decl @text_encode_epoch_v2(%state: buffer, %plan: buffer, %inputs: buffer, %media_plan: buffer, %count: i32, %next_count: i32, %input_count: i32, %media_count: i32, %next_media_count: i32, %first_tokens: i32, %next_tokens: i32, %eos: i32, %metadata: buffer, %tokens: buffer) -> (i32, buffer, i64, i64)
+
+kernel.decl @inkling_lora_embedding(%rows: index) launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer)
+
+kernel.decl @inkling_token_embedding(%rows: index) launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer)
+
+kernel.decl @inkling_draft_scatter(%spans: index) launch(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer)
+
+func.def @encode(%epoch: buffer, %tokens: buffer, %first_address: i32) {
+  %c0_offset = index.constant 0 : offset
+  %empty = buffer.constant utf8("") : buffer
+  %residents = index.constant 2 : index
+  %state = func.call @text.epoch.resize(%empty, %residents) : (buffer, index) -> (buffer)
+  %plan_size = index.constant 72 : offset
+  %plan = buffer.alloca<private> align(4) %plan_size : buffer
+  %source = buffer.view %plan[%c0_offset] : buffer -> view<2x9xi32>
+  %draft = vector.constanti [4, 4, 0, 0, 0, 1, 3, 4, 0] : vector<9xi32>
+  %prompt = vector.constanti [4, 0, 0, 1, 1, 4, 1, 0, 0] : vector<9xi32>
+  vector.store %draft, %source[0, 0] : vector<9xi32>, view<2x9xi32>
+  vector.store %prompt, %source[1, 0] : vector<9xi32>, view<2x9xi32>
+  %descriptor_bytes = index.constant 56 : offset
+  %media = buffer.alloca<private> align(4) %descriptor_bytes : buffer
+  %records = buffer.view %media[%c0_offset] : buffer -> view<2x7xi32>
+  // Feature offsets belong to the complete packet, after eight reserved
+  // 32-byte records. Payloads stay in place when the draft is shortened.
+  %first = vector.constanti [1, 0, 256, 9216, 0, 0, 0] : vector<7xi32>
+  %second = vector.constanti [1, 2, 9472, 9216, 0, 0, 0] : vector<7xi32>
+  vector.store %first, %records[0, 0] : vector<7xi32>, view<2x7xi32>
+  vector.store %second, %records[1, 0] : vector<7xi32>, view<2x7xi32>
+  view.store %first_address, %records[0, 2] : i32, view<2x7xi32>
+  %input_bytes = index.constant 20 : offset
+  %inputs = buffer.alloca<private> align(4) %input_bytes : buffer
+  %z = scalar.constant 0 : i32
+  buffer.fill %z, %inputs[%c0_offset], %input_bytes : i32
+  %c2_i32 = scalar.constant 2 : i32
+  %c5_i32 = scalar.constant 5 : i32
+  %c8_i32 = scalar.constant 8 : i32
+  %eos = scalar.constant 200006 : i32
+  %count, %updates, %begin, %length = func.call @text_encode_epoch_v2(%state, %plan, %inputs, %media, %c2_i32, %z, %c5_i32, %c2_i32, %z, %c8_i32, %z, %eos, %epoch, %tokens) : (buffer, buffer, buffer, buffer, i32, i32, i32, i32, i32, i32, i32, i32, buffer, buffer) -> (i32, buffer, i64, i64)
+  func.return
+}
+
+// An aligned payload past 2 GiB retains its high address bit in the movable
+// word. The host writes only the packed input words, independently of where
+// the device will gather the two feature payloads.
+func.def @encode_top_row() -> (i32) {
+  %metadata_bytes = index.constant 184 : offset
+  %input_bytes = index.constant 32 : offset
+  %epoch = buffer.alloca<private> align(4) %metadata_bytes : buffer
+  %tokens = buffer.alloca<private> align(4) %input_bytes : buffer
+  %top_row = scalar.constant -16384 : i32
+  func.call @encode(%epoch, %tokens, %top_row) : (buffer, buffer, i32)
+  %c0_offset = index.constant 0 : offset
+  %words = buffer.view %tokens[%c0_offset] : buffer -> view<8xi32>
+  %actual = view.load %words[4] : view<8xi32> -> i32
+  func.return %actual : i32
+}
+
+check.case public @upper_half_packet_address {
+  %actual = func.call @encode_top_row() : () -> (i32)
+  %expected = check.literal value(-8192) : i32
+  check.expect.equal actual(%actual) expected(%expected) : i32
+  check.return
+}
+
+func.def @seed(%epoch: buffer, %tokens: buffer) {
+  %address = scalar.constant 256 : i32
+  func.call @encode(%epoch, %tokens, %address) : (buffer, buffer, i32)
+  %a = index.constant 256 : offset
+  %b = index.constant 9472 : offset
+  %left = buffer.view %tokens[%a] : buffer -> view<2304xf32>
+  %right = buffer.view %tokens[%b] : buffer -> view<2304xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 2304 : index
+  // These round to 7 and -3 at the BF16 decoder boundary.
+  %left_feature = scalar.constant 7.015625 : f32
+  %right_feature = scalar.constant -2.99609375 : f32
+  scf.for %c = [%c0 to %width step %c1] {
+    view.store %left_feature, %left[%c] : f32, view<2304xf32>
+    view.store %right_feature, %right[%c] : f32, view<2304xf32>
+  }
+  func.return
+}
+
+command.def @project_after_shortening() launch(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %spans = index.constant 2 : index
+  kernel.launch @inkling_draft_scatter[%spans](%epoch, %selections, %tokens, %depths) : [index](buffer, buffer, buffer, buffer)
+  %live = index.constant 6 : index
+  %adapted = config.get @vision_epoch_test.adapter : i1
+  scf.if %adapted {
+    %scale = scalar.constant 1.0 : f32
+    kernel.launch @inkling_lora_embedding[%live](%epoch, %tokens, %table, %gamma, %table, %gamma, %scale, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  } else {
+    kernel.launch @inkling_token_embedding[%live](%epoch, %tokens, %table, %gamma, %hidden) : [index](buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+func.def @expected(%epoch: buffer, %selections: buffer, %tokens: buffer, %depths: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %origin = index.constant 0 : offset
+  %output = buffer.view %hidden[%origin] : buffer -> view<8x2304xbf16>
+  %c0 = index.constant 0 : index
+  %step = index.constant 1 : index
+  %width = index.constant 2304 : index
+  %rows = index.constant 6 : index
+  %text = scalar.constant 0.0 : bf16
+  %a = scalar.constant 7.0 : bf16
+  %b = scalar.constant -3.0 : bf16
+  scf.for %c = [%c0 to %width step %step] {
+    scf.for %row = [%c0 to %rows step %step] {
+      view.store %text, %output[%row, %c] : bf16, view<8x2304xbf16>
+    }
+    view.store %a, %output[2, %c] : bf16, view<8x2304xbf16>
+    view.store %b, %output[4, %c] : bf16, view<8x2304xbf16>
+  }
+  func.return
+}
+
+check.scenario public @mixed_shortening {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<46xi32>
+    %selections = check.generate.fill value(0) : tensor<9xi32>
+    %depths = check.generate.fill value(1) : tensor<1xi32>
+    %tokens = check.generate.fill value(0) : tensor<4672xi32>
+    %table = check.generate.fill value(0) : tensor<2448xi8>
+    %gamma = check.generate.fill value(1.0) : tensor<2304xf32>
+    %hidden = check.generate.fill value(-9.0) : tensor<8x2304xbf16>
+    check.generate<@seed>(%epoch, %tokens) : (tensor<46xi32>, tensor<4672xi32>) -> ()
+    check.compare<@project_after_shortening, @expected>(%epoch, %selections, %tokens, %depths, %table, %gamma, %hidden) : (tensor<46xi32>, tensor<9xi32>, tensor<4672xi32>, tensor<1xi32>, tensor<2448xi8>, tensor<2304xf32>, tensor<8x2304xbf16>) -> () {
+      check.expect.bitwise actual(%hidden) expected(%hidden) : tensor<8x2304xbf16>
+    }
+  }
+  check.return
+}

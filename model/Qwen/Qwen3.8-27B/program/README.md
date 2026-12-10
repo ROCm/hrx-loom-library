@@ -19,6 +19,9 @@ When the submitted rows fit in one 32-row projection panel, the target can
 read each weight tile once for those rows. Wider prompts use the matrix
 schedule. The single-owner decode path keeps its dot-product kernel. These
 choices use the same packet layout for every live token and owner count.
+Both layer kinds finish with the same feed-forward command. The caller supplies
+the useful cohort and live row count. The command owns the checkpoint weight
+bindings, projection schedule, temporary activations, and residual addition.
 Only selected output rows need a vocabulary projection. A solitary row uses
 the one-row contraction and empty windows submit zero workgroups.
 
@@ -27,6 +30,13 @@ the accepted prefix before recurrent replay; accepted target hidden rows feed
 predictor catch-up. DFlash2 uses a separate parameter scope, five target-layer
 feature taps, and proposal-private K/V. Only accepted features reach its
 retained context. Both strategies remain parts of the text service.
+
+The DFlash2 weight policy builds one 64-entry F32 inverse-frequency table.
+Warm-up and proposal bind it at the start of their shared context parameter
+bank, ahead of the per-layer key and value weights. All five layers reuse
+it for rotary attention. The kernels round position times frequency to F32
+and reduce that angle before taking sine and cosine, including at the last
+position of the 262,144-token context.
 
 DFlash2 supports a `draft_depth` ceiling from one through seven, with seven as
 the default. A single live request uses that ceiling; two through four use at
@@ -71,8 +81,8 @@ controls enablement separately. Alpha and residual consumers keep their padded
 storage contracts; this changes neither allocations nor the count producer.
 
 Wide prefill composes the shared paired-Q5 gate/up kernel and Q6 residual
-projection. Their matrix tiles reuse decoded weights across 256 token rows;
-the Q5 pair publishes the fused SiLU product directly as F16, which the Q6
+projection. Each tile reuses decoded weights across as many as 256 token rows.
+The Q5 pair publishes the fused SiLU product directly as F16, which the Q6
 down projection consumes before adding its F32 result to the residual. The
 Gated DeltaNet output projection also consumes producer-rounded F16 values.
 These shared kernels own format decoding, panel tails, and bounded workers;
@@ -103,8 +113,9 @@ including an exact row specialization for the final short cohort. It preserves
 complete inactive cohorts and computes every initialized row of a partially
 live cohort; selection consumes only the live prefix. The shared motif owns
 the accumulator bank and matching launch geometry, while the model owns the
-control record and row partition. Ordinary target projection uses the same
-numerical body through its fixed-row entries.
+control record and row partition. The target uses the same contraction for
+each group of up to 32 rows. A seven-row tail reads the packed vocabulary
+matrix once. Live request counts select which prepared dispatch runs.
 
 DFlash candidates normally score a 98,304-token prefix, all 33 control tokens,
 and up to 991 rare IDs learned from accepted target inputs. Each request retains
@@ -130,22 +141,18 @@ image packet and the output dimensions chosen by the shared
 image preprocessing specification is published in its
 [processor configuration](https://huggingface.co/Qwen/Qwen3.8-27B/blob/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0/preprocessor_config.json).
 
-The shared [pixel provider](../../../../program/text/qwen3_8/vision_pixels.loom)
-prepares antialiased bicubic coefficient tables, preserving
-the decoded RGB/RGBA planes and display orientations. A cohort has one native
-range directory followed by prepared image or frame-pair packets. Their offsets
-address each plane's axis plans and aligned decoded pixels. F32 weights use
-the specified F64 sampling-center evaluation before explicit rounding. The
-[device leaf](kernel/README.md) performs the pixel filtering.
+The [Qwen pixel provider](../../../../program/text/qwen3_8/vision_pixels.loom) chooses antialiased bicubic coefficients with F64 sampling centers and F32 weights. The shared packet holds the original decoded pixels, display orientation, and axis tables for one image or a pair of video frames. The device filters the planes using those tables and supplies RGB8 to the trained encoder. [Packet layout](../../../../program/text/image_pixels.loom), [device filter](../../../../motif/vision/resize.loom)
 
-`vision_control.loom` binds the model's feature width and projector capacity to
-the shared image service and provides `text_image_prepare_request_v1`,
-`text_image_prepare_batch_v1`, and `text_image_run_v1`. The request callback tags
-compatible groups by selected dimensions and temporal plane count. Batch
-preparation consumes the native packer's canonical directory and describes
-disjoint output feature ranges. Linear and feed-forward stages share weights
-across stacked rows; attention remains local to each image or frame pair. Each
-32×32 output pixel block becomes one 5120-element F32 row.
+The checkpoint supplies the 5,120-column width for both service preparation
+and the trained output projection. The shared Qwen controller uses it to
+forecast feature storage and plan output rows for each batch. It groups compatible requests by selected
+dimensions and temporal plane count. The image service submits the packed
+input to the trained projector and retains the resulting feature rows. Linear
+and feed-forward stages share weights across stacked rows. Attention stays
+within each image or frame pair. The four head groups take turns using one
+K/V bank. Each 32×32 output pixel block produces one 5,120-element F32 row.
+[Checkpoint](vision_checkpoint.loom), [attention schedule](../../../../program/text/qwen3_8/vision_attention_serial.loom)
+
 The shared stage provider declares the geometry-specific projector through the
 prepare host; the runner owns device execution and storage. There is no second
 cohort-sized pixel copy.

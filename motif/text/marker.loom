@@ -1,0 +1,124 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Byte positions may equal the length of the buffer. Both searches return
+// that length when there are no matching bytes remaining.
+func.def public inline @text.bytes.find(%text: buffer, %start: offset, %needle: i32) -> (offset) {
+  %length = buffer.length %text
+  %step = index.constant 1 : offset
+  %false = scalar.constant false : i1
+  %end = scf.while(%position = %start : offset) -> (offset) {
+    %inside = index.cmp ult, %position, %length : offset
+    %advance = scf.if %inside -> (i1) {
+      %byte = buffer.load.i8.u %text[%position]
+      %different = scalar.cmpi ne, %byte, %needle : i32
+      scf.yield %different : i1
+    } else {
+      scf.yield %false : i1
+    }
+    scf.condition %advance, %position : i1, offset
+  } do(%position: offset) {
+    %after = index.add %position, %step : offset
+    scf.yield %after : offset
+  }
+  func.return %end : offset
+}
+
+// Streaming retains an unfinished matching suffix for the next fragment.
+// Finalization accepts only complete markers. An empty marker always matches.
+func.def public inline @text.marker.matches(%text: buffer, %position: offset, %marker: buffer, %streaming: i1) -> (i1) {
+  %length = buffer.length %text
+  %marker_length = buffer.length %marker
+  %remaining = index.sub %length, %position : offset
+  %complete = index.cmp uge, %remaining, %marker_length : offset
+  %eligible = scalar.ori %complete, %streaming : i1
+  %match = scf.if %eligible -> (i1) {
+    %count = scf.select %complete, %marker_length, %remaining : offset
+    %origin = index.constant 0 : offset
+    %comparison = buffer.compare %text[%position], %marker[%origin], %count
+    %equal = scalar.constant 0 : i32
+    %same = scalar.cmpi eq, %comparison, %equal : i32
+    scf.yield %same : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  func.return %match : i1
+}
+
+// Skip full words that cannot contain the first marker byte, then check
+// candidates in address order. The scalar tail can finish a marker across
+// a word boundary or retain a matching prefix at the end of a fragment.
+func.def public @text.marker.find(%text: buffer, %start: offset, %marker: buffer, %streaming: i1) -> (offset) {
+  %origin = index.constant 0 : offset
+  %marker_length = buffer.length %marker
+  %empty = index.cmp eq, %marker_length, %origin : offset
+  cfg.cond_br %empty, ^empty_marker, ^search
+^empty_marker:
+  func.return %start : offset
+^search:
+  %first = buffer.load.i8.u %marker[%origin]
+  %length = buffer.length %text
+  %word_bytes = index.constant 8 : offset
+  %last_lane = index.constant 7 : offset
+  %available = index.sub %length, %start : offset
+  %has_word = index.cmp uge, %available, %word_bytes : offset
+  %step = index.constant 1 : offset
+  cfg.cond_br %has_word, ^words, ^short
+^short:
+  cfg.br ^next(%start: offset)
+^words:
+  %word_limit = index.sub %length, %last_lane : offset
+  %low_bits = scalar.constant 72340172838076673 : i64
+  %high_bits = scalar.constant -9187201950435737472 : i64
+  %empty_mask = scalar.constant 0 : i64
+  %wide = scalar.extui %first : i32 to i64
+  %repeated = scalar.muli %wide, %low_bits : i64
+  cfg.br ^classify(%start: offset)
+^classify(%word_position: offset):
+  // XOR maps each matching byte to zero. Subtracting 0x0101... sets a
+  // high bit for a zero byte. Only presence is needed, on either byte order.
+  %word = buffer.view %text[%word_position] : buffer -> view<1xi64>
+  %value = view.load %word[0] : view<1xi64> -> i64
+  %different = scalar.xori %value, %repeated : i64
+  %borrow = scalar.subi %different, %low_bits : i64
+  %inverted_high = scalar.xori %different, %high_bits : i64
+  %possible = scalar.andi %borrow, %inverted_high : i64
+  %matching = scalar.andi %possible, %high_bits : i64
+  %absent = scalar.cmpi eq, %matching, %empty_mask : i64
+  cfg.cond_br %absent, ^skip_word, ^word_candidate
+^skip_word:
+  %after_word = index.add %word_position, %word_bytes : offset
+  %full = index.cmp ult, %after_word, %word_limit : offset
+  cfg.cond_br %full, ^another_word, ^word_tail
+^another_word:
+  cfg.br ^classify(%after_word: offset)
+^word_tail:
+  cfg.br ^next(%after_word: offset)
+^word_candidate:
+  cfg.br ^inspect(%word_position: offset)
+^next(%position: offset):
+  // A short input or the tail after the last full word can be empty.
+  %inside = index.cmp ult, %position, %length : offset
+  cfg.cond_br %inside, ^initial, ^finished
+^initial:
+  cfg.br ^inspect(%position: offset)
+^inspect(%current: offset):
+  // Every incoming edge here has proved there is a byte to load.
+  %byte = buffer.load.i8.u %text[%current]
+  %candidate = scalar.cmpi eq, %byte, %first : i32
+  cfg.cond_br %candidate, ^check, ^advance
+^check:
+  %matches = func.call @text.marker.matches(%text, %current, %marker, %streaming) : (buffer, offset, buffer, i1) -> (i1)
+  cfg.cond_br %matches, ^found, ^advance
+^found:
+  func.return %current : offset
+^advance:
+  %after = index.add %current, %step : offset
+  %more = index.cmp ult, %after, %length : offset
+  cfg.cond_br %more, ^forward, ^finished
+^forward:
+  cfg.br ^inspect(%after: offset)
+^finished:
+  func.return %length : offset
+}
