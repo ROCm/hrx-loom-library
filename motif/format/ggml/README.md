@@ -92,11 +92,11 @@ The planar Q8_1 publisher puts the signed bytes for all rows first, followed
 by one F32 scale and one F32 sum of the signed codes per 32 values. For
 finite activations with a representable signed-byte code, it rounds the
 binary32 quotient to the nearest integer, with halfway values rounded away
-from zero. A zero scale produces zero codes. A quotient just below 8.5 can round to
-8.5 in binary32 and then to the integer 9. All four register layouts use the
-same rule. The portable implementation uses 32-bit significand arithmetic.
-A caller with a correctly rounded division implementation can use it for the
-same result.
+from zero. A zero scale produces zero codes. A quotient just below 8.5 can
+round to 8.5 in binary32 and then to the integer 9. All four register layouts
+use the same `vector.symmetric.quantize` operation. Target legalization selects
+either a strict native division sequence or the integer-corrected reference
+sequence without exposing that choice to the publisher.
 
 A projection can read the same 32-channel block from several token rows
 with `ggml.q8_1_planar.gather_rows32`. Pass the full matrix dimensions
