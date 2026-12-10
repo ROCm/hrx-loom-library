@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ class AmdDevicesTest(unittest.TestCase):
         self.dri = self.root / "dri"
         for directory in (self.topology, self.drm, self.dri):
             directory.mkdir()
+        (self.topology.parent / "generation_id").write_text("1")
         self.addresses = ["0000:03:00.0", "0000:41:00.0", "0000:81:00.0"]
         # CPU nodes do not consume a ROCr GPU ordinal. Numeric ordering puts
         # nodes 10 and 11 after node 2, unlike directory/string ordering.
@@ -49,7 +51,6 @@ class AmdDevicesTest(unittest.TestCase):
             pci.mkdir()
             (self.drm / render).mkdir()
             (self.drm / render / "device").symlink_to(pci, target_is_directory=True)
-            # Opening the render node is an access check, not GPU execution.
             (self.dri / render).symlink_to("/dev/null")
         # The SDK's native order deliberately differs from ROCr/KFD order.
         orders = {"amdgpu": (2, 0, 1), "rdna": (1,), "cdna": (2, 0)}
@@ -77,6 +78,19 @@ class AmdDevicesTest(unittest.TestCase):
                 for index in range(3)
             ],
         }
+
+    def deny_kfd_properties(self, *node_indices: int):
+        denied = {
+            self.topology / str(index) / "properties" for index in node_indices
+        }
+        read_text = Path.read_text
+
+        def read_authorized(path, *args, **kwargs):
+            if path in denied:
+                raise PermissionError(errno.EPERM, "KFD node denied", path)
+            return read_text(path, *args, **kwargs)
+
+        return mock.patch.object(Path, "read_text", new=read_authorized)
 
     def sdk_query(self, command, *, env=None, **kwargs):
         if command[0] == "/sdk/amdf-info":
@@ -136,6 +150,22 @@ class AmdDevicesTest(unittest.TestCase):
         self.assertEqual(result["environment"]["HAL_VISIBLE_AMDGPU_DEVICES"], "0,1")
         self.assertEqual(result["environment"]["HAL_VISIBLE_CDNA_DEVICES"], "0,1")
         self.assertEqual(result["environment"]["HAL_VISIBLE_RDNA_DEVICES"], "")
+
+    def test_process_rank_selects_the_only_cgroup_visible_gpu(self):
+        with self.deny_kfd_properties(2, 10):
+            result = self.configure(ROCR_VISIBLE_DEVICES="0")
+        self.assertEqual(result["devices"][0]["pci_address"], self.addresses[2])
+
+    def test_process_rank_stays_ambiguous_across_cgroup_boundaries(self):
+        with self.deny_kfd_properties(2):
+            with self.assertRaisesRegex(ValueError, "hidden KFD node"):
+                self.configure(ROCR_VISIBLE_DEVICES="0")
+        with self.deny_kfd_properties(2, 10):
+            for allocation in ("1", "0,0"):
+                with self.subTest(allocation=allocation), self.assertRaises(
+                    ValueError
+                ):
+                    self.configure(ROCR_VISIBLE_DEVICES=allocation)
 
     def test_render_node_allocation(self):
         result = self.configure(PARENT_GPU_DEVICES=str(self.dri / "renderD129"))
@@ -200,7 +230,7 @@ class AmdDevicesTest(unittest.TestCase):
 
     def test_missing_render_node_fails_instead_of_guessing_rocr_rank(self):
         (self.dri / "renderD128").unlink()
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(ValueError, "hidden KFD node"):
             self.configure(ROCR_VISIBLE_DEVICES="1")
 
     def test_duplicate_render_allocation_is_rejected_before_native_filtering(self):

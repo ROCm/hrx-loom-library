@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -120,27 +121,63 @@ def rocr_allocation(value: str, topology: Path, drm: Path, dri: Path) -> list[st
     """Resolves ROCr ranks/UUIDs through KFD nodes and physical render nodes.
 
     ROCr BuildTopology ranks compute-bearing KFD nodes in ascending node order.
-    Inaccessible nodes can alter those ranks, so this mapper requires the complete
-    KFD GPU inventory to be accessible instead of guessing a renumbering.
+    A cgroup can hide KFD nodes before ROCr applies its visible-device mask, so
+    ordinal zero is process-relative when exactly one authorized GPU remains.
     """
+    tokens = [token.strip() for token in value.split(",")]
+    generation_file = topology.parent / "generation_id"
+    generation = generation_file.read_text()
     devices = []
+    first_hidden = None
+    permission_hidden = False
+    missing_render_node = False
     for node in sorted(topology.iterdir(), key=lambda path: int(path.name)):
-        properties = dict(
-            line.split() for line in (node / "properties").read_text().splitlines()
-        )
+        try:
+            properties = dict(
+                line.split()
+                for line in (node / "properties").read_text().splitlines()
+            )
+        except PermissionError as error:
+            if error.errno != errno.EPERM:
+                raise
+            permission_hidden = True
+            if first_hidden is None:
+                first_hidden = len(devices)
+            continue
         if int(properties["simd_count"]) == 0:
             continue
         render = f"renderD{int(properties['drm_render_minor'])}"
-        descriptor = os.open(dri / render, os.O_RDWR | os.O_CLOEXEC)
-        os.close(descriptor)
+        try:
+            (dri / render).stat()
+        except FileNotFoundError:
+            missing_render_node = True
+            if first_hidden is None:
+                first_hidden = len(devices)
+            continue
         pci_address = (drm / render / "device").resolve(strict=True).name
         devices.append((pci_address, f"GPU-{int(properties['unique_id']):016x}"))
 
+    if generation_file.read_text() != generation:
+        raise ValueError("KFD topology changed while resolving the runner allocation")
+
+    single_cgroup_device = (
+        tokens == ["0"]
+        and permission_hidden
+        and not missing_render_node
+        and len(devices) == 1
+    )
     selected = []
-    for token in value.split(","):
-        token = token.strip()
-        if re.fullmatch(r"[0-9]+", token) and int(token) < len(devices):
-            matches = [devices[int(token)][0]]
+    for token in tokens:
+        if re.fullmatch(r"[0-9]+", token):
+            rank = int(token)
+            if first_hidden is not None and rank >= first_hidden:
+                if single_cgroup_device:
+                    selected.append(devices[0][0])
+                    continue
+                raise ValueError(
+                    f"ROCR_VISIBLE_DEVICES rank {rank} crosses a hidden KFD node"
+                )
+            matches = [devices[rank][0]] if rank < len(devices) else []
         elif re.fullmatch(r"GPU-[0-9a-fA-F]{16}", token):
             matches = [pci for pci, uuid in devices if uuid.lower() == token.lower()]
         else:
