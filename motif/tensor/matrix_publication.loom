@@ -4,41 +4,35 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Publish a native 16x16 F32 accumulator fragment to a bounded BF16 matrix.
+// Publish a logical 16x16 F32 result fragment to a bounded BF16 matrix.
 //
 // store_bf16_wave32 receives the eight F32 accumulator elements owned by each
-// lane of a complete RDNA wave32. The caller supplies a disjoint output tile
-// and a view relative to its full-width byte origin. Rows and columns outside
-// that view remain untouched, including a tile wholly beyond either extent.
-// Full tiles use the native fragment store. An edge tile uses the row
-// geometry of the same native fragment to write individual live elements.
-// Both paths round once from F32 to BF16.
+// lane of a complete 32-lane subgroup. The wave32 suffix names that carrier
+// topology, not a backend or device family. The caller supplies a disjoint
+// output tile and a view relative to its full-width byte origin. Rows and
+// columns outside that view remain untouched, including a tile wholly beyond
+// either extent. Full tiles use the ordinary fragment store. Edge tiles use a
+// logical clipped fragment store. Both paths round once from F32 to BF16.
 //
-// The caller owns the concrete target and fragment layout, workgroup grid,
-// storage allocation, and synchronization. This operation allocates no memory
-// and inserts no barrier.
-
-template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
+// Target legalization owns the physical fragment mapping. It may publish a
+// clipped fragment directly or stage it through compiler-owned workgroup
+// storage. The caller owns the workgroup grid, output allocation, and
+// synchronization between disjoint tile producers.
 
 // The layout-aware entry also publishes transposed and padded outputs.
 template.decl @tensor.matrix.store_bf16_wave32_layout(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_layout: encoding<layout>, %output_view: view<[%remaining_rows]x[%outputs]xbf16, %output_layout>)
 
 template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
 
-template.def<@tensor.matrix.store_bf16_wave32> device @tensor_matrix_store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>) {
+template.def<@tensor.matrix.store_bf16_wave32> device requires [#target.subgroup.size<32>] @tensor_matrix_store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>) {
   %layout = encoding.layout.dense : encoding<layout>
   %output = view.refine %output_view : view<[%remaining_rows]x[%outputs]xbf16> -> view<[%remaining_rows]x[%outputs]xbf16, %layout>
   template.apply<@tensor.matrix.store_bf16_wave32_layout>(%remaining_rows, %outputs, %fragment_row, %result_column, %result, %layout, %output) : (index, index, index, index, vector<8xf32>, encoding<layout>, view<[%remaining_rows]x[%outputs]xbf16, %layout>)
   template.return
 }
 
-template.def<@tensor.matrix.store_bf16_wave32_layout> device @tensor_matrix_store_bf16_wave32_layout(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_layout: encoding<layout>, %output_view: view<[%remaining_rows]x[%outputs]xbf16, %output_layout>) {
-  %lane = kernel.subgroup.lane.id : index
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c8 = index.constant 8 : index
+template.def<@tensor.matrix.store_bf16_wave32_layout> device requires [#target.subgroup.size<32>] @tensor_matrix_store_bf16_wave32_layout(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_layout: encoding<layout>, %output_view: view<[%remaining_rows]x[%outputs]xbf16, %output_layout>) {
   %c16 = index.constant 16 : index
-  %lane_column = index.rem %lane, %c16 : index
   %row_limit = index.add %fragment_row, %c16 : index
   %column_limit = index.add %result_column, %c16 : index
   %full_rows = index.cmp ule, %row_limit, %remaining_rows : index
@@ -52,22 +46,8 @@ template.def<@tensor.matrix.store_bf16_wave32_layout> device @tensor_matrix_stor
     %fragment = vector.fragment<result> %result shape [%c16, %c16] : vector<8xf32>
     vector.fragment.store<result> %fragment, %output_view[%checked_row, %checked_column] shape [%c16, %c16] : vector<8xf32>, view<[%remaining_rows]x[%outputs]xbf16, %output_layout>
   } else {
-    %operand_elements, %element_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
-    %half = index.div %lane, %c16 : index
-    %half_row = index.mul %half, %half_stride : index
-    %column = index.add %result_column, %lane_column : index
-    %live_column = index.cmp ult, %column, %outputs : index
-    %packed = vector.fptrunc %result : vector<8xf32> to vector<8xbf16>
-    scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
-      %within_row = index.madd %element, %element_stride, %half_row : index
-      %token = index.add %fragment_row, %within_row : index
-      %live_row = index.cmp ult, %token, %remaining_rows : index
-      %live = scalar.andi %live_row, %live_column : i1
-      scf.if %live {
-        %value = vector.extract %packed[%element] : vector<8xbf16> -> bf16
-        view.store %value, %output_view[%token, %column] : bf16, view<[%remaining_rows]x[%outputs]xbf16, %output_layout>
-      }
-    }
+    %fragment = vector.fragment<result> %result shape [%c16, %c16] : vector<8xf32>
+    vector.fragment.store.clip<result> %fragment, %output_view[%fragment_row, %result_column] shape [%c16, %c16] : vector<8xf32>, view<[%remaining_rows]x[%outputs]xbf16, %output_layout>
   }
   template.return
 }
@@ -77,7 +57,7 @@ template.def<@tensor.matrix.store_bf16_wave32_layout> device @tensor_matrix_stor
 // the supplied view, so callers can rebase it with a full-width byte offset.
 template.decl @tensor.matrix.store_bf16_tile_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %fragments_per_row: index, %fragment_count: index, %fragments: vector<[%fragment_count]x8xf32>, %output: view<[%rows]x[%columns]xbf16>)
 
-template.def<@tensor.matrix.store_bf16_tile_wave32> device @tensor_matrix_store_bf16_tile_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %fragments_per_row: index, %fragment_count: index, %fragments: vector<[%fragment_count]x8xf32>, %output: view<[%rows]x[%columns]xbf16>) {
+template.def<@tensor.matrix.store_bf16_tile_wave32> device requires [#target.subgroup.size<32>] @tensor_matrix_store_bf16_tile_wave32(%rows: index, %columns: index, %first_row: index, %first_column: index, %fragments_per_row: index, %fragment_count: index, %fragments: vector<[%fragment_count]x8xf32>, %output: view<[%rows]x[%columns]xbf16>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %side = index.constant 16 : index
