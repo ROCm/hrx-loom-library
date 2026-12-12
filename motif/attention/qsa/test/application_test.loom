@@ -1,0 +1,110 @@
+// Only the pages containing the selected panels and their causal tail
+// have storage. The final page of a million-token history maps to page 0.
+func.decl @qsa.split.partial(%tokens: index, %heads: index, %token: index, %position: index, %capacity: index, %pool: index, %pages: buffer, %map_origin: offset, %arena: buffer, %key_base: offset, %value_base: offset, %queries: buffer, %selected_blocks: buffer, %output: buffer)
+
+func.decl @qsa.split.merge(%tokens: index, %heads: index, %token: index, %query_gate: buffer, %partial_buffer: buffer, %output: buffer)
+
+func.decl pure @qsa.split.bytes(%queries: index, %heads: index) -> (offset)
+
+kernel.def @partial() {
+  %heads = index.constant 16 : index
+  %one = index.constant 1 : index
+  %splits = index.constant 8 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%heads, %one, %splits) workgroup_size(%threads, %one, %one) : index
+} launch(%pages: buffer, %arena: buffer, %queries: buffer, %ids: buffer, %scratch: buffer) {
+  %one = index.constant 1 : index
+  %heads = index.constant 16 : index
+  %query = index.constant 0 : index
+  %position = index.constant 1048572 : index
+  %capacity = index.constant 1048576 : index
+  %pool = index.constant 2112 : index
+  %zero = index.constant 0 : offset
+  %values = index.constant 2048 : offset
+  func.call @qsa.split.partial(%one, %heads, %query, %position, %capacity, %pool, %pages, %zero, %arena, %zero, %values, %queries, %ids, %scratch) : (index, index, index, index, index, index, buffer, offset, buffer, offset, offset, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @merge() {
+  %heads = index.constant 16 : index
+  %one = index.constant 1 : index
+  %threads = index.constant 32 : index
+  kernel.launch.config workgroups(%heads, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%gates: buffer, %scratch: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %heads = index.constant 16 : index
+  %query = index.constant 0 : index
+  func.call @qsa.split.merge(%one, %heads, %query, %gates, %scratch, %output) : (index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+command.def @attend() launch(%pages: buffer, %arena: buffer, %queries: buffer, %gates: buffer, %ids: buffer, %output: buffer) {
+  %one = index.constant 1 : index
+  %heads = index.constant 16 : index
+  %bytes = func.call pure @qsa.split.bytes(%one, %heads) : (index, index) -> (offset)
+  %scratch = buffer.alloca<global> align(16) %bytes : buffer
+  kernel.launch @partial(%pages, %arena, %queries, %ids, %scratch) : (buffer, buffer, buffer, buffer, buffer)
+  kernel.launch @merge(%gates, %scratch, %output) : (buffer, buffer, buffer)
+  command.return
+}
+
+func.def @tail(%pages: buffer, %arena: buffer) {
+  %zero = index.constant 0 : offset
+  %directory = buffer.view %pages[%zero] : buffer -> view<16384xi32>
+  %start = index.constant 0 : index
+  %one = index.constant 1 : index
+  %last = index.constant 16383 : index
+  %count = index.constant 33 : index
+  scf.for %page = [%start to %count step %one] {
+    %slot = index.sub %last, %page : index
+    %id = index.cast %page : index to i32
+    view.store %id, %directory[%slot] : i32, view<16384xi32>
+  }
+  %tiles = buffer.view %arena[%zero] : buffer -> view<528x2x2x256x4xbf16>
+  %width = index.constant 256 : index
+  %positive = scalar.constant 4096.0 : bf16
+  %negative = scalar.constant -4096.0 : bf16
+  %poison = vector.splatf 16384.0 : vector<4xbf16>
+  %first = vector.insert %positive into %poison[0] : bf16, vector<4xbf16>
+  %second = vector.insert %negative into %poison[0] : bf16, vector<4xbf16>
+  scf.for %channel = [%start to %width step %one] {
+    vector.store %first, %tiles[15, 0, 1, %channel, 0] : vector<4xbf16>, view<528x2x2x256x4xbf16>
+    vector.store %second, %tiles[15, 1, 1, %channel, 0] : vector<4xbf16>, view<528x2x2x256x4xbf16>
+  }
+  func.return
+}
+
+// Scores are zero. Only the first member of the final panel contributes.
+// Its value divided by 2049 rounds to 2 or -2 before the gate halves it.
+func.def @reference(%pages: buffer, %arena: buffer, %queries: buffer, %gates: buffer, %ids: buffer, %output: buffer) {
+  %zero = index.constant 0 : offset
+  %result = buffer.view %output[%zero] : buffer -> view<2x2048xbf16>
+  %begin = index.constant 0 : index
+  %end = index.constant 2048 : index
+  %step = index.constant 8 : index
+  %plus = vector.splatf 1.0 : vector<8xbf16>
+  %minus = vector.splatf -1.0 : vector<8xbf16>
+  scf.for %i = [%begin to %end step %step] {
+    vector.store %plus, %result[0, %i] : vector<8xbf16>, view<2x2048xbf16>
+    vector.store %minus, %result[1, %i] : vector<8xbf16>, view<2x2048xbf16>
+  }
+  func.return
+}
+
+check.scenario public @last_page {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %pages = check.generate.fill value(-1) : tensor<16384xi32>
+    %ids = check.generate.iota offset(261631) step(1) period(512) : tensor<512xi32>
+    %arena = check.generate.fill value(0.0) : tensor<528x4096xbf16>
+    %queries = check.generate.fill value(0.0) : tensor<16x256xbf16>
+    %gates = check.generate.fill value(0.0) : tensor<16x512xbf16>
+    %output = check.generate.fill value(-3.0) : tensor<16x256xbf16>
+    check.generate<@tail>(%pages, %arena) : (tensor<16384xi32>, tensor<528x4096xbf16>) -> ()
+    check.compare<@attend, @reference>(%pages, %arena, %queries, %gates, %ids, %output) : (tensor<16384xi32>, tensor<528x4096xbf16>, tensor<16x256xbf16>, tensor<16x512xbf16>, tensor<512xi32>, tensor<16x256xbf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<16x256xbf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@last_page> @sparse_decode
