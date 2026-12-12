@@ -1,0 +1,426 @@
+func.decl @sequence.kv_position_64(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
+
+func.decl pure @qsa.cohort.id(%record: i32) -> (i32)
+
+func.decl pure @qsa.cohort.visible(%record: i32, %member: index) -> (i1)
+
+func.decl pure @qsa.cohort.members(%record: i32) -> (vector<4xi1>)
+
+func.decl pure @qsa.cohort.score_mask(%records: vector<4xi32>, %query: index, %parity: index) -> (vector<8xi1>)
+
+func.def inline @qsa.matrix.physical_block(%record: i32, %capacity: index, %pool: index, %pages: buffer, %map_origin: offset) -> (index) {
+  %block_word = func.call pure @qsa.cohort.id(%record) : (i32) -> (i32)
+  %block = index.cast %block_word : i32 to index
+  %c4 = index.constant 4 : index
+  %logical_value = index.mul %block, %c4 : index
+  %logical = index.assume %logical_value [ge(%logical_value, 0), lt(%logical_value, %capacity)] : index
+  %physical = func.call @sequence.kv_position_64(%capacity, %pages, %map_origin, %logical, %pool) : (index, buffer, offset, index, index) -> (index)
+  %physical_block = index.div %physical, %c4 : index
+  func.return %physical_block : index
+}
+
+// Every nonempty union block has member zero: selections contain complete
+// blocks, and causal tails contain a prefix. Padding uses a real cohort block
+// for addressing while retaining its zero visibility mask.
+func.def inline @qsa.matrix.physical_blocks(%records: vector<4xi32>, %fallback: i32, %capacity: index, %pool: index, %pages: buffer, %map_origin: offset) -> (vector<4xi32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %initial = vector.splati 0 : vector<4xi32>
+  %blocks = scf.for %slot = [%c0 to %c4 step %c1](%running = %initial : vector<4xi32>) -> (vector<4xi32>) unroll {
+    %record = vector.extract %records[%slot] : vector<4xi32> -> i32
+    %active = scalar.cmpi ne, %record, %c0_i32 : i32
+    %address_record = scf.select %active, %record, %fallback : i32
+    %block = func.call @qsa.matrix.physical_block(%address_record, %capacity, %pool, %pages, %map_origin) : (i32, index, index, buffer, offset) -> (index)
+    %word = index.cast %block : index to i32
+    %updated = vector.insert %word into %running[%slot] : i32, vector<4xi32>
+    scf.yield %updated : vector<4xi32>
+  }
+  func.return %blocks : vector<4xi32>
+}
+
+// Issue the two contiguous K packets without consuming their values here.
+// An invisible member addresses published member zero; softmax owns visibility.
+func.def inline @qsa.matrix.stream_keys(%records: vector<4xi32>, %physical: vector<4xi32>, %pool: index, %arena: buffer, %key_base: offset, %head: index, %wave: index, %lane: index) -> (vector<16xbf16>, vector<16xbf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %r = index.rem %lane, %c16 : index
+  %slot = index.div %r, %c4 : index
+  %member = index.rem %r, %c4 : index
+  %record = vector.extract %records[%slot] : vector<4xi32> -> i32
+  %active = func.call pure @qsa.cohort.visible(%record, %member) : (i32, index) -> (i1)
+  %address_member = scf.select %active, %member, %c0 : index
+  %block_word = vector.extract %physical[%slot] : vector<4xi32> -> i32
+  %block_value = index.cast %block_word : i32 to index
+  %blocks = index.div %pool, %c4 : index
+  %block = index.assume %block_value [ge(%block_value, 0), lt(%block_value, %blocks)] : index
+  %key_layout = encoding.layout.strided [4096, 2048, 64, 16, 1] : encoding<layout>
+  %keys = buffer.view %arena[%key_base] : buffer -> view<[%blocks]x2x16x4x16xbf16, %key_layout>
+  %g0 = index.mul %wave, %c2 : index
+  %g1 = index.add %g0, %c1 : index
+  %first = vector.load %keys[%block, %head, %g0, %address_member, %c0] : view<[%blocks]x2x16x4x16xbf16, %key_layout> -> vector<16xbf16>
+  %second = vector.load %keys[%block, %head, %g1, %address_member, %c0] : view<[%blocks]x2x16x4x16xbf16, %key_layout> -> vector<16xbf16>
+  func.return %first, %second : vector<16xbf16>, vector<16xbf16>
+}
+
+// Loading raw bits permits the memory operation to overlap softmax. The caller
+// applies membership before conversion or arithmetic, including causal tails.
+func.def inline @qsa.matrix.raw_values(%physical: vector<4xi32>, %pool: index, %arena: buffer, %value_base: offset, %head: index, %channel: index) -> (vector<4x4xi16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %blocks = index.div %pool, %c4 : index
+  %layout = encoding.layout.strided [4096, 2048, 4, 1] : encoding<layout>
+  %view = buffer.view %arena[%value_base] : buffer -> view<[%blocks]x2x256x4xi16, %layout>
+  %zeros = vector.splati 0 : vector<4x4xi16>
+  %bits = scf.for %slot = [%c0 to %c4 step %c1](%packets = %zeros : vector<4x4xi16>) -> (vector<4x4xi16>) unroll {
+    %word = vector.extract %physical[%slot] : vector<4xi32> -> i32
+    %id = index.cast %word : i32 to index
+    %block = index.assume %id [ge(%id, 0), lt(%id, %blocks)] : index
+    %packet = vector.load %view[%block, %head, %channel, 0] : view<[%blocks]x2x256x4xi16, %layout> -> vector<4xi16>
+    %updated = vector.insert %packet into %packets[%slot] : vector<4xi16>, vector<4x4xi16>
+    scf.yield %updated : vector<4x4xi16>
+  }
+  func.return %bits : vector<4x4xi16>
+}
+
+// Replace invisible values before any floating-point arithmetic. A
+// stale NaN would otherwise survive multiplication by a zero weight.
+func.def pure inline @qsa.matrix.mask_values(%bits: vector<4x4xi16>, %records: vector<4xi32>) -> (vector<16xbf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %zeros = vector.splati 0 : vector<4xi16>
+  %masked = scf.for %slot = [%c0 to %c4 step %c1](%packets = %bits : vector<4x4xi16>) -> (vector<4x4xi16>) unroll {
+    %record = vector.extract %records[%slot] : vector<4xi32> -> i32
+    %valid = func.call pure @qsa.cohort.members(%record) : (i32) -> (vector<4xi1>)
+    %raw = vector.extract %bits[%slot] : vector<4x4xi16> -> vector<4xi16>
+    %packet = vector.select %valid, %raw, %zeros : vector<4xi16>
+    %updated = vector.insert %packet into %packets[%slot] : vector<4xi16>, vector<4x4xi16>
+    scf.yield %updated : vector<4x4xi16>
+  }
+  %values = vector.bitcast %masked : vector<4x4xi16> to vector<16xbf16>
+  func.return %values : vector<16xbf16>
+}
+
+// Lane-native K*Q-transpose scores contain eight alternating key positions for
+// one head. A local reduction plus one XOR-16 exchange covers all sixteen keys.
+// Only the lower half publishes the interleaved probability packets.
+func.def inline @qsa.matrix.softmax(%raw: vector<8xf32>, %records: vector<4xi32>, %query: index, %parity: index, %old_max: f32, %old_sum: f32) -> (f32, f32, f32, vector<16xbf16>, vector<16xbf16>) {
+  %valid = func.call pure @qsa.cohort.score_mask(%records, %query, %parity) : (vector<4xi32>, index, index) -> (vector<8xi1>)
+  %lowest = scalar.constant -1e+30 : f32
+  %lowest_vector = vector.splat %lowest : vector<8xf32>
+  %scores = vector.select %valid, %raw, %lowest_vector : vector<8xf32>
+  %local_max = vector.reduce<maxnumf> %scores, %lowest : vector<8xf32>, f32
+  %exchange = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  %other_max, %unused_max = kernel.subgroup.shuffle<xor> %local_max, %exchange, %width : f32, i32, i32
+  %block_max = scalar.maxnumf %local_max, %other_max : f32
+  %maximum = scalar.maxnumf %old_max, %block_max : f32
+  %max_vector = vector.splat %maximum : vector<8xf32>
+  %raw_delta = vector.subf %scores, %max_vector : vector<8xf32>
+  %scale = scalar.constant 0.0625 : f32
+  %scale_vector = vector.splat %scale : vector<8xf32>
+  %delta = vector.mulf %raw_delta, %scale_vector : vector<8xf32>
+  %exponential = vector.expf<afn> %delta : vector<8xf32>
+  %probability_zero = vector.splatf 0.0 : vector<8xf32>
+  %probability = vector.select %valid, %exponential, %probability_zero : vector<8xf32>
+  %raw_alpha = scalar.subf %old_max, %maximum : f32
+  %alpha_delta = scalar.mulf %raw_alpha, %scale : f32
+  %alpha = scalar.expf<afn> %alpha_delta : f32
+  %sum_zero = scalar.constant 0.0 : f32
+  %local_sum = vector.reduce<addf> %probability, %sum_zero : vector<8xf32>, f32
+  %other_sum, %unused_sum = kernel.subgroup.shuffle<xor> %local_sum, %exchange, %width : f32, i32, i32
+  %block_sum = scalar.addf %local_sum, %other_sum : f32
+  %scaled_sum = scalar.mulf %old_sum, %alpha : f32
+  %sum = scalar.addf %scaled_sum, %block_sum : f32
+  %high = vector.fptrunc %probability : vector<8xf32> to vector<8xbf16>
+  %wide = vector.extf %high : vector<8xbf16> to vector<8xf32>
+  %residual = vector.subf %probability, %wide : vector<8xf32>
+  %low = vector.fptrunc %residual : vector<8xf32> to vector<8xbf16>
+  %other_high, %unused_high = kernel.subgroup.shuffle<xor> %high, %exchange, %width : vector<8xbf16>, i32, i32
+  %other_low, %unused_low = kernel.subgroup.shuffle<xor> %low, %exchange, %width : vector<8xbf16>, i32, i32
+  %high_packet = vector.interleave<0> %high, %other_high : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+  %low_packet = vector.interleave<0> %low, %other_low : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+  func.return %maximum, %sum, %alpha, %high_packet, %low_packet : f32, f32, f32, vector<16xbf16>, vector<16xbf16>
+}
+
+// The model rounds attended values before sigmoid gating, then rounds again
+// when publishing the gated BF16 output.
+func.def inline @qsa.matrix.output(%tokens: index, %heads: index, %query: index, %head: index, %channel: index, %values: vector<4xf32>, %gates: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %gate = buffer.view %gates[%origin] : buffer -> view<[%tokens]x[%heads]x512xbf16>
+  %result = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%heads]x256xbf16>
+  %c256 = index.constant 256 : index
+  %gate_channel = index.add %channel, %c256 : index
+  %gate_packet = vector.load %gate[%query, %head, %gate_channel] : view<[%tokens]x[%heads]x512xbf16> -> vector<4xbf16>
+  %gate_values = vector.extf %gate_packet : vector<4xbf16> to vector<4xf32>
+  %negative = vector.negf %gate_values : vector<4xf32>
+  %exponential = vector.expf<afn> %negative : vector<4xf32>
+  %c1_v4f32 = vector.splatf 1.0 : vector<4xf32>
+  %divisor = vector.addf %c1_v4f32, %exponential : vector<4xf32>
+  %rounded = vector.fptrunc %values : vector<4xf32> to vector<4xbf16>
+  %attended = vector.extf %rounded : vector<4xbf16> to vector<4xf32>
+  %gated = vector.divf %attended, %divisor : vector<4xf32>
+  %packed = vector.fptrunc %gated : vector<4xf32> to vector<4xbf16>
+  vector.store %packed, %result[%query, %head, %channel] : vector<4xbf16>, view<[%tokens]x[%heads]x256xbf16>
+  func.return
+}
+
+// Four adjacent queries share the same keys and values. For one KV
+// head, four sets of 8 or 12 query heads occupy two or three 16-row
+// matrix fragments. The fragment count specializes the register banks
+// and the workgroup exchange together.
+//
+// Eight wave32 subgroups each own 32 channels of K and V. One
+// subgroup per fragment sums its QK scores and normalizes them. All
+// eight use its high and residual probabilities for PV. The next key
+// loads overlap softmax and PV. No second cache layout is required.
+func.def public inline @qsa.matrix.apply(%tokens: index, %heads: index, %begin: index, %length: index, %count: index, %descriptors: view<2052xi32>, %capacity: index, %pool: index, %pages: buffer, %map_origin: offset, %arena: buffer, %key_base: offset, %value_base: offset, %queries: buffer, %gates: buffer, %output: buffer) where [range(%heads, 16, 64), multiple_of(%heads, 8)] {
+  %head = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %heads_per_kv = index.div %heads, %c2 : index
+  %fragments = index.div %heads, %c8 : index
+  %tile = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %head_base = index.mul %head, %heads_per_kv : index
+  %channel_base = index.mul %wave, %c32 : index
+  %r = index.rem %lane, %tile : index
+  %parity = index.div %lane, %tile : index
+  %publisher = index.cmp eq, %parity, %c0 : index
+  %softmax_wave = index.cmp ult, %wave, %fragments : index
+  // Per fragment, scores span eight waves. High and residual
+  // probabilities each occupy 16 x 16 BF16, and the online scales
+  // and sums occupy one F32 per head. Two score planes also fit
+  // the 16 KiB output transpose once the scores are retired.
+  %score_bytes = index.constant 8192 : offset
+  %probability_bytes = index.constant 512 : offset
+  %head_bytes = index.constant 64 : offset
+  %high_offset = index.scale %fragments, %score_bytes : index, offset -> offset
+  %probabilities = index.scale %fragments, %probability_bytes : index, offset -> offset
+  %scalars = index.scale %fragments, %head_bytes : index, offset -> offset
+  %low_offset = index.add %high_offset, %probabilities : offset
+  %alpha_offset = index.add %low_offset, %probabilities : offset
+  %sum_offset = index.add %alpha_offset, %scalars : offset
+  %shared_bytes = index.add %sum_offset, %scalars : offset
+  %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+  // Each 128-bit exchange walks a four-word lane pitch instead of skipping
+  // over the second half of an eight-word record. Separate planes preserve
+  // the original lane order, coefficient values, and reduction order.
+  %scores = buffer.view %shared[%origin] : buffer -> view<[%fragments]x8x2x32x4xf32>
+  %highs = buffer.view %shared[%high_offset] : buffer -> view<[%fragments]x2x16x8xbf16>
+  %lows = buffer.view %shared[%low_offset] : buffer -> view<[%fragments]x2x16x8xbf16>
+  %alphas = buffer.view %shared[%alpha_offset] : buffer -> view<[%fragments]x16xf32>
+  %sums = buffer.view %shared[%sum_offset] : buffer -> view<[%fragments]x16xf32>
+  %query_view = buffer.view %queries[%origin] : buffer -> view<[%tokens]x[%heads]x256xbf16>
+  %zero_accumulator = vector.splatf 0.0 : vector<8xf32>
+  %initial = vector.fragment<init> %zero_accumulator shape [%tile, %tile] : vector<8xf32>
+  %lowest = scalar.constant -1e+30 : f32
+  %c0_f32 = scalar.constant 0.0 : f32
+  %c1_f32 = scalar.constant 1.0 : f32
+
+  %empty_queries = vector.splatf 0.0 : vector<[%fragments]x16xbf16>
+  %empty_scores = vector.splatf 0.0 : vector<[%fragments]x8xf32>
+  %lower_queries, %upper_queries = scf.for %fragment = [%c0 to %fragments step %c1](%lower = %empty_queries : vector<[%fragments]x16xbf16>, %upper = %empty_queries : vector<[%fragments]x16xbf16>) -> (vector<[%fragments]x16xbf16>, vector<[%fragments]x16xbf16>) unroll {
+    %fragment_base = index.mul %fragment, %tile : index
+    %head_row = index.add %fragment_base, %r : index
+    %query_relative = index.div %head_row, %heads_per_kv : index
+    %within_head = index.rem %head_row, %heads_per_kv : index
+    %query_head = index.add %head_base, %within_head : index
+    %query_live = index.cmp ult, %query_relative, %length : index
+
+    %query_packet = scf.if %query_live -> (vector<32xbf16>) {
+      %token_value = index.add %begin, %query_relative : index
+      %token = index.assume %token_value [ge(%token_value, 0), lt(%token_value, %tokens)] : index
+      %packet = vector.load %query_view[%token, %query_head, %channel_base] : view<[%tokens]x[%heads]x256xbf16> -> vector<32xbf16>
+      scf.yield %packet : vector<32xbf16>
+    } else {
+      %empty = vector.splatf 0.0 : vector<32xbf16>
+      scf.yield %empty : vector<32xbf16>
+    }
+    %query_values_0 = vector.slice %query_packet[0] : vector<32xbf16> -> vector<16xbf16>
+    %query_values_1 = vector.slice %query_packet[16] : vector<32xbf16> -> vector<16xbf16>
+    %next_lower = vector.insert %query_values_0 into %lower[%fragment] : vector<16xbf16>, vector<[%fragments]x16xbf16>
+    %next_upper = vector.insert %query_values_1 into %upper[%fragment] : vector<16xbf16>, vector<[%fragments]x16xbf16>
+    scf.yield %next_lower, %next_upper : vector<[%fragments]x16xbf16>, vector<[%fragments]x16xbf16>
+  }
+
+  %first_descriptors = vector.load %descriptors[%c0] : view<2052xi32> -> vector<4xi32>
+  %fallback_record = vector.extract %first_descriptors[%c0] : vector<4xi32> -> i32
+  %first_physical = func.call @qsa.matrix.physical_blocks(%first_descriptors, %fallback_record, %capacity, %pool, %pages, %map_origin) : (vector<4xi32>, i32, index, index, buffer, offset) -> (vector<4xi32>)
+  %first_key0, %first_key1 = func.call @qsa.matrix.stream_keys(%first_descriptors, %first_physical, %pool, %arena, %key_base, %head, %wave, %lane) : (vector<4xi32>, vector<4xi32>, index, buffer, offset, index, index, index) -> (vector<16xbf16>, vector<16xbf16>)
+  %last_chunk = index.sub %count, %c4 : index
+  %final_max, %final_sum, %last_descriptors, %last_physical, %last_key0, %last_key1, %lower_values, %upper_values = scf.for %chunk = [%c0 to %count step %c4](%maximum = %lowest : f32, %sum = %c0_f32 : f32, %records = %first_descriptors : vector<4xi32>, %physical = %first_physical : vector<4xi32>, %key_values0 = %first_key0 : vector<16xbf16>, %key_values1 = %first_key1 : vector<16xbf16>, %lower = %empty_scores : vector<[%fragments]x8xf32>, %upper = %empty_scores : vector<[%fragments]x8xf32>) -> (f32, f32, vector<4xi32>, vector<4xi32>, vector<16xbf16>, vector<16xbf16>, vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) {
+    %key0 = vector.fragment<lhs> %key_values0 shape [%tile, %tile] : vector<16xbf16>
+    %key1 = vector.fragment<lhs> %key_values1 shape [%tile, %tile] : vector<16xbf16>
+
+    %tile_scores = scf.for %fragment = [%c0 to %fragments step %c1](%bank = %empty_scores : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>) unroll {
+      %lower_query = vector.extract %lower_queries[%fragment] : vector<[%fragments]x16xbf16> -> vector<16xbf16>
+      %upper_query = vector.extract %upper_queries[%fragment] : vector<[%fragments]x16xbf16> -> vector<16xbf16>
+      %query0 = vector.fragment<rhs> %lower_query shape [%tile, %tile] : vector<16xbf16>
+      %query1 = vector.fragment<rhs> %upper_query shape [%tile, %tile] : vector<16xbf16>
+      %half = vector.mma %key0, %query0, %initial : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %score = vector.mma %key1, %query1, %half : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %updated = vector.insert %score into %bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
+      scf.yield %updated : vector<[%fragments]x8xf32>
+    }
+
+    // Clamp only the address of the last prefetch. The final values are
+    // unused, and the load remains independent of this iteration's softmax.
+    %following_chunk = index.add %chunk, %c4 : index
+    %next_chunk = index.min %following_chunk, %last_chunk : index
+    %slot = index.assume %next_chunk [range(%next_chunk, 0, 2048), multiple_of(%next_chunk, 4)] : index
+    %next_descriptors = vector.load %descriptors[%slot] : view<2052xi32> -> vector<4xi32>
+    %next_physical = func.call @qsa.matrix.physical_blocks(%next_descriptors, %fallback_record, %capacity, %pool, %pages, %map_origin) : (vector<4xi32>, i32, index, index, buffer, offset) -> (vector<4xi32>)
+    %next_key0, %next_key1 = func.call @qsa.matrix.stream_keys(%next_descriptors, %next_physical, %pool, %arena, %key_base, %head, %wave, %lane) : (vector<4xi32>, vector<4xi32>, index, buffer, offset, index, index, index) -> (vector<16xbf16>, vector<16xbf16>)
+
+    %lower_channel = index.add %channel_base, %r : index
+    %upper_channel = index.add %lower_channel, %tile : index
+    %raw_lower = func.call @qsa.matrix.raw_values(%physical, %pool, %arena, %value_base, %head, %lower_channel) : (vector<4xi32>, index, buffer, offset, index, index) -> (vector<4x4xi16>)
+    %raw_upper = func.call @qsa.matrix.raw_values(%physical, %pool, %arena, %value_base, %head, %upper_channel) : (vector<4xi32>, index, buffer, offset, index, index) -> (vector<4x4xi16>)
+
+    scf.for %fragment = [%c0 to %fragments step %c1] unroll {
+      %score = vector.extract %tile_scores[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+      %remote_score = index.cmp ne, %wave, %fragment : index
+      scf.if %remote_score {
+        %score_first = vector.slice %score[0] : vector<8xf32> -> vector<4xf32>
+        %score_second = vector.slice %score[4] : vector<8xf32> -> vector<4xf32>
+        vector.store %score_first, %scores[%fragment, %wave, %c0, %lane, %c0] : vector<4xf32>, view<[%fragments]x8x2x32x4xf32>
+        vector.store %score_second, %scores[%fragment, %wave, %c1, %lane, %c0] : vector<4xf32>, view<[%fragments]x8x2x32x4xf32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %next_max, %next_sum = scf.if %softmax_wave -> (f32, f32) {
+      %owner = index.assume %wave [lt(%wave, %fragments)] : index
+      %own_score = vector.extract %tile_scores[%owner] : vector<[%fragments]x8xf32> -> vector<8xf32>
+      %raw = scf.for %peer = [%c0 to %c8 step %c1](%running = %zero_accumulator : vector<8xf32>) -> (vector<8xf32>) unroll {
+        %local = index.cmp eq, %peer, %owner : index
+        %part = scf.if %local -> (vector<8xf32>) {
+          scf.yield %own_score : vector<8xf32>
+        } else {
+          %part_first = vector.load %scores[%owner, %peer, %c0, %lane, %c0] : view<[%fragments]x8x2x32x4xf32> -> vector<4xf32>
+          %part_second = vector.load %scores[%owner, %peer, %c1, %lane, %c0] : view<[%fragments]x8x2x32x4xf32> -> vector<4xf32>
+          %part = vector.concat<0> %part_first, %part_second : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+          scf.yield %part : vector<8xf32>
+        }
+        %added = vector.addf %running, %part : vector<8xf32>
+        scf.yield %added : vector<8xf32>
+      }
+      %own_head = index.madd %owner, %tile, %r : index
+      %own_query = index.div %own_head, %heads_per_kv : index
+      %m, %l, %alpha, %high, %low = func.call @qsa.matrix.softmax(%raw, %records, %own_query, %parity, %maximum, %sum) : (vector<8xf32>, vector<4xi32>, index, index, f32, f32) -> (f32, f32, f32, vector<16xbf16>, vector<16xbf16>)
+      scf.if %publisher {
+        %high_first = vector.slice %high[0] : vector<16xbf16> -> vector<8xbf16>
+        %high_second = vector.slice %high[8] : vector<16xbf16> -> vector<8xbf16>
+        vector.store %high_first, %highs[%owner, %c0, %r, %c0] : vector<8xbf16>, view<[%fragments]x2x16x8xbf16>
+        vector.store %high_second, %highs[%owner, %c1, %r, %c0] : vector<8xbf16>, view<[%fragments]x2x16x8xbf16>
+        %low_first = vector.slice %low[0] : vector<16xbf16> -> vector<8xbf16>
+        %low_second = vector.slice %low[8] : vector<16xbf16> -> vector<8xbf16>
+        vector.store %low_first, %lows[%owner, %c0, %r, %c0] : vector<8xbf16>, view<[%fragments]x2x16x8xbf16>
+        vector.store %low_second, %lows[%owner, %c1, %r, %c0] : vector<8xbf16>, view<[%fragments]x2x16x8xbf16>
+        view.store %alpha, %alphas[%owner, %r] : f32, view<[%fragments]x16xf32>
+      }
+      scf.yield %m, %l : f32, f32
+    } else {
+      scf.yield %maximum, %sum : f32, f32
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+
+    %masked_lower = func.call pure @qsa.matrix.mask_values(%raw_lower, %records) : (vector<4x4xi16>, vector<4xi32>) -> (vector<16xbf16>)
+    %masked_upper = func.call pure @qsa.matrix.mask_values(%raw_upper, %records) : (vector<4x4xi16>, vector<4xi32>) -> (vector<16xbf16>)
+    %value0 = vector.fragment<lhs> %masked_lower shape [%tile, %tile] : vector<16xbf16>
+    %value1 = vector.fragment<lhs> %masked_upper shape [%tile, %tile] : vector<16xbf16>
+    %lower_result, %upper_result = scf.for %fragment = [%c0 to %fragments step %c1](%lower_bank = %lower : vector<[%fragments]x8xf32>, %upper_bank = %upper : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) unroll {
+      %accumulator_0 = vector.extract %lower_bank[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+      %accumulator_1 = vector.extract %upper_bank[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+      %alpha = view.load %alphas[%fragment, %r] : view<[%fragments]x16xf32> -> f32
+      %scale = vector.splat %alpha : vector<8xf32>
+      %high_first = vector.load %highs[%fragment, %c0, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
+      %high_second = vector.load %highs[%fragment, %c1, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
+      %high_values = vector.concat<0> %high_first, %high_second : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+      %low_first = vector.load %lows[%fragment, %c0, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
+      %low_second = vector.load %lows[%fragment, %c1, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
+      %low_values = vector.concat<0> %low_first, %low_second : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
+      %high = vector.fragment<rhs> %high_values shape [%tile, %tile] : vector<16xbf16>
+      %low = vector.fragment<rhs> %low_values shape [%tile, %tile] : vector<16xbf16>
+
+      %scaled_0 = vector.mulf %accumulator_0, %scale : vector<8xf32>
+      %init_0 = vector.fragment<init> %scaled_0 shape [%tile, %tile] : vector<8xf32>
+      %product_0 = vector.mma %value0, %high, %init_0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %next_0 = vector.mma %value0, %low, %product_0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+
+      %scaled_1 = vector.mulf %accumulator_1, %scale : vector<8xf32>
+      %init_1 = vector.fragment<init> %scaled_1 shape [%tile, %tile] : vector<8xf32>
+      %product_1 = vector.mma %value1, %high, %init_1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %next_1 = vector.mma %value1, %low, %product_1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+
+      %next_lower = vector.insert %next_0 into %lower_bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
+      %next_upper = vector.insert %next_1 into %upper_bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
+      scf.yield %next_lower, %next_upper : vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>
+    }
+    scf.yield %next_max, %next_sum, %next_descriptors, %next_physical, %next_key0, %next_key1, %lower_result, %upper_result : f32, f32, vector<4xi32>, vector<4xi32>, vector<16xbf16>, vector<16xbf16>, vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>
+  }
+  %publish_sum = scalar.andi %softmax_wave, %publisher : i1
+  scf.if %publish_sum {
+    %owner = index.assume %wave [lt(%wave, %fragments)] : index
+    view.store %final_sum, %sums[%owner, %r] : f32, view<[%fragments]x16xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // Reuse the retired score plane to transpose once for coalesced output.
+  %output_plane_bytes = index.constant 2048 : offset
+  %output_plane = index.scale %wave, %output_plane_bytes : index, offset -> offset
+  %stage = buffer.view %shared[%output_plane] : buffer -> view<16x32xf32>
+  %stage_layout = encoding.layout.strided [1, 32] : encoding<layout>
+  %transposed = buffer.view %shared[%output_plane] : buffer -> view<32x16xf32, %stage_layout>
+  %stage_row = index.div %lane, %c8 : index
+  %stage_packet = index.rem %lane, %c8 : index
+  %stage_channel = index.mul %stage_packet, %c4 : index
+
+  scf.for %fragment = [%c0 to %fragments step %c1] unroll {
+    %fragment_base = index.mul %fragment, %tile : index
+    %final_0 = vector.extract %lower_values[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+    %final_1 = vector.extract %upper_values[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
+    %sum = view.load %sums[%fragment, %r] : view<[%fragments]x16xf32> -> f32
+    %nonzero = scalar.cmpf ogt, %sum, %c0_f32 : f32
+    %divisor = scf.select %nonzero, %sum, %c1_f32 : f32
+    %denominator = vector.splat %divisor : vector<8xf32>
+
+    %normalized_0 = vector.divf %final_0, %denominator : vector<8xf32>
+    %output_fragment_0 = vector.fragment<result> %normalized_0 shape [%tile, %tile] : vector<8xf32>
+    vector.fragment.store<result> %output_fragment_0, %transposed[%c0, %c0] shape [%tile, %tile] : vector<8xf32>, view<32x16xf32, %stage_layout>
+
+    %normalized_1 = vector.divf %final_1, %denominator : vector<8xf32>
+    %output_fragment_1 = vector.fragment<result> %normalized_1 shape [%tile, %tile] : vector<8xf32>
+    vector.fragment.store<result> %output_fragment_1, %transposed[%tile, %c0] shape [%tile, %tile] : vector<8xf32>, view<32x16xf32, %stage_layout>
+
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.for %round = [%c0 to %c4 step %c1] unroll {
+      %local_head = index.madd %round, %c4, %stage_row : index
+      %cohort_head = index.add %fragment_base, %local_head : index
+      %relative_query = index.div %cohort_head, %heads_per_kv : index
+      %head_relative = index.rem %cohort_head, %heads_per_kv : index
+      %output_head = index.add %head_base, %head_relative : index
+      %live = index.cmp ult, %relative_query, %length : index
+      scf.if %live {
+        %query_value = index.add %begin, %relative_query : index
+        %query = index.assume %query_value [ge(%query_value, 0), lt(%query_value, %tokens)] : index
+        %channel = index.add %channel_base, %stage_channel : index
+        %values = vector.load %stage[%local_head, %stage_channel] : view<16x32xf32> -> vector<4xf32>
+        func.call @qsa.matrix.output(%tokens, %heads, %query, %output_head, %channel, %values, %gates, %output) : (index, index, index, index, index, vector<4xf32>, buffer, buffer)
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  func.return
+}
