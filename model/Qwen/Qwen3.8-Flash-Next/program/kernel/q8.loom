@@ -4,6 +4,10 @@
 
 func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
 
+func.decl @linear_bf16_dot32(%origin: offset, %codes: vector<32xbf16>, %input: buffer) -> (f32)
+
+func.decl @linear_bf16_accumulate4(%capacity: index, %rows: vector<4xi32>, %live: index, %row_bytes: offset, %column_bytes: offset, %input: buffer, %codes: vector<32xbf16>, %scale: f32, %sums: vector<4xf32>) -> (vector<4xf32>)
+
 // A Q8 block has one half scale and 32 signed byte codes. Their independently
 // supplied origins permit interleaved blocks or separate scale/code planes.
 // Every signed byte is exactly representable in BF16. The conversion preserves
@@ -13,19 +17,6 @@ func.def inline @flash_next_q8_load_block(%scale_origin: offset, %code_origin: o
   %wide_codes = vector.sitofp %packed_codes : vector<32xi8> to vector<32xf32>
   %codes = vector.fptrunc %wide_codes : vector<32xf32> to vector<32xbf16>
   func.return %codes, %scale : vector<32xbf16>, f32
-}
-
-// Contract one complete quantization block before applying its shared scale.
-// Dot consumers share this reduction tree across layouts and token grouping.
-func.def inline @flash_next_q8_block_dot(%input_origin: offset, %codes: vector<32xbf16>, %input: buffer) -> (f32) {
-  %c0_index = index.constant 0 : index
-  %view = buffer.view %input[%input_origin] : buffer -> view<32xbf16>
-  %values = vector.load %view[%c0_index] : view<32xbf16> -> vector<32xbf16>
-  %c0 = scalar.constant 0.0 : f32
-  %c0_vector = vector.splatf 0.0 : vector<16xf32>
-  %pairs = vector.dot2f %codes, %values, %c0_vector : vector<32xbf16>, vector<32xbf16>, vector<16xf32>
-  %dot = vector.reduce<addf> %pairs, %c0 : vector<16xf32>, f32
-  func.return %dot : f32
 }
 
 // Each lane consumes complete Q8_0 blocks. Integer codes are exact in BF16;
@@ -44,7 +35,7 @@ func.def inline @flash_next_q8_row_dot(%width: index, %input_origin: offset, %sc
     %codes, %scale = func.call @flash_next_q8_load_block(%block_scale, %block_codes, %weight) : (offset, offset, buffer) -> (vector<32xbf16>, f32)
     %input_delta = index.scale %block, %input_block_bytes : index, offset -> offset
     %input_block_origin = index.add %input_origin, %input_delta : offset
-    %dot = func.call @flash_next_q8_block_dot(%input_block_origin, %codes, %input) : (offset, vector<32xbf16>, buffer) -> (f32)
+    %dot = func.call @linear_bf16_dot32(%input_block_origin, %codes, %input) : (offset, vector<32xbf16>, buffer) -> (f32)
     %scaled = scalar.mulf %dot, %scale : f32
     %next = scalar.addf %accumulator, %scaled : f32
     scf.yield %next : f32
@@ -115,7 +106,7 @@ func.def public inline @flash_next_q8_batch_dot(%width: index, %group_size: inde
         %next_scalar = scf.if %active -> (f32) {
           %input_row_origin = index.scale %token, %input_row_bytes : index, offset -> offset
           %input_origin = index.add %input_row_origin, %input_delta : offset
-          %dot = func.call @flash_next_q8_block_dot(%input_origin, %codes, %input) : (offset, vector<32xbf16>, buffer) -> (f32)
+          %dot = func.call @linear_bf16_dot32(%input_origin, %codes, %input) : (offset, vector<32xbf16>, buffer) -> (f32)
           %scaled = scalar.mulf %dot, %scale : f32
           %sum = scalar.addf %prior, %scaled : f32
           scf.yield %sum : f32
@@ -177,10 +168,7 @@ func.def public inline @flash_next_q8_batch_partial(%width: index, %group_size: 
 // Arbitrary row identities reuse the same decoded Q8 block. Inactive record
 // fields never read an activation row, and original block arithmetic is shared
 // with the dense and consecutive-token consumers above.
-func.def public inline @flash_next_q8_rows_partial(%width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c4 = index.constant 4 : index
+func.def public inline @flash_next_q8_rows_partial(%capacity: index, %width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
   %block_width = index.constant 32 : index
   %block_bytes = index.constant 34 : offset
   %scale_bytes = index.constant 2 : offset
@@ -197,25 +185,7 @@ func.def public inline @flash_next_q8_rows_partial(%width: index, %rows: vector<
     %code_origin = index.add %scale_origin, %scale_bytes : offset
     %codes, %scale = func.call @flash_next_q8_load_block(%scale_origin, %code_origin, %weight) : (offset, offset, buffer) -> (vector<32xbf16>, f32)
     %input_delta = index.scale %block, %input_block_bytes : index, offset -> offset
-    %next_sums = scf.for %ordinal = [%c0 to %c4 step %c1](%current = %sums : vector<4xf32>) -> (vector<4xf32>) unroll schedule(linear) {
-      %active = index.cmp ult, %ordinal, %live : index
-      %next = scf.if %active -> (vector<4xf32>) {
-        %row_word = vector.extract %rows[%ordinal] : vector<4xi32> -> i32
-        %row_value = index.cast %row_word : i32 to index
-        %input_row = index.assume %row_value [range(%row_value, 0, 327679)] : index
-        %input_row_origin = index.scale %input_row, %input_row_bytes : index, offset -> offset
-        %input_origin = index.add %input_row_origin, %input_delta : offset
-        %dot = func.call @flash_next_q8_block_dot(%input_origin, %codes, %input) : (offset, vector<32xbf16>, buffer) -> (f32)
-        %scaled = scalar.mulf %dot, %scale : f32
-        %prior = vector.extract %current[%ordinal] : vector<4xf32> -> f32
-        %sum = scalar.addf %prior, %scaled : f32
-        %updated = vector.insert %sum into %current[%ordinal] : f32, vector<4xf32>
-        scf.yield %updated : vector<4xf32>
-      } else {
-        scf.yield %current : vector<4xf32>
-      }
-      scf.yield %next : vector<4xf32>
-    }
+    %next_sums = func.call @linear_bf16_accumulate4(%capacity, %rows, %live, %input_row_bytes, %input_delta, %input, %codes, %scale, %sums) : (index, vector<4xi32>, index, offset, offset, buffer, vector<32xbf16>, f32, vector<4xf32>) -> (vector<4xf32>)
     scf.yield %next_sums : vector<4xf32>
   }
   func.return %result : vector<4xf32>
