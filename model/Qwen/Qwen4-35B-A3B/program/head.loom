@@ -1,0 +1,56 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Only requested output rows need the final mixer and vocabulary dot.
+// All other live rows have already updated the recurrent and KV state.
+
+kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
+
+kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+func.decl pure @flash_next_output_capacity() -> (index)
+
+kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+func.decl readonly @flash_next_selected_count(%epoch: buffer) -> (index)
+
+kernel.decl @flash_next_select_output_rows(%output_count: index) launch(%epoch: buffer, %residual: buffer, %head_epoch: buffer, %selected: buffer)
+
+kernel.decl @flash_next_vocabulary() launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_sample(%output_count: index) launch(%epoch: buffer, %logits: buffer, %output: buffer)
+
+template.decl @qwen_sparse.decode.output(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
+
+template.def<@qwen_sparse.decode.output> @qwen4_decode_output(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %residual_stride = index.constant 16384 : offset
+  %logit_stride = index.constant 496640 : offset
+  %residual_bytes = index.scale %rows, %residual_stride : index, offset -> offset
+  %logit_bytes = index.scale %rows, %logit_stride : index, offset -> offset
+  %header_bytes = index.constant 12 : offset
+  %selected = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %head_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  kernel.launch @flash_next_select_output_rows[%count](%epoch, %residual, %head_epoch, %selected) : [index](buffer, buffer, buffer, buffer)
+  %hidden_stride = index.constant 4096 : offset
+  %hidden_bytes = index.scale %rows, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %rank_stride = index.constant 512 : offset
+  %rank_bytes = index.scale %rows, %rank_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %lowrank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  %gamma = command.parameter %parameters, "gamma/model.language_model.hyper_connection_mixer.hc_norm.weight" : view<4x2048xf32>
+  %down = command.parameter %parameters, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" : view<256x8192xbf16>
+  %up = command.parameter %parameters, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" : view<8192x256xbf16>
+  %enabled = scalar.constant true : i1
+  kernel.launch @hc_normalize[%enabled, %count](%rows, %head_epoch, %selected, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
+  kernel.launch @hc_down[%count](%rows, %head_epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<256x8192xbf16>, buffer)
+  kernel.launch @hc_up_mix[%enabled, %count](%rows, %head_epoch, %normalized, %lowrank, %up, %hidden) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  %expanded = scalar.constant false : i1
+  %head = command.parameter %parameters, "lm_head.weight" : view<248320x2048xbf16>
+  kernel.launch @flash_next_vocabulary(%expanded, %head_epoch, %hidden, %head, %logits) : (i1, buffer, buffer, view<248320x2048xbf16>, buffer)
+  kernel.launch @flash_next_sample[%count](%epoch, %logits, %outputs) : [index](buffer, buffer, buffer)
+  template.return
+}

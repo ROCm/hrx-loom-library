@@ -1,0 +1,76 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Bind four-stream attention and FFN mixers independently. A joined
+// residual can feed the next normalization without another read.
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+kernel.decl @qwen_sparse_embed() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
+
+kernel.decl @hc_combine_normalize(%live_rows: index) launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer)
+
+kernel.decl @hc_down_inject_packed(%active_rows: index) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
+
+kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
+
+kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+template.decl @qwen_sparse.decode.embedding(%parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer)
+
+template.def<@qwen_sparse.decode.embedding> @qwen4_decode_embedding(%parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer) {
+  %embedding = command.parameter %parameters, "model.language_model.embed_tokens.weight" : view<248320x2048xbf16>
+  kernel.launch @qwen_sparse_embed(%epoch, %input_tokens, %embedding, %residual) : (buffer, buffer, view<248320x2048xbf16>, buffer)
+  template.return
+}
+
+template.decl @qwen_sparse.decode.start(%workload_count: index, %layer: index, %parameters: buffer, %epoch: buffer, %input: buffer, %injection: buffer, %mixed: buffer)
+
+template.def<@qwen_sparse.decode.start> @qwen4_decode_start(%workload_count: index, %layer: index, %parameters: buffer, %epoch: buffer, %input: buffer, %injection: buffer, %mixed: buffer) {
+  %gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.attn_hyper_connection.hc_norm.weight"[%layer] : view<4x2048xf32>
+  %down = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.input_mix_weight_down.weight"[%layer] : view<256x8192xbf16>
+  %up = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.input_mix_weight_up.weight"[%layer] : view<8192x256xbf16>
+  %weight = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.block_inject_weight.weight"[%layer] : view<4x8192xbf16>
+  %enabled = scalar.constant true : i1
+  %tokens = config.get @flash_next.token_count : index
+  %normalized_stride = index.constant 16384 : offset
+  %normalized_bytes = index.scale %tokens, %normalized_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  %rank_stride = index.constant 512 : offset
+  %rank_bytes = index.scale %tokens, %rank_stride : index, offset -> offset
+  %rank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  kernel.launch @hc_normalize[%enabled, %workload_count](%tokens, %epoch, %input, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
+  kernel.launch @hc_down_inject_packed[%workload_count](%epoch, %normalized, %down, %weight, %rank, %injection) : [index](buffer, buffer, view<256x8192xbf16>, view<4x8192xbf16>, buffer, buffer)
+  kernel.launch @hc_up_mix[%enabled, %workload_count](%tokens, %epoch, %normalized, %rank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  template.return
+}
+
+template.decl @qwen_sparse.decode.join(%workload_count: index, %layer: index, %ffn: i1, %allow_quantized: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %projected: buffer, %old_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
+
+template.def<@qwen_sparse.decode.join> @qwen4_decode_join(%workload_count: index, %layer: index, %ffn: i1, %allow_quantized: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %projected: buffer, %old_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer) {
+  %gamma, %down, %up, %weight = scf.if %ffn -> (view<4x2048xf32>, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>) {
+    %gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.mlp_hyper_connection.hc_norm.weight"[%layer] : view<4x2048xf32>
+    %down = command.parameter %parameters, "model.language_model.layers.{}.mlp_hyper_connection.input_mix_weight_down.weight"[%layer] : view<256x8192xbf16>
+    %up = command.parameter %parameters, "model.language_model.layers.{}.mlp_hyper_connection.input_mix_weight_up.weight"[%layer] : view<8192x256xbf16>
+    %weight = command.parameter %parameters, "model.language_model.layers.{}.mlp_hyper_connection.block_inject_weight.weight"[%layer] : view<4x8192xbf16>
+    scf.yield %gamma, %down, %up, %weight : view<4x2048xf32>, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>
+  } else {
+    %gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.attn_hyper_connection.hc_norm.weight"[%layer] : view<4x2048xf32>
+    %down = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.input_mix_weight_down.weight"[%layer] : view<256x8192xbf16>
+    %up = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.input_mix_weight_up.weight"[%layer] : view<8192x256xbf16>
+    %weight = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.block_inject_weight.weight"[%layer] : view<4x8192xbf16>
+    scf.yield %gamma, %down, %up, %weight : view<4x2048xf32>, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>
+  }
+  %enabled = scalar.constant true : i1
+  %tokens = config.get @flash_next.token_count : index
+  %normalized_stride = index.constant 16384 : offset
+  %normalized_bytes = index.scale %tokens, %normalized_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
+  %rank_stride = index.constant 512 : offset
+  %rank_bytes = index.scale %tokens, %rank_stride : index, offset -> offset
+  %rank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  kernel.launch @hc_combine_normalize[%workload_count](%epoch, %input, %projected, %old_injection, %gamma, %output, %normalized) : [index](buffer, buffer, buffer, buffer, view<4x2048xf32>, buffer, buffer)
+  kernel.launch @hc_down_inject_packed[%workload_count](%epoch, %normalized, %down, %weight, %rank, %injection) : [index](buffer, buffer, view<256x8192xbf16>, view<4x8192xbf16>, buffer, buffer)
+  kernel.launch @hc_up_mix[%enabled, %workload_count](%tokens, %epoch, %normalized, %rank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  template.return
+}

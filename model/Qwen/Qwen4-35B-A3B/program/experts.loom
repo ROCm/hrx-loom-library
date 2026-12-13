@@ -1,0 +1,146 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The columns of an FP8 expert, including their scales, stay together.
+// Placement changes the three banks and the ordinals in the route records.
+// The shared expert computes independently while routed pages are filled.
+
+func.decl pure @qwen4_expert_layout(%packet: index) -> (index, index, index, index, offset, offset, offset, offset)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+kernel.decl @qwen4_project(%count: index, %width: index) launch(%inputs0: index, %width0: index, %expanded: i1, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+func.decl pure @qwen4_expert_extent() -> (offset)
+
+kernel.decl @experts_combine(%workload_count: index) launch(%directory: buffer, %publish: i32, %span_arg: buffer, %experts_arg: buffer, %weights_arg: buffer, %shared_arg: buffer, %gate_arg: buffer, %output_arg: buffer)
+
+kernel.decl @flash_next_cache_routes(%enabled: i1) launch(%distance: index, %state: buffer, %epoch: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer)
+
+kernel.decl @flash_next_cache_fill(%enabled: i1) launch(%gate_bytes: index, %down_bytes: index, %state: buffer, %src_gate: buffer, %src_up: buffer, %src_down: buffer, %gate: buffer, %up: buffer, %down: buffer)
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl pure @qwen_sparse.ple.cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+
+kernel.decl @qwen4_down(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @qwen4_gate_up(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer)
+
+kernel.decl @expert_routes(%neural_enabled: i1) launch(%record_rows_arg: index, %epoch_arg: buffer, %ids_arg: buffer, %ranks_arg: buffer, %tasks_arg: buffer)
+
+kernel.decl @route_project_shared(%active_rows: index) launch(%span_arg: buffer, %input_arg: buffer, %route_weight_arg: buffer, %shared_weight_arg: buffer, %logits_arg: buffer, %gate_arg: buffer)
+
+kernel.decl @route_select(%active_rows: index) launch(%span_arg: buffer, %logits_arg: buffer, %ids_arg: buffer, %weights_arg: buffer)
+
+kernel.decl @shared_gate_up(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer)
+
+func.decl pure @expert_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
+
+template.decl @qwen_sparse.decode.route(%workload_count: index, %layer: index, %parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer)
+
+template.def<@qwen_sparse.decode.route> @qwen4_decode_route(%workload_count: index, %layer: index, %parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %router = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.gate.weight"[%layer] : view<256x2048xf32>
+  %shared_weight = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.shared_expert_gate.weight"[%layer] : view<2048xf32>
+  %logits_stride = index.constant 1024 : offset
+  %logits_bytes = index.scale %tokens, %logits_stride : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %logits_bytes : buffer
+  kernel.launch @route_project_shared[%workload_count](%span, %input, %router, %shared_weight, %logits, %shared_gate) : [index](buffer, buffer, view<256x2048xf32>, view<2048xf32>, buffer, buffer)
+  kernel.launch @route_select[%workload_count](%span, %logits, %ids, %weights) : [index](buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @qwen_sparse.decode.experts(%workload_count: index, %layer: index, %cached: i1, %parameters: buffer, %routed: buffer, %workspace: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %output: buffer)
+
+template.def<@qwen_sparse.decode.experts> @qwen4_decode_experts(%workload_count: index, %layer: index, %cached: i1, %parameters: buffer, %routed: buffer, %workspace: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %output: buffer) {
+  %compact_output = scalar.constant false : i1
+  %enabled = scalar.constant true : i1
+  %tokens = config.get @flash_next.token_count : index
+  %gate_weight = command.parameter %routed, "gate/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x1048832xi8>
+  %gate_shared = command.parameter %parameters, "model.language_model.layers.{}.mlp.shared_expert.gate_proj.weight"[%layer] : view<512x2048xbf16>
+  %up_weight = command.parameter %routed, "up/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x1048832xi8>
+  %up_shared = command.parameter %parameters, "model.language_model.layers.{}.mlp.shared_expert.up_proj.weight"[%layer] : view<512x2048xbf16>
+  %down_weight = command.parameter %routed, "down/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x1048832xi8>
+  %down_shared = command.parameter %parameters, "model.language_model.layers.{}.mlp.shared_expert.down_proj.weight"[%layer] : view<2048x512xbf16>
+  %ranks_stride = index.constant 32 : offset
+  %ranks_bytes = index.scale %tokens, %ranks_stride : index, offset -> offset
+  %ranks = buffer.alloca<global> align(256) %ranks_bytes : buffer
+  %hidden_stride = index.constant 8192 : offset
+  %hidden_bytes = index.scale %tokens, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %down_stride = index.constant 32768 : offset
+  %down_bytes = index.scale %tokens, %down_stride : index, offset -> offset
+  %down = buffer.alloca<global> align(256) %down_bytes : buffer
+  %shared_hidden_stride = index.constant 1024 : offset
+  %shared_hidden_bytes = index.scale %tokens, %shared_hidden_stride : index, offset -> offset
+  %shared_hidden = buffer.alloca<global> align(256) %shared_hidden_bytes : buffer
+  %shared_stride = index.constant 4096 : offset
+  %shared_bytes = index.scale %tokens, %shared_stride : index, offset -> offset
+  %shared = buffer.alloca<global> align(256) %shared_bytes : buffer
+  %record_rows = index.constant 4 : index
+  %width = index.constant 512 : index
+  %channels = index.constant 2048 : index
+  %count, %fields, %task_bytes = func.call pure @expert_record_extent(%tokens, %record_rows) : (index, index) -> (index, index, offset)
+  %tasks = buffer.alloca<global> align(256) %task_bytes : buffer
+  %packet = config.get @qwen38.packet_capacity : index
+  %host_layers, %cached_layers, %retained, %slots, %directory_size, %directories, %bank_bytes, %extent = func.call pure @qwen4_expert_layout(%packet) : (index) -> (index, index, index, index, offset, offset, offset, offset)
+  %end = index.constant 40 : index
+  %first = index.sub %end, %cached_layers : index
+  %cache_begin, %ph, %pd, %pp, %pm = func.call pure @qwen_sparse.ple.cache_layout(%packet) : (index) -> (offset, offset, offset, offset, offset)
+  %c0 = index.constant 0 : offset
+  // A resident combine never touches the directory. A cached combine
+  // marks its own layer valid after both expert paths have retired.
+  %marker = scf.if %cached -> (view<1xi32>) {
+    %ordinal = index.sub %layer, %first : index
+    %relative = index.scale %ordinal, %directory_size : index, offset -> offset
+    %origin = index.add %cache_begin, %relative : offset
+    %valid = buffer.view %workspace[%origin] : buffer -> view<1xi32>
+    scf.yield %valid : view<1xi32>
+  } else {
+    %unused = buffer.view %ids[%c0] : buffer -> view<1xi32>
+    scf.yield %unused : view<1xi32>
+  }
+  command.concurrent {
+    command.serial {
+      scf.if %cached {
+        %ordinal = index.sub %layer, %first : index
+        %distance = index.sub %end, %layer : index
+        %relative = index.scale %ordinal, %directory_size : index, offset -> offset
+        %origin = index.add %cache_begin, %relative : offset
+        %state_size = index.cast %directory_size : offset to index
+        %directory = buffer.view %workspace[%origin] : buffer -> view<[%state_size]xi8>
+        %stride = func.call pure @qwen4_expert_extent() : () -> (offset)
+        %element_bytes = index.cast %stride : offset to index
+        // Each layer owns a retention prefix. Unretained routes use
+        // the shared overflow at the end of the bank. The next layer
+        // can reuse it after this entire routed computation.
+        %previous = index.mul %ordinal, %retained : index
+        %skip = index.scale %previous, %stride : index, offset -> offset
+        %remaining = index.sub %slots, %previous : index
+        %base = index.add %cache_begin, %directories : offset
+        %gate_origin = index.add %base, %skip : offset
+        %up_origin = index.add %gate_origin, %bank_bytes : offset
+        %down_origin = index.add %up_origin, %bank_bytes : offset
+        %gate_bank = buffer.view %workspace[%gate_origin] : buffer -> view<[%remaining]x[%element_bytes]xi8>
+        %up_bank = buffer.view %workspace[%up_origin] : buffer -> view<[%remaining]x[%element_bytes]xi8>
+        %down_bank = buffer.view %workspace[%down_origin] : buffer -> view<[%remaining]x[%element_bytes]xi8>
+        kernel.launch @flash_next_cache_routes[%enabled](%distance, %directory, %span, %ids, %ranks, %tasks) : [i1](index, view<[%state_size]xi8>, buffer, buffer, buffer, buffer)
+        kernel.launch @flash_next_cache_fill[%enabled](%element_bytes, %element_bytes, %directory, %gate_weight, %up_weight, %down_weight, %gate_bank, %up_bank, %down_bank) : [i1](index, index, view<[%state_size]xi8>, view<256x1048832xi8>, view<256x1048832xi8>, view<256x1048832xi8>, view<[%remaining]x[%element_bytes]xi8>, view<[%remaining]x[%element_bytes]xi8>, view<[%remaining]x[%element_bytes]xi8>)
+        kernel.launch @qwen4_gate_up[%enabled](%input, %tasks, %gate_bank, %up_bank, %hidden) : [i1](buffer, buffer, view<[%remaining]x[%element_bytes]xi8>, view<[%remaining]x[%element_bytes]xi8>, buffer)
+        kernel.launch @qwen4_down[%enabled](%hidden, %tasks, %down_bank, %down) : [i1](buffer, buffer, view<[%remaining]x[%element_bytes]xi8>, buffer)
+      } else {
+        kernel.launch @expert_routes[%enabled](%record_rows, %span, %ids, %ranks, %tasks) : [i1](index, buffer, buffer, buffer, buffer)
+        kernel.launch @qwen4_gate_up[%enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, view<256x1048832xi8>, view<256x1048832xi8>, buffer)
+        kernel.launch @qwen4_down[%enabled](%hidden, %tasks, %down_weight, %down) : [i1](buffer, buffer, view<256x1048832xi8>, buffer)
+      }
+    }
+    command.serial {
+      kernel.launch @shared_gate_up[%workload_count](%span, %input, %gate_shared, %up_shared, %shared_hidden) : [index](buffer, buffer, view<512x2048xbf16>, view<512x2048xbf16>, buffer)
+      kernel.launch @qwen4_project[%workload_count, %channels](%width, %channels, %compact_output, %span, %shared_hidden, %down_shared, %shared) : [index, index](index, index, i1, buffer, buffer, view<2048x512xbf16>, buffer)
+    }
+  }
+  %publish = scalar.extui %cached : i1 to i32
+  kernel.launch @experts_combine[%workload_count](%marker, %publish, %span, %down, %weights, %shared, %shared_gate, %output) : [index](view<1xi32>, i32, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}
