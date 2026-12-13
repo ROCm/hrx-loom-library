@@ -1,0 +1,181 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The released FP8 checkpoint keeps dense and shared projections in BF16.
+// Only the routed experts use FP8 and carry per-block F32 scales.
+amdgpu.target<gfx11-generic> @qwen4_wave32 {subgroup_size = 32}
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+func.decl @linear_floating_routed4(%fp8: i1, %gated: i1, %tokens: index, %selected: index, %experts: index, %slots: index, %inputs: index, %outputs: index, %tasks: buffer, %input: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+template.decl pure @qwen_sparse.expert.bounds() -> (index, index)
+
+func.decl @linear_bf16_cohort(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+func.decl @linear_swiglu_bf16(%gate: f32, %up: f32) -> (bf16)
+
+template.decl @qwen_sparse.embedding.load(%weight: buffer, %id: index, %packet: index) -> (vector<8xbf16>)
+
+template.def<@qwen_sparse.embedding.load> device @qwen4_embedding_row(%weight: buffer, %id: index, %packet: index) -> (vector<8xbf16>) {
+  %origin = index.constant 0 : offset
+  %table = buffer.view %weight[%origin] : buffer -> view<248320x256x8xbf16>
+  %c0 = index.constant 0 : index
+  %values = vector.load %table[%id, %packet, %c0] : view<248320x256x8xbf16> -> vector<8xbf16>
+  template.return %values : vector<8xbf16>
+}
+
+template.decl @qwen_sparse.dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+template.def<@qwen_sparse.dot> device @qwen4_weight_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+  %products = func.call @linear_bf16_cohort(%width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+  template.return %products : vector<[%group_size]xf32>
+}
+
+// GDN decay and update gates consume F32. Other projections publish BF16.
+// Pass output precision with the matrix dimensions so every layer reuses
+// the same kernel. Each wave computes one coordinate for up to four input rows.
+kernel.def target(@qwen4_wave32) @qwen4_project(%count: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %groups = index.div %width, %c4 : index
+  %padded = index.add %count, %c3 : index
+  %batches = index.div %padded, %c4 : index
+  %workers = index.min %c4, %batches : index
+  kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%inputs0: index, %width0: index, %expanded: i1, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %inputs = index.assume %inputs0 [range(%inputs0, 512, 4096), multiple_of(%inputs0, 256)] : index
+  %rows = index.assume %width0 [range(%width0, 32, 8192), multiple_of(%width0, 4)] : index
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %stride = index.constant 32 : index
+  %origin = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %worker = kernel.workgroup.id<y> : index
+  %workers = kernel.workgroup.count<y> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %row_value = index.madd %group, %c4, %wave : index
+  // The launch region creates width / 4 groups of four rows.
+  %row = index.assume %row_value [lt(%row_value, %rows)] : index
+  %base = index.mul %worker, %c4 : index
+  %step = index.mul %workers, %c4 : index
+  scf.for %first = [%base to %end step %step] {
+    %partials = func.call @linear_bf16_cohort(%inputs, %c4, %c4, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4]xf32>)
+    %sums = kernel.subgroup.reduce<addf> %partials : vector<[%c4]xf32>
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      scf.for %j = [%c0 to %c4 step %c1] unroll schedule(linear) {
+        %token = index.add %first, %j : index
+        %live = index.cmp ult, %token, %end : index
+        scf.if %live {
+          %x = vector.extract %sums[%j] : vector<[%c4]xf32> -> f32
+          scf.if %expanded {
+            %outputs = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%rows]xf32>
+            view.store %x, %outputs[%token, %row] : f32, view<[%tokens]x[%rows]xf32>
+          } else {
+            %outputs = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%rows]xbf16>
+            %packed = scalar.fptrunc %x : f32 to bf16
+            view.store %packed, %outputs[%token, %row] : bf16, view<[%tokens]x[%rows]xbf16>
+          }
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@qwen4_wave32) @shared_gate_up(%workload_count: index) {
+  %groups = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%workload_count, %groups, %units) : (index, index, index) -> (index)
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %input_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
+  %span, %input, %gate_weight, %up_weight, %output = buffer.assume.noalias %span_arg, %input_arg, %gate_weight_arg, %up_weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %first = kernel.workgroup.id<y> : index
+  %workers = kernel.workgroup.count<y> : index
+  scf.for %token = [%first to %end step %workers] {
+    %group = kernel.workgroup.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %c0 = index.constant 0 : index
+    %c4 = index.constant 4 : index
+    %stride = index.constant 32 : index
+    %width = index.constant 2048 : index
+    %origin = index.constant 0 : offset
+    %row = index.madd %group, %c4, %wave : index
+    %c1 = index.constant 1 : index
+    %next_token = index.add %token, %c1 : index
+    %gate_products = func.call @linear_bf16_cohort(%width, %c1, %c1, %token, %next_token, %row, %lane, %stride, %input, %gate_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %gate_partial = vector.extract %gate_products[0] : vector<[%c1]xf32> -> f32
+    %up_products = func.call @linear_bf16_cohort(%width, %c1, %c1, %token, %next_token, %row, %lane, %stride, %input, %up_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
+    %up_partial = vector.extract %up_products[0] : vector<[%c1]xf32> -> f32
+    %gate = kernel.subgroup.reduce<addf> %gate_partial : f32
+    %up = kernel.subgroup.reduce<addf> %up_partial : f32
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      %packed = func.call @linear_swiglu_bf16(%gate, %up) : (f32, f32) -> (bf16)
+      %view = buffer.view %output[%origin] : buffer -> view<[%tokens]x512xbf16>
+      view.store %packed, %view[%token, %row] : bf16, view<[%tokens]x512xbf16>
+    }
+  }
+  kernel.return
+}
+
+// Route records refer to either expert ordinals or device-cache ordinals.
+// The payload and scales have the same stride in both locations.
+kernel.def target(@qwen4_wave32) @qwen4_gate_up(%neural_enabled: i1) {
+  %workers = index.constant 1280 : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
+  %input, %tasks, %gate_weight, %up_weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %features = index.constant 512 : index
+  %fp8 = scalar.constant true : i1
+  %gated = scalar.constant true : i1
+  %selected = index.constant 8 : index
+  %experts = index.constant 256 : index
+  %quota, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %width = index.constant 2048 : index
+  func.call @linear_floating_routed4(%fp8, %gated, %tokens, %selected, %experts, %slots, %width, %features, %tasks, %input, %gate_weight, %up_weight, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def target(@qwen4_wave32) @qwen4_down(%neural_enabled: i1) {
+  %workers = index.constant 1280 : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %tokens = config.get @flash_next.token_count : index
+  %features = index.constant 2048 : index
+  %fp8 = scalar.constant true : i1
+  %gated = scalar.constant false : i1
+  %selected = index.constant 8 : index
+  %experts = index.constant 256 : index
+  %quota, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %width = index.constant 512 : index
+  func.call @linear_floating_routed4(%fp8, %gated, %tokens, %selected, %experts, %slots, %width, %features, %tasks, %input, %weight, %weight, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}

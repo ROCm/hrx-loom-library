@@ -42,3 +42,52 @@ func.def public inline @linear_bf16_accumulate4(%capacity: index, %rows: vector<
   }
   func.return %result : vector<4xf32>
 }
+
+// One lane reuses packets of eight unscaled weights across contiguous
+// input rows. Width must be divisible by 8 * stride. Only rows in
+// [first, end) and the first batch_size lanes of the result are live.
+// Accumulate in four F32 pairs until the final reduction across pairs.
+// Callers choose the subsequent wave or cluster reduction.
+func.def public inline @linear_bf16_cohort(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c0o = index.constant 0 : offset
+  %c2o = index.constant 2 : offset
+  %step = index.mul %stride, %c8 : index
+  %count = index.div %width, %step : index
+  %lane_base = index.mul %lane, %c8 : index
+  %row_bytes = index.scale %width, %c2o : index, offset -> offset
+  %origin = index.scale %row, %row_bytes : index, offset -> offset
+  %weights = buffer.view %weight[%origin] : buffer -> view<[%width]xbf16>
+  %inputs = buffer.view %input[%c0o] : buffer -> view<[%end]x[%width]xbf16>
+  %init = vector.splatf 0.0 : vector<[%group_size]x4xf32>
+  %partials = scf.for %k = [%c0 to %count step %c1](%acc = %init : vector<[%group_size]x4xf32>) -> (vector<[%group_size]x4xf32>) {
+    %col = index.madd %k, %step, %lane_base : index
+    %w = vector.load %weights[%col] : view<[%width]xbf16> -> vector<8xbf16>
+    %next = scf.for %j = [%c0 to %batch_size step %c1](%current = %acc : vector<[%group_size]x4xf32>) -> (vector<[%group_size]x4xf32>) unroll schedule(linear) {
+      %token = index.add %first, %j : index
+      %live = index.cmp ult, %token, %end : index
+      %out = scf.if %live -> (vector<[%group_size]x4xf32>) {
+        %x = vector.load %inputs[%token, %col] : view<[%end]x[%width]xbf16> -> vector<8xbf16>
+        %a = vector.extract %current[%j] : vector<[%group_size]x4xf32> -> vector<4xf32>
+        %v = vector.dot2f %x, %w, %a : vector<8xbf16>, vector<8xbf16>, vector<4xf32>
+        %packed = vector.insert %v into %current[%j] : vector<4xf32>, vector<[%group_size]x4xf32>
+        scf.yield %packed : vector<[%group_size]x4xf32>
+      } else {
+        scf.yield %current : vector<[%group_size]x4xf32>
+      }
+      scf.yield %out : vector<[%group_size]x4xf32>
+    }
+    scf.yield %next : vector<[%group_size]x4xf32>
+  }
+  %c0f = scalar.constant 0.0 : f32
+  %z = vector.splatf 0.0 : vector<[%group_size]xf32>
+  %dots = scf.for %j = [%c0 to %batch_size step %c1](%acc = %z : vector<[%group_size]xf32>) -> (vector<[%group_size]xf32>) unroll schedule(linear) {
+    %partial = vector.extract %partials[%j] : vector<[%group_size]x4xf32> -> vector<4xf32>
+    %dot = vector.reduce<addf> %partial, %c0f : vector<4xf32>, f32
+    %next = vector.insert %dot into %acc[%j] : f32, vector<[%group_size]xf32>
+    scf.yield %next : vector<[%group_size]xf32>
+  }
+  func.return %dots : vector<[%group_size]xf32>
+}
