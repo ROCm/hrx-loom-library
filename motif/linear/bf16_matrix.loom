@@ -1,0 +1,113 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Compute activation[capacity, inputs] × weight[outputs, inputs]ᵀ in
+// F32 and publish BF16. Tile coordinates are (batch, group). The caller
+// supplies 256 threads in eight wave32 subgroups, disjoint contiguous
+// buffers, positive inputs divisible by 64, and 0 <= end <= capacity.
+// Rows outside the live prefix and columns outside outputs are untouched.
+//
+// Each subgroup owns eight 16×16 fragments of the 128×128 output. The
+// inner loop overlaps the next K64 panel load with matrix instructions
+// on the current panel. Padding the LDS row pitch separates its banks.
+
+template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
+
+func.def public inline @linear_bf16_tile128(%group: index, %batch: index, %inputs: index, %capacity: index, %end: index, %outputs: index, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %input, %weight, %output = buffer.assume.noalias %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c72 = index.constant 72 : index
+  %tile = index.constant 128 : index
+  %threads = index.constant 256 : index
+  %stages = index.div %inputs, %c64 : index
+  %stage_bytes = index.constant 18432 : offset
+  %first = index.mul %batch, %tile : index
+  %active = index.cmp ult, %first, %end : index
+  scf.if %active {
+    %channel_base = index.mul %group, %tile : index
+    %workitem = kernel.workitem.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %wave_columns = index.rem %wave, %c2 : index
+    %wave_rows = index.div %wave, %c2 : index
+    %wave_channel = index.mul %wave_columns, %c64 : index
+    %wave_token = index.mul %wave_rows, %c32 : index
+    %input_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x[%inputs]xbf16>
+    %weight_view = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xbf16>
+    %input_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+    %weight_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+    %input_stage_view = buffer.view %input_stage[%origin] : buffer -> view<128x72xbf16>
+    %weight_stage_view = buffer.view %weight_stage[%origin] : buffer -> view<128x72xbf16>
+    %weight_layout = encoding.layout.strided [1, %c72] : encoding<layout>
+    %weight_fragment = buffer.view %weight_stage[%origin] : buffer -> view<64x128xbf16, %weight_layout>
+    %inactive = vector.splatf 0.0 : vector<8xbf16>
+    %initial = vector.splatf 0.0 : vector<8x8xf32>
+    %result = scf.for %stage = [%c0 to %stages step %c1](%accumulators = %initial : vector<8x8xf32>) -> (vector<8x8xf32>) pipeline(%c2) {
+      %input_k = index.mul %stage, %c64 : index
+      scf.for %round = [%c0 to %c4 step %c1] unroll schedule(linear) {
+        %packet = index.madd %round, %threads, %workitem : index
+        %local_row = index.div %packet, %c8 : index
+        %within_row = index.rem %packet, %c8 : index
+        %local_k = index.mul %within_row, %c8 : index
+        %k = index.add %input_k, %local_k : index
+        %token = index.add %first, %local_row : index
+        %live_token = index.cmp ult, %token, %end : index
+        %safe_token = scf.select %live_token, %token, %c0 : index
+        %input_loaded = vector.load %input_view[%safe_token, %k] : view<[%capacity]x[%inputs]xbf16> -> vector<8xbf16>
+        %input_mask = vector.splat %live_token : vector<8xi1>
+        %input_values = vector.select %input_mask, %input_loaded, %inactive : vector<8xbf16>
+        vector.store %input_values, %input_stage_view[%local_row, %local_k] : vector<8xbf16>, view<128x72xbf16>
+        %channel = index.add %channel_base, %local_row : index
+        %live_channel = index.cmp ult, %channel, %outputs : index
+        %selected_channel = scf.select %live_channel, %channel, %c0 : index
+        %safe_channel = index.assume %selected_channel [ge(%selected_channel, 0), lt(%selected_channel, %outputs)] : index
+        %weight_loaded = vector.load %weight_view[%safe_channel, %k] : view<[%outputs]x[%inputs]xbf16> -> vector<8xbf16>
+        %weight_mask = vector.splat %live_channel : vector<8xi1>
+        %weight_values = vector.select %weight_mask, %weight_loaded, %inactive : vector<8xbf16>
+        vector.store %weight_values, %weight_stage_view[%local_row, %local_k] : vector<8xbf16>, view<128x72xbf16>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %next = scf.for %part = [%c0 to %c4 step %c1](%partial = %accumulators : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+        %fragment_k = index.mul %part, %c16 : index
+        %tile_values = scf.for %ordinal = [%c0 to %c8 step %c1](%current = %partial : vector<8x8xf32>) -> (vector<8x8xf32>) unroll schedule(linear) {
+          %row_fragment = index.div %ordinal, %c4 : index
+          %column_fragment = index.rem %ordinal, %c4 : index
+          %fragment_row = index.madd %row_fragment, %c16, %wave_token : index
+          %fragment_column = index.madd %column_fragment, %c16, %wave_channel : index
+          %lhs = vector.fragment.load<lhs> %input_stage_view[%fragment_row, %fragment_k] shape [%c16, %c16] : view<128x72xbf16> -> vector<16xbf16>
+          %rhs = vector.fragment.load<rhs> %weight_fragment[%fragment_k, %fragment_column] shape [%c16, %c16] : view<64x128xbf16, %weight_layout> -> vector<16xbf16>
+          %values = vector.extract %current[%ordinal] : vector<8x8xf32> -> vector<8xf32>
+          %accumulator = vector.fragment<result> %values shape [%c16, %c16] : vector<8xf32>
+          %contracted = vector.mma %lhs, %rhs, %accumulator : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+          %updated = vector.insert %contracted into %current[%ordinal] : vector<8xf32>, vector<8x8xf32>
+          scf.yield %updated : vector<8x8xf32>
+        }
+        scf.yield %tile_values : vector<8x8xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next : vector<8x8xf32>
+    }
+    %remaining = index.sub %end, %first : index
+    %element_bytes = index.constant 2 : offset
+    %row_bytes = index.scale %outputs, %element_bytes : index, offset -> offset
+    %output_origin = index.scale %first, %row_bytes : index, offset -> offset
+    %output_view = buffer.view %output[%output_origin] : buffer -> view<[%remaining]x[%outputs]xbf16>
+    scf.for %ordinal = [%c0 to %c8 step %c1] unroll schedule(linear) {
+      %row_fragment = index.div %ordinal, %c4 : index
+      %column_fragment = index.rem %ordinal, %c4 : index
+      %fragment_row = index.madd %row_fragment, %c16, %wave_token : index
+      %wave_column = index.add %channel_base, %wave_channel : index
+      %fragment_column = index.madd %column_fragment, %c16, %wave_column : index
+      %values = vector.extract %result[%ordinal] : vector<8x8xf32> -> vector<8xf32>
+      template.apply<@tensor.matrix.store_bf16_wave32>(%remaining, %outputs, %fragment_row, %fragment_column, %values, %output_view) : (index, index, index, index, vector<8xf32>, view<[%remaining]x[%outputs]xbf16>)
+    }
+  }
+  func.return
+}
