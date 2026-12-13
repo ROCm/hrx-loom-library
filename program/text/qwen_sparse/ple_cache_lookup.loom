@@ -1,5 +1,8 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
 // Decode cached PLE rows after the file transfer and publication complete.
-// Payload remains in the exact IQ4_NL checkpoint representation.
+// The row reader expands only selected blocks into the activation layout.
 
 func.decl pure @file_row_slot(%entry: i32) -> (index)
 
@@ -11,7 +14,9 @@ func.decl pure @qwen_sparse.ple.cache_dimensions() -> (index, index)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
-func.decl @flash_next_ple_decode_iq4_block(%weight: buffer, %block_origin: offset) -> (vector<32xbf16>)
+template.decl pure @qsa.dimensions() -> (index, index)
+
+template.decl @qwen_sparse.ple.decode(%weight: buffer, %block_origin: offset) -> (vector<32xbf16>)
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
@@ -24,12 +29,17 @@ kernel.def @flash_next_ple_lookup_stream() {
   %group_budget = index.mul %execution_units, %groups_per_unit : index
   %row_workers = index.min %tokens, %group_budget : index
   kernel.launch.config workgroups(%row_workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
-  %span, %ids, %weight, %output = buffer.assume.noalias %span_arg, %ids_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+} launch(%span_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %span, %weight, %output = buffer.assume.noalias %span_arg, %weight_arg, %output_arg : buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %capacity) : (buffer, index) -> (index)
   %thread = kernel.workitem.id<x> : index
-  %blocks = index.constant 80 : index
+  %hidden, %query_heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %heads = index.constant 16 : index
+  %width = index.constant 32 : index
+  %channels = index.div %hidden, %heads : index
+  %parts = index.div %channels, %width : index
+  %blocks = index.div %hidden, %width : index
   %is_block = index.cmp ult, %thread, %blocks : index
   scf.if %is_block {
     %row_worker = kernel.workgroup.id<x> : index
@@ -42,16 +52,15 @@ kernel.def @flash_next_ple_lookup_stream() {
     %panel_limit = index.add %panel_begin, %panel_rows : index
     %panel_end = index.min %end, %panel_limit : index
     scf.for %token = [%panel_begin to %panel_end step %row_step] {
-      %c5 = index.constant 5 : index
-      %width = index.constant 32 : index
-      %head = index.div %thread, %c5 : index
-      %block = index.rem %thread, %c5 : index
+      %head = index.div %thread, %parts : index
+      %block = index.rem %thread, %parts : index
       %channel = index.mul %block, %width : index
       %origin = index.constant 0 : offset
       %row_bytes, %window_rows = template.apply<@qwen_sparse.ple.row>() pure : () -> (offset, i32)
-      %block_bytes = index.constant 18 : offset
-      %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x16x160xbf16>
-      %heads = index.constant 16 : index
+      %row_width = index.cast %row_bytes : offset to index
+      %block_width = index.div %row_width, %parts : index
+      %block_bytes = index.cast %block_width : index to offset
+      %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x16x[%channels]xbf16>
       %packet = config.get @qwen38.packet_capacity : index
       %total, %header_origin, %directory_origin, %payload_origin, %mapping_origin = func.call pure @qwen_sparse.ple.cache_layout(%packet) : (index) -> (offset, offset, offset, offset, offset)
       %indices = buffer.view %weight[%mapping_origin] : buffer -> view<[%packet]x16xi32>
@@ -65,8 +74,8 @@ kernel.def @flash_next_ple_lookup_stream() {
       %row_origin = index.add %payload_origin, %relative_row_origin : offset
       %block_delta = index.scale %block, %block_bytes : index, offset -> offset
       %block_origin = index.add %row_origin, %block_delta : offset
-      %packed = func.call @flash_next_ple_decode_iq4_block(%weight, %block_origin) : (buffer, offset) -> (vector<32xbf16>)
-      vector.store %packed, %output_view[%token, %head, %channel] : vector<32xbf16>, view<[%capacity]x16x160xbf16>
+      %packed = template.apply<@qwen_sparse.ple.decode>(%weight, %block_origin) : (buffer, offset) -> (vector<32xbf16>)
+      vector.store %packed, %output_view[%token, %head, %channel] : vector<32xbf16>, view<[%capacity]x16x[%channels]xbf16>
     }
   }
   kernel.return
