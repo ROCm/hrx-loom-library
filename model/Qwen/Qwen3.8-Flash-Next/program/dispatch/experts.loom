@@ -44,16 +44,44 @@ kernel.decl @shared_gate_up(%workload_count: index) launch(%span_arg: buffer, %i
 
 kernel.decl @shared_matrix(%workload_count: index) launch(%span: buffer, %input: buffer, %weight: buffer, %up_weight: buffer, %output: buffer)
 
-// Each recorded path uses one physical route format for its producer and both
-// contractions. The caller gives exactly one path work for this epoch. All
-// three can therefore share the hidden, down, rank, and route storage.
-command.def @flash_next_routed_experts(%record_rows: index, %active_tokens: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer, %hidden: buffer, %down: buffer) {
-  %tokens = config.get @flash_next.token_count : index
+// The ggml tensor layout varies by layer. The two gate projections each
+// have 640 rows of 2560 weights; down reverses those dimensions. Q4_K
+// and Q5_K use 144 and 176 bytes per 256 weights. Q5_1 and Q8_0 use
+// 24 and 34 bytes per 32 weights. Layer 48 is the Q8_0 predictor.
+func.def pure inline @flash_next_expert_profile(%layer: index) -> (index, index, index, index) {
+  %q8 = index.constant 0 : index
+  %q51 = index.constant 1 : index
+  %q4k = index.constant 2 : index
+  %q5k = index.constant 3 : index
   %c2 = index.constant 2 : index
-
   %c4 = index.constant 4 : index
   %c30 = index.constant 30 : index
   %c46 = index.constant 46 : index
+  %c48 = index.constant 48 : index
+  %layer2 = index.cmp eq, %layer, %c2 : index
+  %layer4 = index.cmp eq, %layer, %c4 : index
+  %layer30 = index.cmp eq, %layer, %c30 : index
+  %tail = index.cmp uge, %layer, %c46 : index
+  %early = scalar.ori %layer2, %layer4 : i1
+  %late = scalar.ori %layer30, %tail : i1
+  %wide = scalar.ori %early, %late : i1
+  %predictor = index.cmp eq, %layer, %c48 : index
+  %target_gate = scf.select %layer2, %q5k, %q4k : index
+  %gate = scf.select %predictor, %q8, %target_gate : index
+  %down = scf.select %wide, %q8, %q51 : index
+  %q8_bytes = index.constant 1740800 : index
+  %q51_bytes = index.constant 1228800 : index
+  %q4k_bytes = index.constant 921600 : index
+  %q5k_bytes = index.constant 1126400 : index
+  %target_bytes = scf.select %layer2, %q5k_bytes, %q4k_bytes : index
+  %gate_bytes = scf.select %predictor, %q8_bytes, %target_bytes : index
+  %down_bytes = scf.select %wide, %q8_bytes, %q51_bytes : index
+  func.return %gate, %down, %gate_bytes, %down_bytes : index, index, index, index
+}
+
+// All three paths consume the same packed banks. Only the live path
+// owns the shared task and intermediate storage in a given epoch.
+command.def @flash_next_routed_experts(%record_rows: index, %active_tokens: index, %gate_format: index, %down_format: index) launch(%gate_weight: buffer, %up_weight: buffer, %down_weight: buffer, %span: buffer, %input: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer, %hidden: buffer, %down: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -61,101 +89,59 @@ command.def @flash_next_routed_experts(%record_rows: index, %active_tokens: inde
   %matrix = index.cmp eq, %record_rows, %matrix_rows : index
   %bucketed = index.cmp ne, %record_rows, %c1 : index
   %neural_enabled = index.cmp ne, %active_tokens, %c0 : index
-  %routing = scf.if %bucketed -> (buffer) {
+  %gate_q8 = index.cmp eq, %gate_format, %c0 : index
+  %gate_q5 = index.cmp eq, %gate_format, %c3 : index
+  %down_q8 = index.cmp eq, %down_format, %c0 : index
+  scf.if %bucketed {
     kernel.launch @expert_routes[%neural_enabled](%record_rows, %span, %ids, %ranks, %tasks) : [i1](index, buffer, buffer, buffer, buffer)
-    scf.yield %tasks : buffer
-  } else {
-    scf.yield %ids : buffer
   }
-  %q5_encoding = index.cmp eq, %layer, %c2 : index
-  %q8_layer4 = index.cmp eq, %layer, %c4 : index
-  %q8_layer30 = index.cmp eq, %layer, %c30 : index
-  %q8_tail = index.cmp uge, %layer, %c46 : index
-  %q8_early = scalar.ori %q5_encoding, %q8_layer4 : i1
-  %q8_late = scalar.ori %q8_layer30, %q8_tail : i1
-  %q8_down = scalar.ori %q8_early, %q8_late : i1
-  %mtp_layer = index.constant 48 : index
-  %q8_gate_up = index.cmp eq, %layer, %mtp_layer : index
-  scf.if %q8_gate_up {
-    %gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<512x640x80x34xi8>
-    %up_weight = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<512x640x80x34xi8>
-    scf.if %bucketed {
-      scf.if %matrix {
-        kernel.launch @expert_matrix[%neural_enabled](%c0, %c0, %record_rows, %input, %routing, %gate_weight, %up_weight, %hidden) : [i1](index, index, index, buffer, buffer, view<512x640x80x34xi8>, view<512x640x80x34xi8>, buffer)
-      } else {
-        kernel.launch @expert_bucket_gate_up_q8[%neural_enabled](%input, %routing, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, view<512x640x80x34xi8>, view<512x640x80x34xi8>, buffer)
-      }
+  scf.if %matrix {
+    %prepacked = func.call pure @expert_gate_input_is_prepacked() : () -> (i1)
+    %low_bit = index.cmp ne, %gate_format, %c0 : index
+    %pack = scalar.andi %low_bit, %prepacked : i1
+    %operand = scf.if %pack -> (buffer) {
+      %tokens = config.get @flash_next.token_count : index
+      %row_bytes = index.constant 5120 : offset
+      %packed_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+      %packed_input = buffer.alloca<global> align(256) %packed_bytes : buffer
+      kernel.launch @expert_input_half[%neural_enabled](%input, %span, %packed_input) : [i1](buffer, buffer, buffer)
+      scf.yield %packed_input : buffer
     } else {
-      kernel.launch @expert_gate_up_q8[%active_tokens](%span, %input, %routing, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, view<512x640x80x34xi8>, view<512x640x80x34xi8>, buffer)
+      scf.yield %input : buffer
     }
+    kernel.launch @expert_matrix[%neural_enabled](%c0, %gate_format, %record_rows, %operand, %tasks, %gate_weight, %up_weight, %hidden) : [i1](index, index, index, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @expert_matrix[%neural_enabled](%c1, %down_format, %record_rows, %hidden, %tasks, %down_weight, %down_weight, %down) : [i1](index, index, index, buffer, buffer, buffer, buffer, buffer)
   } else {
-    scf.if %q5_encoding {
-      %gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<512x640x10x176xi8>
-      %up_weight = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<512x640x10x176xi8>
-      scf.if %bucketed {
-        scf.if %matrix {
-          %prepacked = func.call pure @expert_gate_input_is_prepacked() : () -> (i1)
-          %operand = scf.if %prepacked -> (buffer) {
-            %row_bytes = index.constant 5120 : offset
-            %packed_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
-            %packed_input = buffer.alloca<global> align(256) %packed_bytes : buffer
-            kernel.launch @expert_input_half[%neural_enabled](%input, %span, %packed_input) : [i1](buffer, buffer, buffer)
-            scf.yield %packed_input : buffer
-          } else {
-            scf.yield %input : buffer
-          }
-          kernel.launch @expert_matrix[%neural_enabled](%c0, %c3, %record_rows, %operand, %routing, %gate_weight, %up_weight, %hidden) : [i1](index, index, index, buffer, buffer, view<512x640x10x176xi8>, view<512x640x10x176xi8>, buffer)
-        } else {
-          kernel.launch @expert_bucket_gate_up_q5k[%neural_enabled](%input, %routing, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, view<512x640x10x176xi8>, view<512x640x10x176xi8>, buffer)
-        }
-      } else {
-        kernel.launch @expert_gate_up_q5k[%active_tokens](%span, %input, %routing, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, view<512x640x10x176xi8>, view<512x640x10x176xi8>, buffer)
-      }
-    } else {
-      %gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<512x640x10x144xi8>
-      %up_weight = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<512x640x10x144xi8>
-      scf.if %bucketed {
-        scf.if %matrix {
-          %prepacked = func.call pure @expert_gate_input_is_prepacked() : () -> (i1)
-          %operand = scf.if %prepacked -> (buffer) {
-            %row_bytes = index.constant 5120 : offset
-            %packed_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
-            %packed_input = buffer.alloca<global> align(256) %packed_bytes : buffer
-            kernel.launch @expert_input_half[%neural_enabled](%input, %span, %packed_input) : [i1](buffer, buffer, buffer)
-            scf.yield %packed_input : buffer
-          } else {
-            scf.yield %input : buffer
-          }
-          kernel.launch @expert_matrix[%neural_enabled](%c0, %c2, %record_rows, %operand, %routing, %gate_weight, %up_weight, %hidden) : [i1](index, index, index, buffer, buffer, view<512x640x10x144xi8>, view<512x640x10x144xi8>, buffer)
-        } else {
-          kernel.launch @expert_bucket_gate_up_q4k[%neural_enabled](%input, %routing, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, view<512x640x10x144xi8>, view<512x640x10x144xi8>, buffer)
-        }
-      } else {
-        kernel.launch @expert_gate_up_q4k[%active_tokens](%span, %input, %routing, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, view<512x640x10x144xi8>, view<512x640x10x144xi8>, buffer)
-      }
-    }
-  }
-  scf.if %q8_down {
-    %down_weight = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<512x2560x20x34xi8>
     scf.if %bucketed {
-      scf.if %matrix {
-        kernel.launch @expert_matrix[%neural_enabled](%c1, %c0, %record_rows, %hidden, %routing, %down_weight, %down_weight, %down) : [i1](index, index, index, buffer, buffer, view<512x2560x20x34xi8>, view<512x2560x20x34xi8>, buffer)
+      scf.if %gate_q8 {
+        kernel.launch @expert_bucket_gate_up_q8[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
       } else {
-        kernel.launch @expert_bucket_down_q8[%neural_enabled](%hidden, %routing, %down_weight, %down) : [i1](buffer, buffer, view<512x2560x20x34xi8>, buffer)
+        scf.if %gate_q5 {
+          kernel.launch @expert_bucket_gate_up_q5k[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
+        } else {
+          kernel.launch @expert_bucket_gate_up_q4k[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
+        }
+      }
+      scf.if %down_q8 {
+        kernel.launch @expert_bucket_down_q8[%neural_enabled](%hidden, %tasks, %down_weight, %down) : [i1](buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @expert_bucket_down_q51[%neural_enabled](%hidden, %tasks, %down_weight, %down) : [i1](buffer, buffer, buffer, buffer)
       }
     } else {
-      kernel.launch @expert_down_q8[%active_tokens](%span, %hidden, %routing, %down_weight, %down) : [index](buffer, buffer, buffer, view<512x2560x20x34xi8>, buffer)
-    }
-  } else {
-    %down_weight = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<512x2560x20x24xi8>
-    scf.if %bucketed {
-      scf.if %matrix {
-        kernel.launch @expert_matrix[%neural_enabled](%c1, %c1, %record_rows, %hidden, %routing, %down_weight, %down_weight, %down) : [i1](index, index, index, buffer, buffer, view<512x2560x20x24xi8>, view<512x2560x20x24xi8>, buffer)
+      scf.if %gate_q8 {
+        kernel.launch @expert_gate_up_q8[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
       } else {
-        kernel.launch @expert_bucket_down_q51[%neural_enabled](%hidden, %routing, %down_weight, %down) : [i1](buffer, buffer, view<512x2560x20x24xi8>, buffer)
+        scf.if %gate_q5 {
+          kernel.launch @expert_gate_up_q5k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+        } else {
+          kernel.launch @expert_gate_up_q4k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+        }
       }
-    } else {
-      kernel.launch @expert_down_q51[%active_tokens](%span, %hidden, %routing, %down_weight, %down) : [index](buffer, buffer, buffer, view<512x2560x20x24xi8>, buffer)
+      scf.if %down_q8 {
+        kernel.launch @expert_down_q8[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
+      } else {
+        kernel.launch @expert_down_q51[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
+      }
     }
   }
   command.return
@@ -200,10 +186,14 @@ command.def public @flash_next_experts(%workload_count: index, %layer: index) la
   %task_bytes = scf.select %grouped_is_larger, %grouped_bytes, %matrix_bytes : offset
   %ranks = buffer.alloca<global> align(16) %rank_bytes : buffer
   %tasks = buffer.alloca<global> align(16) %task_bytes : buffer
+  %gate_format, %down_format, %gate_bytes, %down_bytes = func.call pure @flash_next_expert_profile(%layer) : (index) -> (index, index, index, index)
+  %gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_exps.weight"[%layer] : view<512x[%gate_bytes]xi8>
+  %up_weight = command.parameter %parameters, "blk.{}.ffn_up_exps.weight"[%layer] : view<512x[%gate_bytes]xi8>
+  %down_weight = command.parameter %parameters, "blk.{}.ffn_down_exps.weight"[%layer] : view<512x[%down_bytes]xi8>
   command.concurrent {
-    command.launch @flash_next_routed_experts[%direct_rows, %direct_count, %layer](%parameters, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-    command.launch @flash_next_routed_experts[%grouped_rows, %grouped_count, %layer](%parameters, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
-    command.launch @flash_next_routed_experts[%matrix_rows, %matrix_count, %layer](%parameters, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @flash_next_routed_experts[%direct_rows, %direct_count, %gate_format, %down_format](%gate_weight, %up_weight, %down_weight, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index, index](view<512x[%gate_bytes]xi8>, view<512x[%gate_bytes]xi8>, view<512x[%down_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @flash_next_routed_experts[%grouped_rows, %grouped_count, %gate_format, %down_format](%gate_weight, %up_weight, %down_weight, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index, index](view<512x[%gate_bytes]xi8>, view<512x[%gate_bytes]xi8>, view<512x[%down_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @flash_next_routed_experts[%matrix_rows, %matrix_count, %gate_format, %down_format](%gate_weight, %up_weight, %down_weight, %span, %input, %ids, %ranks, %tasks, %hidden, %down) : [index, index, index, index](view<512x[%gate_bytes]xi8>, view<512x[%gate_bytes]xi8>, view<512x[%down_bytes]xi8>, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   }
   %shared_gate_weight = command.parameter %parameters, "blk.{}.ffn_gate_shexp.weight"[%layer] : view<640x80x34xi8>
   %shared_up_weight = command.parameter %parameters, "blk.{}.ffn_up_shexp.weight"[%layer] : view<640x80x34xi8>
