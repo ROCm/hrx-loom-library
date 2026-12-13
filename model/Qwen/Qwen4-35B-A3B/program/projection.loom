@@ -7,6 +7,10 @@ amdgpu.target<gfx11-generic> @qwen4_wave32 {subgroup_size = 32}
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
+
+func.decl @linear_bf16_tile128(%group: index, %batch: index, %inputs: index, %capacity: index, %end: index, %outputs: index, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
@@ -91,6 +95,57 @@ kernel.def target(@qwen4_wave32) @qwen4_project(%count: index, %width: index) {
         }
       }
     }
+  }
+  kernel.return
+}
+
+// The command program picks the projection once at preparation. Short
+// packets reuse weight rows across a few tokens. Matrix packets also
+// reuse each activation across columns. The recurrent gates always keep
+// their F32 reduction, even in a long prefill.
+command.def public @qwen4_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %mode = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %short = index.cmp ne, %mode, %c0 : index
+  %dot = scalar.ori %expanded, %short : i1
+  scf.if %dot {
+    kernel.launch @qwen4_project[%count, %width](%inputs, %width, %expanded, %span, %input, %weight, %output) : [index, index](index, index, i1, buffer, buffer, buffer, buffer)
+  } else {
+    kernel.launch @qwen4_project_tile[%count, %width](%inputs, %width, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+// At most 64 column tiles × 128 row tiles in a dispatch. A grid stride
+// covers larger epochs. The loop folds to one tile per workgroup when
+// the configured capacity is at most 16,384 rows.
+kernel.def target(@qwen4_wave32) @qwen4_project_tile(%count: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %padding = index.constant 127 : index
+  %tile = index.constant 128 : index
+  %threads = index.constant 256 : index
+  %padded = index.add %count, %padding : index
+  %batches = index.div %padded, %tile : index
+  %workers = index.min %batches, %tile : index
+  %columns = index.div %width, %tile : index
+  kernel.launch.config workgroups(%columns, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%inputs0: index, %width0: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %inputs = index.assume %inputs0 [range(%inputs0, 512, 4096), multiple_of(%inputs0, 256)] : index
+  %width = index.assume %width0 [range(%width0, 128, 8192), multiple_of(%width0, 128)] : index
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %group = kernel.workgroup.id<x> : index
+  %worker = kernel.workgroup.id<y> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %step = index.constant 128 : index
+  %grid = index.constant 16384 : index
+  %last = index.sub %tokens, %c1 : index
+  %extra = index.div %last, %grid : index
+  %passes = index.add %extra, %c1 : index
+  scf.for %pass = [%c0 to %passes step %c1] {
+    %batch = index.madd %pass, %step, %worker : index
+    func.call @linear_bf16_tile128(%group, %batch, %inputs, %tokens, %end, %width, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }
