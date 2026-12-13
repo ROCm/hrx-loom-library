@@ -1,0 +1,74 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Each bank entry holds one row-major projection. A BF16 projection
+// consumes whole K32 packets. An E4M3 projection consists of whole
+// 128 x 128 tiles with a row-major F32 tile scale plane after the codes.
+// The stride includes padding up to the next 16-byte copy boundary.
+func.def public pure inline @linear_floating_expert_extent(%fp8: i1, %inputs: index, %outputs: index) -> (offset, offset, offset) {
+  %elements = index.mul %inputs, %outputs : index
+  %codes, %scales, %stride = scf.if %fp8 -> (offset, offset, offset) {
+    %tile = index.constant 16384 : index
+    %count = index.div %elements, %tile : index
+    %four = index.constant 4 : offset
+    %codes = index.cast %elements : index to offset
+    %scales = index.scale %count, %four : index, offset -> offset
+    %three = index.constant 3 : index
+    %group = index.constant 4 : index
+    %alignment = index.constant 16 : offset
+    %rounded = index.add %count, %three : index
+    %groups = index.div %rounded, %group : index
+    %padded = index.scale %groups, %alignment : index, offset -> offset
+    %stride = index.add %codes, %padded : offset
+    scf.yield %codes, %scales, %stride : offset, offset, offset
+  } else {
+    %two = index.constant 2 : offset
+    %codes = index.scale %elements, %two : index, offset -> offset
+    %none = index.constant 0 : offset
+    scf.yield %codes, %none, %codes : offset, offset, offset
+  }
+  func.return %codes, %scales, %stride : offset, offset, offset
+}
+
+func.decl @linear_bf16_accumulate4(%capacity: index, %rows: vector<4xi32>, %live: index, %row_bytes: offset, %column_bytes: offset, %input: buffer, %codes: vector<32xbf16>, %scale: f32, %sums: vector<4xf32>) -> (vector<4xf32>)
+
+// The routing record supplies the physical slot and the live activation
+// rows. Reduce the returned partials across lanes before publishing.
+// Specialize %fp8 and the matrix dimensions in the caller.
+func.def public inline @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
+  %code_bytes, %scale_bytes, %entry = func.call pure @linear_floating_expert_extent(%fp8, %inputs, %outputs) : (i1, index, index) -> (offset, offset, offset)
+  %origin = index.scale %slot, %entry : index, offset -> offset
+  %packet = index.constant 32 : index
+  %blocks = index.div %inputs, %packet : index
+  %half = index.constant 2 : offset
+  %row_bytes = index.scale %inputs, %half : index, offset -> offset
+  %zeros = vector.splatf 0.0 : vector<4xf32>
+  %result = scf.for %block = [%lane to %blocks step %stride](%sums = %zeros : vector<4xf32>) -> (vector<4xf32>) {
+    %column = index.mul %block, %packet : index
+    %codes, %scale = scf.if %fp8 -> (vector<32xbf16>, f32) {
+      %tile = index.constant 128 : index
+      %height = index.div %outputs, %tile : index
+      %width = index.div %inputs, %tile : index
+      %y = index.div %channel, %tile : index
+      %x = index.div %column, %tile : index
+      %metadata = index.add %origin, %code_bytes : offset
+      %scales = buffer.view %weight[%metadata] : buffer -> view<[%height]x[%width]xf32>
+      %scale = view.load %scales[%y, %x] : view<[%height]x[%width]xf32> -> f32
+      %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xf8E4M3>
+      %packed = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xf8E4M3> -> vector<32xf8E4M3>
+      // Every finite E4M3 code is exactly representable in BF16.
+      %values = vector.extf %packed : vector<32xf8E4M3> to vector<32xf32>
+      %codes = vector.fptrunc %values : vector<32xf32> to vector<32xbf16>
+      scf.yield %codes, %scale : vector<32xbf16>, f32
+    } else {
+      %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xbf16>
+      %codes = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xbf16> -> vector<32xbf16>
+      %one = scalar.constant 1.0 : f32
+      scf.yield %codes, %one : vector<32xbf16>, f32
+    }
+    %column_bytes = index.scale %column, %half : index, offset -> offset
+    %next = func.call @linear_bf16_accumulate4(%capacity, %rows, %live, %row_bytes, %column_bytes, %input, %codes, %scale, %sums) : (index, vector<4xi32>, index, offset, offset, buffer, vector<32xbf16>, f32, vector<4xf32>) -> (vector<4xf32>)
+    scf.yield %next : vector<4xf32>
+  }
+  func.return %result : vector<4xf32>
+}

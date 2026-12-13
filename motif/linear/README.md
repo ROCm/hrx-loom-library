@@ -5,6 +5,12 @@ loop geometry, accumulation, and reuse of weight packets, while representation
 motifs own packed-byte interpretation. Launchable kernels supply workload facts,
 grid geometry, and the target execution context.
 
+[Floating expert projections](floating_expert.loom) consume a physical bank
+slot and up to four activation rows. Original BF16 and block-scaled E4M3
+weights use the same [BF16 packet reduction](bf16_block.loom) as signed Q8
+coefficients. [Expert routing](../tensor/expert_routes.loom) and optional
+[paging](../tensor/expert_cache.loom) own the choice of slot.
+
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
 across all four activation rows. No expanded weight tensor is materialized.

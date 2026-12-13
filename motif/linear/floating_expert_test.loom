@@ -1,0 +1,100 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
+
+// A 256 x 384 matrix has six 128 x 128 tiles. Only the second
+// expert contains weights. Its FP8 predecessor ends with eight pad bytes.
+func.def @populate(%fp8: buffer, %bf16: buffer) {
+  %second = index.constant 98336 : offset
+  %metadata = index.constant 196640 : offset
+  %wide_second = index.constant 196608 : offset
+  %bytes = buffer.view %fp8[%second] : buffer -> view<256x384xi8>
+  %wide = buffer.view %bf16[%wide_second] : buffer -> view<256x384xbf16>
+  %scales = buffer.view %fp8[%metadata] : buffer -> view<6xf32>
+  %values = vector.constantf [1.000244140625, 2.0, 4.0, 0.125, 8.0, 0.5] : vector<6xf32>
+  vector.store %values, %scales[0] : vector<6xf32>, view<6xf32>
+  %maximum = scalar.constant 126 : i8
+  %negative = scalar.constant -68 : i8
+  %subnormal = scalar.constant 1 : i8
+  %a = scalar.constant 448.0 : bf16
+  %b = scalar.constant -1.5 : bf16
+  %c = scalar.constant 0.001953125 : bf16
+  %first = index.constant 127 : index
+  %end = index.constant 129 : index
+  %one = index.constant 1 : index
+  scf.for %row = [%first to %end step %one] {
+    view.store %maximum, %bytes[%row, 0] : i8, view<256x384xi8>
+    view.store %negative, %bytes[%row, 128] : i8, view<256x384xi8>
+    view.store %subnormal, %bytes[%row, 383] : i8, view<256x384xi8>
+    view.store %a, %wide[%row, 0] : bf16, view<256x384xbf16>
+    view.store %b, %wide[%row, 128] : bf16, view<256x384xbf16>
+    view.store %c, %wide[%row, 383] : bf16, view<256x384xbf16>
+  }
+  func.return
+}
+
+kernel.def @project() {
+  %one = index.constant 1 : index
+  %two = index.constant 2 : index
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%two, %one, %one) workgroup_size(%wave, %one, %one) : index
+} launch(%input: buffer, %fp8: buffer, %bf16: buffer, %output: buffer) {
+  %lane = kernel.subgroup.lane.id : index
+  %stride = target.subgroup.size : index
+  %tile = kernel.workgroup.id<x> : index
+  %first = index.constant 127 : index
+  %channel = index.add %tile, %first : index
+  %slot = index.constant 1 : index
+  %inputs = index.constant 384 : index
+  %outputs = index.constant 256 : index
+  %capacity = index.constant 2 : index
+  %rows = vector.constanti [1, 0, 1, -1] : vector<4xi32>
+  %live = index.constant 3 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %narrow = func.call @linear_floating_expert_rows4(%yes, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %stride, %input, %fp8) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+  %wide = func.call @linear_floating_expert_rows4(%no, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %stride, %input, %bf16) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+  %a = kernel.subgroup.reduce<addf> %narrow : vector<4xf32>
+  %b = kernel.subgroup.reduce<addf> %wide : vector<4xf32>
+  %zero = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %zero : index
+  scf.if %leader {
+    %origin = index.constant 0 : offset
+    %result = buffer.view %output[%origin] : buffer -> view<2x2x4xf32>
+    vector.store %a, %result[0, %tile, 0] : vector<4xf32>, view<2x2x4xf32>
+    vector.store %b, %result[1, %tile, 0] : vector<4xf32>, view<2x2x4xf32>
+  }
+  kernel.return
+}
+
+// At the three nonzero columns the activation rows contain (1,4,4)
+// and (5,3,3). Dot each with (448,-1.5,1/512) scaled by the tile
+// row. All products and sums are exact. Rounding scale 0 to BF16
+// or dropping the E4M3 subnormal changes the answer.
+func.def @expected(%input: buffer, %fp8: buffer, %bf16: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %result = buffer.view %output[%origin] : buffer -> view<16xf32>
+  %a = vector.constantf [2231.5703125, 436.140625, 2231.5703125, 0.0] : vector<4xf32>
+  %b = vector.constantf [244.0029296875, 8.00390625, 244.0029296875, 0.0] : vector<4xf32>
+  %unit = vector.constantf [2235.505859375, 442.0078125, 2235.505859375, 0.0] : vector<4xf32>
+  vector.store %a, %result[0] : vector<4xf32>, view<16xf32>
+  vector.store %b, %result[4] : vector<4xf32>, view<16xf32>
+  vector.store %unit, %result[8] : vector<4xf32>, view<16xf32>
+  vector.store %unit, %result[12] : vector<4xf32>, view<16xf32>
+  func.return
+}
+
+check.scenario public @original_coefficients_and_scales {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(1.0) step(1.0) period(5) : tensor<2x384xbf16>
+    %fp8 = check.generate.fill value(0) : tensor<196672xi8>
+    %bf16 = check.generate.fill value(0.0) : tensor<196608xbf16>
+    check.generate<@populate>(%fp8, %bf16) : (tensor<196672xi8>, tensor<196608xbf16>) -> ()
+    %output = check.generate.fill value(-1.0) : tensor<16xf32>
+    check.compare<@project, @expected>(%input, %fp8, %bf16, %output) : (tensor<2x384xbf16>, tensor<196672xi8>, tensor<196608xbf16>, tensor<16xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<16xf32>
+    }
+  }
+  check.return
+}
