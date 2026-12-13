@@ -191,8 +191,8 @@ and the composition requires pooled cache storage. Resident rows can grow
 while the same prepared programs continue serving. Available cache space and
 the token budget per packet bound how much work the service can admit.
 
-The resident target parameters occupy approximately 76.86 GiB; adding MTP
-brings them to approximately 79.44 GiB. The 26.82 GiB packed PLE n-gram table
+By default, resident target parameters occupy approximately 76.86 GiB.
+Adding MTP brings them to approximately 79.44 GiB. The 26.82 GiB packed PLE n-gram table
 stays in the original checkpoint file. Missing rows are read asynchronously
 into a bounded cache while independent model work runs; decoding uses the same
 original quantized bytes. No checkpoint conversion or streaming flag is needed.
@@ -218,3 +218,27 @@ tokenizer, and driver overhead are also additional, so no complete transient
 peak is claimed.
 Physical placement remains a serving decision; the shard array describes
 parameter loading rather than a multi-server topology.
+
+### Placing routed experts in RAM
+
+On a device that can read host memory, add these settings to
+`variants.<variant>.services.<service>.config` in the local card before
+starting the server. For example, this keeps the last 44 target layers'
+routed weights in RAM and retains 32 experts per layer on the GPU.
+
+```json
+{
+  "flash_next.experts.host_layers": 44,
+  "flash_next.experts.retained": 32
+}
+```
+
+The GPU gathers missing experts in their original packed formats.
+All layers share temporary space for active experts beyond the retention
+quota. Dense weights, shared experts, and the predictor remain resident.
+Set `retained` to zero for direct reads, which avoid the extra copy on
+unified memory. The default `host_layers` of zero reserves no expert cache.
+
+For a small GPU, also lower the preset's `execution.prefill_capacity`
+(for example to 256). Longer prompts then consume several packets with
+less workspace. The context limit is independent of the packet size.

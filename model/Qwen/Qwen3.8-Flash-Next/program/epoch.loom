@@ -9,7 +9,7 @@ config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 
 
 config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
 
-command.decl @flash_next_finish_output(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset) launch(%parameters: buffer, %epoch: buffer, %mapping: buffer, %rows: buffer, %arena: buffer, %residual: buffer, %mixed: buffer, %injection: buffer, %output: buffer, %capture: buffer, %inputs: buffer)
+command.decl @flash_next_finish_output(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %cached: i1) launch(%parameters: buffer, %routed: buffer, %workspace: buffer, %epoch: buffer, %mapping: buffer, %rows: buffer, %arena: buffer, %residual: buffer, %mixed: buffer, %injection: buffer, %output: buffer, %capture: buffer, %inputs: buffer)
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
@@ -38,7 +38,9 @@ command.decl @flash_next_qsa_attention(%workload_count: index, %layer: index, %k
 
 command.decl @flash_next_route(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer)
 
-command.decl @flash_next_experts(%workload_count: index, %layer: index) launch(%parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %output: buffer)
+func.decl pure @flash_next_expert_placement() -> (index, index, index)
+
+command.decl @flash_next_experts(%workload_count: index, %layer: index, %cached: i1) launch(%parameters: buffer, %routed: buffer, %workspace: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %output: buffer)
 
 command.def public @flash_next_body() launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %outputs_only = scalar.constant false : i1
@@ -50,7 +52,7 @@ command.def public @flash_next_body_select(%outputs_only: i1) launch(%parameters
   %begin = index.constant 0 : index
   %end = index.constant 48 : index
   %stream = scalar.constant false : i1
-  command.launch @flash_next_body_range[%outputs_only, %begin, %end, %stream](%parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  command.launch @flash_next_body_range[%outputs_only, %begin, %end, %stream](%parameters, %parameters, %residual, %epoch, %rows, %state, %input_tokens, %capture) : [i1, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   command.return
 }
 
@@ -60,7 +62,7 @@ command.decl @flash_next_hc_combine_mix(%packet_count: index, %workload_count: i
 
 // One layer traversal serves ordinary and verifying packets. The token and
 // span capacities bound storage, while the packet counts select device work.
-command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index, %end_layer: index, %stream: i1) launch(%parameters: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
+command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index, %end_layer: index, %stream: i1) launch(%parameters: buffer, %cold: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
   %neural_enabled = scalar.constant true : i1
   %allow_quantized = scalar.constant true : i1
   %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
@@ -138,7 +140,13 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
   %initial_weight = command.parameter %parameters, "blk.{}.hc_attn_inject.weight"[%begin_layer] : view<4x10240xf32>
   command.launch @flash_next_hc_normalize_mix[%workload_count, %initial_gamma, %initial_down, %initial_up, %initial_weight](%epoch, %initial_residual, %initial_injection, %initial_mixed) : [index, view<4x2560xf32>, view<3481600xi8>, view<3481600xi8>, view<4x10240xf32>](buffer, buffer, buffer, buffer)
 
+  %host_start, %cache_start, %retained = func.call pure @flash_next_expert_placement() : () -> (index, index, index)
   %final, %final_mixed, %final_injection = scf.for %layer = [%begin_layer to %end_layer step %c1](%current = %initial_residual : buffer, %current_mixed = %initial_mixed : buffer, %current_injection = %initial_injection : buffer) -> (buffer, buffer, buffer) unroll {
+    %in_host_suffix = index.cmp uge, %layer, %host_start : index
+    %in_cache = index.cmp uge, %layer, %cache_start : index
+    %offloaded = scalar.andi %stream, %in_host_suffix : i1
+    %cached = scalar.andi %stream, %in_cache : i1
+    %routed = scf.select %offloaded, %cold, %parameters : buffer
     %at_ple = index.cmp eq, %layer, %c1 : index
     %following = index.cmp ne, %layer, %begin_layer : index
     %has_ple = scalar.andi %at_ple, %following : i1
@@ -166,7 +174,7 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
       %index_origin = index.add %index_base, %index_relative : offset
       %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
       %tail_origin = index.add %tail_base, %tail_relative : offset
-      command.launch @flash_next_finish_output[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin](%parameters, %epoch, %mapping, %rows, %state, %input, %attention_mixed, %attention_injection, %residual, %capture, %input_tokens) : [index, index, offset, offset, offset, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      command.launch @flash_next_finish_output[%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin, %cached](%parameters, %routed, %residual, %epoch, %mapping, %rows, %state, %input, %attention_mixed, %attention_injection, %residual, %capture, %input_tokens) : [index, index, offset, offset, offset, offset, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
       scf.yield %residual, %attention_mixed, %attention_injection : buffer, buffer, buffer
     } else {
       %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
@@ -200,7 +208,7 @@ command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index
       %shared_gate = buffer.alloca<global> align(256) %gate_bytes : buffer
       command.launch @flash_next_route[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer)
       %branch = buffer.alloca<global> align(256) %hidden_bytes : buffer
-      command.launch @flash_next_experts[%workload_count, %layer](%parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %branch) : [index, index](buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      command.launch @flash_next_experts[%workload_count, %layer, %cached](%parameters, %routed, %residual, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %branch) : [index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
       %after_layer = index.add %layer, %c1 : index
       %last = index.cmp eq, %after_layer, %end_layer : index
       %output = scf.if %last -> (buffer) {
