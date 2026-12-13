@@ -1,0 +1,229 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// One layer loop serves both checkpoints. Template providers bind each
+// weight in its original format before command planning. The packet, not
+// the prepared capacity, determines the launched work and routing records.
+
+func.decl pure @qwen_sparse.endpoint() -> (offset, offset, offset, offset, offset, offset)
+
+func.decl pure @qwen_sparse.gdn_layout() -> (offset, offset)
+
+func.decl pure @qwen_sparse.layers() -> (index, index)
+
+func.decl pure @qwen_sparse.planes(%pool: index) -> (offset, offset, offset, offset)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl readonly @flash_next_span_count(%epoch: buffer) -> (index)
+
+config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.pool_capacity : %value: index where [range(%value, 64, 2147483584), multiple_of(%value, 64)]
+
+kernel.decl @flash_next_map_tokens(%neural_enabled: i1) launch(%epoch: buffer, %mapping: buffer)
+
+kernel.decl @hc_combine(%neural_enabled: i1) launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %output: buffer)
+
+template.decl pure @qsa.dimensions() -> (index, index)
+
+template.decl pure @qwen_sparse.experts() -> (index, index, index)
+
+// First host-backed layer, first cached layer, and retained expert quota.
+template.decl pure @qwen_sparse.expert.placement() -> (index, index, index)
+
+template.decl @qwen_sparse.decode.embedding(%parameters: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer)
+
+template.decl @qwen_sparse.decode.start(%workload_count: index, %layer: index, %parameters: buffer, %epoch: buffer, %input: buffer, %injection: buffer, %mixed: buffer)
+
+template.decl @qwen_sparse.decode.join(%workload_count: index, %layer: index, %ffn: i1, %allow_quantized: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %projected: buffer, %old_injection: buffer, %output: buffer, %injection: buffer, %mixed: buffer)
+
+template.decl @qwen_sparse.decode.ple(%stream: i1, %workload_count: index, %layer: index, %token_history_origin: offset, %convolution_history_origin: offset, %parameters: buffer, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %residual: buffer, %arena: buffer, %output: buffer, %capture: buffer, %cache: buffer)
+
+template.decl @qwen_sparse.decode.attention(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %mixed_inputs: index, %parameters: buffer, %span: buffer, %mapping: buffer, %rows: buffer, %input: buffer, %arena: buffer, %working: buffer, %output: buffer, %capture: buffer, %inputs: buffer)
+
+template.decl @qwen_sparse.decode.recurrent(%workload_count: index, %span_count: index, %layer: index, %state_origin: offset, %parameters: buffer, %span: buffer, %input: buffer, %rows: buffer, %arena: buffer, %output: buffer, %capture: buffer)
+
+template.decl @qwen_sparse.decode.selected(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %cached: i1, %parameters: buffer, %routed: buffer, %workspace: buffer, %epoch: buffer, %mapping: buffer, %rows: buffer, %arena: buffer, %residual: buffer, %mixed: buffer, %injection: buffer, %output: buffer, %capture: buffer, %inputs: buffer) -> (i1)
+
+template.decl @qwen_sparse.decode.experts(%workload_count: index, %layer: index, %cached: i1, %parameters: buffer, %routed: buffer, %workspace: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer, %output: buffer)
+
+template.decl @qwen_sparse.decode.route(%workload_count: index, %layer: index, %parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer)
+
+// Without a selected-row final layer, compute every last-layer row.
+// A selected-row provider returns true after publishing those rows.
+template.def<@qwen_sparse.decode.selected> priority(-1) @all_rows_selected(%workload_count: index, %layer: index, %key_origin: offset, %value_origin: offset, %index_origin: offset, %tail_origin: offset, %cached: i1, %parameters: buffer, %routed: buffer, %workspace: buffer, %epoch: buffer, %mapping: buffer, %rows: buffer, %arena: buffer, %residual: buffer, %mixed: buffer, %injection: buffer, %output: buffer, %capture: buffer, %inputs: buffer) -> (i1) {
+  %used = scalar.constant false : i1
+  template.return %used : i1
+}
+
+command.def public @flash_next_body_range(%outputs_only: i1, %begin_layer: index, %end_layer: index, %stream: i1) launch(%parameters: buffer, %cold: buffer, %residual: buffer, %epoch: buffer, %rows: buffer, %state: buffer, %input_tokens: buffer, %capture: buffer) {
+  %neural_enabled = scalar.constant true : i1
+  %allow_quantized = scalar.constant true : i1
+  %mixed_inputs = config.get @runner.qwen38.mixed_inputs : index
+  %tokens = config.get @flash_next.token_count : index
+  %mode = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %short_packet = index.cmp ne, %mode, %c0 : index
+  %live_workload_count = func.call readonly @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %workload_count = scf.if %short_packet -> (index) {
+    %short_workload_count = index.assume %live_workload_count [range(%live_workload_count, 1, 15)] : index
+    scf.yield %short_workload_count : index
+  } else {
+    scf.yield %live_workload_count : index
+  }
+  %live_span_count = func.call readonly @flash_next_span_count(%epoch) : (buffer) -> (index)
+  %span_count = scf.if %short_packet -> (index) {
+    %short_span_count = index.assume %live_span_count [range(%live_span_count, 1, 15)] : index
+    scf.yield %short_span_count : index
+  } else {
+    scf.yield %live_span_count : index
+  }
+  %pool = config.get @flash_next.pool_capacity : index
+  %hidden, %heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %experts, %routes, %ffn_width = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %bf16_bytes = index.constant 2 : offset
+  %four_stream_bytes = index.constant 8 : offset
+  %word_bytes = index.constant 4 : offset
+  %row_bytes = index.scale %hidden, %four_stream_bytes : index, offset -> offset
+  %hidden_row_bytes = index.scale %hidden, %bf16_bytes : index, offset -> offset
+  %injection_row_bytes = index.constant 16 : offset
+  %selection_row_bytes = index.scale %routes, %word_bytes : index, offset -> offset
+  %gate_row_bytes = index.constant 4 : offset
+  %activation_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+  %hidden_bytes = index.scale %tokens, %hidden_row_bytes : index, offset -> offset
+  %injection_bytes = index.scale %tokens, %injection_row_bytes : index, offset -> offset
+  %selection_bytes = index.scale %tokens, %selection_row_bytes : index, offset -> offset
+  %gate_bytes = index.scale %tokens, %gate_row_bytes : index, offset -> offset
+  %mapping_stride = index.constant 16 : offset
+  %mapping_bytes = index.scale %tokens, %mapping_stride : index, offset -> offset
+  %mapping = buffer.alloca<global> align(16) %mapping_bytes : buffer
+  kernel.launch @flash_next_map_tokens[%neural_enabled](%epoch, %mapping) : [i1](buffer, buffer)
+  %initial_layer = index.constant 0 : index
+  %initial = index.cmp eq, %begin_layer, %initial_layer : index
+  scf.if %initial {
+    template.apply<@qwen_sparse.decode.embedding>(%parameters, %epoch, %input_tokens, %residual) : (buffer, buffer, buffer, buffer)
+  }
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %layer_count, %main_planes = func.call pure @qwen_sparse.layers() : () -> (index, index)
+  %last_layer = index.sub %layer_count, %c1 : index
+  %matrix_bytes, %gdn_stride = func.call pure @qwen_sparse.gdn_layout() : () -> (offset, offset)
+  %value_tile_offset = index.constant 2048 : offset
+  %main_plane_bytes, %index_plane_bytes, %index_base, %cache_bytes = func.call pure @qwen_sparse.planes(%pool) : (index) -> (offset, offset, offset, offset)
+  %token_history, %conv_history, %tail_base, %tail_stride, %coordinates, %endpoint_bytes = func.call pure @qwen_sparse.endpoint() : () -> (offset, offset, offset, offset, offset, offset)
+  // PLE produces the first residual before hyperconnection setup when the
+  // byte dependency splits the program here. This preserves parameter order
+  // across small, normalized, and fused cohorts sharing the same weight bank.
+  %starts_with_ple = index.cmp eq, %begin_layer, %c1 : index
+  %initial_residual = scf.if %starts_with_ple -> (buffer) {
+    %ple = buffer.alloca<global> align(256) %activation_bytes : buffer
+    template.apply<@qwen_sparse.decode.ple>(%stream, %workload_count, %begin_layer, %token_history, %conv_history, %parameters, %epoch, %mapping, %rows, %input_tokens, %residual, %state, %ple, %capture, %residual) : (i1, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.yield %ple : buffer
+  } else {
+    scf.yield %residual : buffer
+  }
+  %initial_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %initial_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+  template.apply<@qwen_sparse.decode.start>(%workload_count, %begin_layer, %parameters, %epoch, %initial_residual, %initial_injection, %initial_mixed) : (index, index, buffer, buffer, buffer, buffer, buffer)
+  %host_start, %cache_start, %retained = template.apply<@qwen_sparse.expert.placement>() pure : () -> (index, index, index)
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %final, %final_mixed, %final_injection = scf.for %layer = [%begin_layer to %end_layer step %c1](%current = %initial_residual : buffer, %current_mixed = %initial_mixed : buffer, %current_injection = %initial_injection : buffer) -> (buffer, buffer, buffer) unroll {
+    %in_host_suffix = index.cmp uge, %layer, %host_start : index
+    %in_cache = index.cmp uge, %layer, %cache_start : index
+    %offloaded = scalar.andi %stream, %in_host_suffix : i1
+    %cached = scalar.andi %stream, %in_cache : i1
+    %routed = scf.select %offloaded, %cold, %parameters : buffer
+    %at_ple = index.cmp eq, %layer, %c1 : index
+    %following = index.cmp ne, %layer, %begin_layer : index
+    %has_ple = scalar.andi %at_ple, %following : i1
+    %input, %attention_mixed, %attention_injection = scf.if %has_ple -> (buffer, buffer, buffer) {
+      %ple = buffer.alloca<global> align(256) %activation_bytes : buffer
+      template.apply<@qwen_sparse.decode.ple>(%stream, %workload_count, %layer, %token_history, %conv_history, %parameters, %epoch, %mapping, %rows, %input_tokens, %current, %state, %ple, %capture, %residual) : (i1, index, index, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      %ple_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+      %ple_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+      template.apply<@qwen_sparse.decode.start>(%workload_count, %layer, %parameters, %epoch, %ple, %ple_injection, %ple_mixed) : (index, index, buffer, buffer, buffer, buffer, buffer)
+      scf.yield %ple, %ple_mixed, %ple_injection : buffer, buffer, buffer
+    } else {
+      scf.yield %current, %current_mixed, %current_injection : buffer, buffer, buffer
+    }
+    %is_last = index.cmp eq, %layer, %last_layer : index
+    %finish = scalar.andi %outputs_only, %is_last : i1
+    %selected = scf.if %finish -> (i1) {
+      %ordinal = index.div %layer, %c4 : index
+      %key_origin = index.scale %ordinal, %main_plane_bytes : index, offset -> offset
+      %value_origin = index.add %key_origin, %value_tile_offset : offset
+      %index_relative = index.scale %ordinal, %index_plane_bytes : index, offset -> offset
+      %index_origin = index.add %index_base, %index_relative : offset
+      %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
+      %tail_origin = index.add %tail_base, %tail_relative : offset
+      %used = template.apply<@qwen_sparse.decode.selected>(%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin, %cached, %parameters, %routed, %residual, %epoch, %mapping, %rows, %state, %input, %attention_mixed, %attention_injection, %residual, %capture, %input_tokens) : (index, index, offset, offset, offset, offset, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (i1)
+      scf.yield %used : i1
+    } else {
+      scf.yield %no : i1
+    }
+    %finished, %finished_mixed, %finished_injection = scf.if %selected -> (buffer, buffer, buffer) {
+      scf.yield %residual, %attention_mixed, %attention_injection : buffer, buffer, buffer
+    } else {
+      %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
+      %ordinal = index.div %layer, %c4 : index
+      %kind = index.rem %layer, %c4 : index
+      %indexed = index.cmp eq, %kind, %c3 : index
+      scf.if %indexed {
+        %key_origin = index.scale %ordinal, %main_plane_bytes : index, offset -> offset
+        %value_origin = index.add %key_origin, %value_tile_offset : offset
+        %index_relative = index.scale %ordinal, %index_plane_bytes : index, offset -> offset
+        %index_origin = index.add %index_base, %index_relative : offset
+        %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
+        %tail_origin = index.add %tail_base, %tail_relative : offset
+        template.apply<@qwen_sparse.decode.attention>(%workload_count, %layer, %key_origin, %value_origin, %index_origin, %tail_origin, %mixed_inputs, %parameters, %epoch, %mapping, %rows, %attention_mixed, %state, %state, %projected, %capture, %input_tokens) : (index, index, offset, offset, offset, offset, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      } else {
+        %gdn_ordinal = index.sub %layer, %ordinal : index
+        %state_origin = index.scale %gdn_ordinal, %gdn_stride : index, offset -> offset
+        template.apply<@qwen_sparse.decode.recurrent>(%workload_count, %span_count, %layer, %state_origin, %parameters, %epoch, %attention_mixed, %rows, %state, %projected, %capture) : (index, index, index, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      }
+      %attention = buffer.alloca<global> align(256) %activation_bytes : buffer
+      %ffn_injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+      %ffn_mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+      %intermediate = index.cmp ne, %layer, %last_layer : index
+      template.apply<@qwen_sparse.decode.join>(%workload_count, %layer, %yes, %intermediate, %parameters, %epoch, %input, %projected, %attention_injection, %attention, %ffn_injection, %ffn_mixed) : (index, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      %ids = buffer.alloca<global> align(256) %selection_bytes : buffer
+      %weights = buffer.alloca<global> align(256) %selection_bytes : buffer
+      %shared_gate = buffer.alloca<global> align(256) %gate_bytes : buffer
+      template.apply<@qwen_sparse.decode.route>(%workload_count, %layer, %parameters, %epoch, %ffn_mixed, %ids, %weights, %shared_gate) : (index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+      %branch = buffer.alloca<global> align(256) %hidden_bytes : buffer
+      template.apply<@qwen_sparse.decode.experts>(%workload_count, %layer, %cached, %parameters, %routed, %residual, %epoch, %ffn_mixed, %ids, %weights, %shared_gate, %branch) : (index, index, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+      %after_layer = index.add %layer, %c1 : index
+      %last = index.cmp eq, %after_layer, %end_layer : index
+      %output = scf.if %last -> (buffer) {
+        scf.yield %residual : buffer
+      } else {
+        %temporary = buffer.alloca<global> align(256) %activation_bytes : buffer
+        scf.yield %temporary : buffer
+      }
+      %before_ple = index.cmp eq, %layer, %c0 : index
+      %separate = scalar.ori %before_ple, %last : i1
+      %next_mixed, %next_injection = scf.if %separate -> (buffer, buffer) {
+        kernel.launch @hc_combine[%neural_enabled](%epoch, %attention, %branch, %ffn_injection, %output) : [i1](buffer, buffer, buffer, buffer, buffer)
+        // PLE replaces this value before use. The final head gathers its own
+        // rows. Neither boundary consumes a prepared attention mixer.
+        scf.yield %attention_mixed, %attention_injection : buffer, buffer
+      } else {
+        %next_layer = index.add %layer, %c1 : index
+        %mixed = buffer.alloca<global> align(256) %hidden_bytes : buffer
+        %injection = buffer.alloca<global> align(256) %injection_bytes : buffer
+        template.apply<@qwen_sparse.decode.join>(%workload_count, %next_layer, %no, %allow_quantized, %parameters, %epoch, %attention, %branch, %ffn_injection, %output, %injection, %mixed) : (index, index, i1, i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+        scf.yield %mixed, %injection : buffer, buffer
+      }
+      scf.yield %output, %next_mixed, %next_injection : buffer, buffer, buffer
+    }
+    scf.yield %finished, %finished_mixed, %finished_injection : buffer, buffer, buffer
+  }
+  command.return
+}

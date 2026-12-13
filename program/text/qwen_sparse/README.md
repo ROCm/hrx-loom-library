@@ -10,4 +10,6 @@ The model supplies `@qsa.dimensions()` as an inline constant pair of hidden widt
 
 The [n-gram controller](ple_control.loom) can overlap file reads with the first layer. The [cache](ple_cache.loom) retains rows in the source encoding. [Lookup](ple_cache_lookup.loom) decodes selected rows and the [consumer](ple_consumer.loom) advances convolution history.
 
-See the [layer schedule](../../../model/Qwen/Qwen3.8-Flash-Next/program/qsa_attention.loom) for parameter binding and the [model checks](../../../model/Qwen/Qwen3.8-Flash-Next/test/) for cache, ownership, and projection examples.
+[The layer loop](decode.loom) composes the [file-backed stages](ple_epoch.loom) with checkpoint-specific projections. `@qwen_sparse.decode.*` templates bind parameters before command planning. [Token input](embedding.loom), [residual mixing](hyperconnection.loom), and [vocabulary selection](vocabulary.loom) retain the checkpoint’s precision at each publication.
+
+See [Flash-Next](../../../model/Qwen/Qwen3.8-Flash-Next/program/epoch.loom) for a decoder with a selected-row final layer and [Qwen4](../../../model/Qwen/Qwen4-35B-A3B/program/projection.loom) for native floating weights.
