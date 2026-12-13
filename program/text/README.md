@@ -14,3 +14,6 @@ carries them as opaque borrowed buffers.
 
 [`qwen3_8/`](qwen3_8/) implements the shared dense/Flash Qwen policy, including
 ordinary and media epochs, speculative acceptance, and retained history.
+
+[`qwen_sparse/`](qwen_sparse/) applies sparse attention to those packed
+epochs. The caller supplies the model dimensions and checkpoint bindings.
