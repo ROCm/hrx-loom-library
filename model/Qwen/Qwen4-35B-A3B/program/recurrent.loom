@@ -4,13 +4,13 @@
 // Native recurrent projections. The update and decay gates retain F32.
 // The shared recurrence uses the checkpoint's grouped K/V head order.
 
+command.decl @flash_next_capture_inputs(%neural_enabled: i1, %prefix_bytes: offset, %row_bytes: offset) launch(%epoch: buffer, %input: buffer, %capture: buffer)
+
+template.decl @qwen_sparse.capture.storage(%capture: buffer, %prefix: offset, %stride: offset) -> (buffer, offset, index, i1)
+
 func.decl pure @qwen_sparse.gdn_layout() -> (offset, offset)
 
-config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
-
 func.decl pure @qwen_sparse.capture_layout() -> (offset, offset, offset, offset, offset)
-
-config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
 command.decl @qwen4_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer)
 
@@ -25,7 +25,6 @@ template.decl @qwen_sparse.decode.recurrent(%workload_count: index, %span_count:
 template.def<@qwen_sparse.decode.recurrent> @qwen4_decode_recurrent(%workload_count: index, %span_count: index, %layer: index, %state_origin: offset, %parameters: buffer, %span: buffer, %input: buffer, %rows: buffer, %arena: buffer, %output: buffer, %capture: buffer) {
   %wide_output = scalar.constant true : i1
   %compact_output = scalar.constant false : i1
-  %tokens = config.get @flash_next.token_count : index
   %qkv_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.linear_attn.in_proj_qkv.weight"[%layer] : view<512x16x8x256xbf16>
   %z_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.linear_attn.in_proj_z.weight"[%layer] : view<256x16x8x256xbf16>
   %beta_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.linear_attn.in_proj_b.weight"[%layer] : view<2x16x8x256xbf16>
@@ -35,6 +34,12 @@ template.def<@qwen_sparse.decode.recurrent> @qwen4_decode_recurrent(%workload_co
   %bias = command.parameter %parameters, "widen/model.language_model.layers.{}.linear_attn.dt_bias"[%layer] : view<32xf32>
   %weight = command.parameter %parameters, "widen/model.language_model.layers.{}.linear_attn.norm.weight"[%layer] : view<128xf32>
   %output_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.linear_attn.out_proj.weight"[%layer] : view<256x16x8x256xbf16>
+  %transition, %ple, %keys, %ids, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
+  %c4 = index.constant 4 : index
+  %group = index.div %layer, %c4 : index
+  %ordinal = index.sub %layer, %group : index
+  %prefix = index.scale %ordinal, %transition : index, offset -> offset
+  %storage, %origin, %tokens, %copy = template.apply<@qwen_sparse.capture.storage>(%capture, %prefix, %transition) : (buffer, offset, offset) -> (buffer, offset, index, i1)
   %qkv_stride = index.constant 16384 : offset
   %qkv_bytes = index.scale %tokens, %qkv_stride : index, offset -> offset
   %value_stride = index.constant 8192 : offset
@@ -42,24 +47,6 @@ template.def<@qwen_sparse.decode.recurrent> @qwen4_decode_recurrent(%workload_co
   %z = buffer.alloca<global> align(256) %value_bytes : buffer
   %head_stride = index.constant 128 : offset
   %head_bytes = index.scale %tokens, %head_stride : index, offset -> offset
-  // The projection writes each verification input once. The reader and
-  // accepted-prefix replay bind the same ranges, with no copy per layer.
-  %width = config.get @flash_next.verification_width : index
-  %c0 = index.constant 0 : index
-  %verify = index.cmp ne, %width, %c0 : index
-  %transition, %ple, %keys, %ids, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
-  %layer_bytes = index.scale %tokens, %transition : index, offset -> offset
-  %storage, %origin = scf.if %verify -> (buffer, offset) {
-    %c4 = index.constant 4 : index
-    %group = index.div %layer, %c4 : index
-    %ordinal = index.sub %layer, %group : index
-    %base = index.scale %ordinal, %layer_bytes : index, offset -> offset
-    scf.yield %capture, %base : buffer, offset
-  } else {
-    %temporary = buffer.alloca<global> align(256) %layer_bytes : buffer
-    %start = index.constant 0 : offset
-    scf.yield %temporary, %start : buffer, offset
-  }
   %alpha_origin = index.add %origin, %qkv_bytes : offset
   %beta_origin = index.add %alpha_origin, %head_bytes : offset
   %qkv = buffer.view %storage[%origin] : buffer -> view<[%tokens]x8192xbf16>
@@ -81,6 +68,15 @@ template.def<@qwen_sparse.decode.recurrent> @qwen4_decode_recurrent(%workload_co
     command.launch @qwen4_dense[%workload_count, %hidden, %value_width, %compact_output](%span, %input, %z_weight, %z) : [index, index, index, i1](buffer, buffer, view<256x16x8x256xbf16>, buffer)
     command.launch @qwen4_dense[%workload_count, %hidden, %heads, %wide_output](%span, %input, %alpha_weight, %alpha) : [index, index, index, i1](buffer, buffer, view<2x16x8x256xbf16>, view<[%tokens]x32xf32>)
     command.launch @qwen4_dense[%workload_count, %hidden, %heads, %wide_output](%span, %input, %beta_weight, %beta) : [index, index, index, i1](buffer, buffer, view<2x16x8x256xbf16>, view<[%tokens]x32xf32>)
+  }
+  scf.if %copy {
+    %alpha_prefix = index.add %prefix, %qkv_stride : offset
+    %beta_prefix = index.add %alpha_prefix, %head_stride : offset
+    command.concurrent {
+      command.launch @flash_next_capture_inputs[%copy, %prefix, %qkv_stride](%span, %qkv, %capture) : [i1, offset, offset](buffer, view<[%tokens]x8192xbf16>, buffer)
+      command.launch @flash_next_capture_inputs[%copy, %alpha_prefix, %head_stride](%span, %alpha, %capture) : [i1, offset, offset](buffer, view<[%tokens]x32xf32>, buffer)
+      command.launch @flash_next_capture_inputs[%copy, %beta_prefix, %head_stride](%span, %beta, %capture) : [i1, offset, offset](buffer, view<[%tokens]x32xf32>, buffer)
+    }
   }
   kernel.launch @gdn_convolve[%span_count](%tokens, %span, %rows, %history, %qkv, %conv, %arena, %normalized, %inverse_norm) : [index](index, buffer, buffer, offset, view<[%tokens]x8192xbf16>, view<8192x4xf32>, buffer, buffer, buffer)
   kernel.launch @gdn_recur[%span_count](%span, %rows, %state_origin, %normalized, %inverse_norm, %alpha, %beta, %decay, %bias, %arena, %raw) : [index](buffer, buffer, offset, buffer, buffer, view<[%tokens]x32xf32>, view<[%tokens]x32xf32>, view<32xf32>, view<32xf32>, buffer, buffer)

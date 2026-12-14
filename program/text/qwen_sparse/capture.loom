@@ -6,6 +6,8 @@
 // descriptors select stable capture slots without copying the captured
 // payload.
 
+func.decl pure @flash_next_capture_shape() -> (index, i1)
+
 config.decl @runner.qwen38.mixed_inputs : %value: index where [range(%value, 0, 1)]
 
 config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
@@ -26,9 +28,34 @@ func.decl @flash_next_span_state(%epoch: buffer, %rows: buffer, %span: index, %l
 
 func.decl @flash_next_span_publishes(%verification: index, %epoch: buffer, %span: index) -> (i1)
 
-// Capture preserves transition inputs, not recurrent endpoints. Every source
-// token keeps its original packed offset. Known spans leave their tokens
-// untouched; acceptance compacts replay descriptors without copying payloads.
+// A projection can write through to replay when its input offsets fit the
+// reserved planes. Otherwise one layer of temporary storage serves the
+// whole prompt. Only speculative spans copy their inputs out of that layer.
+template.decl @qwen_sparse.capture.storage(%capture: buffer, %prefix: offset, %stride: offset) -> (buffer, offset, index, i1)
+
+template.def<@qwen_sparse.capture.storage> @flash_next_capture_storage(%capture: buffer, %prefix: offset, %stride: offset) -> (buffer, offset, index, i1) {
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %ordinary = index.cmp eq, %width, %c0 : index
+  %capacity, %compact = func.call pure @flash_next_capture_shape() : () -> (index, i1)
+  %temporary = scalar.ori %ordinary, %compact : i1
+  %storage, %origin, %rows, %copy = scf.if %temporary -> (buffer, offset, index, i1) {
+    %packet = config.get @flash_next.token_count : index
+    %bytes = index.scale %packet, %stride : index, offset -> offset
+    %scratch = buffer.alloca<global> align(256) %bytes : buffer
+    %zero = index.constant 0 : offset
+    %verify = index.cmp ne, %width, %c0 : index
+    scf.yield %scratch, %zero, %packet, %verify : buffer, offset, index, i1
+  } else {
+    %base = index.scale %capacity, %prefix : index, offset -> offset
+    %no = scalar.constant false : i1
+    scf.yield %capture, %base, %capacity, %no : buffer, offset, index, i1
+  }
+  template.return %storage, %origin, %rows, %copy : buffer, offset, index, i1
+}
+
+// Acceptance replays only speculative spans. Compact capture indexes their
+// inputs by prediction slot and leaves gaps from known outputs untouched.
 template.decl @flash_next.capture_rows(%token_ids: i1, %source_capacity_value: index, %width_value: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset)
 
 template.def<@flash_next.capture_rows> device @flash_next_capture_rows_body(%token_ids: i1, %source_capacity_value: index, %width_value: index, %row_bytes_value: offset, %epoch: buffer, %input: buffer, %capture: buffer, %capture_origin: offset) {
@@ -52,6 +79,10 @@ template.def<@flash_next.capture_rows> device @flash_next_capture_rows_body(%tok
       %count_value = index.cast %count_word : i32 to index
       %count = index.assume %count_value [range(%count_value, 1, %width)] : index
       %begin = index.cast %begin_word : i32 to index
+      %capacity, %compact = func.call pure @flash_next_capture_shape() : () -> (index, i1)
+      %selected_word = view.load %descriptors[%slot, 5] : view<[%packet_capacity]x6xi32> -> i32
+      %first_word = scf.select %compact, %selected_word, %begin_word : i32
+      %first = index.cast %first_word : i32 to index
       %c0 = index.constant 0 : index
       %c1 = index.constant 1 : index
       %packet_bytes = index.constant 4 : offset
@@ -67,7 +98,11 @@ template.def<@flash_next.capture_rows> device @flash_next_capture_rows_body(%tok
           %source = index.assume %source_value [range(%source_value, 0, 32767), lt(%source_value, %source_capacity)] : index
           %source_row = index.scale %source, %row_bytes : index, offset -> offset
           %source_origin = index.add %source_row, %byte : offset
-          %destination_origin = index.add %capture_origin, %source_origin : offset
+          %position = index.add %first, %token : index
+          %destination = index.assume %position [ge(%position, 0), lt(%position, %capacity)] : index
+          %destination_row = index.scale %destination, %row_bytes : index, offset -> offset
+          %destination_base = index.add %capture_origin, %destination_row : offset
+          %destination_origin = index.add %destination_base, %byte : offset
           scf.if %token_ids {
             %mixed = config.get @runner.qwen38.mixed_inputs : index
             %value = func.call @qwen38_input_token(%mixed, %source_capacity, %input, %source) : (index, index, buffer, index) -> (i32)
@@ -197,7 +232,8 @@ command.def public @flash_next_capture_inputs(%neural_enabled: i1, %prefix_bytes
   scf.if %enabled {
     %tokens = config.get @flash_next.token_count : index
     %spans = config.get @flash_next.span_capacity : index
-    %origin = index.scale %tokens, %prefix_bytes : index, offset -> offset
+    %capacity, %compact = func.call pure @flash_next_capture_shape() : () -> (index, i1)
+    %origin = index.scale %capacity, %prefix_bytes : index, offset -> offset
     kernel.launch @flash_next_capture_rows[%neural_enabled, %spans, %row_bytes](%tokens, %width, %row_bytes, %epoch, %input, %capture, %origin) : [i1, index, offset](index, index, offset, buffer, buffer, buffer, offset)
   }
   command.return
