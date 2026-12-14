@@ -191,46 +191,77 @@ kernel.def target(@qwen4_wave32) @shared_gate_up(%workload_count: index) {
   kernel.return
 }
 
-// Route records refer to either expert ordinals or device-cache ordinals.
-// The payload and scales have the same stride in both locations.
+func.decl pure @qwen4_expert_schedule() -> (i1, index, index)
+
+template.decl pure @qsa.dimensions() -> (index, index)
+
+template.decl pure @qwen_sparse.experts() -> (index, index, index)
+
+func.decl @linear_expert_matrix64(%routed: i1, %down: i1, %has_bias: i1, %format: index, %capacity: index, %end: index, %selected: index, %experts: index, %banks: index, %inputs: index, %outputs: index, %input_arg: buffer, %row_metadata_arg: buffer, %weight_arg: buffer, %up_weight: buffer, %output_arg: buffer)
+
+func.decl @linear_floating_expert_packet(%fp8: i1, %packet: index, %inputs: index, %outputs: index, %slot: index, %channel: index, %column: index, %weight: buffer) -> (vector<[%packet]xbf16>, f32)
+
+template.decl @linear.expert.coefficients16(%format: index, %inputs: index, %outputs: index, %slot: index, %channel: index, %block: index, %half: index, %weight: buffer) -> (vector<16xbf16>, f32, f32)
+
+template.def<@linear.expert.coefficients16> device @qwen4_matrix_coefficients(%format: index, %inputs: index, %outputs: index, %slot: index, %channel: index, %block: index, %half: index, %weight: buffer) -> (vector<16xbf16>, f32, f32) {
+  %fp8 = scalar.constant true : i1
+  %width = index.constant 32 : index
+  %packet = index.constant 16 : index
+  %base = index.mul %block, %width : index
+  %column = index.madd %half, %packet, %base : index
+  %panel, %scale = func.call @linear_floating_expert_packet(%fp8, %packet, %inputs, %outputs, %slot, %channel, %column, %weight) : (i1, index, index, index, index, index, index, buffer) -> (vector<[%packet]xbf16>, f32)
+  %codes = vector.refine %panel : vector<[%packet]xbf16> -> vector<16xbf16>
+  %bias = scalar.constant 0.0 : f32
+  template.return %codes, %scale, %bias : vector<16xbf16>, f32, f32
+}
+
+// Resident and paged banks have identical entries. Their routes name
+// physical slots. Prefill reuses each panel across up to 64 rows,
+// while decode contracts four rows with subgroup dots.
+func.def inline @qwen4_expert_project(%down: i1, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %matrix, %rows, %threads = func.call pure @qwen4_expert_schedule() : () -> (i1, index, index)
+  %hidden, %heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %experts, %selected, %features = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %quota, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %inputs = scf.select %down, %features, %hidden : index
+  %outputs = scf.select %down, %hidden, %features : index
+  %true = scalar.constant true : i1
+  scf.if %matrix {
+    %has_bias = scalar.constant false : i1
+    %c0 = index.constant 0 : index
+    func.call @linear_expert_matrix64(%true, %down, %has_bias, %c0, %tokens, %c0, %selected, %experts, %slots, %inputs, %outputs, %input, %tasks, %weight, %up, %output) : (i1, i1, i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    %gate = scalar.xori %down, %true : i1
+    func.call @linear_floating_routed4(%true, %gate, %tokens, %selected, %experts, %slots, %inputs, %outputs, %tasks, %input, %weight, %up, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  }
+  func.return
+}
+
 kernel.def target(@qwen4_wave32) @qwen4_gate_up(%neural_enabled: i1) {
   %workers = index.constant 1280 : index
-  %threads = index.constant 128 : index
+  %matrix, %rows, %threads = func.call pure @qwen4_expert_schedule() : () -> (i1, index, index)
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
   %input, %tasks, %gate_weight, %up_weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
-  %tokens = config.get @flash_next.token_count : index
-  %features = index.constant 512 : index
-  %fp8 = scalar.constant true : i1
-  %gated = scalar.constant true : i1
-  %selected = index.constant 8 : index
-  %experts = index.constant 256 : index
-  %quota, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
-  %width = index.constant 2048 : index
-  func.call @linear_floating_routed4(%fp8, %gated, %tokens, %selected, %experts, %slots, %width, %features, %tasks, %input, %gate_weight, %up_weight, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  %down = scalar.constant false : i1
+  func.call @qwen4_expert_project(%down, %input, %tasks, %gate_weight, %up_weight, %output) : (i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
 kernel.def target(@qwen4_wave32) @qwen4_down(%neural_enabled: i1) {
   %workers = index.constant 1280 : index
-  %threads = index.constant 128 : index
+  %matrix, %rows, %threads = func.call pure @qwen4_expert_schedule() : () -> (i1, index, index)
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
-  %tokens = config.get @flash_next.token_count : index
-  %features = index.constant 2048 : index
-  %fp8 = scalar.constant true : i1
-  %gated = scalar.constant false : i1
-  %selected = index.constant 8 : index
-  %experts = index.constant 256 : index
-  %quota, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
-  %width = index.constant 512 : index
-  func.call @linear_floating_routed4(%fp8, %gated, %tokens, %selected, %experts, %slots, %width, %features, %tasks, %input, %weight, %weight, %output) : (i1, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  %down = scalar.constant true : i1
+  func.call @qwen4_expert_project(%down, %input, %tasks, %weight, %weight, %output) : (i1, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }

@@ -30,14 +30,42 @@ func.def public pure inline @linear_floating_expert_extent(%fp8: i1, %inputs: in
   func.return %codes, %scales, %stride : offset, offset, offset
 }
 
+// Read an aligned packet from one row. FP8 packets stay inside one
+// scale tile. Keeping the FP32 multiplier separate preserves it for
+// both 16-element matrix panels and 32-element subgroup dots.
+func.def public inline @linear_floating_expert_packet(%fp8: i1, %packet: index, %inputs: index, %outputs: index, %slot: index, %channel: index, %column: index, %weight: buffer) -> (vector<[%packet]xbf16>, f32) {
+  %code_bytes, %scale_bytes, %entry = func.call pure @linear_floating_expert_extent(%fp8, %inputs, %outputs) : (i1, index, index) -> (offset, offset, offset)
+  %origin = index.scale %slot, %entry : index, offset -> offset
+  %codes, %scale = scf.if %fp8 -> (vector<[%packet]xbf16>, f32) {
+    %tile = index.constant 128 : index
+    %height = index.div %outputs, %tile : index
+    %width = index.div %inputs, %tile : index
+    %y = index.div %channel, %tile : index
+    %x = index.div %column, %tile : index
+    %metadata = index.add %origin, %code_bytes : offset
+    %scales = buffer.view %weight[%metadata] : buffer -> view<[%height]x[%width]xf32>
+    %scale = view.load %scales[%y, %x] : view<[%height]x[%width]xf32> -> f32
+    %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xf8E4M3>
+    %packed = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xf8E4M3> -> vector<[%packet]xf8E4M3>
+    // Every finite E4M3 code is exactly representable in BF16.
+    %values = vector.extf %packed : vector<[%packet]xf8E4M3> to vector<[%packet]xf32>
+    %codes = vector.fptrunc %values : vector<[%packet]xf32> to vector<[%packet]xbf16>
+    scf.yield %codes, %scale : vector<[%packet]xbf16>, f32
+  } else {
+    %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xbf16>
+    %codes = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xbf16> -> vector<[%packet]xbf16>
+    %c1 = scalar.constant 1.0 : f32
+    scf.yield %codes, %c1 : vector<[%packet]xbf16>, f32
+  }
+  func.return %codes, %scale : vector<[%packet]xbf16>, f32
+}
+
 func.decl @linear_bf16_accumulate4(%capacity: index, %rows: vector<4xi32>, %live: index, %row_bytes: offset, %column_bytes: offset, %input: buffer, %codes: vector<32xbf16>, %scale: f32, %sums: vector<4xf32>) -> (vector<4xf32>)
 
 // The routing record supplies the physical slot and the live activation
 // rows. Reduce the returned partials across lanes before publishing.
 // Specialize %fp8 and the matrix dimensions in the caller.
 func.def public inline @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
-  %code_bytes, %scale_bytes, %entry = func.call pure @linear_floating_expert_extent(%fp8, %inputs, %outputs) : (i1, index, index) -> (offset, offset, offset)
-  %origin = index.scale %slot, %entry : index, offset -> offset
   %packet = index.constant 32 : index
   %blocks = index.div %inputs, %packet : index
   %half = index.constant 2 : offset
@@ -45,27 +73,8 @@ func.def public inline @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %
   %v0 = vector.splatf 0.0 : vector<4xf32>
   %result = scf.for %block = [%lane to %blocks step %stride](%sums = %v0 : vector<4xf32>) -> (vector<4xf32>) {
     %column = index.mul %block, %packet : index
-    %codes, %scale = scf.if %fp8 -> (vector<32xbf16>, f32) {
-      %tile = index.constant 128 : index
-      %height = index.div %outputs, %tile : index
-      %width = index.div %inputs, %tile : index
-      %y = index.div %channel, %tile : index
-      %x = index.div %column, %tile : index
-      %metadata = index.add %origin, %code_bytes : offset
-      %scales = buffer.view %weight[%metadata] : buffer -> view<[%height]x[%width]xf32>
-      %scale = view.load %scales[%y, %x] : view<[%height]x[%width]xf32> -> f32
-      %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xf8E4M3>
-      %packed = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xf8E4M3> -> vector<32xf8E4M3>
-      // Every finite E4M3 code is exactly representable in BF16.
-      %values = vector.extf %packed : vector<32xf8E4M3> to vector<32xf32>
-      %codes = vector.fptrunc %values : vector<32xf32> to vector<32xbf16>
-      scf.yield %codes, %scale : vector<32xbf16>, f32
-    } else {
-      %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xbf16>
-      %codes = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xbf16> -> vector<32xbf16>
-      %c1 = scalar.constant 1.0 : f32
-      scf.yield %codes, %c1 : vector<32xbf16>, f32
-    }
+    %panel, %scale = func.call @linear_floating_expert_packet(%fp8, %packet, %inputs, %outputs, %slot, %channel, %column, %weight) : (i1, index, index, index, index, index, index, buffer) -> (vector<[%packet]xbf16>, f32)
+    %codes = vector.refine %panel : vector<[%packet]xbf16> -> vector<32xbf16>
     %column_bytes = index.scale %column, %half : index, offset -> offset
     %next = func.call @linear_bf16_accumulate4(%capacity, %rows, %live, %row_bytes, %column_bytes, %input, %codes, %scale, %sums) : (index, vector<4xi32>, index, offset, offset, buffer, vector<32xbf16>, f32, vector<4xf32>) -> (vector<4xf32>)
     scf.yield %next : vector<4xf32>
