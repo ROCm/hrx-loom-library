@@ -19,6 +19,11 @@ and GGML projections use [four-route cohorts](expert_cohort.loom) to bound
 the table by the logical expert count, read a physical slot, and scatter
 BF16 results in the original selection order.
 
+[Expert matrix tiles](expert_matrix.loom) share each packed weight
+panel across a larger row group. A checkpoint provider supplies codes,
+scales, and optional biases. Gate/up fusion and down projection preserve
+the same routing order as the small-cohort path.
+
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
 across all four activation rows. No expanded weight tensor is materialized.
