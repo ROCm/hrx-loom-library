@@ -1,0 +1,193 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// All draft matrix projections accumulate in F32. The final normalization
+// emits only proposed rows and rounds once for the shared target head.
+config.decl @runner.qwen38.verification_width : %value: index where [range(%value, 2, 8)]
+
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
+template.decl @dflash.codebook(%codes: buffer, %row: index, %lane: index) -> (vector<16xf32>)
+
+template.def<@dflash.codebook> device @dflash_native_codebook(%codes: buffer, %row: index, %lane: index) -> (vector<16xf32>) {
+  %origin = index.constant 0 : offset
+  %table = buffer.view %codes[%origin] : buffer -> view<248320x16x16xbf16>
+  %raw = vector.load %table[%row, %lane, 0] : view<248320x16x16xbf16> -> vector<16xbf16>
+  %decoded = vector.extf %raw : vector<16xbf16> to vector<16xf32>
+  template.return %decoded : vector<16xf32>
+}
+
+template.decl @qwen_sparse.embedding.load(%weight: buffer, %id: index, %packet: index) -> (vector<8xbf16>)
+
+template.decl @normalization.rms_row_f32.values(%width: index, %threads: index, %packet_count: index, %input_origin: offset, %epsilon: f32, %weight_bf16: i1, %input: buffer, %weight: buffer) -> (vector<[%packet_count]x4xf32>)
+
+kernel.def @dflash_embed(%active: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%active, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %epoch: buffer, %tokens: buffer, %weight: buffer, %output: buffer) {
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %threads = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %c8 = index.constant 8 : index
+  %packets = index.div %hidden, %c8 : index
+  %inputs = buffer.view %tokens[%origin] : buffer -> view<[%live]xi32>
+  %result = buffer.view %output[%origin] : buffer -> view<[%live]x[%packets]x8xf32>
+  scf.for %row = [%worker to %live step %workers] {
+    %word = view.load %inputs[%row] : view<[%live]xi32> -> i32
+    %value = index.cast %word : i32 to index
+    %id = index.assume %value [range(%value, 0, 248319)] : index
+    scf.for %packet = [%thread to %packets step %threads] {
+      %raw = template.apply<@qwen_sparse.embedding.load>(%weight, %id, %packet) : (buffer, index, index) -> (vector<8xbf16>)
+      %values = vector.extf %raw : vector<8xbf16> to vector<8xf32>
+      vector.store %values, %result[%row, %packet, 0] : vector<8xf32>, view<[%live]x[%packets]x8xf32>
+    }
+  }
+  kernel.return
+}
+
+kernel.def @dflash_norm(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%tokens, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %compact: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %threads = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %block = config.get @runner.qwen38.verification_width : index
+  %c4 = index.constant 4 : index
+  %round = index.mul %c4, %threads : index
+  %packets = index.div %hidden, %round : index
+  %word = index.constant 4 : offset
+  %stride = index.scale %hidden, %word : index, offset -> offset
+  %drop = index.div %live, %block : index
+  %selected = index.sub %live, %drop : index
+  %rows = scf.select %compact, %selected, %live : index
+  %depth = index.sub %block, %c1 : index
+  scf.for %row = [%worker to %rows step %workers] {
+    %span = index.div %row, %depth : index
+    %prior = index.add %span, %c1 : index
+    %source = index.add %row, %prior : index
+    %requested = scf.select %compact, %source, %row : index
+    %input_origin = index.scale %requested, %stride : index, offset -> offset
+    %weight_bf16 = scalar.constant true : i1
+    %values = template.apply<@normalization.rms_row_f32.values>(%hidden, %threads, %packets, %input_origin, %epsilon, %weight_bf16, %input, %weight) : (index, index, index, offset, f32, i1, buffer, buffer) -> (vector<[%packets]x4xf32>)
+    scf.for %i = [%c0 to %packets step %c1] unroll {
+      %packet = index.madd %i, %threads, %thread : index
+      %column = index.mul %packet, %c4 : index
+      %value = vector.extract %values[%i] : vector<[%packets]x4xf32> -> vector<4xf32>
+      scf.if %compact {
+        %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%hidden]xbf16>
+        %narrow = vector.fptrunc %value : vector<4xf32> to vector<4xbf16>
+        vector.store %narrow, %view[%row, %column] : vector<4xbf16>, view<[%rows]x[%hidden]xbf16>
+      } else {
+        %view = buffer.view %output[%origin] : buffer -> view<[%rows]x[%hidden]xf32>
+        vector.store %value, %view[%row, %column] : vector<4xf32>, view<[%rows]x[%hidden]xf32>
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def @dflash_swiglu(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 128 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%tokens, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %epoch: buffer, %gate: buffer, %up: buffer, %output: buffer) {
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %threads = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %intermediate = index.mul %hidden, %c3 : index
+  %packets = index.div %intermediate, %c8 : index
+  %c1_f32 = vector.splatf 1.0 : vector<8xf32>
+  %gates = buffer.view %gate[%origin] : buffer -> view<[%live]x[%packets]x8xf32>
+  %ups = buffer.view %up[%origin] : buffer -> view<[%live]x[%packets]x8xf32>
+  %result = buffer.view %output[%origin] : buffer -> view<[%live]x[%packets]x8xf32>
+  scf.for %row = [%worker to %live step %workers] {
+    scf.for %packet = [%thread to %packets step %threads] {
+      %g = vector.load %gates[%row, %packet, 0] : view<[%live]x[%packets]x8xf32> -> vector<8xf32>
+      %u = vector.load %ups[%row, %packet, 0] : view<[%live]x[%packets]x8xf32> -> vector<8xf32>
+      %negative = vector.negf %g : vector<8xf32>
+      %exp = vector.expf<afn> %negative : vector<8xf32>
+      %denominator = vector.addf %c1_f32, %exp : vector<8xf32>
+      %silu = vector.divf<arcp> %g, %denominator : vector<8xf32>
+      %product = vector.mulf %silu, %u : vector<8xf32>
+      vector.store %product, %result[%row, %packet, 0] : vector<8xf32>, view<[%live]x[%packets]x8xf32>
+    }
+  }
+  kernel.return
+}
+
+template.decl @selection.topk_partial_f32(%rows: index, %row_stride: index, %columns: index, %count: index, %input_bf16: i1, %input: buffer, %output_values: buffer, %output_ids: buffer)
+
+template.decl @selection.topk_merge_f32(%rows: index, %partitions: index, %count: index, %input_values: buffer, %input_ids: buffer, %output_values: buffer, %output_ids: buffer)
+
+kernel.def @dflash_topk(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %partitions = index.constant 61 : index
+  %tiles = index.mul %tokens, %partitions : index
+  %workers = func.call pure @qwen38_row_workers(%tiles, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %epoch: buffer, %logits: buffer, %scores: buffer, %ids: buffer) {
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %stride = index.constant 248320 : index
+  %columns = index.constant 248077 : index
+  %count = index.constant 16 : index
+  %input_bf16 = scalar.constant true : i1
+  template.apply<@selection.topk_partial_f32>(%live, %stride, %columns, %count, %input_bf16, %logits, %scores, %ids) : (index, index, index, index, i1, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @dflash_merge(%rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%rows, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %epoch: buffer, %partial: buffer, %partial_ids: buffer, %scores: buffer, %ids: buffer) {
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %partitions = index.constant 61 : index
+  %count = index.constant 16 : index
+  template.apply<@selection.topk_merge_f32>(%live, %partitions, %count, %partial, %partial_ids, %scores, %ids) : (index, index, index, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+template.decl pure @dflash.bf16_coefficients() -> (i1)
+
+template.def<@dflash.bf16_coefficients> pure @qwen_sparse_draft_coefficients() -> (i1) {
+  %bf16_weights = scalar.constant true : i1
+  template.return %bf16_weights : i1
+}

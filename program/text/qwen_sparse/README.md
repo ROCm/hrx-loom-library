@@ -12,4 +12,6 @@ The [n-gram controller](ple_control.loom) can overlap file reads with the first 
 
 [The layer loop](decode.loom) composes the [file-backed stages](ple_epoch.loom) with checkpoint-specific projections. `@qwen_sparse.decode.*` templates bind parameters before command planning. [Token input](embedding.loom), [residual mixing](hyperconnection.loom), and [vocabulary selection](vocabulary.loom) retain the checkpoint’s precision at each publication.
 
+During DFlash2 verification, [feature capture](dflash_features.loom) saves five BF16 activation rows at each original packet position. The checkpoint selects the layer boundaries and residual representation. [Warm](dflash.loom) appends K/V only for accepted positions. Proposal uses the same target embedding and vocabulary, private masked positions, and the [shared selector](../dflash/). The GPU reduces the next verification packet to useful guesses before routing experts. The target remains responsible for sampling and acceptance.
+
 See [Flash-Next](../../../model/Qwen/Qwen3.8-Flash-Next/program/epoch.loom) for a decoder with a selected-row final layer and [Qwen4](../../../model/Qwen/Qwen4-35B-A3B/program/projection.loom) for native floating weights.

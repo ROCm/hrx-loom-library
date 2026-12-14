@@ -4,7 +4,7 @@
 36 recurrent layers and 12 sparse-attention layers. Its mixture-of-experts
 blocks select ten of 512 experts plus a shared expert. This card describes the
 48-layer composition using the original packed Unsloth UD-Q4_K_XL files,
-with an optional BF16 image projector and Q8_0 multi-token predictor.
+with an optional BF16 image projector and a choice of Q8_0 MTP or BF16 DFlash2.
 
 The composition includes native AMD RDNA providers for Loom's text service,
 with source and bytecode program representations. Its source preset
@@ -142,6 +142,16 @@ allocation. The text-only presets do not acquire the projector or prepare
 image-specific stages.
 
 ## Optional multi-token prediction
+
+`dflash2` and `vision-dflash2` use the [BF16 DFlash2 checkpoint](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/a22a1744e85c17364dcc54a6a420af7135d4c7f6).
+Its five layers attend to the mean of four target streams captured after
+layers 5, 15, 25, 35, and 45 (zero-based). The block of up to seven
+guesses shares the target vocabulary. The GPU verifies a prefix selected
+by joint confidence. `dflash.confidence_percent` sets the minimum
+confidence for another guess. Zero submits the entire reservation.
+The draft adds about 1.12 GiB of weights, 20 KiB per pooled token, and
+256 bytes per retained owner. The two presets reserve 2,048 tokens per
+prefill epoch and allow longer prompts to span multiple epochs.
 
 `ud-q4-k-xl-mtp` adds
 [`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/mtp-Qwen3.8-Flash-Next-Q8_0.gguf)

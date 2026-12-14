@@ -10,6 +10,10 @@ func.decl pure @qwen_sparse.layers() -> (index, index)
 
 func.decl pure @qwen_sparse.planes(%pool: index) -> (offset, offset, offset, offset)
 
+template.decl pure @qwen_sparse.uses_dflash() -> (i1)
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
 config.def @flash_next.image_inputs = false : i1
 
 func.decl @qwen38_feedback_bytes(%capacity: index) -> (offset)
@@ -167,7 +171,9 @@ func.def @declare_target_stage(%resident: buffer, %placed: buffer, %end: index, 
 // Fresh kernels synthesize empty state; these arenas need no initial fill.
 // Each endpoint retains the GDN states, PLE history, and incomplete QSA
 // blocks. KV and index pages share physical page IDs.
-func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context: i64, %pool: i64, %rows_arg: i64, %pins: i64, %packed: i1, %enabled: i1, %dflash: i1) -> (buffer, buffer, buffer, buffer, buffer) {
+func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context: i64, %pool: i64, %rows_arg: i64, %pins: i64, %packed: i1, %enabled: i1, %block_draft: i1) -> (buffer, buffer, buffer, buffer, buffer) {
+  %dflash = scalar.andi %enabled, %block_draft : i1
+  %mtp = scalar.xori %enabled, %dflash : i1
   %rows = scalar.assume %rows_arg [range(%rows_arg, 1, 2147483647)] : i64
   %packet_capacity = scalar.assume %tokens [range(%tokens, 2, 2147483646)] : i64
   %origin = index.constant 0 : offset
@@ -214,10 +220,15 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
   %map_bytes = scalar.muli %map_entries, %word_bytes : i64
   %table_bytes = scalar.addi %map_origin, %map_bytes : i64
   %cache_tokens = index.cast %tokens : i64 to index
-  %ple_workspace_bytes, %cache_header, %cache_directory, %cache_payload, %cache_mapping = func.call pure @qwen_sparse.ple.cache_layout(%cache_tokens) : (index) -> (offset, offset, offset, offset, offset)
-  %host, %expert_bytes, %clear = template.apply<@qwen_sparse.expert_storage>(%cache_tokens) pure : (index) -> (index, offset, offset)
-  %workspace = index.add %ple_workspace_bytes, %expert_bytes : offset
-  %residual_bytes = index.cast %workspace : offset to i64
+  %workspace = func.call pure @qwen_sparse.feature_origin(%cache_tokens) : (index) -> (offset)
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  // Five BF16 taps per hidden channel at original packet positions.
+  %feature_bytes = index.constant 10 : offset
+  %row_bytes = index.scale %hidden, %feature_bytes : index, offset -> offset
+  %draft_workspace = index.scale %cache_tokens, %row_bytes : index, offset -> offset
+  %with_features = index.add %workspace, %draft_workspace : offset
+  %extent = scf.select %dflash, %with_features, %workspace : offset
+  %residual_bytes = index.cast %extent : offset to i64
   %packet_count = index.cast %packet_capacity : i64 to index
   %packet_extent = func.call @qwen38_packet_bytes(%packet_count) : (index) -> (offset)
   %metadata_bytes = index.cast %packet_extent : offset to i64
@@ -235,16 +246,26 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
   func.call @qwen38.allocation(%allocations, %c3, %table_bytes, %c0_i64) : (buffer, index, i64, i64)
   func.call @qwen38.allocation(%allocations, %c4, %cohort_input_bytes, %c0_i64) : (buffer, index, i64, i64)
   func.call @qwen38.allocation(%allocations, %c5, %output_bytes, %c0_i64) : (buffer, index, i64, i64)
-  %carry_record = scalar.constant 44032 : i64
+  %mtp_carry = scalar.constant 44032 : i64
+  %draft_carry = scalar.constant 256 : i64
+  %carry_record = scf.select %dflash, %draft_carry, %mtp_carry : i64
   %carry_stride = scf.select %enabled, %carry_record, %c0_i64 : i64
   %retained_carry_bytes = scalar.muli %owners, %carry_stride : i64
-  %draft_tail_stride = scalar.constant 1024 : i64
-  %working_stride = scf.select %enabled, %draft_tail_stride, %c0_i64 : i64
+  %mtp_tail = scalar.constant 1024 : i64
+  %working_stride = scf.select %mtp, %mtp_tail, %c0_i64 : i64
   %working_bytes = scalar.muli %rows, %working_stride : i64
   // Working partial blocks share the backed carry allocation, outside the
   // retained record extent. Restore reconstructs them after resident growth.
   %carry_bytes = scalar.addi %retained_carry_bytes, %working_bytes : i64
-  %draft_token_bytes = scalar.constant 2116 : i64
+  %mtp_token_bytes = scalar.constant 2116 : i64
+  // Each of the five draft layers appends K and V in BF16. The target
+  // and draft reference the same physical page IDs.
+  %planes = scalar.constant 10 : i64
+  %head_bytes = scalar.constant 256 : i64
+  %kv_count = index.cast %kv_heads : index to i64
+  %plane_row = scalar.muli %kv_count, %head_bytes : i64
+  %df_token_bytes = scalar.muli %plane_row, %planes : i64
+  %draft_token_bytes = scf.select %dflash, %df_token_bytes, %mtp_token_bytes : i64
   %draft_cache_bytes = scalar.muli %pool, %draft_token_bytes : i64
   func.call @qwen38.allocation(%allocations, %c6, %carry_bytes, %c0_i64) : (buffer, index, i64, i64)
   scf.if %enabled {
@@ -284,12 +305,13 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
     func.call @qwen38.row_view(%views, %row_count, %i, %c3, %progress_base, %progress_bytes) : (buffer, index, index, index, i64, i64)
     view.store %recurrent_base, %target[%i, 0] : i64, view<[%row_count]x5xi64>
     view.store %recurrent_base, %target[%i, 1] : i64, view<[%row_count]x5xi64>
-    view.store %c0_i64, %target[%i, 2] : i64, view<[%row_count]x5xi64>
-    %tail_relative = scalar.muli %row, %draft_tail_stride : i64
-    %tail_base = scalar.addi %retained_carry_bytes, %tail_relative : i64
-    view.store %tail_base, %draft[%i, 0] : i64, view<[%row_count]x5xi64>
-    view.store %tail_base, %draft[%i, 1] : i64, view<[%row_count]x5xi64>
-    view.store %c0_i64, %draft[%i, 2] : i64, view<[%row_count]x5xi64>
+    // Only MTP retains a working suffix outside the shared page map.
+    scf.if %mtp {
+      %tail_relative = scalar.muli %row, %working_stride : i64
+      %tail_base = scalar.addi %retained_carry_bytes, %tail_relative : i64
+      view.store %tail_base, %draft[%i, 0] : i64, view<[%row_count]x5xi64>
+      view.store %tail_base, %draft[%i, 1] : i64, view<[%row_count]x5xi64>
+    }
     %map_stride = scalar.muli %blocks_per_row, %word_bytes : i64
     %map_relative = scalar.muli %row, %map_stride : i64
     %map_base = scalar.addi %map_origin, %map_relative : i64
@@ -299,7 +321,9 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
   // Geometry header: page tokens, map origin, carry stride, feedback split,
   // recurrent origin, slot stride, slot length, and slot count.
   %target_geometry_bytes = index.constant 144 : offset
-  %draft_geometry_bytes = index.constant 264 : offset
+  %mtp_geometry_bytes = index.constant 264 : offset
+  %df_geometry_bytes = index.constant 184 : offset
+  %draft_geometry_bytes = scf.select %dflash, %df_geometry_bytes, %mtp_geometry_bytes : offset
   %geometry_bytes = scf.select %enabled, %draft_geometry_bytes, %target_geometry_bytes : offset
   %geometry = buffer.alloca<private> align(8) %geometry_bytes : buffer
   %geometry_view = buffer.view %geometry[%origin] : buffer -> view<8xi64>
@@ -339,7 +363,18 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
   view.store %main_planes, %regions[1, 2] : i64, view<2x5xi64>
   view.store %index_plane_bytes, %regions[1, 3] : i64, view<2x5xi64>
   view.store %index_page_bytes, %regions[1, 4] : i64, view<2x5xi64>
-  scf.if %enabled {
+  scf.if %dflash {
+    %region = buffer.view %geometry[%target_geometry_bytes] : buffer -> view<5xi64>
+    %allocation = scalar.constant 9 : i64
+    %df_plane = scalar.muli %pool, %plane_row : i64
+    %df_page = scalar.muli %block_tokens, %plane_row : i64
+    view.store %allocation, %region[0] : i64, view<5xi64>
+    view.store %c0_i64, %region[1] : i64, view<5xi64>
+    view.store %planes, %region[2] : i64, view<5xi64>
+    view.store %df_plane, %region[3] : i64, view<5xi64>
+    view.store %df_page, %region[4] : i64, view<5xi64>
+  }
+  scf.if %mtp {
     %draft_regions = buffer.view %geometry[%target_geometry_bytes] : buffer -> view<3x5xi64>
     %draft_allocation = scalar.constant 9 : i64
     view.store %draft_allocation, %draft_regions[0, 0] : i64, view<3x5xi64>
@@ -398,7 +433,8 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
   %target = scf.select %below_tile, %short, %general : i32
   %proposal = view.load %stages[1] : view<6xi32> -> i32
   %warm = view.load %stages[2] : view<6xi32> -> i32
-  %verifier = view.load %stages[3] : view<6xi32> -> i32
+  %wide = view.load %stages[3] : view<6xi32> -> i32
+  %verifier = scf.select %below_tile, %short, %wide : i32
   %continuation = view.load %stages[4] : view<6xi32> -> i32
   template.return %target, %proposal, %warm, %verifier, %continuation : i32, i32, i32, i32, i32
 }
@@ -422,18 +458,61 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
     %placed = buffer.constant utf8("flash_next_verify_stream_placed") : buffer
     %end, %group_count = func.call pure @qwen_sparse.layers() : () -> (index, index)
     %verify = func.call @declare_target_stage(%verify_root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
-    %proposal_root = global.load @proposal_root : buffer
-    %draft_depth_key = global.load @draft_depth_key : buffer
+    %dflash = template.apply<@qwen_sparse.uses_dflash>() pure : () -> (i1)
     %epoch_capacity_key = global.load @epoch_capacity_key : buffer
-    // The draft packet publishes its live owners after compaction on each
-    // round. One proposal recording can serve every admitted cohort.
-    %proposal = func.call @declare_stage(%proposal_root, %proposal_capacity, %proposal_capacity, %context, %pool, %model_source, %draft_source, %one_root, %two_roots, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
-    %neural_limit = scalar.constant 7 : i64
-    %neural_depth = scalar.minui %depth, %neural_limit : i64
-    func.call @config_i64(%proposal, %draft_depth_key, %neural_depth) : (i32, buffer, i64)
-    func.call @config_i64(%proposal, %epoch_capacity_key, %packet_capacity) : (i32, buffer, i64)
-    %warm_root = global.load @warm_root : buffer
-    %warm = func.call @declare_stage(%warm_root, %tokens, %spans, %context, %pool, %model_source, %draft_source, %three_roots, %one_root, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+    %proposal, %warm, %short = scf.if %dflash -> (i32, i32, i32) {
+      %propose_root = buffer.constant utf8("qwen_sparse_dflash_propose") : buffer
+      %rows = scalar.muli %proposal_capacity, %verification : i64
+      %draft = func.call @declare_stage(%propose_root, %rows, %proposal_capacity, %context, %pool, %model_source, %draft_source, %two_roots, %one_root, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %embedding = scalar.constant 3 : i32
+      %policy = global.load @policy : buffer
+      %packet = index.cast %packet_capacity : i64 to index
+      %host, %extent, %clear = template.apply<@qwen_sparse.expert_storage>(%packet) pure : (index) -> (index, offset, offset)
+      %c0 = index.constant 0 : index
+      %placed_embedding = index.cmp eq, %host, %c0 : index
+      scf.if %placed_embedding {
+        func.call @host_parameter(%draft, %embedding, %c0_i32, %model_source, %policy) : (i32, i32, i32, i32, buffer)
+      } else {
+        func.call @parameter(%draft, %embedding, %c0_i32, %model_source, %policy) : (i32, i32, i32, i32, buffer)
+      }
+      %warm_root = buffer.constant utf8("qwen_sparse_dflash_warm") : buffer
+      %catchup = func.call @declare_stage(%warm_root, %tokens, %spans, %context, %pool, %model_source, %draft_source, %two_roots, %c0_i32, %verification, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %verification_key = buffer.constant utf8("runner.qwen38.verification_width") : buffer
+      func.call @config_i64(%draft, %verification_key, %verification) : (i32, buffer, i64)
+      func.call @config_i64(%catchup, %verification_key, %verification) : (i32, buffer, i64)
+      %spans_key = buffer.constant utf8("runner.qwen38.span_capacity") : buffer
+      func.call @config_i64(%draft, %spans_key, %proposal_capacity) : (i32, buffer, i64)
+      func.call @config_i64(%catchup, %spans_key, %spans) : (i32, buffer, i64)
+      %context_key = buffer.constant utf8("qwen38.attention.cache_capacity") : buffer
+      func.call @config_i64(%draft, %context_key, %context) : (i32, buffer, i64)
+      func.call @config_i64(%catchup, %context_key, %context) : (i32, buffer, i64)
+      %pool_key = buffer.constant utf8("qwen38.attention.pool_capacity") : buffer
+      func.call @config_i64(%draft, %pool_key, %pool) : (i32, buffer, i64)
+      func.call @config_i64(%catchup, %pool_key, %pool) : (i32, buffer, i64)
+      %dot = scf.if %mixed_layout -> (i32) {
+        scf.yield %verify : i32
+      } else {
+        %stage = func.call @declare_target_stage(%verify_root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
+        %key = buffer.constant utf8("flash_next.dot_packet") : buffer
+        func.call @config_i64(%stage, %key, %anchor) : (i32, buffer, i64)
+        scf.yield %stage : i32
+      }
+      scf.yield %draft, %catchup, %dot : i32, i32, i32
+    } else {
+      %proposal_root = global.load @proposal_root : buffer
+      %draft_depth_key = global.load @draft_depth_key : buffer
+      // The draft packet publishes its live owners after compaction on each
+      // round. One proposal recording can serve every admitted cohort.
+      %mtp_proposal = func.call @declare_stage(%proposal_root, %proposal_capacity, %proposal_capacity, %context, %pool, %model_source, %draft_source, %one_root, %two_roots, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      %neural_limit = scalar.constant 7 : i64
+      %neural_depth = scalar.minui %depth, %neural_limit : i64
+      func.call @config_i64(%mtp_proposal, %draft_depth_key, %neural_depth) : (i32, buffer, i64)
+      func.call @config_i64(%mtp_proposal, %epoch_capacity_key, %packet_capacity) : (i32, buffer, i64)
+      %warm_root = global.load @warm_root : buffer
+      %mtp_warm = func.call @declare_stage(%warm_root, %tokens, %spans, %context, %pool, %model_source, %draft_source, %three_roots, %one_root, %c0_i64, %packet_capacity, %mixed) : (buffer, i64, i64, i64, i64, i32, i32, i32, i32, i64, i64, i64) -> (i32)
+      scf.yield %mtp_proposal, %mtp_warm, %verify : i32, i32, i32
+    }
+    view.store %short, %stages[5] : i32, view<6xi32>
     %continue_root = global.load @continue_root : buffer
     %continuation = func.call @dispatch(%continue_root, %c0_i64) : (buffer, i64) -> (i32)
     %mixed_key = global.load @mixed_key : buffer
@@ -504,7 +583,7 @@ func.def @configure_cohort_widths(%state: buffer, %depth: i64, %proposal_capacit
 
 func.decl @flash_next_ple_prepare(%tokens: i64, %spans: i64, %context: i64, %pool: i64, %model_source: i32, %packet_capacity: i64, %images: i1, %enabled: i1, %state: buffer)
 
-func.decl pure @qwen_sparse.ple.cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+func.decl pure @qwen_sparse.feature_origin(%capacity: index) -> (offset)
 
 func.def public @text_prepare_v2(%prefill: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64, %draft_depth: i32, %span_budget: i64, %weights: buffer, %options: buffer) -> (i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer) {
   %packet_capacity = func.call pure @qwen38.padded_tokens(%prefill) : (i64) -> (i64)
@@ -514,8 +593,12 @@ func.def public @text_prepare_v2(%prefill: i64, %context: i64, %pool: i64, %rows
   %limit = scalar.constant 32768 : i64
   %has_spans = scalar.cmpi ugt, %span_budget, %c0_i64 : i64
   %has_pool = scalar.cmpi ugt, %pool, %c0_i64 : i64
-  %maximum_depth = scalar.constant 15 : i32
+  %df_provider = template.apply<@qwen_sparse.uses_dflash>() pure : () -> (i1)
+  %df_depth = scalar.constant 7 : i32
+  %mtp_depth = scalar.constant 15 : i32
+  %maximum_depth = scf.select %df_provider, %df_depth, %mtp_depth : i32
   %enabled = scalar.cmpi ne, %draft_depth, %c0_i32 : i32
+  %dflash = scalar.andi %df_provider, %enabled : i1
   %valid_depth = scalar.cmpi ule, %draft_depth, %maximum_depth : i32
   %context_tail = scalar.remui %context, %c64 : i64
   %context_whole = scalar.cmpi eq, %context_tail, %c0_i64 : i64
@@ -525,7 +608,7 @@ func.def public @text_prepare_v2(%prefill: i64, %context: i64, %pool: i64, %rows
   %ordinary = scalar.andi %packed, %valid_depth : i1
   %valid = scalar.andi %ordinary, %shaped : i1
   %condition = scalar.extui %valid : i1 to i32
-  %diagnostic = buffer.constant utf8("Flash-Next requires pooled packed epochs, draft depth 0 through 15, at most 32768 tokens per epoch, and context capacity divisible by 64.") : buffer
+  %diagnostic = buffer.constant utf8("Sparse Qwen models require pooled packed epochs, draft depth up to 7 for DFlash2 or 15 for MTP, at most 32768 tokens per epoch, and context capacity divisible by 64.") : buffer
   func.call @require(%condition, %diagnostic) : (i32, buffer)
   %model_scope = global.load @model_scope : buffer
   %model_source = func.call @source_scope(%model_scope) : (buffer) -> (i32)
@@ -544,18 +627,19 @@ func.def public @text_prepare_v2(%prefill: i64, %context: i64, %pool: i64, %rows
   %proposal_capacity = scalar.maxui %bounded, %c1_i64 : i64
   %false = scalar.constant false : i1
   %provider_bytes = index.constant 80 : offset
-  %state = func.call @qwen38.control_create(%packet_capacity, %span_budget, %context, %pool, %rows, %pins, %packed, %enabled, %false, %provider_bytes) : (i64, i64, i64, i64, i64, i64, i1, i1, i1, offset) -> (buffer)
+  %state = func.call @qwen38.control_create(%packet_capacity, %span_budget, %context, %pool, %rows, %pins, %packed, %enabled, %dflash, %provider_bytes) : (i64, i64, i64, i64, i64, i64, i1, i1, i1, offset) -> (buffer)
   func.call @declare_packed_stages(%state, %false, %prefill, %span_budget, %context, %pool, %model_source, %draft_source, %enabled, %depth, %proposal_capacity, %packet_capacity) : (buffer, i1, i64, i64, i64, i64, i32, i32, i1, i64, i64, i64)
   %images = config.get @flash_next.image_inputs : i1
   scf.if %images {
     func.call @declare_packed_stages(%state, %images, %prefill, %span_budget, %context, %pool, %model_source, %draft_source, %enabled, %depth, %proposal_capacity, %packet_capacity) : (buffer, i1, i64, i64, i64, i64, i32, i32, i1, i64, i64, i64)
   }
-  scf.if %enabled {
+  %mtp = scalar.xori %enabled, %dflash : i1
+  scf.if %mtp {
     func.call @configure_cohort_widths(%state, %depth, %proposal_capacity) : (buffer, i64, i64)
   }
   func.call @flash_next_ple_prepare(%prefill, %span_budget, %context, %pool, %model_source, %packet_capacity, %images, %enabled, %state) : (i64, i64, i64, i64, i32, i64, i1, i1, buffer)
   %terminal = global.load @terminal : buffer
-  %allocations, %views, %target_origins, %draft_origins, %geometry = func.call @qwen38.storage(%packet_capacity, %span_budget, %context, %pool, %rows, %pins, %packed, %enabled, %false) : (i64, i64, i64, i64, i64, i64, i1, i1, i1) -> (buffer, buffer, buffer, buffer, buffer)
+  %allocations, %views, %target_origins, %draft_origins, %geometry = func.call @qwen38.storage(%packet_capacity, %span_budget, %context, %pool, %rows, %pins, %packed, %enabled, %dflash) : (i64, i64, i64, i64, i64, i64, i1, i1, i1) -> (buffer, buffer, buffer, buffer, buffer)
   // Pooled epochs bind each stage's own roots, including host experts.
   func.return %prefill, %c0_i32, %state, %terminal, %allocations, %views, %target_origins, %draft_origins, %geometry : i64, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer
 }

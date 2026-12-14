@@ -1,0 +1,89 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The live descriptor prefix can be shorter than a matrix tile. Reuse the
+// last live row for the unused lanes and predicate only publication. Both
+// operands meet at the native BF16 multiply with F32 accumulation.
+target.decl @dflash_wave32
+
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+kernel.def target(@dflash_wave32) @dflash_linear(%active: index, %outputs: index) {
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %threads = index.constant 32 : index
+  %tail = index.constant 15 : index
+  %padded = index.add %active, %tail : index
+  %rows = index.div %padded, %tile : index
+  %columns = index.div %outputs, %tile : index
+  %tiles = index.mul %rows, %columns : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%tiles, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %inputs_arg: index, %outputs_arg: index, %packed: i1, %epoch: buffer, %origin: offset, %input: buffer, %weight: buffer, %output: buffer) {
+  %inputs = index.assume %inputs_arg [range(%inputs_arg, 64, 32768), multiple_of(%inputs_arg, 64)] : index
+  %outputs = index.assume %outputs_arg [range(%outputs_arg, 64, 32768), multiple_of(%outputs_arg, 64)] : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %c0_offset = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %lane_column = index.rem %lane, %tile : index
+  %lane_row = index.div %lane, %tile : index
+  %tail = index.constant 15 : index
+  %padded = index.add %live, %tail : index
+  %rows = index.div %padded, %tile : index
+  %columns = index.div %outputs, %tile : index
+  %tiles = index.mul %rows, %columns : index
+  %packets = index.div %inputs, %tile : index
+  %weights = buffer.view %weight[%c0_offset] : buffer -> view<[%outputs]x[%packets]x16xbf16>
+  %destination = buffer.view %output[%c0_offset] : buffer -> view<[%live]x[%outputs]xf32>
+  scf.for %ordinal = [%worker to %tiles step %workers] {
+    %x = index.rem %ordinal, %columns : index
+    %y = index.div %ordinal, %columns : index
+    %first = index.mul %y, %tile : index
+    %output_column = index.madd %x, %tile, %lane_column : index
+    %column = index.assume %output_column [ge(%output_column, 0), lt(%output_column, %outputs)] : index
+    %candidate = index.add %first, %lane_column : index
+    %last = index.sub %live, %c1 : index
+    %clamped = index.min %candidate, %last : index
+    %row = index.assume %clamped [ge(%clamped, 0), lt(%clamped, %live)] : index
+    %initial = vector.splatf 0.0 : vector<8xf32>
+    %unroll = index.constant 4 : index
+    %values = scf.for %k = [%c0 to %packets step %c1](%partial = %initial : vector<8xf32>) -> (vector<8xf32>) unroll(%unroll) {
+      %activation = scf.if %packed -> (vector<16xbf16>) {
+        %source = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x16xbf16>
+        %packet = vector.load %source[%row, %k, 0] : view<[%live]x[%packets]x16xbf16> -> vector<16xbf16>
+        scf.yield %packet : vector<16xbf16>
+      } else {
+        %source = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x16xf32>
+        %wide = vector.load %source[%row, %k, 0] : view<[%live]x[%packets]x16xf32> -> vector<16xf32>
+        %packet = vector.fptrunc %wide : vector<16xf32> to vector<16xbf16>
+        scf.yield %packet : vector<16xbf16>
+      }
+      %coefficients = vector.load %weights[%column, %k, 0] : view<[%outputs]x[%packets]x16xbf16> -> vector<16xbf16>
+      %lhs = vector.fragment<lhs> %activation shape [%tile, %tile] : vector<16xbf16>
+      %rhs = vector.fragment<rhs> %coefficients shape [%tile, %tile] : vector<16xbf16>
+      %acc = vector.fragment<result> %partial shape [%tile, %tile] : vector<8xf32>
+      %sum = vector.mma %lhs, %rhs, %acc : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      scf.yield %sum : vector<8xf32>
+    }
+    %local = index.add %first, %lane_row : index
+    scf.for %slot = [%c0 to %c8 step %c1] unroll {
+      %at = index.madd %slot, %c2, %local : index
+      %valid = index.cmp ult, %at, %live : index
+      scf.if %valid {
+        %element = vector.extract %values[%slot] : vector<8xf32> -> f32
+        view.store %element, %destination[%at, %column] : f32, view<[%live]x[%outputs]xf32>
+      }
+    }
+  }
+  kernel.return
+}
