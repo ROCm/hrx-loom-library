@@ -12,8 +12,8 @@ storage untouched.
 
 [Floating expert projections](floating_expert.loom) consume a physical bank
 slot and up to four activation rows. Original BF16 and block-scaled E4M3
-weights use the same [BF16 packet reduction](bf16_block.loom) as signed Q8
-coefficients. [Expert routing](../tensor/expert_routes.loom) and optional
+weights use the same [BF16 packet reduction](bf16_block.loom) as [signed Q8_0
+coefficients](ggml/q8_0_bf16_dot.loom). [Expert routing](../tensor/expert_routes.loom) and optional
 [paging](../tensor/expert_cache.loom) own the choice of slot. Both floating
 and GGML projections use [four-route cohorts](expert_cohort.loom) to bound
 the table by the logical expert count, read a physical slot, and scatter
