@@ -24,6 +24,10 @@ panel across a larger row group. A checkpoint provider supplies codes,
 scales, and optional biases. Gate/up fusion and down projection preserve
 the same routing order as the small-cohort path.
 
+[Four-stream mixing](stream_mix.loom) fuses a low-rank projection,
+sigmoid gates, and a weighted residual mean. Native BF16 and packed
+Q8_0 panels share the tile and gate transpose.
+
 The GGML family consumes block-quantized weights directly. Its vector schedules
 preserve separate decode and four-row paths; the latter shares decoded packets
 across all four activation rows. No expanded weight tensor is materialized.

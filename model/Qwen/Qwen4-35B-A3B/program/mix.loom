@@ -6,6 +6,8 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
+
 kernel.decl @qwen_sparse_embed() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
 
 kernel.decl @hc_combine_normalize(%live_rows: index) launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer)
@@ -15,6 +17,28 @@ kernel.decl @hc_down_inject_packed(%active_rows: index) launch(%span: buffer, %n
 kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
 
 kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+kernel.decl @hc_matrix_up(%active_rows: index) launch(%span: buffer, %normalized: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+// Both residual joins produce the same normalized layout. Prefill shares
+// each gate panel over 128 rows. Short submissions use the lane reduction.
+command.def @qwen4_mix(%workload_count: index, %down: view<256x8192xbf16>, %up: view<8192x256xbf16>, %weight: view<4x8192xbf16>) launch(%epoch: buffer, %normalized: buffer, %injection: buffer, %mixed: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %rank_stride = index.constant 512 : offset
+  %rank_bytes = index.scale %tokens, %rank_stride : index, offset -> offset
+  %rank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  kernel.launch @hc_down_inject_packed[%workload_count](%epoch, %normalized, %down, %weight, %rank, %injection) : [index](buffer, buffer, view<256x8192xbf16>, view<4x8192xbf16>, buffer, buffer)
+  %mode = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %matrix = index.cmp eq, %mode, %c0 : index
+  scf.if %matrix {
+    kernel.launch @hc_matrix_up[%workload_count](%epoch, %normalized, %rank, %up, %mixed) : [index](buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  } else {
+    %enabled = scalar.constant true : i1
+    kernel.launch @hc_up_mix[%enabled, %workload_count](%tokens, %epoch, %normalized, %rank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  }
+  command.return
+}
 
 template.decl @qwen_sparse.decode.embedding(%parameters: buffer, %prefix: buffer, %epoch: buffer, %input_tokens: buffer, %residual: buffer)
 
@@ -38,12 +62,8 @@ template.def<@qwen_sparse.decode.start> @qwen4_decode_start(%workload_count: ind
   %normalized_stride = index.constant 16384 : offset
   %normalized_bytes = index.scale %tokens, %normalized_stride : index, offset -> offset
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
-  %rank_stride = index.constant 512 : offset
-  %rank_bytes = index.scale %tokens, %rank_stride : index, offset -> offset
-  %rank = buffer.alloca<global> align(256) %rank_bytes : buffer
   kernel.launch @hc_normalize[%enabled, %workload_count](%tokens, %epoch, %input, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
-  kernel.launch @hc_down_inject_packed[%workload_count](%epoch, %normalized, %down, %weight, %rank, %injection) : [index](buffer, buffer, view<256x8192xbf16>, view<4x8192xbf16>, buffer, buffer)
-  kernel.launch @hc_up_mix[%enabled, %workload_count](%tokens, %epoch, %normalized, %rank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  command.launch @qwen4_mix[%workload_count, %down, %up, %weight](%epoch, %normalized, %injection, %mixed) : [index, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>](buffer, buffer, buffer, buffer)
   template.return
 }
 
@@ -63,16 +83,11 @@ template.def<@qwen_sparse.decode.join> @qwen4_decode_join(%workload_count: index
     %weight = command.parameter %parameters, "model.language_model.layers.{}.attn_hyper_connection.block_inject_weight.weight"[%layer] : view<4x8192xbf16>
     scf.yield %gamma, %down, %up, %weight : view<4x2048xf32>, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>
   }
-  %enabled = scalar.constant true : i1
   %tokens = config.get @flash_next.token_count : index
   %normalized_stride = index.constant 16384 : offset
   %normalized_bytes = index.scale %tokens, %normalized_stride : index, offset -> offset
   %normalized = buffer.alloca<global> align(256) %normalized_bytes : buffer
-  %rank_stride = index.constant 512 : offset
-  %rank_bytes = index.scale %tokens, %rank_stride : index, offset -> offset
-  %rank = buffer.alloca<global> align(256) %rank_bytes : buffer
   kernel.launch @hc_combine_normalize[%workload_count](%epoch, %input, %projected, %old_injection, %gamma, %output, %normalized) : [index](buffer, buffer, buffer, buffer, view<4x2048xf32>, buffer, buffer)
-  kernel.launch @hc_down_inject_packed[%workload_count](%epoch, %normalized, %down, %weight, %rank, %injection) : [index](buffer, buffer, view<256x8192xbf16>, view<4x8192xbf16>, buffer, buffer)
-  kernel.launch @hc_up_mix[%enabled, %workload_count](%tokens, %epoch, %normalized, %rank, %up, %mixed) : [i1, index](index, buffer, buffer, buffer, view<8192x256xbf16>, buffer)
+  command.launch @qwen4_mix[%workload_count, %down, %up, %weight](%epoch, %normalized, %injection, %mixed) : [index, view<256x8192xbf16>, view<8192x256xbf16>, view<4x8192xbf16>](buffer, buffer, buffer, buffer)
   template.return
 }
