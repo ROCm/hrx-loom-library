@@ -20,7 +20,7 @@ func.decl readonly @qwen38_span_count(%epoch: buffer) -> (index)
 
 func.decl pure @qwen38_span_workers(%token_extent: index, %span_capacity: index, %heads: index, %budget: index) -> (index, index)
 
-func.decl @qwen38_span_active(%epoch: buffer, %span: index) -> (i1)
+template.decl pure @dflash.bf16_coefficients() -> (i1)
 
 func.decl @qwen38_span_binding(%epoch: buffer, %span: index) -> (offset, index, index)
 
@@ -34,6 +34,8 @@ func.decl @qwen38_kv_position(%logical_capacity: index, %map: buffer, %map_origi
 
 amdgpu.target<gfx11-generic> @dflash_wave32 {subgroup_size = 32}
 
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
 // A 64-thread workgroup owns one 128-channel head. Each lane retains both
 // halves before the reduction, so normalization and full-width NEOX rotation
 // need neither a global intermediate nor a workgroup-memory transpose.
@@ -43,7 +45,6 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
   %left = kernel.workitem.id<x> : index
   %right = index.add %left, %half : index
   %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%heads]x128xf32>
-  %w = buffer.view %weight[%origin] : buffer -> view<128xf32>
   %a = view.load %x[%token, %head, %left] : view<[%tokens]x[%heads]x128xf32> -> f32
   %b = view.load %x[%token, %head, %right] : view<[%tokens]x[%heads]x128xf32> -> f32
   %aa = scalar.mulf %a, %a : f32
@@ -55,8 +56,20 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
   %mean = scalar.mulf %sum, %scale : f32
   %variance = scalar.addf %mean, %epsilon : f32
   %inverse = scalar.rsqrtf<afn> %variance : f32
-  %wa = view.load %w[%left] : view<128xf32> -> f32
-  %wb = view.load %w[%right] : view<128xf32> -> f32
+  %bf16_weights = template.apply<@dflash.bf16_coefficients>() pure : () -> (i1)
+  %wa, %wb = scf.if %bf16_weights -> (f32, f32) {
+    %w = buffer.view %weight[%origin] : buffer -> view<128xbf16>
+    %a16 = view.load %w[%left] : view<128xbf16> -> bf16
+    %b16 = view.load %w[%right] : view<128xbf16> -> bf16
+    %left_weight = scalar.extf %a16 : bf16 to f32
+    %right_weight = scalar.extf %b16 : bf16 to f32
+    scf.yield %left_weight, %right_weight : f32, f32
+  } else {
+    %w = buffer.view %weight[%origin] : buffer -> view<128xf32>
+    %left_weight = view.load %w[%left] : view<128xf32> -> f32
+    %right_weight = view.load %w[%right] : view<128xf32> -> f32
+    scf.yield %left_weight, %right_weight : f32, f32
+  }
   %na = scalar.mulf %a, %inverse : f32
   %nb = scalar.mulf %b, %inverse : f32
   %sa = scalar.mulf %na, %wa : f32
@@ -83,16 +96,20 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
 
 // Query and block K/V are private to this proposal. Committed K/V is generated
 // separately from target features, never copied from these noisy block inputs.
-kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %spans: index) {
+kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%spans: index) {
   %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
-  kernel.launch.config workgroups(%block_length, %heads, %spans) workgroup_size(%threads, %c1, %c1) : index
+  %units = target.execution.unit.count : index
+  %per_owner = index.mul %block_length, %heads : index
+  %workers = func.call pure @qwen38_row_workers(%spans, %per_owner, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%block_length, %heads, %workers) workgroup_size(%threads, %c1, %c1) : index
 } launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
-  %span = kernel.workgroup.id<z> : index
-  %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
-  scf.if %active {
+  %first_span = kernel.workgroup.id<z> : index
+  %span_step = kernel.workgroup.count<z> : index
+  %span_count = func.call readonly @qwen38_span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%first_span to %span_count step %span_step] {
     %control_origin, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
     %source_position_word = func.call @qwen38_span_source_position(%epoch, %span) : (buffer, index) -> (i32)
     %source_position = index.cast %source_position_word : i32 to index
@@ -144,16 +161,20 @@ func.def inline @dflash_prepare_key_value(%tokens: index, %storage: index, %toke
   func.return
 }
 
-kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %spans: index) {
+kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%spans: index) {
   %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
-  kernel.launch.config workgroups(%block_length, %kv_heads, %spans) workgroup_size(%threads, %c1, %c1) : index
+  %units = target.execution.unit.count : index
+  %per_owner = index.mul %block_length, %kv_heads : index
+  %workers = func.call pure @qwen38_row_workers(%spans, %per_owner, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%block_length, %kv_heads, %workers) workgroup_size(%threads, %c1, %c1) : index
 } launch(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
-  %span = kernel.workgroup.id<z> : index
-  %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
-  scf.if %active {
+  %first_span = kernel.workgroup.id<z> : index
+  %span_step = kernel.workgroup.count<z> : index
+  %span_count = func.call readonly @qwen38_span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%first_span to %span_count step %span_step] {
     %control_origin, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
     %source_position_word = func.call @qwen38_span_source_position(%epoch, %span) : (buffer, index) -> (i32)
     %source_position = index.cast %source_position_word : i32 to index
@@ -174,7 +195,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %
 
 kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%token_extent: index, %span_capacity: index) {
   %tokens = index.assume %token_extent [range(%token_extent, 0, 2147483647)] : index
-  %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
+  %spans = index.assume %span_capacity [range(%span_capacity, 0, 2147483647)] : index
   %hidden, %queries, %heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
@@ -231,21 +252,20 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%token_extent: 
 // each lane loads four adjacent head elements. Logits and softmax remain in
 // LDS. Only accepted target-feature K/V is read from the pooled context; the
 // model's mask selects the current prefix or full private proposal block.
-kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %spans: index) {
+kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%spans: index) {
   %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
-  kernel.launch.config workgroups(%block_length, %heads, %spans) workgroup_size(%threads, %c1, %c1) : index
+  %units = target.execution.unit.count : index
+  %per_owner = index.mul %block_length, %heads : index
+  %workers = func.call pure @qwen38_row_workers(%spans, %per_owner, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%block_length, %heads, %workers) workgroup_size(%threads, %c1, %c1) : index
 } launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer) {
-  %span = kernel.workgroup.id<z> : index
-  %header_origin = index.constant 0 : offset
-  %metadata = buffer.assume.memory_space<constant> %epoch : buffer
-  %header = buffer.view %metadata[%header_origin] : buffer -> view<3xi32>
-  %span_word = view.load %header[1] : view<3xi32> -> i32
-  %span_count = index.cast %span_word : i32 to index
-  %active = index.cmp ult, %span, %span_count : index
-  scf.if %active {
+  %first_span = kernel.workgroup.id<z> : index
+  %span_step = kernel.workgroup.count<z> : index
+  %span_count = func.call readonly @qwen38_span_count(%epoch) : (buffer) -> (index)
+  scf.for %span = [%first_span to %span_count step %span_step] {
     %control_origin, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
     %control = buffer.view %epoch[%control_origin] : buffer -> view<6xi32>
     %position_word = view.load %control[1] : view<6xi32> -> i32
