@@ -9,7 +9,7 @@ config.decl @flash_next.token_count : %value: index where [range(%value, 1, 3276
 
 config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
 
-func.decl @linear_bf16_tile128(%group: index, %batch: index, %inputs: index, %capacity: index, %end: index, %outputs: index, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+func.decl @linear_bf16_tile128(%panels: i1, %group: index, %batch: index, %inputs: index, %capacity: index, %end: index, %outputs: index, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
@@ -19,7 +19,7 @@ func.decl @linear_floating_routed4(%fp8: i1, %gated: i1, %tokens: index, %select
 
 template.decl pure @qwen_sparse.expert.bounds() -> (index, index)
 
-func.decl @linear_bf16_cohort(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+func.decl @linear_bf16_cohort(%panels: i1, %width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
 func.decl @linear_swiglu_bf16(%gate: f32, %up: f32) -> (bf16)
 
@@ -36,7 +36,8 @@ template.def<@qwen_sparse.embedding.load> device @qwen4_embedding_row(%weight: b
 template.decl @qwen_sparse.dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
 template.def<@qwen_sparse.dot> device @qwen4_weight_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
-  %products = func.call @linear_bf16_cohort(%width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+  %panels = scalar.constant false : i1
+  %products = func.call @linear_bf16_cohort(%panels, %width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
   template.return %products : vector<[%group_size]xf32>
 }
 
@@ -77,7 +78,8 @@ kernel.def target(@qwen4_wave32) @qwen4_project(%count: index, %width: index) {
   %base = index.mul %worker, %batch : index
   %step = index.mul %workers, %batch : index
   scf.for %first = [%base to %end step %step] {
-    %partials = func.call @linear_bf16_cohort(%inputs, %batch, %batch, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+    %panels = scalar.constant true : i1
+    %partials = func.call @linear_bf16_cohort(%panels, %inputs, %batch, %batch, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
     %sums = kernel.subgroup.reduce<addf> %partials : vector<[%batch]xf32>
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
@@ -147,15 +149,21 @@ kernel.def target(@qwen4_wave32) @qwen4_project_tile(%count: index, %width: inde
   %passes = index.add %extra, %c1 : index
   scf.for %pass = [%c0 to %passes step %c1] {
     %batch = index.madd %pass, %step, %worker : index
-    func.call @linear_bf16_tile128(%group, %batch, %inputs, %tokens, %end, %width, %input, %weight, %output) : (index, index, index, index, index, index, buffer, buffer, buffer)
+    %panels = scalar.constant true : i1
+    func.call @linear_bf16_tile128(%panels, %group, %batch, %inputs, %tokens, %end, %width, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
   }
   kernel.return
 }
 
+// Four tokens share each weight packet before the two wave reductions.
 kernel.def target(@qwen4_wave32) @shared_gate_up(%workload_count: index) {
   %groups = index.constant 128 : index
   %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%workload_count, %groups, %units) : (index, index, index) -> (index)
+  %cohort = index.constant 4 : index
+  %ceil = index.constant 3 : index
+  %padded = index.add %workload_count, %ceil : index
+  %blocks = index.div %padded, %cohort : index
+  %workers = func.call pure @flash_next_token_workers(%blocks, %groups, %units) : (index, index, index) -> (index)
   %threads = index.constant 128 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
@@ -165,29 +173,38 @@ kernel.def target(@qwen4_wave32) @shared_gate_up(%workload_count: index) {
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
   %first = kernel.workgroup.id<y> : index
   %workers = kernel.workgroup.count<y> : index
-  scf.for %token = [%first to %end step %workers] {
+  %batch = index.constant 4 : index
+  %base = index.mul %first, %batch : index
+  %step = index.mul %workers, %batch : index
+  scf.for %block = [%base to %end step %step] {
     %group = kernel.workgroup.id<x> : index
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
     %c0 = index.constant 0 : index
-    %c4 = index.constant 4 : index
+    %waves = index.constant 4 : index
     %stride = index.constant 32 : index
     %width = index.constant 2048 : index
     %origin = index.constant 0 : offset
-    %row = index.madd %group, %c4, %wave : index
+    %row = index.madd %group, %waves, %wave : index
     %c1 = index.constant 1 : index
-    %next_token = index.add %token, %c1 : index
-    %gate_products = func.call @linear_bf16_cohort(%width, %c1, %c1, %token, %next_token, %row, %lane, %stride, %input, %gate_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
-    %gate_partial = vector.extract %gate_products[0] : vector<[%c1]xf32> -> f32
-    %up_products = func.call @linear_bf16_cohort(%width, %c1, %c1, %token, %next_token, %row, %lane, %stride, %input, %up_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c1]xf32>)
-    %up_partial = vector.extract %up_products[0] : vector<[%c1]xf32> -> f32
-    %gate = kernel.subgroup.reduce<addf> %gate_partial : f32
-    %up = kernel.subgroup.reduce<addf> %up_partial : f32
+    %panels = scalar.constant true : i1
+    %gate_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %gate_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+    %gate_values = kernel.subgroup.reduce<addf> %gate_products : vector<[%batch]xf32>
+    %up_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %up_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+    %up_values = kernel.subgroup.reduce<addf> %up_products : vector<[%batch]xf32>
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
-      %packed = func.call @linear_swiglu_bf16(%gate, %up) : (f32, f32) -> (bf16)
       %view = buffer.view %output[%origin] : buffer -> view<[%tokens]x512xbf16>
-      view.store %packed, %view[%token, %row] : bf16, view<[%tokens]x512xbf16>
+      scf.for %i = [%c0 to %batch step %c1] unroll {
+        %token = index.add %block, %i : index
+        %live = index.cmp ult, %token, %end : index
+        scf.if %live {
+          %gate = vector.extract %gate_values[%i] : vector<[%batch]xf32> -> f32
+          %up = vector.extract %up_values[%i] : vector<[%batch]xf32> -> f32
+          %packed = func.call @linear_swiglu_bf16(%gate, %up) : (f32, f32) -> (bf16)
+          view.store %packed, %view[%token, %row] : bf16, view<[%tokens]x512xbf16>
+        }
+      }
     }
   }
   kernel.return

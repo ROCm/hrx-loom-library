@@ -1,0 +1,122 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Prepare panels/<name> from a dense row-major BF16 checkpoint tensor.
+// Each 64 KiB panel transposes 8 x 16 stripes of 256 coefficients. The
+// permutation keeps every bit and the original byte length. A staged
+// count lets one command serve every matrix without shape specializations.
+func.decl import("prepare") @stage(%name: buffer, %tag: i64) -> (i32)
+
+func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i64)
+
+func.decl import("weights") @parameter(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64) -> (buffer, i64)
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+// Return the stem offset only for an exact recipe prefix. Unqualified
+// checkpoint keys preserve their original representation.
+func.def public @parameter.key_prefix(%key: buffer, %name: buffer) -> (offset) {
+  %length = buffer.length %key
+  %size = buffer.length %name
+  %origin = index.constant 0 : offset
+  %fits = index.cmp ugt, %length, %size : offset
+  %start = scf.if %fits -> (offset) {
+    %comparison = buffer.compare %key[%origin], %name[%origin], %size
+    %c0 = scalar.constant 0 : i32
+    %equal = scalar.cmpi eq, %comparison, %c0 : i32
+    %skip = scf.select %equal, %size, %origin : offset
+    scf.yield %skip : offset
+  } else {
+    scf.yield %origin : offset
+  }
+  func.return %start : offset
+}
+
+// Zero denotes a canonical checkpoint key with no preparation.
+func.def public @parameter.prepare_bf16_panels(%key: buffer) -> (i64) {
+  %name = buffer.constant utf8("panels/") : buffer
+  %prefix = func.call @parameter.key_prefix(%key, %name) : (buffer, buffer) -> (offset)
+  %origin = index.constant 0 : offset
+  %selected = index.cmp ne, %prefix, %origin : offset
+  %zero = scalar.constant 0 : i64
+  %size = scf.if %selected -> (i64) {
+    %source = scalar.constant 0 : i32
+    %total = buffer.length %key
+    %stem = index.sub %total, %prefix : offset
+    %length = index.cast %stem : offset to i64
+    %skip = index.cast %prefix : offset to i64
+    %metadata, %bytes = func.call @parameter(%source, %key, %skip, %length) : (i32, buffer, i64, i64) -> (buffer, i64)
+    %panel = scalar.constant 65536 : i64
+    %count = scalar.divui %bytes, %panel : i64
+    %extent = scalar.muli %count, %panel : i64
+    %whole = scalar.cmpi eq, %extent, %bytes : i64
+    %max = scalar.constant 2147483647 : i64
+    %fits = scalar.cmpi ule, %count, %max : i64
+    %nonempty = scalar.cmpi ne, %count, %zero : i64
+    %representable = scalar.andi %fits, %nonempty : i1
+    %valid = scalar.andi %representable, %whole : i1
+    %condition = scalar.extui %valid : i1 to i32
+    %error = buffer.constant utf8("BF16 matrices require a positive i32 count of whole 64 KiB panels") : buffer
+    func.call @require(%condition, %error) : (i32, buffer)
+    %word = index.constant 4 : offset
+    %header = buffer.alloca<private> align(8) %word : buffer
+    %view = buffer.view %header[%origin] : buffer -> view<1xi32>
+    %count_word = scalar.trunci %count : i64 to i32
+    view.store %count_word, %view[0] : i32, view<1xi32>
+    %alignment = scalar.constant 16 : i64
+    %start = func.call @input_buffer(%header, %alignment) : (buffer, i64) -> (i64)
+    %payload = func.call @input(%source, %key, %skip, %length, %zero, %bytes, %alignment) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+    %root = buffer.constant utf8("parameter.pack_bf16_panels") : buffer
+    %stage = func.call @stage(%root, %zero) : (buffer, i64) -> (i32)
+    scf.yield %bytes : i64
+  } else {
+    scf.yield %zero : i64
+  }
+  func.return %size : i64
+}
+
+// A group copies four consecutive stripes. Sixteen panels stream
+// concurrently. The outer loop advances the buffer bases, keeping
+// coordinates inside each panel narrow regardless of the matrix size.
+kernel.def @parameter.transpose_bf16_panels() {
+  %groups = index.constant 512 : index
+  %lanes = index.constant 128 : index
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %one, %one) workgroup_size(%lanes, %one, %one) : index
+} launch(%source: buffer, %destination: buffer) {
+  %origin = index.constant 0 : offset
+  %payload = index.constant 16 : offset
+  %header = buffer.view %source[%origin] : buffer -> view<1xi32>
+  %count = view.load %header[0] : view<1xi32> -> i32
+  %n = index.cast %count : i32 to index
+  %tiles = index.assume %n [range(%n, 1, 2147483647)] : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %bytes = index.constant 65536 : offset
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %first = index.div %group, %c32 : index
+  %part = index.rem %group, %c32 : index
+  %line = index.div %lane, %c32 : index
+  %stripe = index.madd %part, %c4, %line : index
+  %y = index.div %stripe, %c16 : index
+  %x = index.rem %stripe, %c16 : index
+  %column = index.rem %lane, %c32 : index
+  scf.for %tile = [%first to %tiles step %c16] {
+    %offset = index.scale %tile, %bytes : index, offset -> offset
+    %input_offset = index.add %offset, %payload : offset
+    %input = buffer.view %source[%input_offset] : buffer -> view<8x16x32x8xbf16>
+    %output = buffer.view %destination[%offset] : buffer -> view<16x8x32x8xbf16>
+    %value = vector.load %input[%y, %x, %column, 0] : view<8x16x32x8xbf16> -> vector<8xbf16>
+    vector.store %value, %output[%x, %y, %column, 0] : vector<8xbf16>, view<16x8x32x8xbf16>
+  }
+  kernel.return
+}
+
+command.def public @parameter.pack_bf16_panels() launch(%output: buffer, %input: buffer) {
+  kernel.launch @parameter.transpose_bf16_panels(%input, %output) : (buffer, buffer)
+  command.return
+}

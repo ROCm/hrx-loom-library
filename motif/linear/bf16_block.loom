@@ -1,6 +1,34 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+// Each 64 KiB tile holds a transposed grid of 512-byte stripes.
+// A stripe covers 256 consecutive coefficients of a logical row. The
+// caller supplies a row width divisible by 256 and a packet contained
+// in one stripe. The permutation spreads neighboring output rows over
+// memory partitions even when the row stride is a power of two.
+func.def public inline @linear_bf16_stripe(%weight: buffer, %row: index, %width: index, %column: index) -> (view<256xbf16>, index) {
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %tile_bytes = index.constant 65536 : offset
+  %stripes = index.div %width, %c256 : index
+  %col = index.div %column, %c256 : index
+  %i = index.madd %row, %stripes, %col : index
+  %tile = index.div %i, %c128 : index
+  %x = index.rem %i, %c16 : index
+  %line = index.div %i, %c16 : index
+  %y = index.rem %line, %c8 : index
+  %start = index.scale %tile, %tile_bytes : index, offset -> offset
+  %stripe_bytes = index.constant 512 : offset
+  %ordinal = index.madd %x, %c8, %y : index
+  %relative = index.scale %ordinal, %stripe_bytes : index, offset -> offset
+  %offset = index.add %start, %relative : offset
+  %view = buffer.view %weight[%offset] : buffer -> view<256xbf16>
+  %local = index.rem %column, %c256 : index
+  func.return %view, %local : view<256xbf16>, index
+}
+
 // One lane contracts 32 BF16 activations with 32 decoded coefficients.
 // Keep the pair products, reduction, scale, and sum in F32. In particular,
 // a block scale need not be representable in BF16.
@@ -50,7 +78,7 @@ func.def public inline @linear_bf16_accumulate4(%capacity: index, %rows: vector<
 // loads can issue together. The caller masks publication once per row.
 // Accumulate in four F32 pairs until the final reduction across pairs.
 // Callers choose the subsequent wave or cluster reduction.
-func.def public inline @linear_bf16_cohort(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+func.def public inline @linear_bf16_cohort(%panels: i1, %width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c8 = index.constant 8 : index
@@ -67,7 +95,14 @@ func.def public inline @linear_bf16_cohort(%width: index, %group_size: index, %b
   %init = vector.splatf 0.0 : vector<[%group_size]x4xf32>
   %partials = scf.for %k = [%c0 to %count step %c1](%acc = %init : vector<[%group_size]x4xf32>) -> (vector<[%group_size]x4xf32>) {
     %col = index.madd %k, %step, %lane_base : index
-    %w = vector.load %weights[%col] : view<[%width]xbf16> -> vector<8xbf16>
+    %w = scf.if %panels -> (vector<8xbf16>) {
+      %stripe, %position = func.call @linear_bf16_stripe(%weight, %row, %width, %col) : (buffer, index, index, index) -> (view<256xbf16>, index)
+      %packet = vector.load %stripe[%position] : view<256xbf16> -> vector<8xbf16>
+      scf.yield %packet : vector<8xbf16>
+    } else {
+      %packet = vector.load %weights[%col] : view<[%width]xbf16> -> vector<8xbf16>
+      scf.yield %packet : vector<8xbf16>
+    }
     %next = scf.for %j = [%c0 to %batch_size step %c1](%current = %acc : vector<[%group_size]x4xf32>) -> (vector<[%group_size]x4xf32>) unroll schedule(linear) {
       %token = index.add %first, %j : index
       %candidate = index.min %token, %last : index
