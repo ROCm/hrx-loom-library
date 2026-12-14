@@ -17,3 +17,5 @@ ordinary and media epochs, speculative acceptance, and retained history.
 
 [`qwen_sparse/`](qwen_sparse/) applies sparse attention to those packed
 epochs. The caller supplies the model dimensions and checkpoint bindings.
+
+[`dflash/`](dflash/) shares proposal blocks, attention, and candidate selection across DFlash2 checkpoints.

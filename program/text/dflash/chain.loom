@@ -1,0 +1,91 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Low-rank transition correction over sixteen draft candidates per position.
+// Independent proposal blocks use sixteen-lane clusters to contract
+// predecessor, hidden, and successor factors across 256 channels. Greedy
+// selection advances only that block's token chain.
+
+template.decl @dflash.codebook(%codes: buffer, %row: index, %lane: index) -> (vector<16xf32>)
+
+template.decl @selection.chain_256(%blocks: index, %length: index, %vocabulary: index, %anchors: buffer, %candidates: buffer, %unary: buffer, %hidden: buffer, %predecessors: buffer, %successors: buffer, %output: buffer)
+
+// Greedy low-rank transition correction over sixteen candidates per position.
+// Each 256-thread workgroup owns one independent block; sixteen-lane clusters
+// contract the 256-channel predecessor, hidden, and successor product for one
+// candidate. The selected token is the next position's predecessor.
+//
+// Launch blocks workgroups of 256 threads on a wave32 or wave64 target. Anchors
+// and candidates are valid vocabulary IDs; candidates within a position are
+// unique. Scores and decoded operands are finite. The buffers do not overlap.
+// Equal corrected scores select the lowest candidate ID.
+template.def<@selection.chain_256> device @chain_256(%blocks: index, %length: index, %vocabulary: index, %anchors: buffer, %candidates: buffer, %unary: buffer, %hidden: buffer, %predecessors: buffer, %successors: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %block0 = kernel.workgroup.id<x> : index
+  %block = index.assume %block0 [ge(%block0, 0), lt(%block0, %blocks)] : index
+  %thread = kernel.workitem.id<x> : index
+  %candidate = index.div %thread, %c16 : index
+  %lane = index.rem %thread, %c16 : index
+  %channel = index.mul %lane, %c16 : index
+  %leader = index.cmp eq, %thread, %c0 : index
+  %anchor_view = buffer.view %anchors[%origin] : buffer -> view<[%blocks]xi32>
+  %candidate_view = buffer.view %candidates[%origin] : buffer -> view<[%blocks]x[%length]x16xi32>
+  %unary_view = buffer.view %unary[%origin] : buffer -> view<[%blocks]x[%length]x16xf32>
+  %hidden_view = buffer.view %hidden[%origin] : buffer -> view<[%blocks]x[%length]x256xf32>
+  %output_view = buffer.view %output[%origin] : buffer -> view<[%blocks]x[%length]xi32>
+  %anchor = view.load %anchor_view[%block] : view<[%blocks]xi32> -> i32
+  %c0_0 = scalar.constant 0.0 : f32
+  %largest = scalar.constant 2147483647 : i32
+  %last = scf.for %position = [%c0 to %length step %c1](%previous = %anchor : i32) -> (i32) {
+    %id = view.load %candidate_view[%block, %position, %candidate] : view<[%blocks]x[%length]x16xi32> -> i32
+    %previous_index0 = index.cast %previous : i32 to index
+    %previous_index = index.assume %previous_index0 [ge(%previous_index0, 0), lt(%previous_index0, %vocabulary)] : index
+    %next_index0 = index.cast %id : i32 to index
+    %next_index = index.assume %next_index0 [ge(%next_index0, 0), lt(%next_index0, %vocabulary)] : index
+    %previous_decoded = template.apply<@dflash.codebook>(%predecessors, %previous_index, %lane) : (buffer, index, index) -> (vector<16xf32>)
+    %next_decoded = template.apply<@dflash.codebook>(%successors, %next_index, %lane) : (buffer, index, index) -> (vector<16xf32>)
+    %features = vector.load %hidden_view[%block, %position, %channel] : view<[%blocks]x[%length]x256xf32> -> vector<16xf32>
+    %conditioned = vector.mulf %previous_decoded, %features : vector<16xf32>
+    %products = vector.mulf %conditioned, %next_decoded : vector<16xf32>
+    %partial = vector.reduce<addf> %products, %c0_0 : vector<16xf32>, f32
+    %transition = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+    %logit = view.load %unary_view[%block, %position, %candidate] : view<[%blocks]x[%length]x16xf32> -> f32
+    %score = scalar.addf %logit, %transition : f32
+    %maximum = kernel.workgroup.reduce<maxnumf> %score : f32
+    %wins = scalar.cmpf oeq, %score, %maximum : f32
+    %eligible = scf.select %wins, %id, %largest : i32
+    %selected = kernel.workgroup.reduce<minsi> %eligible : i32
+    scf.if %leader {
+      view.store %selected, %output_view[%block, %position] : i32, view<[%blocks]x[%length]xi32>
+    }
+    scf.yield %selected : i32
+  }
+  template.return
+}
+
+config.decl @runner.qwen38.verification_width : %value: index where [range(%value, 2, 8)]
+
+kernel.def @qwen38_dflash_select(%blocks: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%blocks, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%blocks: index, %control: buffer, %anchors: buffer, %candidates: buffer, %unary: buffer, %hidden: buffer, %predecessors: buffer, %successors: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %metadata = buffer.assume.memory_space<constant> %control : buffer
+  %header = buffer.view %metadata[%origin] : buffer -> view<3xi32>
+  %count_word = view.load %header[1] : view<3xi32> -> i32
+  %count = index.cast %count_word : i32 to index
+  %block = kernel.workgroup.id<x> : index
+  %active = index.cmp ult, %block, %count : index
+  %block_length = config.get @runner.qwen38.verification_width : index
+  %anchor_count = index.constant 1 : index
+  %length = index.sub %block_length, %anchor_count : index
+  %vocabulary = index.constant 248320 : index
+  scf.if %active {
+    template.apply<@selection.chain_256>(%blocks, %length, %vocabulary, %anchors, %candidates, %unary, %hidden, %predecessors, %successors, %output) : (index, index, index, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.return
+}

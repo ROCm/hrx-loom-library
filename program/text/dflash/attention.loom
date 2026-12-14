@@ -1,7 +1,14 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
 // DFlash2 query/context preparation and proposal attention. A 64-thread group
 // normalizes and rotates a 128-channel head while retaining both halves in
 // registers. Retained context and proposal-private K/V have distinct origins
 // and publication rules.
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
+template.decl pure @dflash.rotary_step() -> (f32)
 
 config.decl @runner.qwen38.verification_width : %value: index where [range(%value, 2, 8)]
 
@@ -58,7 +65,7 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
   %position_word = index.cast %position : index to i32
   %pair_f = scalar.uitofp %pair_word : i32 to f32
   %position_f = scalar.uitofp %position_word : i32 to f32
-  %log_step = scalar.constant -0.25184524454622376 : f32
+  %log_step = template.apply<@dflash.rotary_step>() pure : () -> (f32)
   %log_frequency = scalar.mulf %pair_f, %log_step : f32
   %frequency = scalar.expf<afn> %log_frequency : f32
   %angle = scalar.mulf %position_f, %frequency : f32
@@ -77,7 +84,7 @@ func.def inline @dflash_normalize_rotate(%tokens: index, %heads: index, %token: 
 // Query and block K/V are private to this proposal. Committed K/V is generated
 // separately from target features, never copied from these noisy block inputs.
 kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %spans: index) {
-  %heads = index.constant 32 : index
+  %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
@@ -94,7 +101,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %
     %token = index.assume %token_value [ge(%token_value, 0), lt(%token_value, %capacity)] : index
     %absolute = index.add %source_position, %relative : index
     %head = kernel.workgroup.id<y> : index
-    %heads = index.constant 32 : index
+    %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
     %pair = func.call @dflash_normalize_rotate(%capacity, %heads, %token, %head, %absolute, %input, %weight) : (index, index, index, index, index, buffer, buffer) -> (vector<2xf32>)
     %a = vector.extract %pair[0] : vector<2xf32> -> f32
     %b = vector.extract %pair[1] : vector<2xf32> -> f32
@@ -102,9 +109,9 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %
     %half = index.constant 64 : index
     %right = index.add %left, %half : index
     %origin = index.constant 0 : offset
-    %y = buffer.view %output[%origin] : buffer -> view<[%capacity]x32x128xf32>
-    view.store %a, %y[%token, %head, %left] : f32, view<[%capacity]x32x128xf32>
-    view.store %b, %y[%token, %head, %right] : f32, view<[%capacity]x32x128xf32>
+    %y = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%heads]x128xf32>
+    view.store %a, %y[%token, %head, %left] : f32, view<[%capacity]x[%heads]x128xf32>
+    view.store %b, %y[%token, %head, %right] : f32, view<[%capacity]x[%heads]x128xf32>
   }
   kernel.return
 }
@@ -113,7 +120,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_query_prepare(%tokens: index, %
 // as its destination; accepted feature preparation resolves the retained page
 // map. The helper itself has no model configuration or publication policy.
 func.def inline @dflash_prepare_key_value(%tokens: index, %storage: index, %token: index, %destination: index, %head: index, %position: index, %key_origin: offset, %value_origin: offset, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
-  %heads = index.constant 8 : index
+  %hidden, %queries, %heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %pair = func.call @dflash_normalize_rotate(%tokens, %heads, %token, %head, %position, %key, %weight) : (index, index, index, index, index, buffer, buffer) -> (vector<2xf32>)
   %a = vector.extract %pair[0] : vector<2xf32> -> f32
   %b = vector.extract %pair[1] : vector<2xf32> -> f32
@@ -121,28 +128,28 @@ func.def inline @dflash_prepare_key_value(%tokens: index, %storage: index, %toke
   %half = index.constant 64 : index
   %right = index.add %left, %half : index
   %origin = index.constant 0 : offset
-  %input = buffer.view %value[%origin] : buffer -> view<[%tokens]x8x128xf32>
+  %input = buffer.view %value[%origin] : buffer -> view<[%tokens]x[%heads]x128xf32>
   %ka = scalar.fptrunc %a : f32 to f16
   %kb = scalar.fptrunc %b : f32 to f16
-  %va = view.load %input[%token, %head, %left] : view<[%tokens]x8x128xf32> -> f32
-  %vb = view.load %input[%token, %head, %right] : view<[%tokens]x8x128xf32> -> f32
+  %va = view.load %input[%token, %head, %left] : view<[%tokens]x[%heads]x128xf32> -> f32
+  %vb = view.load %input[%token, %head, %right] : view<[%tokens]x[%heads]x128xf32> -> f32
   %va16 = scalar.fptrunc %va : f32 to f16
   %vb16 = scalar.fptrunc %vb : f32 to f16
-  %keys = buffer.view %cache[%key_origin] : buffer -> view<[%storage]x8x128xf16>
-  %values = buffer.view %cache[%value_origin] : buffer -> view<[%storage]x8x128xf16>
-  view.store %ka, %keys[%destination, %head, %left] : f16, view<[%storage]x8x128xf16>
-  view.store %kb, %keys[%destination, %head, %right] : f16, view<[%storage]x8x128xf16>
-  view.store %va16, %values[%destination, %head, %left] : f16, view<[%storage]x8x128xf16>
-  view.store %vb16, %values[%destination, %head, %right] : f16, view<[%storage]x8x128xf16>
+  %keys = buffer.view %cache[%key_origin] : buffer -> view<[%storage]x[%heads]x128xf16>
+  %values = buffer.view %cache[%value_origin] : buffer -> view<[%storage]x[%heads]x128xf16>
+  view.store %ka, %keys[%destination, %head, %left] : f16, view<[%storage]x[%heads]x128xf16>
+  view.store %kb, %keys[%destination, %head, %right] : f16, view<[%storage]x[%heads]x128xf16>
+  view.store %va16, %values[%destination, %head, %left] : f16, view<[%storage]x[%heads]x128xf16>
+  view.store %vb16, %values[%destination, %head, %right] : f16, view<[%storage]x[%heads]x128xf16>
   func.return
 }
 
 kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %spans: index) {
-  %c8 = index.constant 8 : index
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
-  kernel.launch.config workgroups(%block_length, %c8, %spans) workgroup_size(%threads, %c1, %c1) : index
+  kernel.launch.config workgroups(%block_length, %kv_heads, %spans) workgroup_size(%threads, %c1, %c1) : index
 } launch(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer) {
   %span = kernel.workgroup.id<z> : index
   %active = func.call @qwen38_span_active(%epoch, %span) : (buffer, index) -> (i1)
@@ -156,7 +163,9 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %
     %absolute = index.add %source_position, %relative : index
     %head = kernel.workgroup.id<y> : index
     %origin = index.constant 0 : offset
-    %token_bytes = index.constant 2048 : offset
+    %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+    %head_bytes = index.constant 256 : offset
+    %token_bytes = index.scale %kv_heads, %head_bytes : index, offset -> offset
     %values = index.scale %capacity, %token_bytes : index, offset -> offset
     func.call @dflash_prepare_key_value(%capacity, %capacity, %token, %token, %head, %absolute, %origin, %values, %key, %value, %weight, %cache) : (index, index, index, index, index, index, offset, offset, buffer, buffer, buffer, buffer)
   }
@@ -166,7 +175,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_block_prepare(%tokens: index, %
 kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%token_extent: index, %span_capacity: index) {
   %tokens = index.assume %token_extent [range(%token_extent, 0, 2147483647)] : index
   %spans = index.assume %span_capacity [range(%span_capacity, 1, 2147483647)] : index
-  %heads = index.constant 8 : index
+  %hidden, %queries, %heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 64 : index
   %c1 = index.constant 1 : index
   %units = target.execution.unit.count : index
@@ -203,7 +212,9 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%token_extent: 
       %paged = index.cmp ne, %pool, %c0 : index
       %storage = scf.select %paged, %pool, %logical : index
       %key_origin = func.call @qwen38_row_kv_origin(%rows, %row, %layer_origin) : (buffer, index, offset) -> (offset)
-      %token_bytes = index.constant 2048 : offset
+      %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+      %head_bytes = index.constant 256 : offset
+      %token_bytes = index.scale %kv_heads, %head_bytes : index, offset -> offset
       %plane_bytes = index.scale %storage, %token_bytes : index, offset -> offset
       %value_origin = index.add %key_origin, %plane_bytes : offset
       %map_origin = func.call @qwen38_row_kv_map_origin(%rows, %row) : (buffer, index) -> (offset)
@@ -219,9 +230,9 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_context_prepare(%token_extent: 
 // Each workgroup owns one query/head. Eight waves partition the visible keys;
 // each lane loads four adjacent head elements. Logits and softmax remain in
 // LDS. Only accepted target-feature K/V is read from the pooled context; the
-// entire noncausal proposal block is read from separate transient planes.
+// model's mask selects the current prefix or full private proposal block.
 kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %spans: index) {
-  %heads = index.constant 32 : index
+  %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
   %threads = index.constant 256 : index
   %c1 = index.constant 1 : index
   %block_length = config.get @runner.qwen38.verification_width : index
@@ -259,30 +270,35 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %span
     %scale = scalar.constant 0.088388347648318447 : f32
     %origin = index.constant 0 : offset
     %channel = index.mul %lane, %c4 : index
-    %kv_head = index.div %head, %c4 : index
+    %hidden, %heads, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+    %queries_per_key = index.div %heads, %kv_heads : index
+    %kv_head = index.div %head, %queries_per_key : index
     %earliest = index.max %absolute, %window_tail : index
     %start = index.sub %earliest, %window_tail : index
     %history = index.sub %position, %start : index
     %block_length = config.get @runner.qwen38.verification_width : index
-    %visible_value = index.add %history, %block_length : index
-    %visible = index.assume %visible_value [range(%visible_value, 2, 2055)] : index
+    %through_query = index.add %relative, %c1 : index
+    %current = scf.select %causal, %through_query, %block_length : index
+    %visible_value = index.add %history, %current : index
+    %visible = index.assume %visible_value [range(%visible_value, 1, 2055)] : index
     %logical = config.get @qwen38.attention.cache_capacity : index
     %pool = config.get @qwen38.attention.pool_capacity : index
     %paged = index.cmp ne, %pool, %c0 : index
     %storage = scf.select %paged, %pool, %logical : index
     %key_origin = func.call @qwen38_row_kv_origin(%rows, %row, %layer_origin) : (buffer, index, offset) -> (offset)
-    %token_bytes = index.constant 2048 : offset
+    %head_bytes = index.constant 256 : offset
+    %token_bytes = index.scale %kv_heads, %head_bytes : index, offset -> offset
     %plane_bytes = index.scale %storage, %token_bytes : index, offset -> offset
     %value_origin = index.add %key_origin, %plane_bytes : offset
     %map_origin = func.call @qwen38_row_kv_map_origin(%rows, %row) : (buffer, index) -> (offset)
     %block_value_origin = index.scale %capacity, %token_bytes : index, offset -> offset
-    %q = buffer.view %query[%origin] : buffer -> view<[%capacity]x32x128xf32>
-    %block_k = buffer.view %block_cache[%origin] : buffer -> view<[%capacity]x8x128xf16>
-    %block_v = buffer.view %block_cache[%block_value_origin] : buffer -> view<[%capacity]x8x128xf16>
-    %context_k = buffer.view %context[%key_origin] : buffer -> view<[%storage]x8x128xf16>
-    %context_v = buffer.view %context[%value_origin] : buffer -> view<[%storage]x8x128xf16>
-    %y = buffer.view %output[%origin] : buffer -> view<[%capacity]x32x128xf32>
-    %query_values = vector.load %q[%token, %head, %channel] : view<[%capacity]x32x128xf32> -> vector<4xf32>
+    %q = buffer.view %query[%origin] : buffer -> view<[%capacity]x[%heads]x128xf32>
+    %block_k = buffer.view %block_cache[%origin] : buffer -> view<[%capacity]x[%kv_heads]x128xf16>
+    %block_v = buffer.view %block_cache[%block_value_origin] : buffer -> view<[%capacity]x[%kv_heads]x128xf16>
+    %context_k = buffer.view %context[%key_origin] : buffer -> view<[%storage]x[%kv_heads]x128xf16>
+    %context_v = buffer.view %context[%value_origin] : buffer -> view<[%storage]x[%kv_heads]x128xf16>
+    %y = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%heads]x128xf32>
+    %query_values = vector.load %q[%token, %head, %channel] : view<[%capacity]x[%heads]x128xf32> -> vector<4xf32>
     %score_bytes = index.constant 8256 : offset
     %partial_bytes = index.constant 4096 : offset
     %scores = buffer.alloca<workgroup> align(16) %score_bytes : buffer
@@ -297,13 +313,13 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %span
         %logical_position = index.assume %logical_value [ge(%logical_value, 0), lt(%logical_value, %logical)] : index
         %physical_value = func.call @qwen38_kv_position(%logical, %rows, %map_origin, %logical_position, %pool) : (index, buffer, offset, index, index) -> (index)
         %physical = index.assume %physical_value [ge(%physical_value, 0), lt(%physical_value, %storage)] : index
-        %values = vector.load %context_k[%physical, %kv_head, %channel] : view<[%storage]x8x128xf16> -> vector<4xf16>
+        %values = vector.load %context_k[%physical, %kv_head, %channel] : view<[%storage]x[%kv_heads]x128xf16> -> vector<4xf16>
         scf.yield %values : vector<4xf16>
       } else {
         %within = index.sub %key, %history : index
         %block_token_value = index.add %begin, %within : index
         %block_token = index.assume %block_token_value [ge(%block_token_value, 0), lt(%block_token_value, %capacity)] : index
-        %values = vector.load %block_k[%block_token, %kv_head, %channel] : view<[%capacity]x8x128xf16> -> vector<4xf16>
+        %values = vector.load %block_k[%block_token, %kv_head, %channel] : view<[%capacity]x[%kv_heads]x128xf16> -> vector<4xf16>
         scf.yield %values : vector<4xf16>
       }
       %key_f32 = vector.extf %key_values : vector<4xf16> to vector<4xf32>
@@ -339,13 +355,13 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %span
         %logical_position = index.assume %logical_value [ge(%logical_value, 0), lt(%logical_value, %logical)] : index
         %physical_value = func.call @qwen38_kv_position(%logical, %rows, %map_origin, %logical_position, %pool) : (index, buffer, offset, index, index) -> (index)
         %physical = index.assume %physical_value [ge(%physical_value, 0), lt(%physical_value, %storage)] : index
-        %values = vector.load %context_v[%physical, %kv_head, %channel] : view<[%storage]x8x128xf16> -> vector<4xf16>
+        %values = vector.load %context_v[%physical, %kv_head, %channel] : view<[%storage]x[%kv_heads]x128xf16> -> vector<4xf16>
         scf.yield %values : vector<4xf16>
       } else {
         %within = index.sub %key, %history : index
         %block_token_value = index.add %begin, %within : index
         %block_token = index.assume %block_token_value [ge(%block_token_value, 0), lt(%block_token_value, %capacity)] : index
-        %values = vector.load %block_v[%block_token, %kv_head, %channel] : view<[%capacity]x8x128xf16> -> vector<4xf16>
+        %values = vector.load %block_v[%block_token, %kv_head, %channel] : view<[%capacity]x[%kv_heads]x128xf16> -> vector<4xf16>
         scf.yield %values : vector<4xf16>
       }
       %values_f32 = vector.extf %value_values : vector<4xf16> to vector<4xf32>
@@ -366,7 +382,7 @@ kernel.def target(@dflash_wave32) @qwen38_dflash_attention(%tokens: index, %span
       }
       %normalizer = vector.splat %sum : vector<4xf32>
       %normalized = vector.divf %total, %normalizer : vector<4xf32>
-      vector.store %normalized, %y[%token, %head, %channel] : vector<4xf32>, view<[%capacity]x32x128xf32>
+      vector.store %normalized, %y[%token, %head, %channel] : vector<4xf32>, view<[%capacity]x[%heads]x128xf32>
     }
   }
   kernel.return
