@@ -2,15 +2,9 @@
 // The prepared stage supplies capacities and parameter bindings; these
 // commands own intermediate buffers and ordered device launches.
 
-kernel.decl @expert_bucket_down_q51(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
+kernel.decl @expert_bucket_down(%neural_enabled: i1) launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
-kernel.decl @expert_bucket_down_q8(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
-
-kernel.decl @expert_bucket_gate_up_q4k(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer)
-
-kernel.decl @expert_bucket_gate_up_q5k(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer)
-
-kernel.decl @expert_bucket_gate_up_q8(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer)
+kernel.decl @expert_bucket_gate_up(%neural_enabled: i1) launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %up_arg: buffer, %output_arg: buffer)
 
 kernel.decl @expert_down_q51(%workload_count: index) launch(%span_arg: buffer, %input_arg: buffer, %ids_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
@@ -60,14 +54,48 @@ kernel.decl @flash_next_cache_routes(%enabled: i1) launch(%distance: index, %sta
 
 kernel.decl @flash_next_cache_fill(%enabled: i1) launch(%gate_bytes: index, %down_bytes: index, %state: buffer, %src_gate: buffer, %src_up: buffer, %src_down: buffer, %gate: buffer, %up: buffer, %down: buffer)
 
+// Record producers and both consumers agree on the number of routes per
+// record. Only the large low-bit gate/up panels use a packed F16 operand.
+command.def public @flash_next_expert_projection(%record_rows: index, %contraction: index, %format: index, %neural_enabled: i1) launch(%span: buffer, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %small = index.cmp eq, %record_rows, %c4 : index
+  %gated = index.cmp eq, %contraction, %c0 : index
+  scf.if %small {
+    scf.if %gated {
+      kernel.launch @expert_bucket_gate_up[%neural_enabled](%format, %input, %tasks, %weight, %up_weight, %output) : [i1](index, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @expert_bucket_down[%neural_enabled](%format, %input, %tasks, %weight, %output) : [i1](index, buffer, buffer, buffer, buffer)
+    }
+  } else {
+    %c128 = index.constant 128 : index
+    %large = index.cmp eq, %record_rows, %c128 : index
+    %prepacked = func.call pure @expert_gate_input_is_prepacked() : () -> (i1)
+    %low_bit = index.cmp ne, %format, %c0 : index
+    %low_gate = scalar.andi %gated, %low_bit : i1
+    %packed_schedule = scalar.andi %large, %prepacked : i1
+    %pack = scalar.andi %low_gate, %packed_schedule : i1
+    %operand = scf.if %pack -> (buffer) {
+      %tokens = config.get @flash_next.token_count : index
+      %row_bytes = index.constant 5120 : offset
+      %packed_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+      %packed_input = buffer.alloca<global> align(256) %packed_bytes : buffer
+      kernel.launch @expert_input_half[%neural_enabled](%input, %span, %packed_input) : [i1](buffer, buffer, buffer)
+      scf.yield %packed_input : buffer
+    } else {
+      scf.yield %input : buffer
+    }
+    kernel.launch @expert_matrix[%neural_enabled](%contraction, %format, %record_rows, %operand, %tasks, %weight, %up_weight, %output) : [i1](index, index, index, buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
 // All three paths consume the same packed banks. Only the live path
 // owns the shared task and intermediate storage in a given epoch.
 command.def @flash_next_routed_experts(%record_rows: index, %active_tokens: index, %gate_format: index, %down_format: index, %cached: i1) launch(%gate_weight: buffer, %up_weight: buffer, %down_weight: buffer, %span: buffer, %input: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer, %hidden: buffer, %down: buffer) {
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
-  %matrix_rows = index.constant 128 : index
-  %matrix = index.cmp eq, %record_rows, %matrix_rows : index
   %bucketed = index.cmp ne, %record_rows, %c1 : index
   %neural_enabled = index.cmp ne, %active_tokens, %c0 : index
   %gate_q8 = index.cmp eq, %gate_format, %c0 : index
@@ -79,53 +107,23 @@ command.def @flash_next_routed_experts(%record_rows: index, %active_tokens: inde
   scf.if %group {
     kernel.launch @expert_routes[%neural_enabled](%record_rows, %span, %ids, %ranks, %tasks) : [i1](index, buffer, buffer, buffer, buffer)
   }
-  scf.if %matrix {
-    %prepacked = func.call pure @expert_gate_input_is_prepacked() : () -> (i1)
-    %low_bit = index.cmp ne, %gate_format, %c0 : index
-    %pack = scalar.andi %low_bit, %prepacked : i1
-    %operand = scf.if %pack -> (buffer) {
-      %tokens = config.get @flash_next.token_count : index
-      %row_bytes = index.constant 5120 : offset
-      %packed_bytes = index.scale %tokens, %row_bytes : index, offset -> offset
-      %packed_input = buffer.alloca<global> align(256) %packed_bytes : buffer
-      kernel.launch @expert_input_half[%neural_enabled](%input, %span, %packed_input) : [i1](buffer, buffer, buffer)
-      scf.yield %packed_input : buffer
-    } else {
-      scf.yield %input : buffer
-    }
-    kernel.launch @expert_matrix[%neural_enabled](%c0, %gate_format, %record_rows, %operand, %tasks, %gate_weight, %up_weight, %hidden) : [i1](index, index, index, buffer, buffer, buffer, buffer, buffer)
-    kernel.launch @expert_matrix[%neural_enabled](%c1, %down_format, %record_rows, %hidden, %tasks, %down_weight, %down_weight, %down) : [i1](index, index, index, buffer, buffer, buffer, buffer, buffer)
+  scf.if %bucketed {
+    command.launch @flash_next_expert_projection[%record_rows, %c0, %gate_format, %neural_enabled](%span, %input, %tasks, %gate_weight, %up_weight, %hidden) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer)
+    command.launch @flash_next_expert_projection[%record_rows, %c1, %down_format, %neural_enabled](%span, %hidden, %tasks, %down_weight, %down_weight, %down) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer, buffer)
   } else {
-    scf.if %bucketed {
-      scf.if %gate_q8 {
-        kernel.launch @expert_bucket_gate_up_q8[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
-      } else {
-        scf.if %gate_q5 {
-          kernel.launch @expert_bucket_gate_up_q5k[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
-        } else {
-          kernel.launch @expert_bucket_gate_up_q4k[%neural_enabled](%input, %tasks, %gate_weight, %up_weight, %hidden) : [i1](buffer, buffer, buffer, buffer, buffer)
-        }
-      }
-      scf.if %down_q8 {
-        kernel.launch @expert_bucket_down_q8[%neural_enabled](%hidden, %tasks, %down_weight, %down) : [i1](buffer, buffer, buffer, buffer)
-      } else {
-        kernel.launch @expert_bucket_down_q51[%neural_enabled](%hidden, %tasks, %down_weight, %down) : [i1](buffer, buffer, buffer, buffer)
-      }
+    scf.if %gate_q8 {
+      kernel.launch @expert_gate_up_q8[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
     } else {
-      scf.if %gate_q8 {
-        kernel.launch @expert_gate_up_q8[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
+      scf.if %gate_q5 {
+        kernel.launch @expert_gate_up_q5k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
       } else {
-        scf.if %gate_q5 {
-          kernel.launch @expert_gate_up_q5k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
-        } else {
-          kernel.launch @expert_gate_up_q4k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
-        }
+        kernel.launch @expert_gate_up_q4k[%active_tokens](%span, %input, %ids, %gate_weight, %up_weight, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer)
       }
-      scf.if %down_q8 {
-        kernel.launch @expert_down_q8[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
-      } else {
-        kernel.launch @expert_down_q51[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
-      }
+    }
+    scf.if %down_q8 {
+      kernel.launch @expert_down_q8[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @expert_down_q51[%active_tokens](%span, %hidden, %ids, %down_weight, %down) : [index](buffer, buffer, buffer, buffer, buffer)
     }
   }
   command.return

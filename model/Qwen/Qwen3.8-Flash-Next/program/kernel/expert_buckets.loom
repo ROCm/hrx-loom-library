@@ -1,9 +1,5 @@
-// Compact route records for one immutable routing epoch. Each record contains
-// an expert index, a live-route count, and a caller-selected number of route IDs.
-// Route identity is the original token*10+slot. The record count precedes the
-// table. Records are expert-major; atomic rank reservation leaves route order
-// free. Dispatch dependencies publish every record, not just reservations.
-// Both contractions reuse this table without repacking or host readback.
+// The checkpoint format determines the paired arithmetic. Route ownership,
+// subgroup traversal, and BF16 publication are shared across formats.
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
@@ -11,164 +7,98 @@ amdgpu.target<gfx11-generic> @flash_next_expert_bucket_wave32 {subgroup_size = 3
 
 func.decl pure @flash_next_expert_slots() -> (index)
 
-func.decl @linear_expert_work4(%tokens: index, %selected: index, %experts: index, %channels: index, %per_group: index, %tasks: buffer) -> (index, index, index)
-
-func.decl @linear_expert_tile4(%work: index, %bound: index, %groups: index, %per_group: index, %within: index, %slots: index, %tasks: buffer) -> (index, index, index, vector<4xi32>)
-
-func.decl @linear_expert_publish4(%gate: i1, %per_wave: index, %capacity: index, %channels: index, %channel: index, %live: index, %routes: vector<4xi32>, %first: vector<4xf32>, %second: vector<4xf32>, %output: buffer)
+func.decl @linear_expert_routed4(%format: index, %per_wave: index, %gated: i1, %tokens: index, %selected: index, %experts: index, %slots: index, %inputs: index, %outputs: index, %tasks: buffer, %input: buffer, %weight: buffer, %up: buffer, %output: buffer)
 
 func.decl @flash_next_qk_pair_rows_partial(%q5: i1, %capacity: index, %width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %gate_weight: buffer, %up_weight: buffer) -> (vector<4xf32>, vector<4xf32>)
 
 func.decl @flash_next_q51_output_pair_partial(%capacity: index, %width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>, vector<4xf32>)
 
-func.decl @ggml_q8_0_bf16_rows_partial(%capacity: index, %width: index, %rows: vector<4xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
+func.decl @ggml_q8_0_bf16_products4(%gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>)
 
-// A finite pool walks the product of live records and output groups. Four
-// waves own four output features; each wave reuses weights over four routes.
-// Dispatch completion publishes the producer's entire table, and the owning
-// command keeps it immutable through gate/up and down. The count is an extent,
-// not a readiness flag for a concurrently running producer.
-func.def inline @expert_bucket_gate_body(%q8: i1, %q5: i1, %input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
-  %input, %tasks, %gate_weight, %up_weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
-  %tokens = config.get @flash_next.token_count : index
-  %features = index.constant 640 : index
-  %width = index.constant 2560 : index
-  %experts = index.constant 512 : index
-  %selected = index.constant 10 : index
-  %route_capacity = index.mul %tokens, %selected : index
-  %per_wave = index.constant 1 : index
-  %waves = index.constant 4 : index
-  %per_group = index.mul %waves, %per_wave : index
-  %bound, %groups, %end = func.call @linear_expert_work4(%tokens, %selected, %experts, %features, %per_group, %tasks) : (index, index, index, index, index, buffer) -> (index, index, index)
-  %worker = kernel.workgroup.id<x> : index
-  %workers = index.constant 1280 : index
-  %wave = kernel.subgroup.id : index
-  %within = index.mul %wave, %per_wave : index
-  %lane = kernel.subgroup.lane.id : index
-  %stride = index.constant 32 : index
-  %gated = scalar.constant true : i1
-  scf.for %work = [%worker to %end step %workers] {
-    %banks = func.call pure @flash_next_expert_slots() : () -> (index)
-    %expert, %feature, %live, %routes = func.call @linear_expert_tile4(%work, %bound, %groups, %per_group, %within, %banks, %tasks) : (index, index, index, index, index, index, buffer) -> (index, index, index, vector<4xi32>)
-    %row = index.madd %expert, %features, %feature : index
-    %slot_count = vector.splati 10 : vector<4xi32>
-    %rows = vector.divui %routes, %slot_count : vector<4xi32>
-    %gate_partial, %up_partial = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
-      %gate = func.call @ggml_q8_0_bf16_rows_partial(%tokens, %width, %rows, %live, %row, %lane, %stride, %input, %gate_weight) : (index, index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
-      %up = func.call @ggml_q8_0_bf16_rows_partial(%tokens, %width, %rows, %live, %row, %lane, %stride, %input, %up_weight) : (index, index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
-      scf.yield %gate, %up : vector<4xf32>, vector<4xf32>
-    } else {
-      %gate, %up = func.call @flash_next_qk_pair_rows_partial(%q5, %tokens, %width, %rows, %live, %row, %lane, %stride, %input, %gate_weight, %up_weight) : (i1, index, index, vector<4xi32>, index, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
-      scf.yield %gate, %up : vector<4xf32>, vector<4xf32>
-    }
-    func.call @linear_expert_publish4(%gated, %per_wave, %route_capacity, %features, %feature, %live, %routes, %gate_partial, %up_partial, %output) : (i1, index, index, index, index, index, vector<4xi32>, vector<4xf32>, vector<4xf32>, buffer)
-  }
-  func.return
+template.decl @linear.expert.products4(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>)
+
+template.def<@linear.expert.products4> device @flash_next_q8_products(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) where [eq(%format, 0)] {
+  %first, %second = func.call @ggml_q8_0_bf16_products4(%gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+  template.return %first, %second : vector<4xf32>, vector<4xf32>
 }
 
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_gate_up_q4k(%neural_enabled: i1) {
-  %workers = index.constant 1280 : index
-  %threads = index.constant 128 : index
-  %c1 = index.constant 1 : index
-  %c0_index = index.constant 0 : index
-  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
-  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
-  %q8 = scalar.constant false : i1
-  %q5 = scalar.constant false : i1
-  func.call @expert_bucket_gate_body(%q8, %q5, %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
-  kernel.return
+// Q5_1 down shares the activation load and affine sum across two channels.
+template.def<@linear.expert.products4> device @flash_next_q51_products(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) where [eq(%format, 1)] {
+  %row = index.madd %slot, %outputs, %channel : index
+  %first, %second = func.call @flash_next_q51_output_pair_partial(%capacity, %inputs, %rows, %live, %row, %lane, %lanes, %input, %weight) : (index, index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+  template.return %first, %second : vector<4xf32>, vector<4xf32>
 }
 
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_gate_up_q5k(%neural_enabled: i1) {
+template.def<@linear.expert.products4> device @flash_next_k_products(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) where [range(%format, 2, 3)] {
+  %q5k = index.constant 3 : index
+  %q5 = index.cmp eq, %format, %q5k : index
+  %row = index.madd %slot, %outputs, %channel : index
+  %gate, %upper = func.call @flash_next_qk_pair_rows_partial(%q5, %capacity, %inputs, %rows, %live, %row, %lane, %lanes, %input, %weight, %up) : (i1, index, index, vector<4xi32>, index, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+  template.return %gate, %upper : vector<4xf32>, vector<4xf32>
+}
+
+// The launch supplies an exact format to specialize the tile before
+// entering the shared traversal. Only Q5_1 pairs two down channels.
+template.decl pure @flash_next.channels_per_wave(%format: index) -> (index)
+
+template.def<@flash_next.channels_per_wave> pure @q8_channels(%format: index) -> (index) where [eq(%format, 0)] {
+  %channels = index.constant 1 : index
+  template.return %channels : index
+}
+
+template.def<@flash_next.channels_per_wave> pure @q51_channels(%format: index) -> (index) where [eq(%format, 1)] {
+  %channels = index.constant 2 : index
+  template.return %channels : index
+}
+
+template.def<@flash_next.channels_per_wave> pure @q4k_channels(%format: index) -> (index) where [eq(%format, 2)] {
+  %channels = index.constant 1 : index
+  template.return %channels : index
+}
+
+template.def<@flash_next.channels_per_wave> pure @q5k_channels(%format: index) -> (index) where [eq(%format, 3)] {
+  %channels = index.constant 1 : index
+  template.return %channels : index
+}
+
+kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down(%neural_enabled: i1) {
   %workers = index.constant 1280 : index
   %threads = index.constant 128 : index
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
-  %q8 = scalar.constant false : i1
-  %q5 = scalar.constant true : i1
-  func.call @expert_bucket_gate_body(%q8, %q5, %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
-  kernel.return
-}
-
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_gate_up_q8(%neural_enabled: i1) {
-  %workers = index.constant 1280 : index
-  %threads = index.constant 128 : index
-  %c1 = index.constant 1 : index
-  %c0_index = index.constant 0 : index
-  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
-  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer) {
-  %q8 = scalar.constant true : i1
-  %q5 = scalar.constant false : i1
-  func.call @expert_bucket_gate_body(%q8, %q5, %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg) : (i1, i1, buffer, buffer, buffer, buffer, buffer)
-  kernel.return
-}
-
-func.def inline @expert_bucket_down_body(%q8: i1, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+} launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %gated = scalar.constant false : i1
   %tokens = config.get @flash_next.token_count : index
-  %features = index.constant 2560 : index
-  %width = index.constant 640 : index
+  %inputs = index.constant 640 : index
+  %outputs = index.constant 2560 : index
   %experts = index.constant 512 : index
   %selected = index.constant 10 : index
-  %route_capacity = index.mul %tokens, %selected : index
-  // Q5_1 shares activation loads and affine sums across two adjacent channels.
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %per_wave = scf.select %q8, %c1, %c2 : index
-  %waves = index.constant 4 : index
-  %per_group = index.mul %waves, %per_wave : index
-  %bound, %groups, %end = func.call @linear_expert_work4(%tokens, %selected, %experts, %features, %per_group, %tasks) : (index, index, index, index, index, buffer) -> (index, index, index)
-  %worker = kernel.workgroup.id<x> : index
-  %workers = index.constant 1280 : index
-  %wave = kernel.subgroup.id : index
-  %within = index.mul %wave, %per_wave : index
-  %lane = kernel.subgroup.lane.id : index
-  %stride = index.constant 32 : index
-  %gated = scalar.constant false : i1
-  scf.for %work = [%worker to %end step %workers] {
-    %banks = func.call pure @flash_next_expert_slots() : () -> (index)
-    %expert, %feature, %live, %routes = func.call @linear_expert_tile4(%work, %bound, %groups, %per_group, %within, %banks, %tasks) : (index, index, index, index, index, index, buffer) -> (index, index, index, vector<4xi32>)
-    %row = index.madd %expert, %features, %feature : index
-    %partial, %partial_next = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
-      %value = func.call @ggml_q8_0_bf16_rows_partial(%route_capacity, %width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>)
-      %c0_4xf32 = vector.splatf 0.0 : vector<4xf32>
-      scf.yield %value, %c0_4xf32 : vector<4xf32>, vector<4xf32>
-    } else {
-      %value, %next_value = func.call @flash_next_q51_output_pair_partial(%route_capacity, %width, %routes, %live, %row, %lane, %stride, %input, %weight) : (index, index, vector<4xi32>, index, index, index, index, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
-      scf.yield %value, %next_value : vector<4xf32>, vector<4xf32>
-    }
-    func.call @linear_expert_publish4(%gated, %per_wave, %route_capacity, %features, %feature, %live, %routes, %partial, %partial_next, %output) : (i1, index, index, index, index, index, vector<4xi32>, vector<4xf32>, vector<4xf32>, buffer)
-  }
-  func.return
-}
-
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down_q51(%neural_enabled: i1) {
-  %workers = index.constant 1280 : index
-  %threads = index.constant 128 : index
-  %c1 = index.constant 1 : index
-  %c0_index = index.constant 0 : index
-  %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
-  kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
-  %q8 = scalar.constant false : i1
-  func.call @expert_bucket_down_body(%q8, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer)
+  %banks = func.call pure @flash_next_expert_slots() : () -> (index)
+  %per_wave = template.apply<@flash_next.channels_per_wave>(%format) pure : (index) -> (index)
+  func.call @linear_expert_routed4(%format, %per_wave, %gated, %tokens, %selected, %experts, %banks, %inputs, %outputs, %tasks, %input, %weight, %weight, %output) : (index, index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
-kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_down_q8(%neural_enabled: i1) {
+kernel.def target(@flash_next_expert_bucket_wave32) @expert_bucket_gate_up(%neural_enabled: i1) {
   %workers = index.constant 1280 : index
   %threads = index.constant 128 : index
   %c1 = index.constant 1 : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
-  %q8 = scalar.constant true : i1
-  func.call @expert_bucket_down_body(%q8, %input_arg, %tasks_arg, %weight_arg, %output_arg) : (i1, buffer, buffer, buffer, buffer)
+} launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %up_arg: buffer, %output_arg: buffer) {
+  %input, %tasks, %weight, %up, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %up_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
+  %gated = scalar.constant true : i1
+  %tokens = config.get @flash_next.token_count : index
+  %inputs = index.constant 2560 : index
+  %outputs = index.constant 640 : index
+  %experts = index.constant 512 : index
+  %selected = index.constant 10 : index
+  %banks = func.call pure @flash_next_expert_slots() : () -> (index)
+  %per_wave = template.apply<@flash_next.channels_per_wave>(%format) pure : (index) -> (index)
+  func.call @linear_expert_routed4(%format, %per_wave, %gated, %tokens, %selected, %experts, %banks, %inputs, %outputs, %tasks, %input, %weight, %up, %output) : (index, index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
