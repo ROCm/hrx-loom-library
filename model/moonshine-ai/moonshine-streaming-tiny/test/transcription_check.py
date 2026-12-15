@@ -6,7 +6,7 @@
 
 The caller provisions runtime assets outside Bazel. The authored card and lock,
 built programs, server, and oracle inputs determine the test's cache identity.
-Each execution owns a fresh server and checks its complete output and shutdown.
+Each execution owns a fresh server and checks the exact transcript and shutdown.
 """
 
 import argparse
@@ -52,6 +52,22 @@ def transcribe(address, model, audio, content_type):
         return json.loads(payload)
     finally:
         connection.close()
+
+
+def check_transcript(response, expected):
+    """Returns the checked transcript, independent of per-request metrics."""
+    if not isinstance(response, dict) or "text" not in response:
+        raise AssertionError(f"unexpected transcription response: {response!r}")
+    if extra := response.keys() - {"text", "timings"}:
+        raise AssertionError(f"unexpected transcription fields: {sorted(extra)}")
+    if "timings" in response and not isinstance(response["timings"], dict):
+        raise AssertionError(
+            f"expected a timings object, received {response['timings']!r}"
+        )
+    text = response["text"]
+    if text != expected:
+        raise AssertionError(f"expected transcript {expected!r}, received {text!r}")
+    return text
 
 
 def main():
@@ -108,21 +124,19 @@ def main():
                 raise RuntimeError(
                     f"server failed before readiness:\n{log.read_text()}"
                 )
-            actual = transcribe(
+            response = transcribe(
                 urlsplit(f"http://{bound}"),
                 model_name,
                 audio,
                 reference["audio"]["content_type"],
             )
-            expected = {"text": reference["transcript"]["text"]}
-            if actual != expected:
-                raise AssertionError(f"expected {expected!r}, received {actual!r}")
+            text = check_transcript(response, reference["transcript"]["text"])
     # A successful transcript is published only after server retirement joins.
     result = {
         "model": str(model),
         "device": args.device,
         "audio_sha256": digest,
-        **actual,
+        "text": text,
     }
     with (output / "result.json").open("x", encoding="utf-8") as stream:
         json.dump(result, stream, indent=2)
