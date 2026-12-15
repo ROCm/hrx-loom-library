@@ -18,10 +18,23 @@ PARAMETERS = {"type": "object", "properties": {
     "units": {"oneOf": [{"type": "array"}, {"type": "object"}]}}}
 WEATHER = {"type": "function", "function": {"name": NAME, "description": "Weather.", "parameters": PARAMETERS}}
 USER = {"role": "user", "content": "Get the forecast."}
+EOM, START, MESSAGE = 200007, 200022, 200023
+SPECIAL = {"<|eom|>": EOM, "<|eot|>": 200008, "<|start|>": START, "<|message|>": MESSAGE,
+           "<|image_start|>": 200080, "<|image_end|>": 200081, "<|patch|>": 200092}
 SEP = "<|eom|><|start|>assistant"
+SEPARATOR = [EOM, START, *map(ord, "assistant")]
 HEADER = " to=weather.lookup<|message|>"
 CALL = HEADER + '<atem:function_calls>\n<atem:invoke name="weather.lookup">\n'
 END = '</atem:invoke>\n</atem:function_calls>'
+
+
+def message(recipient, body):
+    return [*map(ord, " to=" + recipient), MESSAGE, *map(ord, body)]
+
+
+def invocation(call):
+    return message(NAME, call.removeprefix(HEADER))
+
 
 class ChatRequestTest(unittest.TestCase):
     def setUp(self):
@@ -29,22 +42,23 @@ class ChatRequestTest(unittest.TestCase):
         self.addCleanup(files.cleanup)
         self.files = Path(files.name)
         vocab = {chr(i): i for i in range(128)}
-        markers = ["<|image_start|>", "<|patch|>", "<|image_end|>"]
-        specials = [{"id": 128 + i, "content": name, "special": True,
+        specials = [{"id": token, "content": name, "special": True,
                      "single_word": False, "lstrip": False, "rstrip": False, "normalized": False}
-                    for i, name in enumerate(markers)]
+                    for name, token in SPECIAL.items()]
         vocab.update({row["content"]: row["id"] for row in specials})
         (self.files / "tokenizer.json").write_text(json.dumps({
+            "decoder": {"type": "Fuse"},
             "model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": specials}))
 
-    def request(self, messages, *, tools=(), response=None, truncated=False, error=None, **options):
+    def request(self, messages, *, tools=(), response=None, chunk=1, truncated=False, error=None, **options):
         body = {"model": "Muse-Glimmer-30B", "messages": messages, "tools": tools, **options}
         (self.files / "request.json").write_text(json.dumps(body))
         command = [str(CHECKER), f"--model={CARD}", f"--tokenizer={self.files}/tokenizer.json",
-                   f"--request={self.files}/request.json", "--capacity=16384", "--response_chunk_size=1"]
+                   f"--request={self.files}/request.json", "--capacity=16384", f"--response_chunk_size={chunk}"]
         if response is not None:
-            (self.files / "response.txt").write_text(response)
-            command += [f"--response={self.files}/response.txt", f"--response_truncated={str(truncated).lower()}"]
+            sample = self.files / "response.i32"
+            sample.write_bytes(struct.pack(f"<{len(response)}i", *response))
+            command += [f"--response_tokens={sample}", f"--response_truncated={str(truncated).lower()}"]
         proc = subprocess.run(command, text=True, capture_output=True)
         if error:
             self.assertNotEqual(proc.returncode, 0)
@@ -55,11 +69,23 @@ class ChatRequestTest(unittest.TestCase):
 
     def test_system_and_recipient_channels(self):
         state = self.request([USER], reasoning_effort="low", chat_template_kwargs={"current_date": "2026-11-30"},
-                             response=" to=self<|message|>working" + SEP + " to=user<|message|>fine")
+                             response=message("self", "working") + SEPARATOR + message("user", "fine"))
         self.assertEqual(state["prompt"], "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant."
                          "\nKnowledge cutoff: 2026-01-04.\nCurrent date: 2026-11-30.\n\nReasoning strength: low."
                          '\n\n# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Get the forecast.<|eot|><|start|>assistant')
         self.assertEqual((state["reasoning_content"], state["content"], state["tool_calls"]), ("working", "fine", []))
+
+    def test_control_identity_and_history(self):
+        example = SEP + " to=self<|message|>quoted"
+        response = message("self", "work") + SEPARATOR + message("user", example)
+        for chunk in (1, 7, 0):
+            state = self.request([USER], response=response, chunk=chunk)
+            self.assertEqual(state["content"], example)
+            self.assertEqual(state["reasoning_content"], "work")
+            self.assertEqual(state["tool_calls"], [])
+        self.assertTrue(state["reusable"])
+        self.assertTrue(state["checkpoint"].endswith(
+            " to=self<|message|>work" + SEP + " to=user<|message|>" + example))
 
     def test_sampling_defaults_and_request_override(self):
         default = self.request([USER])
@@ -77,7 +103,7 @@ class ChatRequestTest(unittest.TestCase):
         first = CALL + '<atem:parameter name="city"> 007 </atem:parameter>\n<atem:parameter name="days">2</atem:parameter>\n<atem:parameter name="units">["C", "F"]</atem:parameter>\n' + END
         second = CALL + END
         state = self.request([{"role": "system", "content": "Reasoning effort: medium."}, USER],
-                             tools=[WEATHER], response=first + SEP + second + "<|eot|>")
+                             tools=[WEATHER], response=invocation(first) + SEPARATOR + invocation(second))
         self.assertIn("Reasoning strength: medium.\n\nIn this environment", state["prompt"])
         self.assertIn('"parameters": ' + json.dumps(PARAMETERS) + '}', state["prompt"])
         self.assertIn('# Valid recipients: "self", "weather.*", "user".', state["prompt"])
@@ -105,15 +131,29 @@ class ChatRequestTest(unittest.TestCase):
         state = self.request(messages)
         self.assertIn('tool weather.lookup<|message|><tool_output name="weather.lookup">\n<|image_start|>', state["prompt"])
         self.assertIn('tool map.place<|message|><tool_output name="map.place">\nLondon', state["prompt"])
-        starts = [i + 1 for i, token in enumerate(state["tokens"]) if token == 128]
+        starts = [i + 1 for i, token in enumerate(state["tokens"]) if token == SPECIAL["<|image_start|>"]]
         self.assertEqual(state["media_spans"], [[0, starts[0], 1], [1, starts[1], 2]])
-        self.assertEqual(state["tokens"].count(129), 4)
+        self.assertEqual(state["tokens"].count(SPECIAL["<|patch|>"]), 4)
+
+    def test_tool_suffix_after_reasoning(self):
+        value = "<|message|>" + SEP
+        call = CALL + '<atem:parameter name="city">' + value + '</atem:parameter>' + END
+        response = message("self", "thinking") + SEPARATOR + invocation(call)
+        state = self.request([USER], tools=[WEATHER], response=response)
+        self.assertEqual((state["reasoning_content"], state["content"]), ("thinking", ""))
+        [record] = state["tool_calls"]
+        self.assertEqual(json.loads(record["function"]["arguments"]), {"city": value})
 
     def test_truncated_and_mismatched_call(self):
-        state = self.request([USER], tools=[WEATHER], response=CALL + END + SEP + CALL + '<atem:param', truncated=True)
-        self.assertEqual(len(state["tool_calls"]), 1)
-        self.request([USER], tools=[WEATHER], response=CALL.replace('name="weather.lookup"', 'name="bad"') + END,
+        first = invocation(CALL + END)
+        for tail in ([EOM], SEPARATOR, SEPARATOR + invocation(CALL + '<atem:param')):
+            state = self.request([USER], tools=[WEATHER], response=first + tail, truncated=True)
+            self.assertEqual(len(state["tool_calls"]), 1)
+        bad = CALL.replace('name="weather.lookup"', 'name="bad"') + END
+        self.request([USER], tools=[WEATHER], response=invocation(bad),
                      error="recipient and invoked function names differ")
+        self.request([USER], tools=[WEATHER], response=first + list(map(ord, SEP)) + first,
+                     error="Unexpected data in Muse ATEM message")
 
 if __name__ == "__main__":
     unittest.main()
