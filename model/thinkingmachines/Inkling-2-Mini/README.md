@@ -66,6 +66,13 @@ a saved conversation. After a completed turn, the saved state already supplies
 the sampled stop token. The chat program consumes its textual marker before
 tokenizing the continuation.
 
+The [output policy](program/chat_output.cxx) reads the [publisher's token
+IDs](program/chat_tokens.h). After a model header, a thinking or text token
+opens that channel. A function name instead leaves the header at the start
+of the [tool parser's suffix](program/chat_tools.cxx). The invocation and
+end tokens bound its JSON, so a quoted `<|end_message|>` assembled from
+ordinary tokens stays inside the argument.
+
 The text service renders OpenAI function declarations into Inkling’s tool
 declaration message. One assistant turn can contain reasoning, visible text,
 and several named function calls. A tool result can identify its call by ID

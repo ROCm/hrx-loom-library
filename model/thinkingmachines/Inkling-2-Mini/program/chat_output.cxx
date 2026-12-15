@@ -1,81 +1,40 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-#include <loomcxx/predicate.h>
-#include <loomcxx/view.h>
-
-#include "motif/text/marker.h"
+#include "model/thinkingmachines/Inkling-2-Mini/program/chat_tokens.h"
+#include "program/text/output_controls.h"
 
 namespace {
-
-using Buffer = loom::type::buffer<const unsigned char>;
-using Offset = loom::type::offset;
-
-enum Channel : long long { Hidden = 0, Content = 1, Reasoning = 2 };
-
-struct Delimiter {
-  // Positive bytes consume framing, zero waits for more, and -1 is ordinary text.
-  long long length;
-  // Channel for the text following the consumed bytes.
-  long long channel;
-};
-
-[[loom::inline]] static Delimiter match(Delimiter found, Buffer response, Offset cursor, Offset available, bool streaming, const unsigned char* spelling, Channel channel) {
-  if (found.length >= 0) return found;
-  auto marker = loom::buffer::root(spelling);
-  if (!text::marker::matches(response, cursor, marker, streaming)) return found;
-  Offset length = loom::buffer::length(marker);
-  if (available < length) return {0, found.channel};
-  return {loom::offset::cast<long long>(length), channel};
-}
-
+using namespace text::output;
+enum Channel : Size { Hidden, Content, Reasoning };
 }  // namespace
 
-struct OutputSpan {
-  // Destination of the bytes in [begin, end).
-  long long kind;
-  // First byte of this span in the decoded response.
-  long long begin;
-  // Cursor for the next call.
-  long long end;
-  // Channel in effect at that cursor.
-  long long state;
-};
+// Inkling emits a model header followed by either a channel token or a
+// function name. Keep the header until one more token decides who owns it.
+Span text_output_next_v2(Bytes response, Size previous, Size state, int phase,
+                         Bytes records) {
+  const Size length = loom::offset::cast<Size>(loom::buffer::length(response));
+  const Controls controls{records, 0};
+  if (!controls.count()) return {state, previous, length, state};
+  const Control token = controls[0];
+  if (previous < token.begin) return {state, previous, token.begin, state};
 
-// A streaming prefix such as "<|con" may still become framing. On completion
-// the same bytes belong to the open channel. Complete markers are prefix-free.
-OutputSpan text_output_next_v2(Buffer response, long long previous, long long state, int phase) {
-  const Offset size = loom::buffer::length(response);
-  const long long length = loom::offset::cast<long long>(size);
-  // The service passes the cursor returned for the preceding response prefix.
-  loom::assume(previous >= 0);
-  if (previous >= length) return {Hidden, previous, previous, state};
-  const Offset cursor = loom::offset::cast(previous);
-  auto bytes = loom::buffer::view<loom::type::dynamic>(response, {loom::index::cast(size)});
-  if (bytes[previous] == '<') {
-    const Offset available = size - cursor;
-    const bool streaming = phase == 0;
-    Delimiter marker{-1, state};
-    if (state == Hidden) {
-      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|message_model|>"), Hidden);
-      if (marker.length > 0) {
-        const long long after = previous + marker.length;
-        loom::assume(after >= 0);  // match consumed bytes inside the response.
-        // A name following the header belongs to the tool decoder. Its input
-        // starts at the header, even when the name arrives in a later chunk.
-        if (after < length) {
-          if (bytes[after] != '<') return {Hidden, previous, previous, state};
-        } else if (streaming) {
-          return {Hidden, previous, previous, state};
-        }
+  Size next = state;
+  if (token.id == inkling::EndMessage) {
+    next = Hidden;
+  } else if (state == Hidden) {
+    if (token.id == inkling::MessageModel) {
+      if (token.end == length) {
+        if (phase == 0) return {Hidden, previous, previous, state};
+      } else if (controls.count() == 1 || controls[1].begin != token.end) {
+        // The tool parser receives the whole frame, including this header.
+        return {Hidden, previous, previous, state};
       }
-      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_thinking|>"), Reasoning);
-      marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_text|>"), Content);
+    } else if (token.id == inkling::ContentThinking) {
+      next = Reasoning;
+    } else if (token.id == inkling::ContentText) {
+      next = Content;
     }
-    marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|end_message|>"), Hidden);
-    marker = match(marker, response, cursor, available, streaming, loom::buffer::constant("<|content_model_end_sampling|>"), Hidden);
-    if (marker.length >= 0) return {Hidden, previous, previous + marker.length, marker.channel};
   }
-  const auto end = text::bytes::find(response, cursor + Offset{1}, '<');
-  return {state, previous, loom::offset::cast<long long>(end), state};
+  return {Hidden, previous, token.end, next};
 }

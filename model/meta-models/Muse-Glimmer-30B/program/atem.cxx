@@ -3,6 +3,8 @@
 
 #include "motif/text/marker.h"
 #include "model/meta-models/Muse-Glimmer-30B/program/atem.h"
+#include "model/meta-models/Muse-Glimmer-30B/program/chat_tokens.h"
+#include "program/text/output_controls.h"
 
 namespace muse {
 using namespace text::json;
@@ -194,6 +196,25 @@ struct Cursor {
   Size offset;
   // A token limit permits an incomplete final call.
   bool truncated;
+  // Message controls rebased to the tool suffix.
+  text::output::Controls controls;
+  // First control still owned by this parser.
+  Size index;
+
+  // Return the start of the consumed token, or -1 for a truncated tail.
+  // The message token ends a recipient. Other controls must be adjacent.
+  Size control(ChatToken expected) {
+    if (index == controls.count()) {
+      require(truncated, STR("Missing Muse ATEM message token"));
+      return -1;
+    }
+    const auto token = controls[index++];
+    require(token.id == expected &&
+                (expected == Message ? token.begin >= offset : token.begin == offset),
+            STR("Unexpected Muse ATEM message token"));
+    offset = token.end;
+    return token.begin;
+  }
 
   bool take(Bytes marker) {
     if (matches(source, offset, marker)) {
@@ -221,9 +242,11 @@ struct Cursor {
 };
 
 bool invocation(Cursor& input, Bytes schemas, Members tools, Writer& out, bool separator) {
-  Slice recipient;
-  if (!input.take(STR(" to=")) || !input.until(STR("<|message|>"), recipient)) return false;
-  Bytes name = bytes_range(input.source, recipient.begin, recipient.length);
+  if (!input.take(STR(" to="))) return false;
+  const Size begin = input.offset;
+  const Size message = input.control(Message);
+  if (message < 0) return false;
+  Bytes name = bytes_range(input.source, begin, message - begin);
   require(length(name) != 0, STR("Empty Muse ATEM recipient"));
   if (!input.take(STR("<atem:function_calls>"))) return false;
   input.space();
@@ -252,6 +275,11 @@ bool invocation(Cursor& input, Bytes schemas, Members tools, Writer& out, bool s
   if (!input.take(STR("</atem:invoke>"))) return false;
   input.space();
   if (!input.take(STR("</atem:function_calls>"))) return false;
+  input.space();
+  const Size end = input.index == input.controls.count()
+                       ? length(input.source)
+                       : input.controls[input.index].begin;
+  require(input.offset == end, STR("Unexpected data in Muse ATEM message"));
   args.put('}');
   if (separator) out.put(',');
   out.append(STR("{\"type\":\"function\",\"function\":{\"name\":"));
@@ -261,23 +289,20 @@ bool invocation(Cursor& input, Bytes schemas, Members tools, Writer& out, bool s
 }
 }  // namespace
 
-[[loom::symbol("muse.atem.parse")]] Bytes parse_calls(Bytes schemas, Bytes response, Size truncated) {
+[[loom::symbol("muse.atem.parse")]]
+Bytes parse_calls(Bytes schemas, Bytes response, Bytes records, Size truncated,
+                  Size origin) {
   if (length(response) == 0) return STR("[]");
   Members tools = members(schemas, 0, length(schemas));
-  Cursor input{response, 0, truncated != 0};
+  Cursor input{response, 0, truncated != 0, {records, origin}, 0};
   Writer out = writer(160);
   out.put('[');
   bool more = false;
   while (input.offset < length(response)) {
-    if (more && !input.take(STR("<|eom|><|start|>assistant"))) break;
+    if (more && (input.control(EndMessage) < 0 || input.control(Start) < 0 ||
+                 !input.take(STR("assistant")))) break;
     if (!invocation(input, schemas, tools, out, more)) break;
     more = true;
-    input.space();
-    if (matches(response, input.offset, STR("<|eot|>"))) {
-      input.offset += length(STR("<|eot|>")); input.space();
-      require(input.offset == length(response), STR("Unexpected text after ATEM turn ending"));
-      break;
-    }
   }
   out.put(']');
   return out.finish();

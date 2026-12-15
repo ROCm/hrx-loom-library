@@ -5,6 +5,7 @@
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,9 @@ STOP = "<|content_model_end_sampling|>"
 THOUGHT = "<|content_thinking|>"
 TEXT = "<|content_text|>"
 INVOKE = "<|content_invoke_tool_json|>"
+# Use the publisher IDs for framing and a tiny alphabet for ordinary text.
+SPECIAL = {MODEL: 200001, TEXT: 200004, STOP: 200006, "<|unused_200007|>": 200007,
+           THOUGHT: 200008, END: 200010, INVOKE: 200049}
 USER = {"role": "user", "content": "Inspect the records."}
 READ = {
     "type": "function",
@@ -47,6 +51,15 @@ def call(name, arguments):
     return MODEL + name + INVOKE + '{"name":"' + name + '","args":' + arguments + "}" + END
 
 
+def literal(text):
+    return [128 if char == "λ" else ord(char) for char in text]
+
+
+def invocation(name, arguments):
+    payload = '{"name":"' + name + '","args":' + arguments + "}"
+    return [SPECIAL[MODEL], *literal(name), SPECIAL[INVOKE], *literal(payload), SPECIAL[END]]
+
+
 def effort(level):
     return "<|message_system|>" + TEXT + "Thinking effort level: " + level + END
 
@@ -63,7 +76,13 @@ class ChatRequestTest(unittest.TestCase):
         self.tokenizer = self.directory / "tokenizer.json"
         vocab = {chr(index): index for index in range(128)}
         vocab["λ"] = 128
-        self.tokenizer.write_text(json.dumps({"model": {"type": "BPE", "vocab": vocab, "merges": []}}))
+        vocab.update(SPECIAL)
+        controls = [{"id": token, "content": name, "special": True, "normalized": False,
+                     "single_word": False, "lstrip": False, "rstrip": False}
+                    for name, token in SPECIAL.items()]
+        self.tokenizer.write_text(json.dumps({
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": controls}))
 
     def run_request(self, messages, tools=(), response=None, chunk=1, truncated=False, error=None, capacity=None, count_only=False, card=CARD, **options):
         request = self.directory / "request.json"
@@ -81,9 +100,9 @@ class ChatRequestTest(unittest.TestCase):
         if count_only:
             command.append("--count_only=true")
         if response is not None:
-            sample = self.directory / "response.txt"
-            sample.write_text(response)
-            command.append(f"--response={sample}")
+            sample = self.directory / "response.i32"
+            sample.write_bytes(struct.pack(f"<{len(response)}i", *response))
+            command.append(f"--response_tokens={sample}")
         result = subprocess.run(command, capture_output=True, text=True)
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -95,7 +114,9 @@ class ChatRequestTest(unittest.TestCase):
     def test_rendered_prompt_exact_fit_and_count_only(self):
         messages = [{"role": "user", "content": "λx " * 300}]
         prepared = self.run_request(messages)
-        expected = [128 if char == "λ" else ord(char) for char in prepared["prompt"]]
+        expected = [*literal("<|message_system|>"), SPECIAL[TEXT], *literal("Thinking effort level: 0.9"),
+                    SPECIAL[END], *literal("<|message_user|>"), SPECIAL[TEXT],
+                    *literal(messages[0]["content"]), SPECIAL[END]]
         self.assertEqual(prepared["tokens"], expected)
         self.assertEqual(self.run_request(messages, capacity=len(expected))["tokens"], expected)
         self.run_request(messages, capacity=len(expected) - 1, error="input exceeds the available context size")
@@ -128,7 +149,8 @@ class ChatRequestTest(unittest.TestCase):
 
     def test_streamed_calls_and_reasoning(self):
         args = json.dumps({"unexpected": 'a } "<|end_message|>"'}, separators=(",", ":"))
-        response = MODEL + THOUGHT + "Thinking." + END + call("read", args) + call("edit", "{}")
+        response = [SPECIAL[MODEL], SPECIAL[THOUGHT], *literal("Thinking."), SPECIAL[END],
+                    *invocation("read", args), *invocation("edit", "{}")]
         for chunk in (1, 7, 0):
             # The caller handles undeclared functions and unexpected arguments.
             state = self.run_request([USER], [READ], response, chunk)
@@ -139,16 +161,30 @@ class ChatRequestTest(unittest.TestCase):
             self.assertNotEqual(calls[0]["id"], calls[1]["id"])
             self.assertEqual(json.loads(calls[0]["function"]["arguments"]), json.loads(args))
 
-    def test_visible_invocation_spelling(self):
-        literal = MODEL + "read" + INVOKE + '{"name":"read","args":{}}'
-        state = self.run_request([USER], [READ], MODEL + TEXT + literal + END)
-        self.assertEqual(state["content"], literal)
-        self.assertEqual(state["tool_calls"], [])
+    def test_channels_and_literal_markers(self):
+        example = END + call("read", "{}")
+        response = [SPECIAL[MODEL], SPECIAL[THOUGHT], *literal("why λ"), SPECIAL[END],
+                    SPECIAL[MODEL], SPECIAL[TEXT], *literal("Blue"), 200007,
+                    *literal(example), SPECIAL[END]]
+        for chunk in (1, 7, 0):
+            state = self.run_request([USER], [READ], response, chunk)
+            self.assertEqual(state["reasoning_content"], "why λ")
+            self.assertEqual(state["content"], "Blue" + example)
+            self.assertEqual(state["tool_calls"], [])
+
+    def test_sampled_history_matches_the_echoed_assistant(self):
+        response = [SPECIAL[MODEL], SPECIAL[THOUGHT], *literal("why"), SPECIAL[END],
+                    SPECIAL[MODEL], SPECIAL[TEXT], *literal("Blue"), SPECIAL[END]]
+        state = self.run_request([USER], response=response)
+        self.assertTrue(state["reusable"])
+        assistant = {"role": "assistant", "reasoning_content": "why", "content": "Blue"}
+        replay = self.run_request([USER, assistant, USER])
+        self.assertTrue(replay["prompt"].startswith(state["checkpoint"] + STOP))
 
     def test_escaped_call_name_and_replayed_arguments(self):
         arguments = r'{"text":"a\u003cb"}'
         payload = r'{"na\u006de":"r\u0065ad","ar\u0067s":' + arguments + "}"
-        response = MODEL + "read" + INVOKE + payload + END
+        response = [SPECIAL[MODEL], *literal("read"), SPECIAL[INVOKE], *literal(payload), SPECIAL[END]]
         [parsed] = self.run_request([USER], [READ], response)["tool_calls"]
         self.assertEqual(parsed["function"], {"name": "read", "arguments": arguments})
         messages = [USER, {"role": "assistant", "tool_calls": [parsed]},
@@ -157,7 +193,7 @@ class ChatRequestTest(unittest.TestCase):
 
     def test_last_decoded_member_supplies_the_call(self):
         payload = r'{"name":"edit","args":{},"na\u006de":"read","\u0061rgs":{"text":"λ"}}'
-        response = MODEL + "read" + INVOKE + payload + END
+        response = [SPECIAL[MODEL], *literal("read"), SPECIAL[INVOKE], *literal(payload), SPECIAL[END]]
         [parsed] = self.run_request([USER], [READ], response, chunk=1)["tool_calls"]
         self.assertEqual(parsed["function"], {"name": "read", "arguments": '{"text":"λ"}'})
 
@@ -184,16 +220,20 @@ class ChatRequestTest(unittest.TestCase):
     def test_final_partial_delimiter(self):
         for channel, key, fragment in [(TEXT, "content", "Blue <|con"), (THOUGHT, "reasoning_content", "work<|end_")]:
             with self.subTest(channel=key):
-                state = self.run_request([USER], response=MODEL + channel + fragment, chunk=1, truncated=True)
+                response = [SPECIAL[MODEL], SPECIAL[channel], *literal(fragment)]
+                state = self.run_request([USER], response=response, chunk=1, truncated=True)
                 self.assertEqual(state[key], fragment)
                 self.assertEqual(state["tool_calls"], [])
 
     def test_partial_frame_and_invalid_calls(self):
-        raw = call("read", '{"a":"}{","z":7}')
-        for suffix in (raw[:12], raw[:-1], raw[:-len(END)-3]):
+        raw = invocation("read", '{"a":"}{","z":7}')
+        for suffix in (raw[:1], raw[:3], raw[:-1], raw[:-4]):
             state = self.run_request([USER], [READ], suffix, truncated=True)
             self.assertEqual(state["tool_calls"], [])
-        self.run_request([USER], [READ], raw.replace('{"name":"read"', '{"name":"edit"'),
+            state = self.run_request([USER], [READ], raw + suffix, truncated=True)
+            self.assertEqual(len(state["tool_calls"]), 1)
+        self.run_request([USER], [READ], raw[:-1] + literal(END), error="Incomplete Inkling tool invocation")
+        self.run_request([USER], [READ], [SPECIAL[MODEL], *literal("edit"), *raw[1 + len("read"):]],
                          error="header and invocation names differ")
         self.run_request([USER, {"role": "tool", "tool_call_id": "unknown", "content": "x"}],
                          [READ], error="Unknown Inkling tool_call_id")
