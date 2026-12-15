@@ -1,14 +1,16 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// Two independent layers retain two experts each and share two overflow
-// slots. Logical IDs rotate through 0, 255, 510. Check the bytes seen by
-// each route, including the last word of a partial transfer tile.
+// Two layers retain two experts each. Layer zero spills into the next
+// two slots, layer one into separate storage. Logical IDs rotate through
+// 0, 255, 510. Check even the last word of a partial transfer tile.
 func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
 
 func.decl @expert_cache_routes(%capacity: index, %tokens: index, %routes_per_token: index, %keys: index, %record_rows: index, %layer: index, %layers: index, %retained: index, %state: buffer, %ids: buffer, %grouped: i1, %ranks: buffer, %tasks: buffer)
 
 func.decl @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer)
+
+func.decl @expert_cache_fill_split(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer, %split: index, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer)
 
 func.decl @expert_cache_commit(%state: buffer)
 
@@ -66,13 +68,20 @@ kernel.def @fill() {
   %c1 = index.constant 1 : index
   %threads = index.constant 256 : index
   kernel.launch.config workgroups(%c3, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%state: buffer, %g: buffer, %u: buffer, %d: buffer, %a: buffer, %b: buffer, %c: buffer) {
+} launch(%layer: index, %state: buffer, %g: buffer, %u: buffer, %d: buffer, %a: buffer, %b: buffer, %c: buffer, %x: buffer, %y: buffer, %z: buffer) {
   %keys = index.constant 512 : index
   %slots = index.constant 6 : index
   %gate = index.constant 8192 : offset
   %up = index.constant 32784 : offset
   %down = index.constant 16384 : offset
-  func.call @expert_cache_fill(%keys, %slots, %gate, %up, %down, %state, %g, %u, %d, %a, %b, %c) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %c0 = index.constant 0 : index
+  %split = index.constant 4 : index
+  %single = index.cmp eq, %layer, %c0 : index
+  scf.if %single {
+    func.call @expert_cache_fill(%keys, %slots, %gate, %up, %down, %state, %g, %u, %d, %a, %b, %c) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    func.call @expert_cache_fill_split(%keys, %slots, %gate, %up, %down, %state, %g, %u, %d, %a, %b, %c, %split, %x, %y, %z) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer, buffer)
+  }
   kernel.return
 }
 
@@ -80,7 +89,7 @@ kernel.def @read() {
   %c4 = index.constant 4 : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c4, %c1, %c1) : index
-} launch(%live: index, %state: buffer, %ids: buffer, %tasks: buffer, %a: buffer, %b: buffer, %c: buffer, %output: buffer) {
+} launch(%layer: index, %live: index, %state: buffer, %ids: buffer, %tasks: buffer, %a: buffer, %b: buffer, %c: buffer, %output: buffer) {
   func.call @expert_cache_commit(%state) : (buffer)
   %lane = kernel.workitem.id<x> : index
   %active = index.cmp ult, %lane, %live : index
@@ -101,15 +110,20 @@ kernel.def @read() {
       scf.yield %key, %lane : i32, index
     }
     %value = index.cast %slot_word : i32 to index
-    %slot = index.assume %value [range(%value, 0, 5)] : index
+    %ordinal_slot = index.assume %value [range(%value, 0, 5)] : index
+    // Physical rows 0..3 are retained, 4..5 and 6..7 are the two tails.
+    %overflow = index.cmp uge, %ordinal_slot, %c4 : index
+    %shift = index.add %layer, %layer : index
+    %spill = index.add %ordinal_slot, %shift : index
+    %slot = scf.select %overflow, %spill, %ordinal_slot : index
     %route = index.assume %ordinal [range(%ordinal, 0, 3)] : index
-    %gate = buffer.view %a[%origin] : buffer -> view<6x2048xi32>
-    %up = buffer.view %b[%origin] : buffer -> view<6x8196xi32>
-    %down = buffer.view %c[%origin] : buffer -> view<6x4096xi32>
+    %gate = buffer.view %a[%origin] : buffer -> view<8x2048xi32>
+    %up = buffer.view %b[%origin] : buffer -> view<8x8196xi32>
+    %down = buffer.view %c[%origin] : buffer -> view<8x4096xi32>
     %result = buffer.view %output[%origin] : buffer -> view<4x3xi32>
-    %x = view.load %gate[%slot, 2047] : view<6x2048xi32> -> i32
-    %y = view.load %up[%slot, 8195] : view<6x8196xi32> -> i32
-    %z = view.load %down[%slot, 4095] : view<6x4096xi32> -> i32
+    %x = view.load %gate[%slot, 2047] : view<8x2048xi32> -> i32
+    %y = view.load %up[%slot, 8195] : view<8x8196xi32> -> i32
+    %z = view.load %down[%slot, 4095] : view<8x4096xi32> -> i32
     view.store %x, %result[%route, 0] : i32, view<4x3xi32>
     view.store %y, %result[%route, 1] : i32, view<4x3xi32>
     view.store %z, %result[%route, 2] : i32, view<4x3xi32>
@@ -128,12 +142,19 @@ command.def public @epochs() launch(%source: buffer, %ids: buffer, %directory: b
   %gate = index.constant 8192 : offset
   %up = index.constant 32784 : offset
   %down = index.constant 16384 : offset
-  %gate_bytes = index.scale %slots, %gate : index, offset -> offset
-  %up_bytes = index.scale %slots, %up : index, offset -> offset
-  %down_bytes = index.scale %slots, %down : index, offset -> offset
+  %total = index.add %slots, %c2 : index
+  %gate_bytes = index.scale %total, %gate : index, offset -> offset
+  %up_bytes = index.scale %total, %up : index, offset -> offset
+  %down_bytes = index.scale %total, %down : index, offset -> offset
   %a = buffer.alloca<global> align(16) %gate_bytes : buffer
   %b = buffer.alloca<global> align(16) %up_bytes : buffer
   %c = buffer.alloca<global> align(16) %down_bytes : buffer
+  %gate_at = index.scale %slots, %gate : index, offset -> offset
+  %up_at = index.scale %slots, %up : index, offset -> offset
+  %down_at = index.scale %slots, %down : index, offset -> offset
+  %gate_spill = buffer.view %a[%gate_at] : buffer -> view<2x2048xi32>
+  %up_spill = buffer.view %b[%up_at] : buffer -> view<2x8196xi32>
+  %down_spill = buffer.view %c[%down_at] : buffer -> view<2x4096xi32>
   %id_bytes = index.constant 16 : offset
   %layer_shift = index.constant 48 : offset
   %result_bytes = index.constant 64 : offset
@@ -157,8 +178,8 @@ command.def public @epochs() launch(%source: buffer, %ids: buffer, %directory: b
       %g = buffer.view %source[%x] : buffer -> view<512x2048xi32>
       %u = buffer.view %source[%y] : buffer -> view<512x8196xi32>
       %d = buffer.view %source[%z] : buffer -> view<512x4096xi32>
-      kernel.launch @fill(%state, %g, %u, %d, %a, %b, %c) : (view<4352xi8>, view<512x2048xi32>, view<512x8196xi32>, view<512x4096xi32>, buffer, buffer, buffer)
-      kernel.launch @read(%live, %state, %routes, %tasks, %a, %b, %c, %result) : (index, view<4352xi8>, view<4xi32>, buffer, buffer, buffer, buffer, view<16xi32>)
+      kernel.launch @fill(%layer, %state, %g, %u, %d, %a, %b, %c, %gate_spill, %up_spill, %down_spill) : (index, view<4352xi8>, view<512x2048xi32>, view<512x8196xi32>, view<512x4096xi32>, buffer, buffer, buffer, view<2x2048xi32>, view<2x8196xi32>, view<2x4096xi32>)
+      kernel.launch @read(%layer, %live, %state, %routes, %tasks, %a, %b, %c, %result) : (index, index, view<4352xi8>, view<4xi32>, buffer, buffer, buffer, buffer, view<16xi32>)
     }
   }
   command.return

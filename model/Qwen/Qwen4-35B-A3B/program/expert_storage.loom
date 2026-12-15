@@ -1,6 +1,10 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+template.decl pure @qwen_sparse.experts() -> (index, index, index)
+
+func.decl pure @expert_cache_overflow(%keys: index, %retained: index, %max_routes: index) -> (index)
+
 func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
 
 func.decl pure @linear_floating_expert_extent(%fp8: i1, %inputs: index, %outputs: index) -> (offset, offset, offset)
@@ -25,43 +29,45 @@ func.def public pure inline @qwen4_expert_extent() -> (offset) {
 }
 
 // Place the last N layers in mapped host RAM. Zero retention reads them
-// directly. A positive quota enables layer-local retention and shared spill.
+// directly. A positive quota enables layer-local retention and transient spill.
 config.def @qwen4.experts.host_layers = 0 : %value: index where [range(%value, 0, 40)]
 
 config.def @qwen4.experts.retained = 48 : %value: index where [range(%value, 0, 256)]
 
-func.def public pure inline @qwen4_expert_layout(%packet: index) -> (index, index, index, index, offset, offset, offset, offset) {
-  %host = config.get @qwen4.experts.host_layers : index
-  %retained = config.get @qwen4.experts.retained : index
-  %layers, %slots, %stride, %directories, %bank, %total = func.call pure @qwen4_cache_extent(%packet, %host, %retained) : (index, index, index) -> (index, index, offset, offset, offset, offset)
-  func.return %host, %layers, %retained, %slots, %stride, %directories, %bank, %total : index, index, index, index, offset, offset, offset, offset
-}
-
-// One directory per cached layer. Each of the three banks contains
-// layers * retained slots followed by one shared overflow. Bank sizes
-// and origins are byte offsets and can exceed a 32-bit index.
-func.def public pure inline @qwen4_cache_extent(%packet: index, %host: index, %retained: index) -> (index, index, offset, offset, offset, offset) {
+// Only the directories and retained slots carry information to the next
+// invocation. Bank sizes and origins are byte offsets and can exceed 4 GiB.
+func.def public pure inline @qwen4_cache_extent(%host: index, %retained: index) -> (index, offset, offset, offset, offset) {
   %c0 = index.constant 0 : index
   %cache = index.cmp ne, %retained, %c0 : index
   %layers = scf.select %cache, %host, %c0 : index
-  %selected = index.constant 8 : index
-  %keys = index.constant 256 : index
-  %live = index.min %packet, %keys : index
-  %demand = index.mul %live, %selected : index
-  %stride, %directories, %slots = func.call pure @expert_cache_extent(%keys, %layers, %retained, %demand) : (index, index, index, index) -> (offset, offset, index)
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %stride, %directories, %slots = func.call pure @expert_cache_extent(%keys, %layers, %retained, %c0) : (index, index, index, index) -> (offset, offset, index)
   %bytes = func.call pure @qwen4_expert_extent() : () -> (offset)
   %bank = index.scale %slots, %bytes : index, offset -> offset
   %c3 = index.constant 3 : index
   %payload = index.scale %c3, %bank : index, offset -> offset
   %total = index.add %directories, %payload : offset
-  func.return %layers, %slots, %stride, %directories, %bank, %total : index, index, offset, offset, offset, offset
+  func.return %layers, %stride, %directories, %bank, %total : index, offset, offset, offset, offset
+}
+
+// A command can schedule fewer tokens than the packet can hold. Bound
+// temporary storage by the routes reachable in that command alone.
+func.def public pure inline @qwen4_overflow_bytes(%tokens: index, %retained: index) -> (offset) {
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %routes = index.mul %tokens, %selected : index
+  %extra = func.call pure @expert_cache_overflow(%keys, %retained, %routes) : (index, index, index) -> (index)
+  %stride = func.call pure @qwen4_expert_extent() : () -> (offset)
+  %bytes = index.scale %extra, %stride : index, offset -> offset
+  func.return %bytes : offset
 }
 
 template.decl pure @qwen_sparse.expert_storage(%tokens: index) -> (index, offset, offset)
 
 template.def<@qwen_sparse.expert_storage> pure @qwen4_expert_storage(%tokens: index) -> (index, offset, offset) {
   %end = index.constant 40 : index
-  %host, %layers, %retained, %slots, %stride, %clear, %bank, %extent = func.call pure @qwen4_expert_layout(%tokens) : (index) -> (index, index, index, index, offset, offset, offset, offset)
+  %host = config.get @qwen4.experts.host_layers : index
+  %retained = config.get @qwen4.experts.retained : index
+  %layers, %stride, %clear, %bank, %extent = func.call pure @qwen4_cache_extent(%host, %retained) : (index, index) -> (index, offset, offset, offset, offset)
   %first = index.sub %end, %host : index
   template.return %first, %extent, %clear : index, offset, offset
 }
@@ -73,13 +79,13 @@ template.decl pure @qwen_sparse.expert.records(%tokens: index, %verification: in
 template.decl pure @qwen_sparse.expert.strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset)
 
 template.def<@qwen_sparse.expert.bounds> pure @qwen4_cache_bounds() -> (index, index) {
-  %keys = index.constant 256 : index
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %host = config.get @qwen4.experts.host_layers : index
+  %retained = config.get @qwen4.experts.retained : index
   %c0 = index.constant 0 : index
-  %host, %layers, %retained, %slots, %stride, %directories, %bank, %extent = func.call pure @qwen4_expert_layout(%keys) : (index) -> (index, index, index, index, offset, offset, offset, offset)
-  %active = index.cmp ne, %layers, %c0 : index
+  %active = index.cmp ne, %host, %c0 : index
   %quota = scf.select %active, %retained, %c0 : index
-  %bound = index.max %slots, %keys : index
-  template.return %quota, %bound : index, index
+  template.return %quota, %keys : index, index
 }
 
 config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]

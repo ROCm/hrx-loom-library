@@ -4,7 +4,7 @@
 // Routed experts in three immutable banks (gate, up, down). The
 // directory and the three destination banks survive between cohorts. Each
 // layer retains its own most recently used experts. Excess demand borrows
-// the same overflow space across all layers, including during prefill.
+// space after the retained slots or a separate transient bank per projection.
 //
 // Zero the directories once. Serialize users of the shared banks through
 // their final contraction. Route, fill, and consume are ordered dispatches.
@@ -18,17 +18,27 @@
 // encoding metadata. Bank bases and strides are 16-byte aligned.
 // Fill with 1D workgroups of 256 lanes. No atomics on host memory are needed.
 
+func.decl pure @expert_bank_slot(%physical: index, %slots: index, %split: index) -> (index, i1)
+
 func.decl @expert_routes_count(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %ids: buffer, %grouped: i1, %ranks: buffer, %counters: view<[%expert_count]xi32>)
 
 func.decl @expert_routes_publish(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %record_rows: index, %ids: buffer, %ranks: buffer, %tasks: buffer, %population_word: i32, %expert_word: i32)
 
-// Return the directory stride, all directory bytes, and the number of
-// physical slots. Each bank needs slots times its own packed stride.
-func.def public pure inline @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index) {
-  %c0 = index.constant 0 : index
+// A cohort can touch at most one slot per key, even with repeated routes.
+// Every demanded key beyond the retained quota needs one temporary slot.
+func.def public pure inline @expert_cache_overflow(%keys: index, %retained: index, %max_routes: index) -> (index) {
   %active = index.min %keys, %max_routes : index
   %capacity = index.max %retained, %active : index
   %extra = index.sub %capacity, %retained : index
+  func.return %extra : index
+}
+
+// Return the directory stride, all directory bytes, and the number of
+// physical slots. Pass zero routes for separately allocated overflow.
+// Each bank needs slots times its own packed stride.
+func.def public pure inline @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index) {
+  %c0 = index.constant 0 : index
+  %extra = func.call pure @expert_cache_overflow(%keys, %retained, %max_routes) : (index, index, index) -> (index)
   %enabled = index.cmp ne, %layers, %c0 : index
   %overflow = scf.select %enabled, %extra, %c0 : index
   %slots = index.madd %layers, %retained, %overflow : index
@@ -282,6 +292,13 @@ func.def inline @copy_expert_tile(%source: buffer, %destination: buffer, %key: i
 // Stride over missing tiles from one list of (logical key, physical slot)
 // pairs. An all-hit cohort never touches any of the source banks.
 func.def public inline @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer) {
+  func.call @expert_cache_fill_split(%keys, %slots, %gate_bytes, %up_bytes, %down_bytes, %state, %src_g, %src_u, %src_d, %dst_g, %dst_u, %dst_d, %slots, %dst_g, %dst_u, %dst_d) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer, buffer)
+  func.return
+}
+
+// Resolve the destination before copying the tile. Only the prefix
+// survives a change of cohort when the caller binds temporary spill banks.
+func.def public inline @expert_cache_fill_split(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer, %split: index, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer) {
   %worker = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
   %origin = index.constant 0 : offset
@@ -315,10 +332,14 @@ func.def public inline @expert_cache_fill(%keys: index, %slots: index, %gate_byt
     %key0 = index.cast %low : i32 to index
     %slot0 = index.cast %upper : i32 to index
     %key = index.assume %key0 [ge(%key0, 0), lt(%key0, %keys)] : index
-    %slot = index.assume %slot0 [ge(%slot0, 0), lt(%slot0, %slots)] : index
-    func.call @copy_expert_tile(%src_g, %dst_g, %key, %slot, %tile, %gate_bytes) : (buffer, buffer, index, index, index, offset)
-    func.call @copy_expert_tile(%src_u, %dst_u, %key, %slot, %tile, %up_bytes) : (buffer, buffer, index, index, index, offset)
-    func.call @copy_expert_tile(%src_d, %dst_d, %key, %slot, %tile, %down_bytes) : (buffer, buffer, index, index, index, offset)
+    %physical = index.assume %slot0 [ge(%slot0, 0), lt(%slot0, %slots)] : index
+    %slot, %temporary = func.call pure @expert_bank_slot(%physical, %slots, %split) : (index, index, index) -> (index, i1)
+    %gate_bank = scf.select %temporary, %spill_g, %dst_g : buffer
+    %up_bank = scf.select %temporary, %spill_u, %dst_u : buffer
+    %down_bank = scf.select %temporary, %spill_d, %dst_d : buffer
+    func.call @copy_expert_tile(%src_g, %gate_bank, %key, %slot, %tile, %gate_bytes) : (buffer, buffer, index, index, index, offset)
+    func.call @copy_expert_tile(%src_u, %up_bank, %key, %slot, %tile, %up_bytes) : (buffer, buffer, index, index, index, offset)
+    func.call @copy_expert_tile(%src_d, %down_bank, %key, %slot, %tile, %down_bytes) : (buffer, buffer, index, index, index, offset)
   }
   func.return
 }
