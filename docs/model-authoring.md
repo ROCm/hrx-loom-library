@@ -163,6 +163,36 @@ repository and literal importer options. A source importer using
 `$(location ...)` options cannot yet be projected to a portable card and fails
 analysis. The explicit mapping form can still describe such a composition.
 
+### Preserve special tokens in chat output
+
+Check the publisher's tokenizer before choosing how to split reasoning,
+answers, and tool calls. Qwen3.8's `<think>` and `</think>` are ordinary text,
+so its [chat program](../program/text/qwen3_8/chat.loom) uses the shorter
+callbacks. Those callbacks skip special tokens.
+
+When a boundary is a special token, keep the original tokenizer and extend
+both callbacks together. A v2 text service exports this pair.
+
+```text
+text_output_next_v2(response: buffer, cursor: i64, state: i64, phase: i32, controls: buffer) -> (i64, i64, i64, i64)
+text_parse_tools_v2(schemas: buffer, suffix: buffer, controls: buffer, truncated: i64, suffix_origin: i64) -> buffer
+```
+
+Each row in the borrowed `controls` buffer gives the start byte, exclusive
+end byte, and token ID as three little-endian `i64` values. Both offsets
+are absolute in `response`. When Inkling generates `why` followed by its
+`<|end_message|>` token, the row is `(3, 18, 200010)`. Publish the bytes
+before byte 3 on the current channel, then consume through byte 18 and
+close the message. Ordinary tokens spelling the same text produce no row.
+Test both cases with generated token IDs, since decoding to text first
+loses the distinction.
+
+The service consumes the terminal token itself and drops rows as the
+cursor advances. Leave the cursor at the start of a tool call so the tool
+parser receives the whole frame. Subtract `suffix_origin` from each byte
+offset to index `suffix`. Rebuild any packaged bytecode after changing the
+exports.
+
 ### Exercise the model
 
 Run the small program and numerical tests during iteration:
