@@ -5,6 +5,13 @@ chat formatting, request options, streaming output interpretation, and queued
 execution. Public exports follow the versioned `text_*_vN` ABI. Transport and
 request scheduling remain in the service runtime.
 
+For token-framed chat, [output_controls.h](output_controls.h) reads the
+service's ordered special-token spans without scanning generated text.
+`text_output_next_v2` sees the cumulative response and starts at the first
+pending control. `text_parse_tools_v2` receives only the unconsumed suffix.
+Constructing `Controls` with the suffix origin makes both offsets local to
+that buffer. The model assigns meaning to the IDs in its pinned vocabulary.
+
 Qwen and Inkling frame a request in their own chat formats, then call
 `text.input.prepare` with the rendered UTF-8, image markers, and available
 token capacity. The family supplies the byte lengths it prepended and consumed.

@@ -5,7 +5,8 @@
 #include <loomcxx/predicate.h>
 #include <loomcxx/view.h>
 
-#include "motif/text/marker.h"
+#include "model/thinkingmachines/Inkling-2-Mini/program/chat_tokens.h"
+#include "program/text/output_controls.h"
 #include "program/text/tool_calls.h"
 
 namespace inkling {
@@ -87,10 +88,6 @@ static Bytes declare_tools(Bytes schemas) {
 
 namespace {
 
-[[loom::inline]] static Size find_marker(Bytes source, Size start, Bytes marker) {
-  return loom::offset::cast<Size>(text::marker::find(source, at(start), marker, false));
-}
-
 bool space(Byte c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
 
 Size skip_space(Bytes source, Size position) {
@@ -98,34 +95,6 @@ Size skip_space(Bytes source, Size position) {
     ++position;
   }
   return position;
-}
-
-// Frame one JSON object before handing it to the validating JSON module.
-// A closing brace or Inkling marker inside a string is ordinary tool data.
-Size object_end(Bytes source, Size begin) {
-  Size depth = 0;
-  bool string = false, escaped = false;
-  Size i = begin;
-  do {
-    Byte c = byte(source, i);
-    if (string) {
-      if (escaped) {
-        escaped = false;
-      } else if (c == '\\') {
-        escaped = true;
-      } else if (c == '"') {
-        string = false;
-      }
-    } else if (c == '"') {
-      string = true;
-    } else if (c == '{' || c == '[') {
-      ++depth;
-    } else if (c == '}' || c == ']') {
-      --depth;
-    }
-    ++i;
-  } while (i < length(source) && depth > 0);
-  return depth == 0 ? i : -1;
 }
 
 }  // namespace
@@ -368,64 +337,38 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
   return out.finish();
 }
 
-[[loom::symbol("inkling.tools.parse")]] Bytes parse_calls(Bytes source,
-                                                          Size truncated) {
-  const Bytes model = LITERAL("<|message_model|>");
-  const Bytes invoke = LITERAL("<|content_invoke_tool_json|>");
-  const Bytes end = LITERAL("<|end_message|>");
-  const Bytes none = LITERAL("[]");
-  Size size = length(source);
-  // The output cursor consumes an ordinary reply. Only the remaining suffix
-  // reaches the tool decoder.
-  if (size == 0) {
-    return none;
-  }
+// Each invocation has three controls. The name and JSON lie between them,
+// so quoted delimiter spellings and nested objects need no separate scan.
+[[loom::symbol("inkling.tools.parse")]]
+Bytes parse_calls(Bytes source, Bytes records, Size truncated, Size origin) {
+  if (!length(source)) return LITERAL("[]");
+  const text::output::Controls controls{records, origin};
   Writer out = writer(64);
   out.put('[');
-  Size count = 0;
   Size position = 0;
-  while (position < size) {
-    Size start = find_marker(source, position, model);
-    if (start == size) {
-      break;
-    }
-    Size name_start = start + length(model);
-    Size marker = find_marker(source, name_start, LITERAL("<|"));
-    if (!text::marker::matches(source, at(marker), invoke, false)) {
-      Size stop = find_marker(source, marker, end);
-      if (stop == size) {
-        break;
-      }
-      position = stop + length(end);
-      continue;
-    }
-    Size body = skip_space(source, marker + length(invoke));
-    if (body == size && truncated) {
-      break;
-    }
-    require(body < size && byte(source, body) == '{',
+  Size index = 0;
+  while (position < length(source)) {
+    const bool complete = controls.count() - index >= 3;
+    if (!complete && truncated) break;
+    require(complete, LITERAL("Incomplete Inkling tool invocation"));
+    const auto header = controls[index++];
+    const auto invoke = controls[index++];
+    const auto terminator = controls[index++];
+    require(header.begin == position && header.id == MessageModel &&
+                invoke.id == InvokeToolJson && terminator.id == EndMessage,
+            LITERAL("Expected Inkling model, invocation, and end tokens"));
+    Members call = members(source, invoke.end, terminator.begin - invoke.end);
+    require(call.kind == kObject,
             LITERAL("Inkling tool invocation needs a JSON object"));
-    Size extent = object_end(source, body);
-    if (extent < 0 && truncated) {
-      break;
-    }
-    require(extent >= 0, LITERAL("unterminated Inkling tool invocation"));
-    Size stop = skip_space(source, extent);
-    bool terminated = text::marker::matches(source, at(stop), end, false);
-    if (!terminated && truncated) {
-      break;
-    }
-    require(terminated, LITERAL("Inkling tool invocation needs its message terminator"));
-    Members call = members(source, body, extent - body);
     Field key = lookup(source, call, LOOM_TEXT_JSON_KEY("name"));
     Field args = lookup(source, call, LOOM_TEXT_JSON_KEY("args"));
     require(key.type == kString && args.type == kObject,
             LITERAL("Inkling tool invocation requires a name and args object"));
     Bytes name = decoded(source, key.value);
-    require(compare(source, {name_start, marker - name_start}, name,
+    require(compare(source, {header.end, invoke.begin - header.end}, name,
                     {0, length(name)}) == 0,
             LITERAL("Inkling tool header and invocation names differ"));
-    if (count++) {
+    if (position) {
       out.put(',');
     }
     out.append(LITERAL("{\"type\":\"function\",\"function\":{\"name\":"));
@@ -433,7 +376,7 @@ void history_calls(Writer& out, Writer& names, Bytes source, Field calls,
     out.append(LITERAL(",\"arguments\":"));
     quote(out, source, args.value);
     out.append(LITERAL("}}"));
-    position = stop + length(end);
+    position = terminator.end;
   }
   out.put(']');
   return out.finish();

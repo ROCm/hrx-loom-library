@@ -26,4 +26,4 @@ The presets use the publisher’s defaults for chat. Requests sample at temperat
 
 Clients can send instructions with either the OpenAI `developer` or `system` role. Both produce Inkling’s `<|message_system|>` header at the message’s position in the conversation.
 
-The deployment tokenizer preserves Inkling’s message markers in the decoded stream so the service can distinguish reasoning, visible text, and function calls. The original model, quantized weights, deployment tokenizer, and optional adapter are distributed under Apache-2.0. [Tokenizer](https://huggingface.co/loom-fun/unsloth-Inkling-2-Mini-loom/blob/9b1eedd839ec3d648031f81256fd5fcdd4cf6c10/tokenizer.json)
+All presets use the [publisher’s tokenizer](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/c9d028302cd0f035fdf8e7e91f089a4ce94d2195/tokenizer.json). The chat program uses special token IDs to separate reasoning, visible text, and function calls. An answer can quote the same markers as ordinary text. The original model, quantized weights, tokenizer, and optional adapter are distributed under Apache-2.0.
