@@ -205,9 +205,9 @@ template.decl @gated_delta.update_128(%prior: vector<32xf32>, %query: vector<32x
 // Each four-lane cluster carries one state column across the complete
 // span, with 32 consecutive keys per lane. Preparation supplies -exp(A_log)
 // in the checkpoint's V-head order. The checkpoint also selects the K head.
-template.decl @flash_next.gdn_recur.body(%capacity: index, %verification: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer)
+template.decl @flash_next.gdn_recur.body(%capacity: index, %verification: index, %readout: i1, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer)
 
-template.def<@flash_next.gdn_recur.body> device @gdn_recur_body(%capacity: index, %verification: index, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
+template.def<@flash_next.gdn_recur.body> device @gdn_recur_body(%capacity: index, %verification: index, %readout: i1, %span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
   %span, %origins, %qkv, %norm, %alpha, %beta, %a, %bias, %state, %output = buffer.assume.noalias %span_arg, %origins_arg, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
   %value_heads, %value_channels, %qkv_channels, %groups = func.call pure @gdn_dimensions() : () -> (index, index, index, index)
   %columns_per_head = index.constant 4 : index
@@ -236,7 +236,6 @@ template.def<@flash_next.gdn_recur.body> device @gdn_recur_body(%capacity: index
     %bias_view = buffer.view %bias[%origin] : buffer -> view<[%value_heads]xf32>
     %state_view = buffer.view %state[%reader] : buffer -> view<[%value_heads]x128x128xf32>
     %write_state = buffer.view %state[%writer] : buffer -> view<[%value_heads]x128x128xf32>
-    %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%value_channels]xbf16>
     %thread = kernel.workitem.id<x> : index
     %lane = index.rem %thread, %c4 : index
     %local_column = index.div %thread, %c4 : index
@@ -286,7 +285,9 @@ template.def<@flash_next.gdn_recur.body> device @gdn_recur_body(%capacity: index
       %beta_denominator = scalar.addf %c1, %beta_exp : f32
       %beta_gate = scalar.divf %c1, %beta_denominator : f32
       %next, %output_value = template.apply<@gated_delta.update_128>(%old, %query_rows, %key_rows, %value, %decay, %beta_gate) : (vector<32xf32>, vector<32xf32>, vector<32xf32>, f32, f32, f32) -> (vector<32xf32>, f32)
-      scf.if %leader {
+      %writes = scalar.andi %leader, %readout : i1
+      scf.if %writes {
+        %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%value_channels]xbf16>
         %packed_output = scalar.fptrunc %output_value : f32 to bf16
         view.store %packed_output, %output_view[%token, %value_column] : bf16, view<[%capacity]x[%value_channels]xbf16>
       }
@@ -309,7 +310,8 @@ kernel.def @gdn_recur(%span_count: index) requires [#target.subgroup.size<32>] {
 } launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
   %capacity = config.get @flash_next.token_count : index
   %verification = config.get @flash_next.verification_width : index
-  template.apply<@flash_next.gdn_recur.body>(%capacity, %verification, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg) : (index, index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %readout = scalar.constant true : i1
+  template.apply<@flash_next.gdn_recur.body>(%capacity, %verification, %readout, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg) : (index, index, i1, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -320,10 +322,12 @@ kernel.def @gdn_recur_commit() requires [#target.subgroup.size<32>] {
   %span_capacity = config.get @flash_next.span_capacity : index
   %tiles, %workers = func.call pure @gdn_grid(%span_capacity, %units) : (index, index) -> (index, index)
   kernel.launch.config workgroups(%tiles, %workers, %c1) workgroup_size(%lanes, %c1, %c1) : index
-} launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer, %output_arg: buffer) {
+} launch(%span_arg: buffer, %origins_arg: buffer, %layer_origin: offset, %qkv_arg: buffer, %norm_arg: buffer, %alpha_arg: buffer, %beta_arg: buffer, %a_arg: buffer, %bias_arg: buffer, %state_arg: buffer) {
   %capacity = config.get @flash_next.token_count : index
   %verification = index.constant 0 : index
-  template.apply<@flash_next.gdn_recur.body>(%capacity, %verification, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %output_arg) : (index, index, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %unused = buffer.null : buffer
+  %readout = scalar.constant false : i1
+  template.apply<@flash_next.gdn_recur.body>(%capacity, %verification, %readout, %span_arg, %origins_arg, %layer_origin, %qkv_arg, %norm_arg, %alpha_arg, %beta_arg, %a_arg, %bias_arg, %state_arg, %unused) : (index, index, i1, buffer, buffer, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
