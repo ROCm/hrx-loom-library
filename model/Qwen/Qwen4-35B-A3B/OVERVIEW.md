@@ -11,6 +11,9 @@ Expert paging maps the banks in host RAM and retains a working set on the GPU.
 The UD-Q4_K_XL and UD-Q4_K_M presets keep the original mixed GGUF
 expert banks on the GPU. They use Q8_1 inputs for routed, vocabulary,
 and short dense dots. The service configuration also accepts BF16 inputs.
+The speculative presets prepare the original DFlash2 linear weights
+as tiled 8-bit groups. Set `dflash.linear.q8=false` in the service
+config to keep BF16 throughout the draft network.
 The ordinary presets require no draft checkpoint. Speculative presets use the
 same target and score its full vocabulary when verifying each proposal.
 

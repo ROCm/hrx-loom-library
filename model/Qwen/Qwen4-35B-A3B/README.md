@@ -43,6 +43,15 @@ direct answer. The sampling defaults are greedy. Each active session
 tracks its own speculative prefix and verifies proposals against
 the full target vocabulary. The kernels use 16-bit KV throughout.
 
+The DFlash2 presets load the original RadixArk BF16 checkpoint. With
+`dflash.linear.q8=true`, loading quantizes the draft linear weights to
+signed bytes with one F16 scale per 32 coefficients. Codebooks, norms,
+and convolution bases stay in BF16. Each wave dequantizes a tile for
+BF16 matrix operations. Eight waves share the reduction. Set this
+option to `false` in the selected service config to use the original
+BF16 weights and reduction. This choice affects proposal accuracy and
+speed. The verifier uses the same target weights in both modes.
+
 The DFlash2 presets score the first 65,536 ordinary IDs and all 33
 eligible special IDs for proposals. Set `qwen4.draft.leading_tokens`
 to 248044 in the service configuration to include every ordinary token.
