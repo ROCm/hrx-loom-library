@@ -1,6 +1,10 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+func.decl pure @tensor_matrix_wave32_row(%operand_width: index, %half: index, %element: index) -> (index)
+
 func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
 
 // The 24 KiB operand store is reused by the bounded gate transpose after the
@@ -20,34 +24,47 @@ func.def inline @stream_mix_stage_store(%stage: buffer, %row: index, %chunk: ind
   func.return
 }
 
-// A wave supplies a 16-row-aligned block and lane%16 separately. The XOR
-// permutation depends only on the lane, so every matrix row shares it. Both
-// half-waves receive the same K16 operand, as required by gfx11 wave32 WMMA.
-func.def inline @stream_mix_stage_fragment(%stage: buffer, %block_row: index, %lane: index, %first_chunk: index) -> (vector<16xi16>) {
+// Issue only the K chunks owned by this half-wave. The XOR permutation
+// is shared by all aligned 16-row blocks.
+func.def inline @stream_mix_stage_fragment(%operand_width: index, %stage: buffer, %block_row: index, %lane: index, %first_chunk: index) -> (vector<[%operand_width]xi16>) {
   %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
   %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
   %local = buffer.assume.memory_space<workgroup> %stage : buffer
   %view = buffer.view %local[%origin] : buffer -> view<384x32xi16>
   %row = index.add %block_row, %lane : index
   %row_pair = index.shrui %lane, %c1 : index
   %rotation = index.andi %row_pair, %c3 : index
-  %second_chunk = index.add %first_chunk, %c1 : index
-  %physical0 = index.xori %first_chunk, %rotation : index
-  %physical1 = index.xori %second_chunk, %rotation : index
-  %column0 = index.mul %physical0, %c8 : index
-  %column1 = index.mul %physical1, %c8 : index
-  %first = vector.load %view[%row, %column0] : view<384x32xi16> -> vector<8xi16>
-  %second = vector.load %view[%row, %column1] : view<384x32xi16> -> vector<8xi16>
-  %values = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
-  func.return %values : vector<16xi16>
+  %full_lane = kernel.subgroup.lane.id : index
+  %half = index.div %full_lane, %c16 : index
+  %compact = index.cmp eq, %operand_width, %c8 : index
+  %start = scf.select %compact, %half, %c0 : index
+  %chunk = index.add %first_chunk, %start : index
+  %physical = index.xori %chunk, %rotation : index
+  %column = index.mul %physical, %c8 : index
+  %first = vector.load %view[%row, %column] : view<384x32xi16> -> vector<8xi16>
+  %result = scf.if %compact -> (vector<[%operand_width]xi16>) {
+    %packet = vector.refine %first : vector<8xi16> -> vector<[%operand_width]xi16>
+    scf.yield %packet : vector<[%operand_width]xi16>
+  } else {
+    %other = index.xori %physical, %c1 : index
+    %other_column = index.mul %other, %c8 : index
+    %second = vector.load %view[%row, %other_column] : view<384x32xi16> -> vector<8xi16>
+    %both = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+    %packet = vector.refine %both : vector<16xi16> -> vector<[%operand_width]xi16>
+    scf.yield %packet : vector<[%operand_width]xi16>
+  }
+  func.return %result : vector<[%operand_width]xi16>
 }
 
 // Whole-block producers share 256 original weight rows across 128 tokens.
 // Both panel formats feed F32 accumulators, preserving the per-output
 // K32 visitation order while sharing decoded coefficients across the tile.
 func.def inline @stream_mix_wide_contract(%q8: i1, %hidden: index, %rank: index, %capacity: index, %first: index, %end: index, %channel_base: index, %input: buffer, %weight: buffer, %stage: buffer) -> (vector<16x8xf32>) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
   %origin = index.constant 0 : offset
   %block_bytes = index.constant 34 : offset
   %scale_bytes = index.constant 2 : offset
@@ -144,23 +161,23 @@ func.def inline @stream_mix_wide_contract(%q8: i1, %hidden: index, %rank: index,
         %local_row = index.madd %row_fragment, %c16, %wave_row : index
         %local_column = index.madd %column_fragment, %c16, %wave_column : index
         %input_block_row = index.add %local_row, %c256 : index
-        %lhs_bits = func.call @stream_mix_stage_fragment(%stage, %input_block_row, %sub_lane, %first_chunk) : (buffer, index, index, index) -> (vector<16xi16>)
-        %rhs_bits = func.call @stream_mix_stage_fragment(%stage, %local_column, %sub_lane, %first_chunk) : (buffer, index, index, index) -> (vector<16xi16>)
+        %lhs_bits = func.call @stream_mix_stage_fragment(%operand_width, %stage, %input_block_row, %sub_lane, %first_chunk) : (index, buffer, index, index, index) -> (vector<[%operand_width]xi16>)
+        %rhs_bits = func.call @stream_mix_stage_fragment(%operand_width, %stage, %local_column, %sub_lane, %first_chunk) : (index, buffer, index, index, index) -> (vector<[%operand_width]xi16>)
         %accumulator = vector.extract %partial[%ordinal] : vector<16x8xf32> -> vector<8xf32>
         %fragment = vector.fragment<init> %accumulator shape [%c16, %c16] : vector<8xf32>
         %updated = scf.if %q8 -> (vector<8xf32>) {
-          %lhs_values = vector.bitcast %lhs_bits : vector<16xi16> to vector<16xf16>
-          %rhs_values = vector.bitcast %rhs_bits : vector<16xi16> to vector<16xf16>
-          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<16xf16>
-          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<16xf16>
-          %result = vector.mma %lhs, %rhs, %fragment : vector<16xf16>, vector<16xf16>, vector<8xf32>
+          %lhs_values = vector.bitcast %lhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xf16>
+          %rhs_values = vector.bitcast %rhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xf16>
+          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<[%operand_width]xf16>
+          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<[%operand_width]xf16>
+          %result = vector.mma %lhs, %rhs, %fragment : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
           scf.yield %result : vector<8xf32>
         } else {
-          %lhs_values = vector.bitcast %lhs_bits : vector<16xi16> to vector<16xbf16>
-          %rhs_values = vector.bitcast %rhs_bits : vector<16xi16> to vector<16xbf16>
-          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<16xbf16>
-          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<16xbf16>
-          %result = vector.mma %lhs, %rhs, %fragment : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+          %lhs_values = vector.bitcast %lhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xbf16>
+          %rhs_values = vector.bitcast %rhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xbf16>
+          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<[%operand_width]xbf16>
+          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<[%operand_width]xbf16>
+          %result = vector.mma %lhs, %rhs, %fragment : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
           scf.yield %result : vector<8xf32>
         }
         %next = vector.insert %updated into %partial[%ordinal] : vector<8xf32>, vector<16x8xf32>
@@ -184,6 +201,7 @@ func.def inline @stream_mix_wide_contract(%q8: i1, %hidden: index, %rank: index,
 // allow a reciprocal approximation. Native BF16 keeps both original
 // operands and uses F32 division for the sigmoid.
 func.def public inline @linear_stream_mix128(%q8: i1, %capacity: index, %end: index, %hidden: index, %rank: index, %normalized_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
   %normalized, %input, %weight, %output = buffer.assume.noalias %normalized_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -231,7 +249,7 @@ func.def public inline @linear_stream_mix128(%q8: i1, %capacity: index, %end: in
             %ordinal = index.madd %row_fragment, %c4, %stream : index
             %dots = vector.extract %tile[%ordinal] : vector<16x8xf32> -> vector<8xf32>
             scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
-              %gate_token = index.madd %element, %c2, %lane_row : index
+              %gate_token = func.call pure @tensor_matrix_wave32_row(%operand_width, %lane_row, %element) : (index, index, index) -> (index)
               %value = vector.extract %dots[%element] : vector<8xf32> -> f32
               view.store %value, %gates[%stream, %gate_token, %gate_feature] : f32, view<4x16x65xf32>
             }

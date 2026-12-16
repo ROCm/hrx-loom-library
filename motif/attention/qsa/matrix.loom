@@ -1,3 +1,5 @@
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
 func.decl @sequence.kv_position_64(%logical_capacity: index, %map: buffer, %map_origin: offset, %position: index, %pool_capacity: index) -> (index)
 
 func.decl pure @qsa.cohort.id(%record: i32) -> (i32)
@@ -43,12 +45,19 @@ func.def inline @qsa.matrix.physical_blocks(%records: vector<4xi32>, %fallback: 
 // Issue the two contiguous K packets without consuming their values here.
 // An invisible member addresses published member zero; softmax owns visibility.
 func.def inline @qsa.matrix.stream_keys(%records: vector<4xi32>, %physical: vector<4xi32>, %pool: index, %arena: buffer, %key_base: offset, %head: index, %wave: index, %lane: index) -> (vector<16xbf16>, vector<16xbf16>) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
   %c4 = index.constant 4 : index
   %c16 = index.constant 16 : index
-  %r = index.rem %lane, %c16 : index
+  %physical_row = index.rem %lane, %c16 : index
+  %c8 = index.constant 8 : index
+  %pair = index.rem %physical_row, %c8 : index
+  %side = index.div %physical_row, %c8 : index
+  %logical = index.madd %pair, %c2, %side : index
+  %compact = index.cmp eq, %operand_width, %c8 : index
+  %r = scf.select %compact, %logical, %physical_row : index
   %slot = index.div %r, %c4 : index
   %member = index.rem %r, %c4 : index
   %record = vector.extract %records[%slot] : vector<4xi32> -> i32
@@ -171,6 +180,19 @@ func.def inline @qsa.matrix.output(%tokens: index, %heads: index, %query: index,
   func.return
 }
 
+// The cache and probability exchange carry a complete K16 packet. A
+// compact instruction consumes only the eight elements owned by this
+// half-wave. For replicated operands the slices are identical.
+func.def pure inline @qsa.matrix.operand(%width: index, %first: i1, %values: vector<16xbf16>) -> (vector<[%width]xbf16>) {
+  %tile = index.constant 16 : index
+  %offset = index.sub %tile, %width : index
+  %low = vector.slice %values[0] : vector<16xbf16> -> vector<[%width]xbf16>
+  %high = vector.slice %values[%offset] : vector<16xbf16> -> vector<[%width]xbf16>
+  %mask = vector.splat %first : vector<[%width]xi1>
+  %packet = vector.select %mask, %low, %high : vector<[%width]xbf16>
+  func.return %packet : vector<[%width]xbf16>
+}
+
 // Four adjacent queries share the same keys and values. For one KV
 // head, four sets of 8 or 12 query heads occupy two or three 16-row
 // matrix fragments. The fragment count specializes the register banks
@@ -181,6 +203,7 @@ func.def inline @qsa.matrix.output(%tokens: index, %heads: index, %query: index,
 // eight use its high and residual probabilities for PV. The next key
 // loads overlap softmax and PV. No second cache layout is required.
 func.def public inline @qsa.matrix.apply(%tokens: index, %heads: index, %begin: index, %length: index, %count: index, %descriptors: view<2052xi32>, %capacity: index, %pool: index, %pages: buffer, %map_origin: offset, %arena: buffer, %key_base: offset, %value_base: offset, %queries: buffer, %gates: buffer, %output: buffer) where [range(%heads, 16, 64), multiple_of(%heads, 8)] {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
   %head = kernel.workgroup.id<x> : index
   %wave = kernel.subgroup.id : index
   %lane = kernel.subgroup.lane.id : index
@@ -262,16 +285,20 @@ func.def public inline @qsa.matrix.apply(%tokens: index, %heads: index, %begin: 
   %first_key0, %first_key1 = func.call @qsa.matrix.stream_keys(%first_descriptors, %first_physical, %pool, %arena, %key_base, %head, %wave, %lane) : (vector<4xi32>, vector<4xi32>, index, buffer, offset, index, index, index) -> (vector<16xbf16>, vector<16xbf16>)
   %last_chunk = index.sub %count, %c4 : index
   %final_max, %final_sum, %last_descriptors, %last_physical, %last_key0, %last_key1, %lower_values, %upper_values = scf.for %chunk = [%c0 to %count step %c4](%maximum = %lowest : f32, %sum = %c0_f32 : f32, %records = %first_descriptors : vector<4xi32>, %physical = %first_physical : vector<4xi32>, %key_values0 = %first_key0 : vector<16xbf16>, %key_values1 = %first_key1 : vector<16xbf16>, %lower = %empty_scores : vector<[%fragments]x8xf32>, %upper = %empty_scores : vector<[%fragments]x8xf32>) -> (f32, f32, vector<4xi32>, vector<4xi32>, vector<16xbf16>, vector<16xbf16>, vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) {
-    %key0 = vector.fragment<lhs> %key_values0 shape [%tile, %tile] : vector<16xbf16>
-    %key1 = vector.fragment<lhs> %key_values1 shape [%tile, %tile] : vector<16xbf16>
+    %key0_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %key_values0) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+    %key0 = vector.fragment<lhs> %key0_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
+    %key1_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %key_values1) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+    %key1 = vector.fragment<lhs> %key1_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
 
     %tile_scores = scf.for %fragment = [%c0 to %fragments step %c1](%bank = %empty_scores : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>) unroll {
       %lower_query = vector.extract %lower_queries[%fragment] : vector<[%fragments]x16xbf16> -> vector<16xbf16>
       %upper_query = vector.extract %upper_queries[%fragment] : vector<[%fragments]x16xbf16> -> vector<16xbf16>
-      %query0 = vector.fragment<rhs> %lower_query shape [%tile, %tile] : vector<16xbf16>
-      %query1 = vector.fragment<rhs> %upper_query shape [%tile, %tile] : vector<16xbf16>
-      %half = vector.mma %key0, %query0, %initial : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %score = vector.mma %key1, %query1, %half : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %query0_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %lower_query) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+      %query0 = vector.fragment<rhs> %query0_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
+      %query1_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %upper_query) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+      %query1 = vector.fragment<rhs> %query1_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
+      %half = vector.mma %key0, %query0, %initial : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
+      %score = vector.mma %key1, %query1, %half : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
       %updated = vector.insert %score into %bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
       scf.yield %updated : vector<[%fragments]x8xf32>
     }
@@ -339,8 +366,10 @@ func.def public inline @qsa.matrix.apply(%tokens: index, %heads: index, %begin: 
 
     %masked_lower = func.call pure @qsa.matrix.mask_values(%raw_lower, %records) : (vector<4x4xi16>, vector<4xi32>) -> (vector<16xbf16>)
     %masked_upper = func.call pure @qsa.matrix.mask_values(%raw_upper, %records) : (vector<4x4xi16>, vector<4xi32>) -> (vector<16xbf16>)
-    %value0 = vector.fragment<lhs> %masked_lower shape [%tile, %tile] : vector<16xbf16>
-    %value1 = vector.fragment<lhs> %masked_upper shape [%tile, %tile] : vector<16xbf16>
+    %value0_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %masked_lower) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+    %value0 = vector.fragment<lhs> %value0_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
+    %value1_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %masked_upper) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+    %value1 = vector.fragment<lhs> %value1_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
     %lower_result, %upper_result = scf.for %fragment = [%c0 to %fragments step %c1](%lower_bank = %lower : vector<[%fragments]x8xf32>, %upper_bank = %upper : vector<[%fragments]x8xf32>) -> (vector<[%fragments]x8xf32>, vector<[%fragments]x8xf32>) unroll {
       %accumulator_0 = vector.extract %lower_bank[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
       %accumulator_1 = vector.extract %upper_bank[%fragment] : vector<[%fragments]x8xf32> -> vector<8xf32>
@@ -352,18 +381,20 @@ func.def public inline @qsa.matrix.apply(%tokens: index, %heads: index, %begin: 
       %low_first = vector.load %lows[%fragment, %c0, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
       %low_second = vector.load %lows[%fragment, %c1, %r, %c0] : view<[%fragments]x2x16x8xbf16> -> vector<8xbf16>
       %low_values = vector.concat<0> %low_first, %low_second : vector<8xbf16>, vector<8xbf16> -> vector<16xbf16>
-      %high = vector.fragment<rhs> %high_values shape [%tile, %tile] : vector<16xbf16>
-      %low = vector.fragment<rhs> %low_values shape [%tile, %tile] : vector<16xbf16>
+      %high_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %high_values) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+      %high = vector.fragment<rhs> %high_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
+      %low_packet = func.call pure @qsa.matrix.operand(%operand_width, %publisher, %low_values) : (index, i1, vector<16xbf16>) -> (vector<[%operand_width]xbf16>)
+      %low = vector.fragment<rhs> %low_packet shape [%tile, %tile] : vector<[%operand_width]xbf16>
 
       %scaled_0 = vector.mulf %accumulator_0, %scale : vector<8xf32>
       %init_0 = vector.fragment<init> %scaled_0 shape [%tile, %tile] : vector<8xf32>
-      %product_0 = vector.mma %value0, %high, %init_0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next_0 = vector.mma %value0, %low, %product_0 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %product_0 = vector.mma %value0, %high, %init_0 : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
+      %next_0 = vector.mma %value0, %low, %product_0 : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
 
       %scaled_1 = vector.mulf %accumulator_1, %scale : vector<8xf32>
       %init_1 = vector.fragment<init> %scaled_1 shape [%tile, %tile] : vector<8xf32>
-      %product_1 = vector.mma %value1, %high, %init_1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
-      %next_1 = vector.mma %value1, %low, %product_1 : vector<16xbf16>, vector<16xbf16>, vector<8xf32>
+      %product_1 = vector.mma %value1, %high, %init_1 : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
+      %next_1 = vector.mma %value1, %low, %product_1 : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
 
       %next_lower = vector.insert %next_0 into %lower_bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
       %next_upper = vector.insert %next_1 into %upper_bank[%fragment] : vector<8xf32>, vector<[%fragments]x8xf32>
