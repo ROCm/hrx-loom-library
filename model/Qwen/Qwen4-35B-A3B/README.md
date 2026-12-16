@@ -103,3 +103,5 @@ Every preset supports source and compiled provider packages. The
 targets for `chat` are `:source` and `:archive`. The other targets
 append the preset name with underscores in place of hyphens. The
 build assembles the programs without downloading checkpoint bytes.
+The [manual service tests](test/README.md#full-model-checks) run each
+built package against the assets of a provisioned preset.
