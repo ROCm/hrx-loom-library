@@ -19,9 +19,12 @@ compatibility tokenizer comes from the original Qwen checkpoint.
 | `q4-k-m` | Resident UD-Q4_K_M | 0 |
 | `q4-k-m-dflash2` | Resident UD-Q4_K_M | Up to 7 |
 
+Every preset requires a Loom SDK that supports token-based chat output and
+exports `prepare.host_parameter`. The runtime resolves imports in the
+shared preparation program before it selects expert placement. Only
+paged FP8 allocates expert banks in device-visible host RAM.
+
 For a 32 GiB GPU, fetch a paged FP8 or resident GGUF preset from the library root.
-Use a Loom SDK with support for device-visible host parameters
-and token-based chat output.
 
 ```sh
 loom-fetch model/Qwen/Qwen4-35B-A3B/model.json \
@@ -42,6 +45,12 @@ with `reasoning_effort`. Use `enable_thinking=false` to request a
 direct answer. The sampling defaults are greedy. Each active session
 tracks its own speculative prefix and verifies proposals against
 the full target vocabulary. The kernels use 16-bit KV throughout.
+
+In the fetched `model.json`, the preset names a variant. Its settings
+are under `variants[variant].services.chat.config`. In DFlash2 presets,
+`dflash.confidence_percent` defaults to 16. Each request keeps at least
+one guess when drafting and can verify a longer prefix if its cumulative
+confidence meets the threshold. Zero disables confidence trimming.
 
 The DFlash2 presets load the original RadixArk BF16 checkpoint. With
 `dflash.linear.q8=true`, loading quantizes the draft linear weights to

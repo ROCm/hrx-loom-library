@@ -29,4 +29,5 @@ their own tool replies. A third request checks reasoning and the final answer.
 Each conversation checks its own proposal and acceptance counts. The tests
 also verify whether the server placed parameters in host memory. The elastic
 device memory budget is 43 GiB for resident FP8 and 30 GiB for paged FP8 and
-GGUF. Paged FP8 requires device-visible host parameter support.
+GGUF. The [SDK requirements](../README.md#serve-the-text-model) apply to
+every preset, including resident models.
