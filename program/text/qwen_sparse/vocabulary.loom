@@ -106,8 +106,7 @@ kernel.def @flash_next_select_output_rows(%output_count: index) {
 // A device-sized worker pool traverses live query/vocabulary panels instead
 // of launching one workgroup for every reserved panel.
 // Sampling still observes the checkpoint's BF16 logit publication boundary.
-kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
-  %groups = index.constant 62080 : index
+func.def pure inline @vocabulary_workers(%groups: index, %units: index) -> (index) {
   %rows = func.call pure @flash_next_output_capacity() : () -> (index)
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
@@ -118,13 +117,17 @@ kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
   %padded = index.add %rows, %rounding : index
   %batches = index.div %padded, %batch_size : index
   %panels = index.mul %batches, %groups : index
-  %units = target.execution.unit.count : index
   %groups_per_unit = index.constant 32 : index
   %budget = index.mul %units, %groups_per_unit : index
   %workers = index.min %panels, %budget : index
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  func.return %workers : index
+}
+
+func.decl pure @dflash_domain() -> (index, index, index)
+
+func.decl pure @dflash_token_id(%column: index) -> (index)
+
+func.def inline @score_vocabulary(%draft: i1, %columns: index, %expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
   %rows = func.call pure @flash_next_output_capacity() : () -> (index)
   %worker = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
@@ -137,7 +140,7 @@ kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
   %tail = index.sub %batch_size, %c1 : index
   %padded = index.add %count, %tail : index
   %batches = index.div %padded, %batch_size : index
-  %groups = index.constant 62080 : index
+  %groups = index.div %columns, %c4 : index
   %panels = index.mul %batches, %groups : index
   scf.for %panel = [%worker to %panels step %workers] {
     %batch = index.div %panel, %groups : index
@@ -145,7 +148,13 @@ kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
     %first = index.mul %batch, %batch_size : index
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
-    %row = index.madd %group, %c4, %wave : index
+    %column = index.madd %group, %c4, %wave : index
+    %row = scf.if %draft -> (index) {
+      %id = func.call pure @dflash_token_id(%column) : (index) -> (index)
+      scf.yield %id : index
+    } else {
+      scf.yield %column : index
+    }
     %width, %heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
     %stride = index.constant 32 : index
     %part = template.apply<@qwen_sparse.dot>(%width, %batch_size, %batch_size, %first, %count, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
@@ -158,11 +167,51 @@ kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
         %live = index.cmp ult, %token, %count : index
         scf.if %live {
           %sum = vector.extract %sums[%ordinal] : vector<[%batch_size]xf32> -> f32
-          func.call @flash_next_store_logit(%expanded, %rows, %token, %row, %sum, %output) : (i1, index, index, index, f32, buffer)
+          scf.if %draft {
+            %origin = index.constant 0 : offset
+            %scores = buffer.view %output[%origin] : buffer -> view<[%rows]x[%columns]xbf16>
+            %packed = scalar.fptrunc %sum : f32 to bf16
+            view.store %packed, %scores[%token, %column] : bf16, view<[%rows]x[%columns]xbf16>
+          } else {
+            func.call @flash_next_store_logit(%expanded, %rows, %token, %row, %sum, %output) : (i1, index, index, index, f32, buffer)
+          }
         }
       }
     }
   }
+  func.return
+}
+
+kernel.def @flash_next_vocabulary() requires [#target.subgroup.size<32>] {
+  %columns = index.constant 248320 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %groups = index.div %columns, %c4 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @vocabulary_workers(%groups, %units) : (index, index) -> (index)
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %columns = index.constant 248320 : index
+  %draft = scalar.constant false : i1
+  func.call @score_vocabulary(%draft, %columns, %expanded, %epoch, %input, %weight, %output) : (i1, index, i1, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @flash_next_draft_vocabulary() requires [#target.subgroup.size<32>] {
+  %eligible, %columns, %parts = func.call pure @dflash_domain() : () -> (index, index, index)
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %groups = index.div %columns, %c4 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @vocabulary_workers(%groups, %units) : (index, index) -> (index)
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %eligible, %columns, %parts = func.call pure @dflash_domain() : () -> (index, index, index)
+  %draft = scalar.constant true : i1
+  %expanded = scalar.constant false : i1
+  func.call @score_vocabulary(%draft, %columns, %expanded, %epoch, %input, %weight, %output) : (i1, index, i1, buffer, buffer, buffer, buffer)
   kernel.return
 }
 

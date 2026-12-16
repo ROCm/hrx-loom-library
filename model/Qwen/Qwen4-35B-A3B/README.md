@@ -39,6 +39,12 @@ direct answer. The sampling defaults are greedy. Each active session
 tracks its own speculative prefix and verifies proposals against
 the full target vocabulary. The kernels use 16-bit KV throughout.
 
+The DFlash2 presets score the first 65,536 ordinary IDs and all 33
+eligible special IDs for proposals. Set `qwen4.draft.leading_tokens`
+to 248044 in the service configuration to include every ordinary token.
+The candidate selector receives the original token IDs in either case.
+A smaller set can reduce acceptance on text outside that vocabulary.
+
 ## Storage and execution
 
 The [expert storage plan](program/expert_storage.loom) selects resident or DRAM-backed experts. By default the [routed projections](program/experts.loom) use the native FP8 banks. To use the Q8_0 experts from UD-Q8_K_XL, add its first GGUF shard to the model parameters and set `qwen4.experts.q8_0` to `true`. The other parameters still come from the original checkpoints.
