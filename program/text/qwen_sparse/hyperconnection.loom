@@ -27,7 +27,7 @@ func.def pure inline @hc_dimensions() -> (index, index, index) {
   func.return %hidden, %rank, %channels : index, index, index
 }
 
-template.decl pure @qwen_sparse.hc.up.q8() -> (i1)
+template.decl pure @qwen_sparse.hc.projections.q8() -> (i1)
 
 func.decl @linear_stream_mix128(%q8: i1, %capacity: index, %end: index, %hidden: index, %rank: index, %normalized_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer)
 
@@ -50,7 +50,7 @@ kernel.def @hc_matrix_up(%active_rows: index) requires [#target.subgroup.size<32
   %capacity = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %capacity) : (buffer, index) -> (index)
   %hidden, %rank, %channels = func.call pure @hc_dimensions() : () -> (index, index, index)
-  %q8 = template.apply<@qwen_sparse.hc.up.q8>() pure : () -> (i1)
+  %q8 = template.apply<@qwen_sparse.hc.projections.q8>() pure : () -> (i1)
   func.call @linear_stream_mix128(%q8, %capacity, %end, %hidden, %rank, %normalized, %input, %weight, %output) : (i1, index, index, index, index, buffer, buffer, buffer, buffer)
   kernel.return
 }
@@ -188,6 +188,32 @@ kernel.def @hc_down(%active_rows: index) requires [#target.subgroup.size<32>] {
   kernel.return
 }
 
+func.def inline @hc_publish_down(%token: index, %row: index, %dot: f32, %lowrank: buffer, %injection: buffer) {
+  %hidden, %rank, %channels = func.call pure @hc_dimensions() : () -> (index, index, index)
+  %tokens = config.get @flash_next.token_count : index
+  %origin = index.constant 0 : offset
+  %is_projection = index.cmp ult, %row, %rank : index
+  %c1 = scalar.constant 1.0 : f32
+  %c2 = scalar.constant 2.0 : f32
+  %quarter = scalar.constant 0.25 : f32
+  %scaled = scalar.mulf %dot, %quarter : f32
+  %negative = scalar.negf %scaled : f32
+  %exponential = scalar.expf<afn> %negative : f32
+  %denominator = scalar.addf %c1, %exponential : f32
+  scf.if %is_projection {
+    %activated = scalar.divf %scaled, %denominator : f32
+    %packed = scalar.fptrunc %activated : f32 to bf16
+    %output = buffer.view %lowrank[%origin] : buffer -> view<[%tokens]x[%rank]xbf16>
+    view.store %packed, %output[%token, %row] : bf16, view<[%tokens]x[%rank]xbf16>
+  } else {
+    %injection_row = index.sub %row, %rank : index
+    %gate = scalar.divf %c2, %denominator : f32
+    %output = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
+    view.store %gate, %output[%token, %injection_row] : f32, view<[%tokens]x4xf32>
+  }
+  func.return
+}
+
 // Each wave owns one low-rank row or one of the four final injection rows.
 // Tokens share weight loads while retaining independent F32 accumulators
 // and the quarter-scaled SiLU/sigmoid publications.
@@ -211,9 +237,6 @@ func.def inline @hc_down_inject_body(%first: index, %end: index, %first_row: ind
     %row = index.add %first_row, %local_row : index
     %is_projection = index.cmp ult, %row, %rank : index
     %c0 = scalar.constant 0.0 : f32
-    %c1 = scalar.constant 1.0 : f32
-    %c2 = scalar.constant 2.0 : f32
-    %quarter = scalar.constant 0.25 : f32
     %partial = scf.if %is_projection -> (vector<[%c4]xf32>) {
       %value = template.apply<@qwen_sparse.dot>(%channels, %c4, %batch_size, %first, %end, %row, %lane, %wave_size, %normalized, %down_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%c4]xf32>)
       scf.yield %value : vector<[%c4]xf32>
@@ -261,21 +284,7 @@ func.def inline @hc_down_inject_body(%first: index, %end: index, %first_row: ind
         %live = index.cmp ult, %token, %end : index
         scf.if %live {
           %dot = vector.extract %dots[%ordinal] : vector<[%c4]xf32> -> f32
-          %scaled = scalar.mulf %dot, %quarter : f32
-          %negative = scalar.negf %scaled : f32
-          %exponential = scalar.expf<afn> %negative : f32
-          %denominator = scalar.addf %c1, %exponential : f32
-          scf.if %is_projection {
-            %activated = scalar.divf %scaled, %denominator : f32
-            %packed = scalar.fptrunc %activated : f32 to bf16
-            %output = buffer.view %lowrank[%origin] : buffer -> view<[%tokens]x[%rank]xbf16>
-            view.store %packed, %output[%token, %row] : bf16, view<[%tokens]x[%rank]xbf16>
-          } else {
-            %injection_row = index.sub %row, %rank : index
-            %gate = scalar.divf %c2, %denominator : f32
-            %output = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
-            view.store %gate, %output[%token, %injection_row] : f32, view<[%tokens]x4xf32>
-          }
+          func.call @hc_publish_down(%token, %row, %dot, %lowrank, %injection) : (index, index, f32, buffer, buffer)
         }
       }
     }
@@ -380,17 +389,85 @@ kernel.def @hc_down_inject(%active_rows: index) requires [#target.subgroup.size<
   kernel.return
 }
 
+// Eight waves span exactly one Q8_0 block per thread at width
+// 8192. Native BF16 panels and wider streams use the original
+// lane traversal since their partial sums have different boundaries.
+func.def pure inline @hc_packed_schedule() -> (i1, index, index, index) {
+  %hidden, %rank, %channels = func.call pure @hc_dimensions() : () -> (index, index, index)
+  %q8 = template.apply<@qwen_sparse.hc.projections.q8>() pure : () -> (i1)
+  %block_width = index.constant 8192 : index
+  %full = index.cmp eq, %channels, %block_width : index
+  %exchange = scalar.andi %q8, %full : i1
+  %streams = index.constant 4 : index
+  %rows = index.add %rank, %streams : index
+  %groups, %threads, %batch = scf.if %exchange -> (index, index, index) {
+    %size = index.constant 256 : index
+    %panel = index.constant 8 : index
+    scf.yield %rows, %size, %panel : index, index, index
+  } else {
+    %columns = index.div %rows, %streams : index
+    %size = index.constant 128 : index
+    %panel = func.call pure @hc_down_token_batch_size() : () -> (index)
+    scf.yield %columns, %size, %panel : index, index, index
+  }
+  func.return %exchange, %groups, %threads, %batch : i1, index, index, index
+}
+
+// Compute the scaled contributions in parallel, then exchange block
+// and token axes. Wave t accumulates token t in the same order as
+// the serial dot, lane + 32*k, before the same subgroup reduction.
+func.def inline @hc_down_exchange(%first: index, %end: index, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer) {
+  %hidden, %rank, %channels = func.call pure @hc_dimensions() : () -> (index, index, index)
+  %row = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = kernel.subgroup.id : index
+  %projection = index.cmp ult, %row, %rank : index
+  %stream = index.sub %row, %rank : index
+  %coordinate = scf.select %projection, %row, %stream : index
+  %weight = scf.select %projection, %down_weight, %injection_weight : buffer
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %batch = index.constant 8 : index
+  %stride = index.constant 256 : index
+  %capacity = config.get @flash_next.token_count : index
+  %size = index.min %capacity, %batch : index
+  %contributions = template.apply<@qwen_sparse.dot>(%channels, %batch, %size, %first, %end, %coordinate, %thread, %stride, %normalized, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+  %bytes = index.constant 8192 : offset
+  %origin = index.constant 0 : offset
+  %storage = buffer.alloca<workgroup> align(128) %bytes : buffer
+  %exchange = buffer.view %storage[%origin] : buffer -> view<8x8x32xf32>
+  scf.for %i = [%c0 to %batch step %c1] unroll schedule(linear) {
+    %term = vector.extract %contributions[%i] : vector<[%batch]xf32> -> f32
+    view.store %term, %exchange[%i, %wave, %lane] : f32, view<8x8x32xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %token = index.add %first, %wave : index
+  %live = index.cmp ult, %token, %end : index
+  scf.if %live {
+    %zero = scalar.constant 0.0 : f32
+    %partial = scf.for %k = [%c0 to %batch step %c1](%previous = %zero : f32) -> (f32) unroll schedule(recurrence) {
+      %term = view.load %exchange[%wave, %k, %lane] : view<8x8x32xf32> -> f32
+      %sum = scalar.addf %previous, %term : f32
+      scf.yield %sum : f32
+    }
+    %dot = kernel.subgroup.reduce<addf> %partial : f32
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      func.call @hc_publish_down(%token, %row, %dot, %lowrank, %injection) : (index, index, f32, buffer, buffer)
+    }
+  }
+  // A striding workgroup reuses this storage for its next token panel.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
 // Projection and injection share the checkpoint's weight format. The
 // workload counts live rows. Striding token panels bounds the grid at large
 // prefill capacities without issuing capacity-sized dispatches for decode.
 kernel.def @hc_down_inject_packed(%active_rows: index) requires [#target.subgroup.size<32>] {
-  %hidden, %rank, %channels = func.call pure @hc_dimensions() : () -> (index, index, index)
   %c1 = index.constant 1 : index
-  %c4 = index.constant 4 : index
-  %threads = index.constant 128 : index
-  %projection_groups = index.div %rank, %c4 : index
-  %groups = index.add %projection_groups, %c1 : index
-  %batch = func.call pure @hc_down_token_batch_size() : () -> (index)
+  %exchange, %groups, %threads, %batch = func.call pure @hc_packed_schedule() : () -> (i1, index, index, index)
   %tail = index.sub %batch, %c1 : index
   %padded = index.add %active_rows, %tail : index
   %panels = index.div %padded, %batch : index
@@ -402,13 +479,17 @@ kernel.def @hc_down_inject_packed(%active_rows: index) requires [#target.subgrou
   %first_row = index.constant 0 : index
   %tokens = config.get @flash_next.token_count : index
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
-  %batch = func.call pure @hc_down_token_batch_size() : () -> (index)
+  %exchange, %groups, %threads, %batch = func.call pure @hc_packed_schedule() : () -> (i1, index, index, index)
   %worker = kernel.workgroup.id<y> : index
   %workers = kernel.workgroup.count<y> : index
   %base = index.mul %worker, %batch : index
   %stride = index.mul %workers, %batch : index
   scf.for %first = [%base to %end step %stride] {
-    func.call @hc_down_inject_body(%first, %end, %first_row, %packed_injection, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : (index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
+    scf.if %exchange {
+      func.call @hc_down_exchange(%first, %end, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : (index, index, buffer, buffer, buffer, buffer, buffer)
+    } else {
+      func.call @hc_down_inject_body(%first, %end, %first_row, %packed_injection, %normalized, %down_weight, %injection_weight, %lowrank, %injection) : (index, index, index, i1, buffer, buffer, buffer, buffer, buffer)
+    }
   }
   kernel.return
 }
