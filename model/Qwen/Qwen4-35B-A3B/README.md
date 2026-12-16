@@ -46,6 +46,27 @@ direct answer. The sampling defaults are greedy. Each active session
 tracks its own speculative prefix and verifies proposals against
 the full target vocabulary. The kernels use 16-bit KV throughout.
 
+### Sampling and tool calls
+
+For thinking turns, [Qwen recommends](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8#best-practices)
+setting `temperature` to `1.0`, `top_p` to `0.95`, and `top_k` to `20`.
+These request fields and `seed` also work with DFlash2. This program
+does not apply presence, frequency, or repetition penalties.
+
+An agent can [keep polling a background job](https://github.com/QwenLM/Qwen4/issues/16)
+even with those sampling settings. When the caller knows the next turn
+only needs to report status or answer from a completed lookup, keep
+the tool catalog and set `"tool_choice": "none"` on that request.
+The target sampler excludes the token that opens a tool call. Omit
+the setting when work resumes. A completion notification can name
+the next step the user requested.
+
+The caller still owns tool authorization and progress tracking. Check
+the tool name, arguments, and result before repeating a call. A turn
+without tool calls can still give a wrong answer or run out of tokens.
+
+### GPU drafting
+
 In the fetched `model.json`, the preset names a variant. Its settings
 are under `variants[variant].services.chat.config`. In DFlash2 presets,
 `dflash.confidence_percent` defaults to 16. Each request keeps at least
@@ -66,6 +87,11 @@ eligible special IDs for proposals. Set `qwen4.draft.leading_tokens`
 to 248044 in the service configuration to include every ordinary token.
 The candidate selector receives the original token IDs in either case.
 A smaller set can reduce acceptance on text outside that vocabulary.
+
+DFlash2 uses the selected target's token embeddings and output head.
+Changing the target recipe can change both the proposals and their
+acceptance. Compare the time per verification round and the tokens
+emitted per round when interpreting speculative decode rates.
 
 ## Checkpoints and arithmetic
 
