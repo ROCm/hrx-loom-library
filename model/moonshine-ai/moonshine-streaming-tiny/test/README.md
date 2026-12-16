@@ -14,22 +14,24 @@ requirement; the AMDGPU execution profile owns device selection.
 HTTP server. Bazel supplies the card, acquisition lock, providers, checker,
 server, test helpers, and small PCM/reference files. The caller supplies runtime
 assets through `LOOM_MODEL_ASSETS`; full checkpoints never enter action inputs,
-runfiles, or retained test outputs. The two `transcription_*_test` targets use
-normal Bazel caching. They are explicit `manual` targets because their runner
-needs provisioned assets and an AMDGPU device.
+runfiles, or retained test outputs. The `transcription_source_test` and
+`transcription_archive_test` targets use normal Bazel caching. They are explicit
+`manual` targets because their runner needs provisioned assets and an AMDGPU device.
 The [developer workflow](../README.md) shows asset provisioning and full-service
 invocation; the [shared development guide](../../../../docs/development.md#build-and-check)
 owns ordinary component tests and benchmarks.
 
 Source and archive cases use the same exact reference. The checker
 verifies the input PCM digest, uploads the audio with deliberately odd HTTP
-chunk boundaries, and checks the exact transcript. It joins normal server
-retirement before publishing success. Bazel test outputs retain server
-diagnostics and `result.json` with the model path, device, observed audio digest,
-and checked text. A failed request or shutdown leaves diagnostics without a
-successful result. The outer
-runner or operator owns interruption and hang detection; valid native work has
-no arbitrary per-request timer.
+chunk boundaries, and compares the JSON `text` field verbatim. Some SDKs also
+return a `timings` object. The checkpoint-free `transcription_check_test` covers
+both response shapes, malformed metadata, and transcript mismatches.
+
+The checker waits for the server to shut down before publishing success.
+Bazel retains server diagnostics and a `result.json` containing the model path,
+device, observed audio digest, and checked text. Request timings stay out of
+this result. A failed request or shutdown leaves diagnostics without a successful
+result. The outer runner or operator owns interruption and hang detection.
 
 The acquisition lock is a trusted cache identity for provisioned weights and
 tokenizers. Tests do not verify those bytes. Updating the lock, model card,

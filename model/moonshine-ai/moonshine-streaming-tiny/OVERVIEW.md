@@ -65,8 +65,14 @@ curl --fail-with-body -H 'Expect:' \
   -F 'file=@recording.pcm;headers="Content-Type: audio/pcm;rate=16000;channels=1"'
 ```
 
-The reference recording produces
-`{"text":"Good day, streaming speech should remain clear when the listener interrupts."}`.
+The JSON response's `text` field contains the reference transcript.
+
+> Good day, streaming speech should remain clear when the listener interrupts.
+
+SDKs that report request metrics also include a `timings` object. Add
+`-F response_format=text` to the upload command for just the transcript in the
+response body.
+
 Replace `recording.pcm` with your own PCM recording for another transcription.
 For Windows PowerShell, the
 [walkthrough](https://rocm.github.io/hrx-system/loom/serving/workflows/fetch-and-serve/#transcribe-a-recording)
