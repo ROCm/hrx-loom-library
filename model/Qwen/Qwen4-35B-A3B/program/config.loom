@@ -1,10 +1,52 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+// Checkpoint recipes. 0 uses the native Qwen tensors, 1 selects Unsloth
+// UD-Q4_K_XL, and 2 selects UD-Q4_K_M. The model card pins each revision.
+config.def @qwen4.checkpoint = 0 : %value: index where [range(%value, 0, 2)]
+
+// Q8_1 input codes for routed, short dense and vocabulary dots.
+// This is a numerical policy for GGUFs. KV and state never use it.
+config.def @qwen4.activations.q8_1 = false : i1
+
+func.def public pure inline @qwen4_gguf() -> (i1) {
+  %recipe = config.get @qwen4.checkpoint : index
+  %native = index.constant 0 : index
+  %packed = index.cmp ne, %recipe, %native : index
+  func.return %packed : i1
+}
+
+// Dense matrices retain either two bytes per coefficient or a 34-byte
+// Q8_0 record per 32 coefficients. Prepared BF16 panels have the same
+// extent as their row-major sources.
+func.def public pure inline @qwen4_projection_bytes(%elements: index) -> (index) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %c32 = index.constant 32 : index
+  %q8 = index.constant 34 : index
+  %bf16 = index.constant 64 : index
+  %stride = scf.select %gguf, %q8, %bf16 : index
+  %blocks = index.div %elements, %c32 : index
+  %bytes = index.mul %blocks, %stride : index
+  func.return %bytes : index
+}
+
+// GGML type IDs for the input and output token tables respectively.
+func.def public pure inline @qwen4_token_formats() -> (index, index) {
+  %recipe = config.get @qwen4.checkpoint : index
+  %m = index.constant 2 : index
+  %medium = index.cmp eq, %recipe, %m : index
+  %iq4_nl = index.constant 20 : index
+  %q5_k = index.constant 13 : index
+  %q6_k = index.constant 14 : index
+  %q8_0 = index.constant 8 : index
+  %embedding = scf.select %medium, %q5_k, %iq4_nl : index
+  %output = scf.select %medium, %q8_0, %q6_k : index
+  func.return %embedding, %output : index, index
+}
+
 // Fixed checkpoint hash geometry. EOS here is the PLE padding boundary, not
 // the chat terminal token. Run-dependent token, span, and page capacities are
 // supplied by the cold model program.
-
 config.def @flash_next.ple.eos = 248044 : i32
 
 config.def @flash_next.ple.multiplier_0 = 23703573157769 : i64
@@ -99,11 +141,11 @@ template.def<@qsa.dimensions> pure @qwen4_qsa_dimensions() -> (index, index) {
   template.return %hidden, %heads : index, index
 }
 
-// The rank-to-stream gate matrix uses native BF16 in both attention and FFN.
+// Both residual branches use the same rank-to-stream storage.
 template.decl pure @qwen_sparse.hc.up.q8() -> (i1)
 
 template.def<@qwen_sparse.hc.up.q8> pure @qwen4_hc_up_q8() -> (i1) {
-  %q8 = scalar.constant false : i1
+  %q8 = func.call pure @qwen4_gguf() : () -> (i1)
   template.return %q8 : i1
 }
 
@@ -116,26 +158,36 @@ template.def<@qwen_sparse.stack> pure @qwen4_stack() -> (index, index) {
   template.return %groups, %value_heads : index, index
 }
 
-// Native weights store the two V heads for each K head together.
+// The native bank pairs V heads by K. In these GGUFs each half of the
+// V bank traverses all 16 keys, including the gates, decay, and output.
 template.decl pure @qwen_sparse.key_head(%value_head: index) -> (index)
 
 template.def<@qwen_sparse.key_head> pure @qwen4_key_head(%value_head: index) -> (index) {
   %per_key = index.constant 2 : index
-  %key = index.div %value_head, %per_key : index
+  %paired = index.div %value_head, %per_key : index
+  %keys = index.constant 16 : index
+  %striped = index.rem %value_head, %keys : index
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %key = scf.select %gguf, %striped, %paired : index
   template.return %key : index
 }
 
-// Each retained row holds 256 BF16 payload bytes and an eight-byte tag.
+// Each retained row holds the original payload and an eight-byte tag.
 // The file plan also reserves one spill destination per live lookup.
 config.def @qwen_sparse.ple.cache_rows = 131072 : %value: index where [range(%value, 8, 1073741824), power_of_two(%value)]
 
-// 160,003,584 rows partitioned into 128 contiguous tensor windows.
+// GGUF has one IQ4_NL window. Qwen partitions its BF16 rows over 128.
 template.decl pure @qwen_sparse.ple.row() -> (offset, i32)
 
 template.def<@qwen_sparse.ple.row> pure @qwen4_ple_rows() -> (offset, i32) {
-  %row_bytes = index.constant 256 : offset
-  %window_rows = scalar.constant 1250028 : i32
-  template.return %row_bytes, %window_rows : offset, i32
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %packed = index.constant 72 : offset
+  %wide = index.constant 256 : offset
+  %single = scalar.constant 0 : i32
+  %partition = scalar.constant 1250028 : i32
+  %bytes = scf.select %gguf, %packed, %wide : offset
+  %rows = scf.select %gguf, %single, %partition : i32
+  template.return %bytes, %rows : offset, i32
 }
 
 // Number of routed experts, selections per token, and gated FFN width.

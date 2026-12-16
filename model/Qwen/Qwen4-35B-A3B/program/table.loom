@@ -1,7 +1,18 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
-// The 128 sharded BF16 tensors live in the original checkpoint scope.
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+config.decl @qwen4.experts.host_layers : %value: index where [range(%value, 0, 40)]
+
+config.decl @qwen4.experts.q8_0 : i1
+
+config.decl @qwen4.activations.q8_1 : i1
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+// The native bank uses 128 BF16 windows. Both GGUF recipes have one
+// IQ4_NL window shared with the model scope.
 // A window number is local to this submission. Device requests name a
 // row within that window independently of the physical file boundaries.
 type.decl import("hal", "buffer") @HalBuffer
@@ -14,19 +25,11 @@ func.decl import("prepare") @source_scope(%scope: buffer) -> (i32)
 
 func.decl import("parameters") @file(%source: i32, %key: buffer) -> (ref<@HalFile>, i64, i64)
 
-func.decl import("experimental.hal.file") @read_indirect(%files: view<128xptr<@HalFile>> {access = read}, %file_windows: view<256xi64> {access = read}, %buffers: view<1xptr<@HalBuffer>> {access = read}, %buffer_windows: view<2xi64> {access = read}, %wait: ptr<@HalFence>, %records: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64, %count: ptr<@HalBuffer>, %count_offset: i64) -> (ref<@HalFence>)
+func.decl import("experimental.hal.file", "read_indirect") @read_shards(%files: view<128xptr<@HalFile>> {access = read}, %file_windows: view<256xi64> {access = read}, %buffers: view<1xptr<@HalBuffer>> {access = read}, %buffer_windows: view<2xi64> {access = read}, %wait: ptr<@HalFence>, %records: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64, %count: ptr<@HalBuffer>, %count_offset: i64) -> (ref<@HalFence>)
 
-template.decl @qwen_sparse.ple.source(%model: i32) -> (i32)
+func.decl @qwen_sparse.read_gguf_table(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>)
 
-template.def<@qwen_sparse.ple.source> @qwen4_table_source(%model: i32) -> (i32) {
-  %scope = buffer.constant utf8("ple") : buffer
-  %table = func.call @source_scope(%scope) : (buffer) -> (i32)
-  template.return %table : i32
-}
-
-template.decl @qwen_sparse.ple.read(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>)
-
-template.def<@qwen_sparse.ple.read> @qwen4_read_table(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>) {
+func.def @qwen4_read_shards(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>) {
   %files = view.alloca<private> : view<128xptr<@HalFile>>
   %file_windows = view.alloca<private> : view<256xi64>
   %buffers = view.alloca<private> : view<1xptr<@HalBuffer>>
@@ -83,6 +86,50 @@ template.def<@qwen_sparse.ple.read> @qwen4_read_table(%source: i32, %residual: p
   view.store %payload_offset, %buffer_windows[0] : i64, view<2xi64>
   view.store %payload_length, %buffer_windows[1] : i64, view<2xi64>
   %c0_i64 = scalar.constant 0 : i64
-  %ready = func.call @read_indirect(%files, %file_windows, %buffers, %buffer_windows, %wait, %requests, %records_offset, %records_length, %requests, %c0_i64) : (view<128xptr<@HalFile>>, view<256xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  %ready = func.call @read_shards(%files, %file_windows, %buffers, %buffer_windows, %wait, %requests, %records_offset, %records_length, %requests, %c0_i64) : (view<128xptr<@HalFile>>, view<256xi64>, view<1xptr<@HalBuffer>>, view<2xi64>, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64, ptr<@HalBuffer>, i64) -> (ref<@HalFence>)
+  func.return %ready : ref<@HalFence>
+}
+
+template.decl @qwen_sparse.ple.source(%model: i32) -> (i32)
+
+template.def<@qwen_sparse.ple.source> @qwen4_table_source(%model: i32) -> (i32) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %source = scf.if %gguf -> (i32) {
+    %layers = config.get @qwen4.experts.host_layers : index
+    %override = config.get @qwen4.experts.q8_0 : i1
+    %c0 = index.constant 0 : index
+    %host = index.cmp ne, %layers, %c0 : index
+    %invalid = scalar.ori %host, %override : i1
+    scf.if %invalid {
+      %zero = scalar.constant 0 : i32
+      %error = buffer.constant utf8("Qwen4 GGUF recipes require resident experts in the checkpoint's own formats") : buffer
+      func.call @require(%zero, %error) : (i32, buffer)
+    }
+    scf.yield %model : i32
+  } else {
+    %integer = config.get @qwen4.activations.q8_1 : i1
+    scf.if %integer {
+      %zero = scalar.constant 0 : i32
+      %error = buffer.constant utf8("Qwen4 Q8_1 activations require a GGUF checkpoint") : buffer
+      func.call @require(%zero, %error) : (i32, buffer)
+    }
+    %scope = buffer.constant utf8("ple") : buffer
+    %shards = func.call @source_scope(%scope) : (buffer) -> (i32)
+    scf.yield %shards : i32
+  }
+  template.return %source : i32
+}
+
+template.decl @qwen_sparse.ple.read(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>)
+
+template.def<@qwen_sparse.ple.read> @qwen4_read_table(%source: i32, %residual: ptr<@HalBuffer>, %payload_offset: i64, %payload_length: i64, %wait: ptr<@HalFence>, %requests: ptr<@HalBuffer>, %records_offset: i64, %records_length: i64) -> (ref<@HalFence>) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %ready = scf.if %gguf -> (ref<@HalFence>) {
+    %fence = func.call @qwen_sparse.read_gguf_table(%source, %residual, %payload_offset, %payload_length, %wait, %requests, %records_offset, %records_length) : (i32, ptr<@HalBuffer>, i64, i64, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64) -> (ref<@HalFence>)
+    scf.yield %fence : ref<@HalFence>
+  } else {
+    %fence = func.call @qwen4_read_shards(%source, %residual, %payload_offset, %payload_length, %wait, %requests, %records_offset, %records_length) : (i32, ptr<@HalBuffer>, i64, i64, ptr<@HalFence>, ptr<@HalBuffer>, i64, i64) -> (ref<@HalFence>)
+    scf.yield %fence : ref<@HalFence>
+  }
   template.return %ready : ref<@HalFence>
 }

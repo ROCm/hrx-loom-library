@@ -8,6 +8,9 @@ streamed n-gram embeddings, and an optional GPU DFlash2 network.
 The FP8 presets use the publisher's FP8 experts and BF16 projections. The
 original BF16 checkpoint supplies the n-gram table and compatibility tokenizer.
 Expert paging maps the banks in host RAM and retains a working set on the GPU.
+The UD-Q4_K_XL and UD-Q4_K_M presets keep the original mixed GGUF
+expert banks on the GPU. They use Q8_1 inputs for routed, vocabulary,
+and short dense dots. The service configuration also accepts BF16 inputs.
 The ordinary presets require no draft checkpoint. Speculative presets use the
 same target and score its full vocabulary when verifying each proposal.
 

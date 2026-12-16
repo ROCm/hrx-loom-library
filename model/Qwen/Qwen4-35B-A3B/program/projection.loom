@@ -1,6 +1,26 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+config.decl @qwen4.checkpoint : %value: index where [range(%value, 0, 2)]
+
+config.decl @qwen4.activations.q8_1 : i1
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+func.decl pure @qwen4_token_formats() -> (index, index)
+
+func.decl pure @ggml_row_bytes(%format: index, %width: index) -> (index)
+
+func.decl @ggml_load_group32(%format: index, %weight: buffer, %row_origin: offset, %ordinal: index) -> (vector<32xi8>, f32, vector<2xi8>, f32)
+
+func.decl pure @ggml_group32_bf16(%codes: vector<32xi8>, %factor: f32, %scales: vector<2xi8>, %minimum: f32) -> (vector<32xbf16>)
+
+func.decl @ggml_group_batch(%format: index, %integer: i1, %capacity: index, %width: index, %cohort: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%cohort]xf32>)
+
+func.decl @ggml_group_partial(%format: index, %integer: i1, %capacity: index, %width: index, %cohort: index, %rows: vector<[%cohort]xi32>, %live: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%cohort]xf32>)
+
+func.decl @ggml_q8_0_bf16_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
 // The released FP8 checkpoint keeps dense and shared projections in BF16.
 // Only the routed experts use FP8 and carry per-block F32 scales.
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
@@ -24,19 +44,141 @@ func.decl @linear_swiglu_bf16(%gate: f32, %up: f32) -> (bf16)
 template.decl @qwen_sparse.embedding.load(%weight: buffer, %id: index, %packet: index) -> (vector<8xbf16>)
 
 template.def<@qwen_sparse.embedding.load> device @qwen4_embedding_row(%weight: buffer, %id: index, %packet: index) -> (vector<8xbf16>) {
-  %origin = index.constant 0 : offset
-  %table = buffer.view %weight[%origin] : buffer -> view<248320x256x8xbf16>
-  %c0 = index.constant 0 : index
-  %values = vector.load %table[%id, %packet, %c0] : view<248320x256x8xbf16> -> vector<8xbf16>
-  template.return %values : vector<8xbf16>
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %result = scf.if %gguf -> (vector<8xbf16>) {
+    %c4 = index.constant 4 : index
+    %width = index.constant 2048 : index
+    %group = index.div %packet, %c4 : index
+    %format, %head = func.call pure @qwen4_token_formats() : () -> (index, index)
+    %bytes = func.call pure @ggml_row_bytes(%format, %width) : (index, index) -> (index)
+    %stride = index.cast %bytes : index to offset
+    %origin = index.scale %id, %stride : index, offset -> offset
+    %codes, %factor, %scales, %minimum = func.call @ggml_load_group32(%format, %weight, %origin, %group) : (index, buffer, offset, index) -> (vector<32xi8>, f32, vector<2xi8>, f32)
+    %result = func.call pure @ggml_group32_bf16(%codes, %factor, %scales, %minimum) : (vector<32xi8>, f32, vector<2xi8>, f32) -> (vector<32xbf16>)
+    %quarter = index.rem %packet, %c4 : index
+    %part0 = vector.slice %result[0] : vector<32xbf16> -> vector<8xbf16>
+    %part1 = vector.slice %result[8] : vector<32xbf16> -> vector<8xbf16>
+    %part2 = vector.slice %result[16] : vector<32xbf16> -> vector<8xbf16>
+    %part3 = vector.slice %result[24] : vector<32xbf16> -> vector<8xbf16>
+    %c0 = index.constant 0 : index
+    %use0 = index.cmp eq, %quarter, %c0 : index
+    %mask0 = vector.splat %use0 : vector<8xi1>
+    %choice0 = vector.select %mask0, %part0, %part3 : vector<8xbf16>
+    %c1 = index.constant 1 : index
+    %use1 = index.cmp eq, %quarter, %c1 : index
+    %mask1 = vector.splat %use1 : vector<8xi1>
+    %choice1 = vector.select %mask1, %part1, %choice0 : vector<8xbf16>
+    %c2 = index.constant 2 : index
+    %use2 = index.cmp eq, %quarter, %c2 : index
+    %mask2 = vector.splat %use2 : vector<8xi1>
+    %selected = vector.select %mask2, %part2, %choice1 : vector<8xbf16>
+    scf.yield %selected : vector<8xbf16>
+  } else {
+    %origin = index.constant 0 : offset
+    %table = buffer.view %weight[%origin] : buffer -> view<248320x256x8xbf16>
+    %c0 = index.constant 0 : index
+    %values = vector.load %table[%id, %packet, %c0] : view<248320x256x8xbf16> -> vector<8xbf16>
+    scf.yield %values : vector<8xbf16>
+  }
+  template.return %result : vector<8xbf16>
 }
 
 template.decl @qwen_sparse.dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
 template.def<@qwen_sparse.dot> device @qwen4_weight_dot(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
-  %panels = scalar.constant false : i1
-  %products = func.call @linear_bf16_cohort(%panels, %width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
-  template.return %products : vector<[%group_size]xf32>
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %result = scf.if %gguf -> (vector<[%group_size]xf32>) {
+    %sums = func.call @ggml_q8_0_bf16_batch_partial(%width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+    scf.yield %sums : vector<[%group_size]xf32>
+  } else {
+    %panels = scalar.constant false : i1
+    %products = func.call @linear_bf16_cohort(%panels, %width, %group_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+    scf.yield %products : vector<[%group_size]xf32>
+  }
+  template.return %result : vector<[%group_size]xf32>
+}
+
+template.decl @qwen_sparse.vocabulary.dot(%width: index, %group_size: index, %capacity: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+template.def<@qwen_sparse.vocabulary.dot> device @qwen4_vocabulary_dot(%width: index, %group_size: index, %capacity: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %result = scf.if %gguf -> (vector<[%group_size]xf32>) {
+    %embedding, %format = func.call pure @qwen4_token_formats() : () -> (index, index)
+    %integer = config.get @qwen4.activations.q8_1 : i1
+    %sums = func.call @ggml_group_batch(%format, %integer, %capacity, %width, %group_size, %first, %end, %row, %lane, %stride, %input, %weight) : (index, i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+    scf.yield %sums : vector<[%group_size]xf32>
+  } else {
+    %panels = scalar.constant false : i1
+    %products = func.call @linear_bf16_cohort(%panels, %width, %group_size, %group_size, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%group_size]xf32>)
+    scf.yield %products : vector<[%group_size]xf32>
+  }
+  template.return %result : vector<[%group_size]xf32>
+}
+
+func.decl @ggml_q8_1_planar_publish_packet8_cluster4(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %lane_in_block0: index, %values: vector<8xf32>, %output: buffer)
+
+kernel.def @qwen4_pack_input(%count: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c512 = index.constant 512 : index
+  %groups = index.div %width, %c512 : index
+  %panels = index.mul %count, %groups : index
+  %cap = index.constant 2048 : index
+  %workers = index.min %panels, %cap : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %copies: index, %width0: index, %span: buffer, %input: buffer, %output: buffer) {
+  %width = index.assume %width0 [range(%width0, 512, 8192), multiple_of(%width0, 512)] : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %span[%origin] : buffer -> view<3xi32>
+  %raw = view.load %header[0] : view<3xi32> -> i32
+  %num = index.cast %raw : i32 to index
+  %total = index.mul %num, %copies : index
+  %count = index.assume %total [range(%total, 0, %capacity)] : index
+  %c32 = index.constant 32 : index
+  %c4 = index.constant 4 : index
+  %blocks = index.div %width, %c32 : index
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %position = index.rem %thread, %c4 : index
+  %c16 = index.constant 16 : index
+  %base = index.div %thread, %c4 : index
+  %first = index.madd %worker, %c16, %base : index
+  %step = index.mul %workers, %c16 : index
+  %end = index.mul %count, %blocks : index
+  %matrix = buffer.view %input[%origin] : buffer -> view<[%capacity]x[%blocks]x4x8xbf16>
+  scf.for %index = [%first to %end step %step] {
+    %r = index.div %index, %blocks : index
+    %row = index.assume %r [ge(%r, 0), lt(%r, %capacity)] : index
+    %b = index.rem %index, %blocks : index
+    %block = index.assume %b [ge(%b, 0), lt(%b, %blocks)] : index
+    %values = vector.load %matrix[%row, %block, %position, 0] : view<[%capacity]x[%blocks]x4x8xbf16> -> vector<8xbf16>
+    %wide = vector.extf %values : vector<8xbf16> to vector<8xf32>
+    func.call @ggml_q8_1_planar_publish_packet8_cluster4(%capacity, %row, %blocks, %block, %position, %wide, %output) : (index, index, index, index, index, vector<8xf32>, buffer)
+  }
+  kernel.return
+}
+
+template.decl @qwen4.integer_input(%enabled: i1, %count: index, %capacity: index, %copies: index, %width: index, %epoch: buffer, %input: buffer) -> (buffer)
+
+template.def<@qwen4.integer_input> @qwen4_prepare_codes(%enabled: i1, %count: index, %capacity: index, %copies: index, %width: index, %epoch: buffer, %input: buffer) -> (buffer) {
+  %prepared = scf.if %enabled -> (buffer) {
+    // Q8_1 planar codes and scale/sum metadata share one allocation.
+    // Capacity determines the metadata origin even for a short live tail.
+    %c32 = index.constant 32 : index
+    %record = index.constant 40 : offset
+    %blocks = index.div %width, %c32 : index
+    %stride = index.scale %blocks, %record : index, offset -> offset
+    %rows = index.mul %capacity, %copies : index
+    %work = index.mul %count, %copies : index
+    %bytes = index.scale %rows, %stride : index, offset -> offset
+    %packed = buffer.alloca<global> align(256) %bytes : buffer
+    kernel.launch @qwen4_pack_input[%work, %width](%rows, %copies, %width, %epoch, %input, %packed) : [index, index](index, index, index, buffer, buffer, buffer)
+    scf.yield %packed : buffer
+  } else {
+    scf.yield %input : buffer
+  }
+  template.return %prepared : buffer
 }
 
 // GDN decay and update gates consume F32. Other projections publish BF16.
@@ -53,7 +195,7 @@ kernel.def @qwen4_project(%count: index, %width: index) requires [#target.subgro
   %batches = index.div %padded, %batch : index
   %workers = index.min %c4, %batches : index
   kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%inputs0: index, %width0: index, %expanded: i1, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+} launch(%inputs0: index, %width0: index, %expanded: i1, %packed: i1, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %inputs = index.assume %inputs0 [range(%inputs0, 512, 4096), multiple_of(%inputs0, 256)] : index
   %rows = index.assume %width0 [range(%width0, 32, 8192), multiple_of(%width0, 4)] : index
@@ -77,7 +219,17 @@ kernel.def @qwen4_project(%count: index, %width: index) requires [#target.subgro
   %step = index.mul %workers, %batch : index
   scf.for %first = [%base to %end step %step] {
     %panels = scalar.constant true : i1
-    %partials = func.call @linear_bf16_cohort(%panels, %inputs, %batch, %batch, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+    %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+    %quantized = scalar.andi %gguf, %packed : i1
+    %partials = scf.if %quantized -> (vector<[%batch]xf32>) {
+      %integer = config.get @qwen4.activations.q8_1 : i1
+      %format = index.constant 8 : index
+      %products = func.call @ggml_group_batch(%format, %integer, %tokens, %inputs, %batch, %first, %end, %row, %lane, %stride, %input, %weight) : (index, i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      scf.yield %products : vector<[%batch]xf32>
+    } else {
+      %products = func.call @linear_bf16_cohort(%panels, %inputs, %batch, %batch, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      scf.yield %products : vector<[%batch]xf32>
+    }
     %sums = kernel.subgroup.reduce<addf> %partials : vector<[%batch]xf32>
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
@@ -105,15 +257,60 @@ kernel.def @qwen4_project(%count: index, %width: index) requires [#target.subgro
 // packets reuse weight rows across a few tokens. Matrix packets also
 // reuse each activation across columns. The recurrent gates always keep
 // their F32 reduction, even in a long prefill.
-command.def public @qwen4_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+func.def pure inline @qwen4_short_dense(%expanded: i1) -> (i1) {
   %mode = config.get @flash_next.dot_packet : index
   %c0 = index.constant 0 : index
   %short = index.cmp ne, %mode, %c0 : index
   %dot = scalar.ori %expanded, %short : i1
+  func.return %dot : i1
+}
+
+template.decl @qwen4.dense_input(%count: index, %width: index, %expanded: i1, %epoch: buffer, %input: buffer) -> (buffer)
+
+template.def<@qwen4.dense_input> @qwen4_prepare_dense_input(%count: index, %width: index, %expanded: i1, %epoch: buffer, %input: buffer) -> (buffer) {
+  %integer = config.get @qwen4.activations.q8_1 : i1
+  %dot = func.call pure @qwen4_short_dense(%expanded) : (i1) -> (i1)
+  %pack = scalar.andi %dot, %integer : i1
+  // Match qwen4_project even when compact speculative capture has fewer
+  // rows. The scale and sum planes start after ALL packet code bytes.
+  %capacity = config.get @flash_next.token_count : index
+  %one = index.constant 1 : index
+  %prepared = template.apply<@qwen4.integer_input>(%pack, %count, %capacity, %one, %width, %epoch, %input) : (i1, index, index, index, index, buffer, buffer) -> (buffer)
+  template.return %prepared : buffer
+}
+
+command.def @qwen4_emit_dense(%count: index, %inputs: index, %width: index, %expanded: i1, %packed: i1) launch(%span: buffer, %input: buffer, %prepared: buffer, %weight: buffer, %output: buffer) {
+  %dot = func.call pure @qwen4_short_dense(%expanded) : (i1) -> (i1)
   scf.if %dot {
-    kernel.launch @qwen4_project[%count, %width](%inputs, %width, %expanded, %span, %input, %weight, %output) : [index, index](index, index, i1, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4_project[%count, %width](%inputs, %width, %expanded, %packed, %span, %prepared, %weight, %output) : [index, index](index, index, i1, i1, buffer, buffer, buffer, buffer)
   } else {
-    kernel.launch @qwen4_project_tile[%count, %width](%inputs, %width, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    scf.if %packed {
+      kernel.launch @qwen4_project_q8[%count, %width](%inputs, %width, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    } else {
+      kernel.launch @qwen4_project_tile[%count, %width](%inputs, %width, %span, %input, %weight, %output) : [index, index](index, index, buffer, buffer, buffer, buffer)
+    }
+  }
+  command.return
+}
+
+command.def public @qwen4_dense_prepared(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %prepared: buffer, %weight: buffer, %output: buffer) {
+  %packed = func.call pure @qwen4_gguf() : () -> (i1)
+  command.launch @qwen4_emit_dense[%count, %inputs, %width, %expanded, %packed](%span, %input, %prepared, %weight, %output) : [index, index, index, i1, i1](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+// PLE key and value panels are BF16 in all three recipes.
+command.def public @qwen4_bf16_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %packed = scalar.constant false : i1
+  command.launch @qwen4_emit_dense[%count, %inputs, %width, %expanded, %packed](%span, %input, %input, %weight, %output) : [index, index, index, i1, i1](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+command.def public @qwen4_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer) {
+  %packed = func.call pure @qwen4_gguf() : () -> (i1)
+  command.serial {
+    %prepared = template.apply<@qwen4.dense_input>(%count, %inputs, %expanded, %span, %input) : (index, index, i1, buffer, buffer) -> (buffer)
+    command.launch @qwen4_emit_dense[%count, %inputs, %width, %expanded, %packed](%span, %input, %prepared, %weight, %output) : [index, index, index, i1, i1](buffer, buffer, buffer, buffer, buffer)
   }
   command.return
 }
@@ -153,6 +350,96 @@ kernel.def @qwen4_project_tile(%count: index, %width: index) requires [#target.s
   kernel.return
 }
 
+template.decl @ggml.q8_0_bf16.contract(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
+
+template.decl @tensor.matrix.store_bf16_wave32(%remaining_rows: index, %outputs: index, %fragment_row: index, %result_column: index, %result: vector<8xf32>, %output_view: view<[%remaining_rows]x[%outputs]xbf16>)
+
+kernel.def @qwen4_project_q8(%count: index, %width: index) requires [#target.subgroup.size<32>] {
+  %c1 = index.constant 1 : index
+  %rounding = index.constant 63 : index
+  %tile_rows = index.constant 64 : index
+  %tile_columns = index.constant 64 : index
+  %threads = index.constant 128 : index
+  %padded = index.add %count, %rounding : index
+  %batches = index.div %padded, %tile_rows : index
+  %columns = index.div %width, %tile_columns : index
+  %groups = index.mul %batches, %columns : index
+  %cap = index.constant 4096 : index
+  %workers = index.min %groups, %cap : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input_width: index, %output_width: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %split_scales = scalar.constant false : i1
+  %capacity = config.get @flash_next.token_count : index
+  %tile_rows = index.constant 64 : index
+  %tile_columns = index.constant 64 : index
+  %wave_rows = index.constant 1 : index
+  %wave_columns = index.constant 4 : index
+  %pipeline_depth = index.constant 2 : index
+  %span, %input, %weight, %output = buffer.assume.noalias %span_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %inputs = index.assume %input_width [range(%input_width, 32, 10240), multiple_of(%input_width, 32)] : index
+  %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %span[%origin] : buffer -> view<3xi32>
+  %count_word = view.load %header[0] : view<3xi32> -> i32
+  %count_value = index.cast %count_word : i32 to index
+  %end = index.assume %count_value [range(%count_value, 0, %capacity)] : index
+  %worker_x = kernel.workgroup.id<x> : index
+  %worker_y = kernel.workgroup.id<y> : index
+  %workers_x = kernel.workgroup.count<x> : index
+  %workers_y = kernel.workgroup.count<y> : index
+  %worker = index.madd %worker_y, %workers_x, %worker_x : index
+  %workers = index.mul %workers_x, %workers_y : index
+  %wave = kernel.subgroup.id : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %per_wave_rows = index.div %tile_rows, %wave_rows : index
+  %per_wave_columns = index.div %tile_columns, %wave_columns : index
+  %row_fragments = index.div %per_wave_rows, %c16 : index
+  %column_fragments = index.div %per_wave_columns, %c16 : index
+  %fragment_count = index.mul %row_fragments, %column_fragments : index
+  %row_rounding = index.sub %tile_rows, %c1 : index
+  %column_rounding = index.sub %tile_columns, %c1 : index
+  %rounded_rows = index.add %end, %row_rounding : index
+  %rounded_columns = index.add %outputs, %column_rounding : index
+  %row_tiles = index.div %rounded_rows, %tile_rows : index
+  %column_tiles = index.div %rounded_columns, %tile_columns : index
+  %panels = index.mul %row_tiles, %column_tiles : index
+  scf.for %panel = [%worker to %panels step %workers] {
+    %group = index.rem %panel, %column_tiles : index
+    %batch = index.div %panel, %column_tiles : index
+    %first = index.mul %batch, %tile_rows : index
+    %channel_base = index.mul %group, %tile_columns : index
+    %wave_column_group = index.rem %wave, %wave_columns : index
+    %wave_row_group = index.div %wave, %wave_columns : index
+    %wave_channel = index.mul %wave_column_group, %per_wave_columns : index
+    %wave_token = index.mul %wave_row_group, %per_wave_rows : index
+    // Keep the workgroup origin in a full-width byte offset. Wave-local row
+    // coordinates then remain small even when the complete output exceeds 4 GiB.
+    %remaining_rows = index.sub %end, %first : index
+    %element_bytes = index.constant 2 : offset
+    %output_row_bytes = index.scale %outputs, %element_bytes : index, offset -> offset
+    %tile_byte_offset = index.scale %first, %output_row_bytes : index, offset -> offset
+    %output_view = buffer.view %output[%tile_byte_offset] : buffer -> view<[%remaining_rows]x[%outputs]xbf16>
+    %block_width = index.constant 32 : index
+    %block_bytes = index.constant 34 : offset
+    %blocks = index.div %inputs, %block_width : index
+    %row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+    %weight_origin = index.constant 0 : offset
+    %result_tile = template.apply<@ggml.q8_0_bf16.contract>(%capacity, %inputs, %outputs, %c1, %tile_rows, %tile_columns, %wave_rows, %wave_columns, %pipeline_depth, %fragment_count, %first, %end, %channel_base, %split_scales, %row_bytes, %weight_origin, %input, %weight) : (index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%fragment_count]x8xf32>)
+    scf.for %ordinal = [%c0 to %fragment_count step %c1] unroll schedule(linear) {
+      %row_fragment = index.div %ordinal, %column_fragments : index
+      %column_fragment = index.rem %ordinal, %column_fragments : index
+      %fragment_row = index.madd %row_fragment, %c16, %wave_token : index
+      %fragment_column = index.madd %column_fragment, %c16, %wave_channel : index
+      %result_column = index.add %channel_base, %fragment_column : index
+      %result = vector.extract %result_tile[%ordinal] : vector<[%fragment_count]x8xf32> -> vector<8xf32>
+      template.apply<@tensor.matrix.store_bf16_wave32>(%remaining_rows, %outputs, %fragment_row, %result_column, %result, %output_view) : (index, index, index, index, vector<8xf32>, view<[%remaining_rows]x[%outputs]xbf16>)
+    }
+  }
+  kernel.return
+}
+
 // Four tokens share each weight packet before the two wave reductions.
 kernel.def @shared_gate_up(%workload_count: index) requires [#target.subgroup.size<32>] {
   %groups = index.constant 128 : index
@@ -186,9 +473,17 @@ kernel.def @shared_gate_up(%workload_count: index) requires [#target.subgroup.si
     %row = index.madd %group, %waves, %wave : index
     %c1 = index.constant 1 : index
     %panels = scalar.constant true : i1
-    %gate_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %gate_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+    %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+    %gate_products, %up_products = scf.if %gguf -> (vector<[%batch]xf32>, vector<[%batch]xf32>) {
+      %gate_products = func.call @ggml_q8_0_bf16_batch_partial(%width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %gate_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      %up_products = func.call @ggml_q8_0_bf16_batch_partial(%width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %up_weight) : (index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      scf.yield %gate_products, %up_products : vector<[%batch]xf32>, vector<[%batch]xf32>
+    } else {
+      %gate_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %gate_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      %up_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %up_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
+      scf.yield %gate_products, %up_products : vector<[%batch]xf32>, vector<[%batch]xf32>
+    }
     %gate_values = kernel.subgroup.reduce<addf> %gate_products : vector<[%batch]xf32>
-    %up_products = func.call @linear_bf16_cohort(%panels, %width, %batch, %batch, %block, %end, %row, %lane, %stride, %input, %up_weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch]xf32>)
     %up_values = kernel.subgroup.reduce<addf> %up_products : vector<[%batch]xf32>
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
@@ -250,22 +545,55 @@ func.decl @linear_floating_products4(%fp8: i1, %gated: i1, %inputs: index, %outp
 template.decl @linear.expert.products4(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>)
 
 template.def<@linear.expert.products4> device @qwen4_routed_products(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) {
-  %q8 = config.get @qwen4.experts.q8_0 : i1
-  %first, %second = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
-    %first, %second = func.call @ggml_q8_0_bf16_products4(%gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %first_result, %second_result = scf.if %gguf -> (vector<4xf32>, vector<4xf32>) {
+    // Down has 16 K32 blocks. Each half-wave owns a different output.
+    // Gate/up use all 32 lanes for both products of one output channel.
+    %integer = config.get @qwen4.activations.q8_1 : i1
+    %four = index.constant 4 : index
+    %routes = vector.refine %rows : vector<4xi32> -> vector<[%four]xi32>
+    %row = index.madd %slot, %outputs, %channel : index
+    %c16 = index.constant 16 : index
+    %delta = index.div %lane, %c16 : index
+    %neighbor = index.add %row, %delta : index
+    %block = index.rem %lane, %c16 : index
+    %at = scf.select %gated, %row, %neighbor : index
+    %initial = scf.select %gated, %lane, %block : index
+    %products_wide = func.call @ggml_group_partial(%format, %integer, %capacity, %inputs, %four, %routes, %live, %at, %initial, %lanes, %input, %weight) : (index, i1, index, index, index, vector<[%four]xi32>, index, index, index, index, buffer, buffer) -> (vector<[%four]xf32>)
+    %products = vector.refine %products_wide : vector<[%four]xf32> -> vector<4xf32>
+    %low = index.cmp ult, %lane, %c16 : index
+    %keep = scalar.ori %low, %gated : i1
+    %zero = vector.splatf 0.0 : vector<4xf32>
+    %mask = vector.splat %keep : vector<4xi1>
+    %first = vector.select %mask, %products, %zero : vector<4xf32>
+    %second = scf.if %gated -> (vector<4xf32>) {
+      %values_wide = func.call @ggml_group_partial(%format, %integer, %capacity, %inputs, %four, %routes, %live, %row, %lane, %lanes, %input, %up) : (index, i1, index, index, index, vector<[%four]xi32>, index, index, index, index, buffer, buffer) -> (vector<[%four]xf32>)
+      %values = vector.refine %values_wide : vector<[%four]xf32> -> vector<4xf32>
+      scf.yield %values : vector<4xf32>
+    } else {
+      %none = vector.select %mask, %zero, %products : vector<4xf32>
+      scf.yield %none : vector<4xf32>
+    }
     scf.yield %first, %second : vector<4xf32>, vector<4xf32>
   } else {
-    %fp8 = scalar.constant true : i1
-    %first, %second = func.call @linear_floating_products4(%fp8, %gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+    %q8 = config.get @qwen4.experts.q8_0 : i1
+    %first, %second = scf.if %q8 -> (vector<4xf32>, vector<4xf32>) {
+      %first, %second = func.call @ggml_q8_0_bf16_products4(%gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+      scf.yield %first, %second : vector<4xf32>, vector<4xf32>
+    } else {
+      %fp8 = scalar.constant true : i1
+      %first, %second = func.call @linear_floating_products4(%fp8, %gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+      scf.yield %first, %second : vector<4xf32>, vector<4xf32>
+    }
     scf.yield %first, %second : vector<4xf32>, vector<4xf32>
   }
-  template.return %first, %second : vector<4xf32>, vector<4xf32>
+  template.return %first_result, %second_result : vector<4xf32>, vector<4xf32>
 }
 
 // Resident and paged banks have identical entries. Their routes name
-// physical slots. Prefill reuses each panel across up to 64 rows,
-// while decode contracts four rows with subgroup dots.
-func.def inline @qwen4_expert_project(%down: i1, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer) {
+// physical slots. Native prefill reuses panels across up to 64 rows.
+// Decode and mixed GGUF banks contract four routes per record.
+func.def inline @qwen4_expert_project(%format: index, %down: i1, %input: buffer, %tasks: buffer, %weight: buffer, %up: buffer, %output: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer) {
   %tokens = config.get @flash_next.token_count : index
   %matrix, %rows, %threads = func.call pure @qwen4_expert_schedule() : () -> (i1, index, index)
   %hidden, %heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
@@ -277,11 +605,14 @@ func.def inline @qwen4_expert_project(%down: i1, %input: buffer, %tasks: buffer,
   scf.if %matrix {
     %has_bias = scalar.constant false : i1
     %c0 = index.constant 0 : index
-    func.call @linear_expert_matrix64_split(%true, %down, %has_bias, %c0, %tokens, %c0, %selected, %experts, %slots, %inputs, %outputs, %input, %tasks, %weight, %up, %output, %split, %spill_weight, %spill_up) : (i1, i1, i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+    func.call @linear_expert_matrix64_split(%true, %down, %has_bias, %format, %tokens, %c0, %selected, %experts, %slots, %inputs, %outputs, %input, %tasks, %weight, %up, %output, %split, %spill_weight, %spill_up) : (i1, i1, i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
   } else {
     %gate = scalar.xori %down, %true : i1
-    %format = index.constant 0 : index
-    %channels = index.constant 1 : index
+    %one_channel = index.constant 1 : index
+    %two_channels = index.constant 2 : index
+    %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+    %pair = scalar.andi %down, %gguf : i1
+    %channels = scf.select %pair, %two_channels, %one_channel : index
     func.call @linear_expert_routed4_split(%format, %channels, %gate, %tokens, %selected, %experts, %slots, %inputs, %outputs, %tasks, %input, %weight, %up, %output, %split, %spill_weight, %spill_up) : (index, index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
   }
   func.return
@@ -294,10 +625,35 @@ kernel.def @qwen4_gate_up(%neural_enabled: i1) requires [#target.subgroup.size<3
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer) {
+} launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer) {
   %input, %tasks, %gate_weight, %up_weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %gate_weight_arg, %up_weight_arg, %output_arg : buffer, buffer, buffer, buffer, buffer
   %down = scalar.constant false : i1
-  func.call @qwen4_expert_project(%down, %input, %tasks, %gate_weight, %up_weight, %output, %split, %spill_weight, %spill_up) : (i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  scf.if %gguf {
+    %low = index.constant 12 : index
+    %q4 = index.cmp eq, %format, %low : index
+    scf.if %q4 {
+      %code = index.constant 12 : index
+      func.call @qwen4_expert_project(%code, %down, %input, %tasks, %gate_weight, %up_weight, %output, %split, %spill_weight, %spill_up) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+    } else {
+      %m = index.constant 2 : index
+      %recipe = config.get @qwen4.checkpoint : index
+      %medium = index.cmp eq, %recipe, %m : index
+      %xs = index.constant 23 : index
+      %iq4 = index.cmp eq, %format, %xs : index
+      %lookup = scalar.andi %medium, %iq4 : i1
+      scf.if %lookup {
+        %code = index.constant 23 : index
+        func.call @qwen4_expert_project(%code, %down, %input, %tasks, %gate_weight, %up_weight, %output, %split, %spill_weight, %spill_up) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+      } else {
+        %code = index.constant 13 : index
+        func.call @qwen4_expert_project(%code, %down, %input, %tasks, %gate_weight, %up_weight, %output, %split, %spill_weight, %spill_up) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+      }
+    }
+  } else {
+    %code = index.constant 0 : index
+    func.call @qwen4_expert_project(%code, %down, %input, %tasks, %gate_weight, %up_weight, %output, %split, %spill_weight, %spill_up) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+  }
   kernel.return
 }
 
@@ -308,9 +664,22 @@ kernel.def @qwen4_down(%neural_enabled: i1) requires [#target.subgroup.size<32>]
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer) {
+} launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer) {
   %input, %tasks, %weight, %output = buffer.assume.noalias %input_arg, %tasks_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %down = scalar.constant true : i1
-  func.call @qwen4_expert_project(%down, %input, %tasks, %weight, %weight, %output, %split, %spill_weight, %spill_weight) : (i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  scf.if %gguf {
+    %first = index.constant 13 : index
+    %last = index.constant 14 : index
+    %is_first = index.cmp eq, %format, %first : index
+    scf.if %is_first {
+      func.call @qwen4_expert_project(%first, %down, %input, %tasks, %weight, %weight, %output, %split, %spill_weight, %spill_weight) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+    } else {
+      func.call @qwen4_expert_project(%last, %down, %input, %tasks, %weight, %weight, %output, %split, %spill_weight, %spill_weight) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+    }
+  } else {
+    %code = index.constant 0 : index
+    func.call @qwen4_expert_project(%code, %down, %input, %tasks, %weight, %weight, %output, %split, %spill_weight, %spill_weight) : (index, i1, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer)
+  }
   kernel.return
 }

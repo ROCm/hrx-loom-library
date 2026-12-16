@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-The [checkpoint adapter](program/) binds Qwen's original dense projections and BF16 n-gram table to the [sparse Qwen decoder](../../../program/text/qwen_sparse/).
+The [checkpoint adapter](program/) binds Qwen's native FP8/BF16 and the two mixed GGUF recipes to the [sparse Qwen decoder](../../../program/text/qwen_sparse/).
 
 ## Serve the text model
 
@@ -14,8 +14,12 @@ compatibility tokenizer comes from the original Qwen checkpoint.
 | `fp8-dflash2` | Resident FP8 | Up to 7 |
 | `fp8-paged` | Host FP8 with a GPU cache | 0 |
 | `fp8-paged-dflash2` | Host FP8 with a GPU cache | Up to 7 |
+| `q4-k-xl` | Resident UD-Q4_K_XL | 0 |
+| `q4-k-xl-dflash2` | Resident UD-Q4_K_XL | Up to 7 |
+| `q4-k-m` | Resident UD-Q4_K_M | 0 |
+| `q4-k-m-dflash2` | Resident UD-Q4_K_M | Up to 7 |
 
-For a 32 GiB GPU, fetch the paged preset from the library root.
+For a 32 GiB GPU, fetch a paged FP8 or resident GGUF preset from the library root.
 Use a Loom SDK with support for device-visible host parameters
 and token-based chat output.
 
@@ -45,15 +49,38 @@ to 248044 in the service configuration to include every ordinary token.
 The candidate selector receives the original token IDs in either case.
 A smaller set can reduce acceptance on text outside that vocabulary.
 
+## Checkpoints and arithmetic
+
+The GGUF presets fetch both shards of the selected
+[Unsloth checkpoint](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+The model consumes the original encoded weight groups. A checkpoint
+recipe fixes the tensor names, strides, recurrent head order, and token
+tables. A new revision with a different tensor directory requires its
+own verified layout.
+
+| Recipe | Input tokens | Output head | Routed gate and up | Routed down | N-gram rows |
+| --- | --- | --- | --- | --- | --- |
+| Native FP8 | BF16 | BF16 | E4M3FN | E4M3FN | BF16 |
+| UD-Q4_K_XL | IQ4_NL | Q6_K | Q4_K, Q5_K | Q5_K, Q6_K | IQ4_NL |
+| UD-Q4_K_M | Q5_K | Q8_0 | IQ4_XS, Q4_K, Q5_K | Q5_K, Q6_K | IQ4_NL |
+
+The GGUF presets set `qwen4.activations.q8_1` to `true`. Short
+dense projections, recurrent gates, routed experts, and vocabulary
+dots quantize input rows in groups of 32. Set this option to `false`
+in the selected service config for BF16 inputs. This changes the
+arithmetic and can change the output. Matrix prefill keeps BF16 inputs
+for the wide dense projections. Different packet shapes can change
+rounding and greedy choices.
+
 ## Storage and execution
 
 The [expert storage plan](program/expert_storage.loom) selects resident or DRAM-backed experts. By default the [routed projections](program/experts.loom) use the native FP8 banks. To use the Q8_0 experts from UD-Q8_K_XL, add its first GGUF shard to the model parameters and set `qwen4.experts.q8_0` to `true`. The other parameters still come from the original checkpoints.
 
 For layers placed in host memory with `qwen4.experts.host_layers`, `qwen4.experts.retained` controls how many experts per layer stay on the device between requests. Zero reads the weights directly. With caching enabled, the command borrows [temporary storage](program/experts.loom) for any additional experts it can route to.
 
-The [n-gram cache](../../../program/text/qwen_sparse/ple_cache_layout.loom) retains BF16 rows across requests. Set `qwen_sparse.ple.cache_rows` in the service config to trade device memory for fewer file reads. The [model configuration](program/config.loom) gives the default and valid sizes.
+The [n-gram cache](../../../program/text/qwen_sparse/ple_cache_layout.loom) retains rows in their checkpoint format across requests. Set `qwen_sparse.ple.cache_rows` in the service config to trade device memory for fewer file reads. The [model configuration](program/config.loom) gives the default and valid sizes.
 
-The [tests](test/) cover storage geometry and numerical behavior across both encodings.
+The [tests](test/) cover storage geometry and numerical behavior across the checkpoint recipes.
 
 ## Check the composition
 

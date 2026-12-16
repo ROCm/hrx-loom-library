@@ -1,10 +1,19 @@
 // Copyright 2026 AMD ROCm™ Software
 // SPDX-License-Identifier: MIT
 
+config.decl @qwen4.activations.q8_1 : i1
+
+template.decl @qwen4.integer_input(%enabled: i1, %count: index, %capacity: index, %copies: index, %width: index, %epoch: buffer, %input: buffer) -> (buffer)
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+func.decl pure @qwen4_projection_bytes(%elements: index) -> (index)
+
+func.decl pure @qwen4_expert_layout(%layer: index) -> (index, index, index, index)
+
 // Each projection keeps its coefficients and scales in one cache entry.
 // Placement changes the three banks and the ordinals in the route records.
 // The shared expert computes independently while routed pages are filled.
-
 config.decl @qwen4.experts.host_layers : %value: index where [range(%value, 0, 40)]
 
 config.decl @qwen4.experts.retained : %value: index where [range(%value, 0, 256)]
@@ -33,9 +42,9 @@ config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147
 
 func.decl pure @qwen_sparse.ple.cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
 
-kernel.decl @qwen4_down(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer)
+kernel.decl @qwen4_down(%neural_enabled: i1) launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer)
 
-kernel.decl @qwen4_gate_up(%neural_enabled: i1) launch(%input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer)
+kernel.decl @qwen4_gate_up(%neural_enabled: i1) launch(%format: index, %input_arg: buffer, %tasks_arg: buffer, %gate_weight_arg: buffer, %up_weight_arg: buffer, %output_arg: buffer, %split: index, %spill_weight: buffer, %spill_up: buffer)
 
 kernel.decl @expert_routes(%neural_enabled: i1) launch(%record_rows_arg: index, %epoch_arg: buffer, %ids_arg: buffer, %ranks_arg: buffer, %tasks_arg: buffer)
 
@@ -51,8 +60,16 @@ template.decl @qwen_sparse.decode.route(%workload_count: index, %layer: index, %
 
 template.def<@qwen_sparse.decode.route> @qwen4_decode_route(%workload_count: index, %layer: index, %parameters: buffer, %span: buffer, %input: buffer, %ids: buffer, %weights: buffer, %shared_gate: buffer) {
   %tokens = config.get @flash_next.token_count : index
-  %router = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.gate.weight"[%layer] : view<256x2048xf32>
-  %shared_weight = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.shared_expert_gate.weight"[%layer] : view<2048xf32>
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %router, %shared_weight = scf.if %gguf -> (view<256x2048xf32>, view<2048xf32>) {
+    %router = command.parameter %parameters, "blk.{}.ffn_gate_inp.weight"[%layer] : view<256x2048xf32>
+    %shared_weight = command.parameter %parameters, "blk.{}.ffn_gate_inp_shexp.weight"[%layer] : view<2048xf32>
+    scf.yield %router, %shared_weight : view<256x2048xf32>, view<2048xf32>
+  } else {
+    %router = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.gate.weight"[%layer] : view<256x2048xf32>
+    %shared_weight = command.parameter %parameters, "widen/model.language_model.layers.{}.mlp.shared_expert_gate.weight"[%layer] : view<2048xf32>
+    scf.yield %router, %shared_weight : view<256x2048xf32>, view<2048xf32>
+  }
   %logits_stride = index.constant 1024 : offset
   %logits_bytes = index.scale %tokens, %logits_stride : index, offset -> offset
   %logits = buffer.alloca<global> align(256) %logits_bytes : buffer
@@ -68,22 +85,34 @@ template.def<@qwen_sparse.decode.experts> @qwen4_decode_experts(%workload_count:
   %enabled = scalar.constant true : i1
   %tokens = config.get @flash_next.token_count : index
   %stride = func.call pure @qwen4_expert_extent() : () -> (offset)
-  %element_bytes = index.cast %stride : offset to index
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %gate_format, %down_format, %gate_extent, %down_extent = func.call pure @qwen4_expert_layout(%layer) : (index) -> (index, index, index, index)
   %q8 = config.get @qwen4.experts.q8_0 : i1
-  %gate_weight, %up_weight, %down_weight = scf.if %q8 -> (view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>) {
-    %gate_bank = command.parameter %routed, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x[%element_bytes]xi8>
-    %up_bank = command.parameter %routed, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x[%element_bytes]xi8>
-    %down_bank = command.parameter %routed, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x[%element_bytes]xi8>
-    scf.yield %gate_bank, %up_bank, %down_bank : view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>
+  %supplied = scalar.ori %q8, %gguf : i1
+  %gate_weight, %up_weight, %down_weight = scf.if %supplied -> (view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>, view<256x[%down_extent]xi8>) {
+    %gate_bank = command.parameter %routed, "blk.{}.ffn_gate_exps.weight"[%layer] : view<256x[%gate_extent]xi8>
+    %up_bank = command.parameter %routed, "blk.{}.ffn_up_exps.weight"[%layer] : view<256x[%gate_extent]xi8>
+    %down_bank = command.parameter %routed, "blk.{}.ffn_down_exps.weight"[%layer] : view<256x[%down_extent]xi8>
+    scf.yield %gate_bank, %up_bank, %down_bank : view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>, view<256x[%down_extent]xi8>
   } else {
-    %gate_bank = command.parameter %routed, "gate/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%element_bytes]xi8>
-    %up_bank = command.parameter %routed, "up/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%element_bytes]xi8>
-    %down_bank = command.parameter %routed, "down/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%element_bytes]xi8>
-    scf.yield %gate_bank, %up_bank, %down_bank : view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>
+    %gate_bank = command.parameter %routed, "gate/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%gate_extent]xi8>
+    %up_bank = command.parameter %routed, "up/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%gate_extent]xi8>
+    %down_bank = command.parameter %routed, "down/model.language_model.layers.{}.mlp.experts."[%layer] : view<256x[%down_extent]xi8>
+    scf.yield %gate_bank, %up_bank, %down_bank : view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>, view<256x[%down_extent]xi8>
   }
-  %gate_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.gate_proj.weight"[%layer] : view<32x16x8x256xbf16>
-  %up_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.up_proj.weight"[%layer] : view<32x16x8x256xbf16>
-  %down_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.down_proj.weight"[%layer] : view<32x16x8x256xbf16>
+  %shared_matrix_elements = index.constant 1048576 : index
+  %shared_matrix_bytes = func.call pure @qwen4_projection_bytes(%shared_matrix_elements) : (index) -> (index)
+  %gate_shared, %up_shared, %down_shared = scf.if %gguf -> (view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>) {
+    %gate_shared = command.parameter %parameters, "blk.{}.ffn_gate_shexp.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    %up_shared = command.parameter %parameters, "blk.{}.ffn_up_shexp.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    %down_shared = command.parameter %parameters, "blk.{}.ffn_down_shexp.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    scf.yield %gate_shared, %up_shared, %down_shared : view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>
+  } else {
+    %gate_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.gate_proj.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    %up_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.up_proj.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    %down_shared = command.parameter %parameters, "panels/model.language_model.layers.{}.mlp.shared_expert.down_proj.weight"[%layer] : view<[%shared_matrix_bytes]xi8>
+    scf.yield %gate_shared, %up_shared, %down_shared : view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>
+  }
   %ranks_stride = index.constant 32 : offset
   %ranks_bytes = index.scale %tokens, %ranks_stride : index, offset -> offset
   %ranks = buffer.alloca<global> align(256) %ranks_bytes : buffer
@@ -153,23 +182,28 @@ template.def<@qwen_sparse.decode.experts> @qwen4_decode_experts(%workload_count:
         %gate_origin = index.add %base, %skip : offset
         %up_origin = index.add %gate_origin, %bank_bytes : offset
         %down_origin = index.add %up_origin, %bank_bytes : offset
-        %gate_bank = buffer.view %workspace[%gate_origin] : buffer -> view<[%retained]x[%element_bytes]xi8>
-        %up_bank = buffer.view %workspace[%up_origin] : buffer -> view<[%retained]x[%element_bytes]xi8>
-        %down_bank = buffer.view %workspace[%down_origin] : buffer -> view<[%retained]x[%element_bytes]xi8>
+        %gate_bank = buffer.view %workspace[%gate_origin] : buffer -> view<[%retained]x[%gate_extent]xi8>
+        %up_bank = buffer.view %workspace[%up_origin] : buffer -> view<[%retained]x[%gate_extent]xi8>
+        %down_bank = buffer.view %workspace[%down_origin] : buffer -> view<[%retained]x[%down_extent]xi8>
         kernel.launch @flash_next_cache_routes[%enabled](%distance, %directory, %span, %ids, %ranks, %tasks) : [i1](index, view<[%state_size]xi8>, buffer, buffer, buffer, buffer)
-        kernel.launch @flash_next_cache_fill_split[%enabled](%element_bytes, %element_bytes, %directory, %gate_weight, %up_weight, %down_weight, %gate_bank, %up_bank, %down_bank, %spill_g, %spill_u, %spill_d) : [i1](index, index, view<[%state_size]xi8>, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, view<[%retained]x[%element_bytes]xi8>, view<[%retained]x[%element_bytes]xi8>, view<[%retained]x[%element_bytes]xi8>, buffer, buffer, buffer)
-        kernel.launch @qwen4_gate_up[%enabled](%input, %tasks, %gate_bank, %up_bank, %hidden, %retained, %spill_g, %spill_u) : [i1](buffer, buffer, view<[%retained]x[%element_bytes]xi8>, view<[%retained]x[%element_bytes]xi8>, buffer, index, buffer, buffer)
-        kernel.launch @qwen4_down[%enabled](%hidden, %tasks, %down_bank, %down, %retained, %spill_d) : [i1](buffer, buffer, view<[%retained]x[%element_bytes]xi8>, buffer, index, buffer)
+        kernel.launch @flash_next_cache_fill_split[%enabled](%gate_extent, %down_extent, %directory, %gate_weight, %up_weight, %down_weight, %gate_bank, %up_bank, %down_bank, %spill_g, %spill_u, %spill_d) : [i1](index, index, view<[%state_size]xi8>, view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>, view<256x[%down_extent]xi8>, view<[%retained]x[%gate_extent]xi8>, view<[%retained]x[%gate_extent]xi8>, view<[%retained]x[%down_extent]xi8>, buffer, buffer, buffer)
+        kernel.launch @qwen4_gate_up[%enabled](%gate_format, %input, %tasks, %gate_bank, %up_bank, %hidden, %retained, %spill_g, %spill_u) : [i1](index, buffer, buffer, view<[%retained]x[%gate_extent]xi8>, view<[%retained]x[%gate_extent]xi8>, buffer, index, buffer, buffer)
+        kernel.launch @qwen4_down[%enabled](%down_format, %hidden, %tasks, %down_bank, %down, %retained, %spill_d) : [i1](index, buffer, buffer, view<[%retained]x[%down_extent]xi8>, buffer, index, buffer)
       } else {
         %direct = index.constant 256 : index
         kernel.launch @expert_routes[%enabled](%record_rows, %span, %ids, %ranks, %tasks) : [i1](index, buffer, buffer, buffer, buffer)
-        kernel.launch @qwen4_gate_up[%enabled](%input, %tasks, %gate_weight, %up_weight, %hidden, %direct, %gate_weight, %up_weight) : [i1](buffer, buffer, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>, buffer, index, view<256x[%element_bytes]xi8>, view<256x[%element_bytes]xi8>)
-        kernel.launch @qwen4_down[%enabled](%hidden, %tasks, %down_weight, %down, %direct, %down_weight) : [i1](buffer, buffer, view<256x[%element_bytes]xi8>, buffer, index, view<256x[%element_bytes]xi8>)
+        %integer = config.get @qwen4.activations.q8_1 : i1
+        %one = index.constant 1 : index
+        %selected = index.constant 8 : index
+        %input_codes = template.apply<@qwen4.integer_input>(%integer, %workload_count, %tokens, %one, %channels, %span, %input) : (i1, index, index, index, index, buffer, buffer) -> (buffer)
+        kernel.launch @qwen4_gate_up[%enabled](%gate_format, %input_codes, %tasks, %gate_weight, %up_weight, %hidden, %direct, %gate_weight, %up_weight) : [i1](index, buffer, buffer, view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>, buffer, index, view<256x[%gate_extent]xi8>, view<256x[%gate_extent]xi8>)
+        %hidden_codes = template.apply<@qwen4.integer_input>(%integer, %workload_count, %tokens, %selected, %width, %span, %hidden) : (i1, index, index, index, index, buffer, buffer) -> (buffer)
+        kernel.launch @qwen4_down[%enabled](%down_format, %hidden_codes, %tasks, %down_weight, %down, %direct, %down_weight) : [i1](index, buffer, buffer, view<256x[%down_extent]xi8>, buffer, index, view<256x[%down_extent]xi8>)
       }
     }
     command.serial {
-      kernel.launch @shared_gate_up[%workload_count](%span, %input, %gate_shared, %up_shared, %shared_hidden) : [index](buffer, buffer, view<32x16x8x256xbf16>, view<32x16x8x256xbf16>, buffer)
-      command.launch @qwen4_dense[%workload_count, %width, %channels, %compact_output](%span, %shared_hidden, %down_shared, %shared) : [index, index, index, i1](buffer, buffer, view<32x16x8x256xbf16>, buffer)
+      kernel.launch @shared_gate_up[%workload_count](%span, %input, %gate_shared, %up_shared, %shared_hidden) : [index](buffer, buffer, view<[%shared_matrix_bytes]xi8>, view<[%shared_matrix_bytes]xi8>, buffer)
+      command.launch @qwen4_dense[%workload_count, %width, %channels, %compact_output](%span, %shared_hidden, %down_shared, %shared) : [index, index, index, i1](buffer, buffer, view<[%shared_matrix_bytes]xi8>, buffer)
     }
   }
   %publish = scalar.extui %cached : i1 to i32
