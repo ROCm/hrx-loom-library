@@ -82,6 +82,12 @@ own verified layout.
 | UD-Q4_K_XL | IQ4_NL | Q6_K | Q4_K, Q5_K | Q5_K, Q6_K | IQ4_NL |
 | UD-Q4_K_M | Q5_K | Q8_0 | IQ4_XS, Q4_K, Q5_K | Q5_K, Q6_K | IQ4_NL |
 
+During loading, the GPU groups 16 consecutive Q8_0 blocks of each
+dense projection into a panel of F16 scales followed by signed codes.
+Every bit is copied unchanged. Short projections and matrix prefill read
+the same panels. This leaves the expert and output head layouts intact
+and keeps the dense weights at their original size.
+
 The GGUF presets set `qwen4.activations.q8_1` to `true`. Short
 dense projections, recurrent gates, routed experts, and vocabulary
 dots quantize input rows in groups of 32. Set this option to `false`

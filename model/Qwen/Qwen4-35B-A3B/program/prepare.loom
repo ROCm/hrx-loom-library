@@ -1,0 +1,99 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// All consumers use F32 coefficients. Fold 1 + gamma and -exp(A_log)
+// once at activation. Ordinary coefficients extend exactly from BF16.
+kernel.def @qwen4_widen_coefficients() {
+  %groups = index.constant 32 : index
+  %lanes = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%lanes, %c1, %c1) : index
+} launch(%input: buffer, %output: buffer) {
+  %start = index.constant 0 : offset
+  %payload = index.constant 8 : offset
+  %header = buffer.view %input[%start] : buffer -> view<2xi32>
+  %size = view.load %header[0] : view<2xi32> -> i32
+  %kind = view.load %header[1] : view<2xi32> -> i32
+  %n = index.cast %size : i32 to index
+  %elements = index.assume %n [range(%n, 1, 524288)] : index
+  %source = buffer.view %input[%payload] : buffer -> view<[%elements]xbf16>
+  %target = buffer.view %output[%start] : buffer -> view<[%elements]xf32>
+  %norm = scalar.constant 1 : i32
+  %decay = scalar.constant 2 : i32
+  %is_norm = scalar.cmpi eq, %kind, %norm : i32
+  %is_decay = scalar.cmpi eq, %kind, %decay : i32
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %lanes = index.constant 128 : index
+  %first = index.madd %group, %lanes, %lane : index
+  %step = index.constant 4096 : index
+  %c1f = scalar.constant 1.0 : f32
+  scf.for %i = [%first to %elements step %step] {
+    %input_value = view.load %source[%i] : view<[%elements]xbf16> -> bf16
+    %x = scalar.extf %input_value : bf16 to f32
+    %y = scf.if %is_decay -> (f32) {
+      %exp = scalar.expf %x : f32
+      %negative = scalar.negf %exp : f32
+      scf.yield %negative : f32
+    } else {
+      %biased = scalar.addf %x, %c1f : f32
+      %result = scf.select %is_norm, %biased, %x : f32
+      scf.yield %result : f32
+    }
+    view.store %y, %target[%i] : f32, view<[%elements]xf32>
+  }
+  kernel.return
+}
+
+command.def public @qwen4_widen() launch(%output: buffer, %input: buffer) {
+  kernel.launch @qwen4_widen_coefficients(%input, %output) : (buffer, buffer)
+  command.return
+}
+
+func.decl pure @ggml_q8_0_panel_offsets(%origin: offset, %block: index, %panel_blocks: index) -> (offset, offset)
+
+// Every packed dense row and both halves of a fused recurrent bank
+// contain whole panels. The short dot and matrix paths use one copy.
+func.def public pure inline @qwen4_q8_panel_blocks() -> (index) {
+  %blocks = index.constant 16 : index
+  func.return %blocks : index
+}
+
+// Move whole 16-bit words, including the scale bits. This preserves
+// the original quantization and aligns each 32-code vector to 32 bytes.
+kernel.def @qwen4_pack_q8() {
+  %groups = index.constant 512 : index
+  %lanes = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%lanes, %c1, %c1) : index
+} launch(%input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %payload = index.constant 8 : offset
+  %header = buffer.view %input[%origin] : buffer -> view<2xi32>
+  %size = view.load %header[0] : view<2xi32> -> i32
+  %n = index.cast %size : i32 to index
+  %panels = index.assume %n [range(%n, 1, 49152)] : index
+  %panel_blocks = func.call pure @qwen4_q8_panel_blocks() : () -> (index)
+  %blocks = index.mul %panels, %panel_blocks : index
+  %source = buffer.view %input[%payload] : buffer -> view<[%blocks]x17xi16>
+  %group = kernel.workgroup.id<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %lanes = index.constant 128 : index
+  %first = index.madd %group, %lanes, %lane : index
+  %step = index.constant 65536 : index
+  scf.for %block = [%first to %blocks step %step] {
+    %scale_origin, %code_origin = func.call pure @ggml_q8_0_panel_offsets(%origin, %block, %panel_blocks) : (offset, index, index) -> (offset, offset)
+    %scale = view.load %source[%block, 0] : view<[%blocks]x17xi16> -> i16
+    %codes = vector.load %source[%block, 1] : view<[%blocks]x17xi16> -> vector<16xi16>
+    %factor = buffer.view %output[%scale_origin] : buffer -> view<1xi16>
+    %values = buffer.view %output[%code_origin] : buffer -> view<16xi16>
+    view.store %scale, %factor[0] : i16, view<1xi16>
+    vector.store %codes, %values[0] : vector<16xi16>, view<16xi16>
+  }
+  kernel.return
+}
+
+command.def public @qwen4_prepare_q8() launch(%output: buffer, %input: buffer) {
+  kernel.launch @qwen4_pack_q8(%input, %output) : (buffer, buffer)
+  command.return
+}

@@ -146,3 +146,100 @@ check.case public @ordered_residual_norm {
   check.expect.bitwise actual(%normalized) expected(%serial_normalized) : tensor<32x4x2048xbf16>
   check.return
 }
+
+command.decl @qwen4_prepare_q8() launch(%output: buffer, %input: buffer)
+
+kernel.decl @qwen4_project_q8(%count: index, %width: index) launch(%inputs: index, %outputs: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.def @panel_header() {
+  %one = index.constant 1 : index
+  kernel.launch.config workgroups(%one, %one, %one) workgroup_size(%one, %one, %one) : index
+} launch(%packet: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %packet[%origin] : buffer -> view<2xi32>
+  %panels = scalar.constant 4160 : i32
+  %kind = scalar.constant 3 : i32
+  view.store %panels, %header[0] : i32, view<2xi32>
+  view.store %kind, %header[1] : i32, view<2xi32>
+  kernel.return
+}
+
+// Cross the packer's grid stride with two panels per weight row and
+// partial input and output tiles. Both contractions read the same bank.
+command.def @project_panels() launch(%span: buffer, %input: buffer, %raw: buffer, %weight: buffer, %short: buffer, %wide: buffer) {
+  %rows = index.constant 11 : index
+  %inputs = index.constant 1024 : index
+  %outputs = index.constant 2080 : index
+  %expanded = scalar.constant true : i1
+  command.serial {
+    kernel.launch @panel_header(%raw) : (buffer)
+    command.launch @qwen4_prepare_q8(%weight, %raw) : (buffer, buffer)
+    %prepared = template.apply<@qwen4.dense_input>(%rows, %inputs, %expanded, %span, %input) : (index, index, i1, buffer, buffer) -> (buffer)
+    command.launch @qwen4_dense_prepared[%rows, %inputs, %outputs, %expanded](%span, %input, %prepared, %weight, %short) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4_project_q8[%rows, %outputs](%inputs, %outputs, %span, %input, %weight, %wide) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+func.def @reference_panels(%span: buffer, %input: buffer, %raw: buffer, %weight: buffer, %short: buffer, %wide: buffer) {
+  %origin = index.constant 0 : offset
+  %header = index.constant 8 : offset
+  %records = buffer.view %raw[%header] : buffer -> view<4160x16x17xi16>
+  %panels = buffer.view %weight[%origin] : buffer -> view<4160x17x16xi16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c16 = index.constant 16 : index
+  %count = index.constant 4160 : index
+  scf.for %panel = [%c0 to %count step %c1] {
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %scale = view.load %records[%panel, %i, 0] : view<4160x16x17xi16> -> i16
+      %codes = vector.load %records[%panel, %i, 1] : view<4160x16x17xi16> -> vector<16xi16>
+      %slot = index.add %i, %c1 : index
+      view.store %scale, %panels[%panel, 0, %i] : i16, view<4160x17x16xi16>
+      vector.store %codes, %panels[%panel, %slot, 0] : vector<16xi16>, view<4160x17x16xi16>
+    }
+  }
+  // The repeating words 0x4000, 0x4040, 0x4080 encode scales
+  // 2, 2.125, 2.25. As code pairs they give (0,64), (64,64),
+  // (-128,64). Each pair contributes 127 * scale * (64 - low).
+  // The four header words and 32 records advance the phase by
+  // one each. These are the three exact sums before output rounding.
+  %a = scalar.constant 11786616.0 : f32
+  %b = scalar.constant 11845544.0 : f32
+  %c = scalar.constant 11773408.0 : f32
+  %columns = index.constant 2080 : index
+  %end = index.constant 11 : index
+  %dots = buffer.view %short[%origin] : buffer -> view<13x2080xf32>
+  %matrix = buffer.view %wide[%origin] : buffer -> view<13x2080xbf16>
+  scf.for %column = [%c0 to %columns step %c1] {
+    %phase = index.rem %column, %c3 : index
+    %first = index.cmp eq, %phase, %c0 : index
+    %second = index.cmp eq, %phase, %c1 : index
+    %tail = scf.select %second, %b, %c : f32
+    %dot = scf.select %first, %a, %tail : f32
+    %rounded = scalar.fptrunc %dot : f32 to bf16
+    scf.for %row = [%c0 to %end step %c1] {
+      view.store %dot, %dots[%row, %column] : f32, view<13x2080xf32>
+      view.store %rounded, %matrix[%row, %column] : bf16, view<13x2080xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @dense_q8_panels {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %span = check.generate.fill value(11) : tensor<3xi32>
+    %input = check.generate.iota offset(-127.0) step(254.0) period(2) : tensor<11x1024xbf16>
+    %raw = check.generate.iota offset(16384) step(64) period(3) : tensor<1131524xi16>
+    %weight = check.generate.fill value(-17) : tensor<4160x17x16xi16>
+    %short = check.generate.fill value(-17.0) : tensor<13x2080xf32>
+    %wide = check.generate.fill value(-17.0) : tensor<13x2080xbf16>
+    check.compare<@project_panels, @reference_panels>(%span, %input, %raw, %weight, %short, %wide) : (tensor<3xi32>, tensor<11x1024xbf16>, tensor<1131524xi16>, tensor<4160x17x16xi16>, tensor<13x2080xf32>, tensor<13x2080xbf16>) -> () {
+      check.expect.bitwise actual(%weight) expected(%weight) : tensor<4160x17x16xi16>
+      check.expect.bitwise actual(%short) expected(%short) : tensor<13x2080xf32>
+      check.expect.bitwise actual(%wide) expected(%wide) : tensor<13x2080xbf16>
+    }
+  }
+  check.return
+}
