@@ -1,0 +1,1373 @@
+// Octave KV 3-bit and 4-bit KV-cache quantization format motif (head_size=256, rope_dim=64).
+//
+// Supported slot layouts per (position, KV head):
+//   - octave_k3v3_compact (196 bytes): 256-dim rotated K @ 3-bit (planar 2+1), 256-dim rotated V @ 3-bit (planar 2+1), 2 x f16 scales.
+//   - octave_k3v4         (248 bytes): 64-dim block-0 K @ 4-bit + 192-dim blocks 1..3 K @ 3-bit, 256-dim V @ 4-bit, 5 x f16 scales + 6 zero-pad bytes (8 B-aligned).
+//   - octave_k3v3         (216 bytes): 64-dim block-0 K @ 4-bit + 192-dim blocks 1..3 K @ 3-bit, 256-dim V @ 3-bit, 5 x f16 scales + 6 zero-pad bytes (8 B-aligned).
+//
+// Contiguous helpers (dim = 8*lane + i) serve KV storage and attention output unrotation;
+// *_strided rotations (dim = lane + 32*i) serve in-register post-RoPE query (Q) rotation
+// without an LDS transpose (no strided unrotate_* inverse is needed or provided).
+
+// Authoritative spec: vLLM ROCM_OCTAVE (vllm/v1/attention/ops/rocm_octave.py, seed 0x5E17, norm-preserving scale).
+
+func.def inline @octave_signs_256(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c4 = index.constant 4 : index
+  %wi = index.div %lb, %c4 : index
+  %rem = index.rem %lb, %c4 : index
+  %w0 = scalar.constant -2101186325 : i32
+  %w1 = scalar.constant -1643297227 : i32
+  %w2 = scalar.constant 1104297393 : i32
+  %w3 = scalar.constant 1757836774 : i32
+  %w4 = scalar.constant -158867150 : i32
+  %w5 = scalar.constant -1245004349 : i32
+  %w6 = scalar.constant 504021409 : i32
+  %w7 = scalar.constant 1957676833 : i32
+  %wi32 = index.cast %wi : index to i32
+  %k1 = scalar.constant 1 : i32
+  %k2 = scalar.constant 2 : i32
+  %k3 = scalar.constant 3 : i32
+  %k4 = scalar.constant 4 : i32
+  %k5 = scalar.constant 5 : i32
+  %k6 = scalar.constant 6 : i32
+  %k7 = scalar.constant 7 : i32
+  %e1 = scalar.cmpi eq, %wi32, %k1 : i32
+  %s1 = scf.select %e1, %w1, %w0 : i32
+  %e2 = scalar.cmpi eq, %wi32, %k2 : i32
+  %s2 = scf.select %e2, %w2, %s1 : i32
+  %e3 = scalar.cmpi eq, %wi32, %k3 : i32
+  %s3 = scf.select %e3, %w3, %s2 : i32
+  %e4 = scalar.cmpi eq, %wi32, %k4 : i32
+  %s4 = scf.select %e4, %w4, %s3 : i32
+  %e5 = scalar.cmpi eq, %wi32, %k5 : i32
+  %s5 = scf.select %e5, %w5, %s4 : i32
+  %e6 = scalar.cmpi eq, %wi32, %k6 : i32
+  %s6 = scf.select %e6, %w6, %s5 : i32
+  %e7 = scalar.cmpi eq, %wi32, %k7 : i32
+  %word = scf.select %e7, %w7, %s6 : i32
+  %rem32 = index.cast %rem : index to i32
+  %c8_i32 = scalar.constant 8 : i32
+  %sh8 = scalar.muli %rem32, %c8_i32 : i32
+  %byte_w = scalar.shrui %word, %sh8 : i32
+  %bv = vector.splat %byte_w : vector<8xi32>
+  %sh_v = vector.constanti [31, 30, 29, 28, 27, 26, 25, 24] : vector<8xi32>
+  %shifted = vector.shli %bv, %sh_v : vector<8xi32>
+  %msb = vector.splati -2147483648 : vector<8xi32>
+  %sgn = vector.andi %shifted, %msb : vector<8xi32>
+  %xi = vector.bitcast %x : vector<8xf32> to vector<8xi32>
+  %xr = vector.xori %xi, %sgn : vector<8xi32>
+  %out = vector.bitcast %xr : vector<8xi32> to vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def inline @octave_signs_256_strided(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %sw = vector.constanti [-2101186325, -1643297227, 1104297393, 1757836774, -158867150, -1245004349, 504021409, 1957676833] : vector<8xi32>
+  %l32 = index.cast %lb : index to i32
+  %lv = vector.splat %l32 : vector<8xi32>
+  %bits = vector.shrui %sw, %lv : vector<8xi32>
+  %c31 = vector.splati 31 : vector<8xi32>
+  %sgn = vector.shli %bits, %c31 : vector<8xi32>
+  %xi = vector.bitcast %x : vector<8xf32> to vector<8xi32>
+  %xr = vector.xori %xi, %sgn : vector<8xi32>
+  %out = vector.bitcast %xr : vector<8xi32> to vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def inline @octave_fwht_64(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %had8 = encoding.define #transform.hadamard : encoding<transform>
+  %r0 = vector.transform %x, %had8 : vector<8xf32>, encoding<transform> -> vector<8xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %d4 = scalar.constant 4 : i32
+  %w32 = scalar.constant 32 : i32
+  %s1, %u1 = kernel.subgroup.shuffle<xor> %r0, %d1, %w32 : vector<8xf32>, i32, i32
+  %b1 = index.andi %lane, %c1 : index
+  %n1 = index.cmp ne, %b1, %c0 : index
+  %a1 = vector.addf %r0, %s1 : vector<8xf32>
+  %f1 = vector.subf %s1, %r0 : vector<8xf32>
+  %r1 = scf.select %n1, %f1, %a1 : vector<8xf32>
+  %s2, %u2 = kernel.subgroup.shuffle<xor> %r1, %d2, %w32 : vector<8xf32>, i32, i32
+  %b2 = index.andi %lane, %c2 : index
+  %n2 = index.cmp ne, %b2, %c0 : index
+  %a2 = vector.addf %r1, %s2 : vector<8xf32>
+  %f2 = vector.subf %s2, %r1 : vector<8xf32>
+  %r2 = scf.select %n2, %f2, %a2 : vector<8xf32>
+  %s4, %u4 = kernel.subgroup.shuffle<xor> %r2, %d4, %w32 : vector<8xf32>, i32, i32
+  %b4 = index.andi %lane, %c4 : index
+  %n4 = index.cmp ne, %b4, %c0 : index
+  %a4 = vector.addf %r2, %s4 : vector<8xf32>
+  %f4 = vector.subf %s4, %r2 : vector<8xf32>
+  %r4 = scf.select %n4, %f4, %a4 : vector<8xf32>
+  %inv = scalar.constant 0.125 : f32
+  %inv_v = vector.splat %inv : vector<8xf32>
+  %out = vector.mulf %r4, %inv_v : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def inline @octave_fwht_256(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %had8 = encoding.define #transform.hadamard : encoding<transform>
+  %r0 = vector.transform %x, %had8 : vector<8xf32>, encoding<transform> -> vector<8xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %d4 = scalar.constant 4 : i32
+  %d8 = scalar.constant 8 : i32
+  %d16 = scalar.constant 16 : i32
+  %w32 = scalar.constant 32 : i32
+  %s1, %u1 = kernel.subgroup.shuffle<xor> %r0, %d1, %w32 : vector<8xf32>, i32, i32
+  %b1 = index.andi %lane, %c1 : index
+  %n1 = index.cmp ne, %b1, %c0 : index
+  %a1 = vector.addf %r0, %s1 : vector<8xf32>
+  %f1 = vector.subf %s1, %r0 : vector<8xf32>
+  %r1 = scf.select %n1, %f1, %a1 : vector<8xf32>
+  %s2, %u2 = kernel.subgroup.shuffle<xor> %r1, %d2, %w32 : vector<8xf32>, i32, i32
+  %b2 = index.andi %lane, %c2 : index
+  %n2 = index.cmp ne, %b2, %c0 : index
+  %a2 = vector.addf %r1, %s2 : vector<8xf32>
+  %f2 = vector.subf %s2, %r1 : vector<8xf32>
+  %r2 = scf.select %n2, %f2, %a2 : vector<8xf32>
+  %s4, %u4 = kernel.subgroup.shuffle<xor> %r2, %d4, %w32 : vector<8xf32>, i32, i32
+  %b4 = index.andi %lane, %c4 : index
+  %n4 = index.cmp ne, %b4, %c0 : index
+  %a4 = vector.addf %r2, %s4 : vector<8xf32>
+  %f4 = vector.subf %s4, %r2 : vector<8xf32>
+  %r4 = scf.select %n4, %f4, %a4 : vector<8xf32>
+  %s8, %u8 = kernel.subgroup.shuffle<xor> %r4, %d8, %w32 : vector<8xf32>, i32, i32
+  %b8 = index.andi %lane, %c8 : index
+  %n8 = index.cmp ne, %b8, %c0 : index
+  %a8 = vector.addf %r4, %s8 : vector<8xf32>
+  %f8 = vector.subf %s8, %r4 : vector<8xf32>
+  %r8 = scf.select %n8, %f8, %a8 : vector<8xf32>
+  %s16, %u16 = kernel.subgroup.shuffle<xor> %r8, %d16, %w32 : vector<8xf32>, i32, i32
+  %b16 = index.andi %lane, %c16 : index
+  %n16 = index.cmp ne, %b16, %c0 : index
+  %a16 = vector.addf %r8, %s16 : vector<8xf32>
+  %f16 = vector.subf %s16, %r8 : vector<8xf32>
+  %r16 = scf.select %n16, %f16, %a16 : vector<8xf32>
+  %inv = scalar.constant 0.0625 : f32
+  %inv_v = vector.splat %inv : vector<8xf32>
+  %out = vector.mulf %r16, %inv_v : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def public inline @octave_rotate_64(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %s = func.call @octave_signs_256(%x, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %y = func.call @octave_fwht_64(%s, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  func.return %y : vector<8xf32>
+}
+
+func.def public inline @octave_rotate_256(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %s = func.call @octave_signs_256(%x, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %y = func.call @octave_fwht_256(%s, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  func.return %y : vector<8xf32>
+}
+
+func.def public inline @octave_unrotate_256(%y: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %f = func.call @octave_fwht_256(%y, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %x = func.call @octave_signs_256(%f, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  func.return %x : vector<8xf32>
+}
+
+func.def public inline @octave_unrotate_64(%y: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %f = func.call @octave_fwht_64(%y, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %x = func.call @octave_signs_256(%f, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  func.return %x : vector<8xf32>
+}
+
+// Strided rotation (dims lane + 32*i): 5 cross-lane XOR stages then 1 in-lane stage (64) or H8 (256).
+func.def inline @octave_fwht_256_strided(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %d4 = scalar.constant 4 : i32
+  %d8 = scalar.constant 8 : i32
+  %d16 = scalar.constant 16 : i32
+  %w32 = scalar.constant 32 : i32
+  %s1, %u1 = kernel.subgroup.shuffle<xor> %x, %d1, %w32 : vector<8xf32>, i32, i32
+  %b1 = index.andi %lane, %c1 : index
+  %n1 = index.cmp ne, %b1, %c0 : index
+  %a1 = vector.addf %x, %s1 : vector<8xf32>
+  %f1 = vector.subf %s1, %x : vector<8xf32>
+  %r1 = scf.select %n1, %f1, %a1 : vector<8xf32>
+  %s2, %u2 = kernel.subgroup.shuffle<xor> %r1, %d2, %w32 : vector<8xf32>, i32, i32
+  %b2 = index.andi %lane, %c2 : index
+  %n2 = index.cmp ne, %b2, %c0 : index
+  %a2 = vector.addf %r1, %s2 : vector<8xf32>
+  %f2 = vector.subf %s2, %r1 : vector<8xf32>
+  %r2 = scf.select %n2, %f2, %a2 : vector<8xf32>
+  %s4, %u4 = kernel.subgroup.shuffle<xor> %r2, %d4, %w32 : vector<8xf32>, i32, i32
+  %b4 = index.andi %lane, %c4 : index
+  %n4 = index.cmp ne, %b4, %c0 : index
+  %a4 = vector.addf %r2, %s4 : vector<8xf32>
+  %f4 = vector.subf %s4, %r2 : vector<8xf32>
+  %r4 = scf.select %n4, %f4, %a4 : vector<8xf32>
+  %s8, %u8 = kernel.subgroup.shuffle<xor> %r4, %d8, %w32 : vector<8xf32>, i32, i32
+  %b8 = index.andi %lane, %c8 : index
+  %n8 = index.cmp ne, %b8, %c0 : index
+  %a8 = vector.addf %r4, %s8 : vector<8xf32>
+  %f8 = vector.subf %s8, %r4 : vector<8xf32>
+  %r8 = scf.select %n8, %f8, %a8 : vector<8xf32>
+  %s16, %u16 = kernel.subgroup.shuffle<xor> %r8, %d16, %w32 : vector<8xf32>, i32, i32
+  %b16 = index.andi %lane, %c16 : index
+  %n16 = index.cmp ne, %b16, %c0 : index
+  %a16 = vector.addf %r8, %s16 : vector<8xf32>
+  %f16 = vector.subf %s16, %r8 : vector<8xf32>
+  %r16 = scf.select %n16, %f16, %a16 : vector<8xf32>
+  %had8 = encoding.define #transform.hadamard : encoding<transform>
+  %r32 = vector.transform %r16, %had8 : vector<8xf32>, encoding<transform> -> vector<8xf32>
+  %inv = scalar.constant 0.0625 : f32
+  %inv_v = vector.splat %inv : vector<8xf32>
+  %out = vector.mulf %r32, %inv_v : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def public inline @octave_rotate_256_strided(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %s = func.call @octave_signs_256_strided(%x, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %y = func.call @octave_fwht_256_strided(%s, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  func.return %y : vector<8xf32>
+}
+
+func.def public inline @octave_rotate_64_strided(%x: vector<8xf32>, %lane: index) -> (vector<8xf32>) {
+  %s = func.call @octave_signs_256_strided(%x, %lane) : (vector<8xf32>, index) -> (vector<8xf32>)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %d4 = scalar.constant 4 : i32
+  %d8 = scalar.constant 8 : i32
+  %d16 = scalar.constant 16 : i32
+  %w32 = scalar.constant 32 : i32
+  %s1, %u1 = kernel.subgroup.shuffle<xor> %s, %d1, %w32 : vector<8xf32>, i32, i32
+  %b1 = index.andi %lane, %c1 : index
+  %n1 = index.cmp ne, %b1, %c0 : index
+  %a1 = vector.addf %s, %s1 : vector<8xf32>
+  %f1 = vector.subf %s1, %s : vector<8xf32>
+  %r1 = scf.select %n1, %f1, %a1 : vector<8xf32>
+  %s2, %u2 = kernel.subgroup.shuffle<xor> %r1, %d2, %w32 : vector<8xf32>, i32, i32
+  %b2 = index.andi %lane, %c2 : index
+  %n2 = index.cmp ne, %b2, %c0 : index
+  %a2 = vector.addf %r1, %s2 : vector<8xf32>
+  %f2 = vector.subf %s2, %r1 : vector<8xf32>
+  %r2 = scf.select %n2, %f2, %a2 : vector<8xf32>
+  %s4, %u4 = kernel.subgroup.shuffle<xor> %r2, %d4, %w32 : vector<8xf32>, i32, i32
+  %b4 = index.andi %lane, %c4 : index
+  %n4 = index.cmp ne, %b4, %c0 : index
+  %a4 = vector.addf %r2, %s4 : vector<8xf32>
+  %f4 = vector.subf %s4, %r2 : vector<8xf32>
+  %r4 = scf.select %n4, %f4, %a4 : vector<8xf32>
+  %s8, %u8 = kernel.subgroup.shuffle<xor> %r4, %d8, %w32 : vector<8xf32>, i32, i32
+  %b8 = index.andi %lane, %c8 : index
+  %n8 = index.cmp ne, %b8, %c0 : index
+  %a8 = vector.addf %r4, %s8 : vector<8xf32>
+  %f8 = vector.subf %s8, %r4 : vector<8xf32>
+  %r8 = scf.select %n8, %f8, %a8 : vector<8xf32>
+  %s16, %u16 = kernel.subgroup.shuffle<xor> %r8, %d16, %w32 : vector<8xf32>, i32, i32
+  %b16 = index.andi %lane, %c16 : index
+  %n16 = index.cmp ne, %b16, %c0 : index
+  %a16 = vector.addf %r8, %s16 : vector<8xf32>
+  %f16 = vector.subf %s16, %r8 : vector<8xf32>
+  %r16 = scf.select %n16, %f16, %a16 : vector<8xf32>
+  // In-lane pair butterfly (0,1), (2,3), (4,5), (6,7) * 0.125:
+  %swapped = vector.shuffle<[1, 0, 3, 2, 5, 4, 7, 6]> %r16 : vector<8xf32>
+  %neg_odd = vector.constantf [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0] : vector<8xf32>
+  %r16s = vector.mulf %r16, %neg_odd : vector<8xf32>
+  %r32 = vector.addf %r16s, %swapped : vector<8xf32>
+  %inv = scalar.constant 0.125 : f32
+  %inv_v = vector.splat %inv : vector<8xf32>
+  %out = vector.mulf %r32, %inv_v : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def public inline @octave_quantize_3bit_256(%x: vector<8xf32>) -> (vector<8xi8>, f16) {
+  %c0_f = scalar.constant 0.0 : f32
+  %w32 = scalar.constant 32 : i32
+  %inv_n = scalar.constant 0.00390625 : f32
+  %eps_rms = scalar.constant 9.9999999999999998e-13 : f32
+  %eps_dot = scalar.constant 1.0000000000000001e-30 : f32
+  %mult = scalar.constant 59.0 : f32
+  %lut_one = scalar.constant 64.0 : f32
+  %xx = vector.mulf %x, %x : vector<8xf32>
+  %ss0 = vector.reduce<addf> %xx, %c0_f : vector<8xf32>, f32
+  %cm_s1 = scalar.constant 1 : i32
+  %sp_s1, %su_s1 = kernel.subgroup.shuffle<xor> %ss0, %cm_s1, %w32 : f32, i32, i32
+  %ss_n1 = scalar.addf %ss0, %sp_s1 : f32
+  %cm_s2 = scalar.constant 2 : i32
+  %sp_s2, %su_s2 = kernel.subgroup.shuffle<xor> %ss_n1, %cm_s2, %w32 : f32, i32, i32
+  %ss_n2 = scalar.addf %ss_n1, %sp_s2 : f32
+  %cm_s4 = scalar.constant 4 : i32
+  %sp_s4, %su_s4 = kernel.subgroup.shuffle<xor> %ss_n2, %cm_s4, %w32 : f32, i32, i32
+  %ss_n4 = scalar.addf %ss_n2, %sp_s4 : f32
+  %cm_s8 = scalar.constant 8 : i32
+  %sp_s8, %su_s8 = kernel.subgroup.shuffle<xor> %ss_n4, %cm_s8, %w32 : f32, i32, i32
+  %ss_n8 = scalar.addf %ss_n4, %sp_s8 : f32
+  %cm_s16 = scalar.constant 16 : i32
+  %sp_s16, %su_s16 = kernel.subgroup.shuffle<xor> %ss_n8, %cm_s16, %w32 : f32, i32, i32
+  %ss_n16 = scalar.addf %ss_n8, %sp_s16 : f32
+  %mean_sq = scalar.mulf %ss_n16, %inv_n : f32
+  %sqrt_ms = scalar.sqrtf %mean_sq : f32
+  %rms = scalar.maxnumf %sqrt_ms, %eps_rms : f32
+  %to_lut = scalar.divf %mult, %rms : f32
+  %to_lut_v = vector.splat %to_lut : vector<8xf32>
+  %y = vector.mulf %x, %to_lut_v : vector<8xf32>
+  %thr = vector.constantf [-103.0, -62.0, -29.5, 0.0, 29.5, 62.0, 103.0] : vector<7xf32>
+  %codes = vector.table.quantize %y, %thr {nan = zero, tie = lower} : vector<8xf32>, vector<7xf32> -> vector<8xi8>
+  %mask = vector.splati 7 : vector<4xi8>
+  %c_lo = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+  %c_hi = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+  %i_lo = vector.andi %c_lo, %mask : vector<4xi8>
+  %i_hi = vector.andi %c_hi, %mask : vector<4xi8>
+  %lut = vector.constanti [-127, -79, -45, -14, 14, 45, 79, 127] : vector<8xi8>
+  %v_lo = vector.table.lookup %lut[%i_lo] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %v_hi = vector.table.lookup %lut[%i_hi] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %f_lo = vector.sitofp %v_lo : vector<4xi8> to vector<4xf32>
+  %f_hi = vector.sitofp %v_hi : vector<4xi8> to vector<4xf32>
+  %recon = vector.concat<0> %f_lo, %f_hi : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %xd = vector.mulf %x, %recon : vector<8xf32>
+  %dot0 = vector.reduce<addf> %xd, %c0_f : vector<8xf32>, f32
+  %dp_d1, %du_d1 = kernel.subgroup.shuffle<xor> %dot0, %cm_s1, %w32 : f32, i32, i32
+  %dot_n1 = scalar.addf %dot0, %dp_d1 : f32
+  %dp_d2, %du_d2 = kernel.subgroup.shuffle<xor> %dot_n1, %cm_s2, %w32 : f32, i32, i32
+  %dot_n2 = scalar.addf %dot_n1, %dp_d2 : f32
+  %dp_d4, %du_d4 = kernel.subgroup.shuffle<xor> %dot_n2, %cm_s4, %w32 : f32, i32, i32
+  %dot_n4 = scalar.addf %dot_n2, %dp_d4 : f32
+  %dp_d8, %du_d8 = kernel.subgroup.shuffle<xor> %dot_n4, %cm_s8, %w32 : f32, i32, i32
+  %dot_n8 = scalar.addf %dot_n4, %dp_d8 : f32
+  %dp_d16, %du_d16 = kernel.subgroup.shuffle<xor> %dot_n8, %cm_s16, %w32 : f32, i32, i32
+  %dot_n16 = scalar.addf %dot_n8, %dp_d16 : f32
+  %pos = scalar.cmpf ogt, %dot_n16, %c0_f : f32
+  %safe_dot = scalar.maxnumf %dot_n16, %eps_dot : f32
+  %raw_sc = scalar.divf %ss_n16, %safe_dot : f32
+  %scaled = scalar.mulf %raw_sc, %lut_one : f32
+  %sc_f32 = scf.select %pos, %scaled, %c0_f : f32
+  %sc_f16 = scalar.fptrunc %sc_f32 : f32 to f16
+  func.return %codes, %sc_f16 : vector<8xi8>, f16
+}
+
+func.def public inline @octave_quantize_3bit_64(%x: vector<8xf32>) -> (vector<8xi8>, f16) {
+  %c0_f = scalar.constant 0.0 : f32
+  %w32 = scalar.constant 32 : i32
+  %inv_n = scalar.constant 0.015625 : f32
+  %eps_rms = scalar.constant 9.9999999999999998e-13 : f32
+  %eps_dot = scalar.constant 1.0000000000000001e-30 : f32
+  %mult = scalar.constant 59.0 : f32
+  %lut_one = scalar.constant 64.0 : f32
+  %xx = vector.mulf %x, %x : vector<8xf32>
+  %ss0 = vector.reduce<addf> %xx, %c0_f : vector<8xf32>, f32
+  %cm_s1 = scalar.constant 1 : i32
+  %sp_s1, %su_s1 = kernel.subgroup.shuffle<xor> %ss0, %cm_s1, %w32 : f32, i32, i32
+  %ss_n1 = scalar.addf %ss0, %sp_s1 : f32
+  %cm_s2 = scalar.constant 2 : i32
+  %sp_s2, %su_s2 = kernel.subgroup.shuffle<xor> %ss_n1, %cm_s2, %w32 : f32, i32, i32
+  %ss_n2 = scalar.addf %ss_n1, %sp_s2 : f32
+  %cm_s4 = scalar.constant 4 : i32
+  %sp_s4, %su_s4 = kernel.subgroup.shuffle<xor> %ss_n2, %cm_s4, %w32 : f32, i32, i32
+  %ss_n4 = scalar.addf %ss_n2, %sp_s4 : f32
+  %mean_sq = scalar.mulf %ss_n4, %inv_n : f32
+  %sqrt_ms = scalar.sqrtf %mean_sq : f32
+  %rms = scalar.maxnumf %sqrt_ms, %eps_rms : f32
+  %to_lut = scalar.divf %mult, %rms : f32
+  %to_lut_v = vector.splat %to_lut : vector<8xf32>
+  %y = vector.mulf %x, %to_lut_v : vector<8xf32>
+  %thr = vector.constantf [-103.0, -62.0, -29.5, 0.0, 29.5, 62.0, 103.0] : vector<7xf32>
+  %codes = vector.table.quantize %y, %thr {nan = zero, tie = lower} : vector<8xf32>, vector<7xf32> -> vector<8xi8>
+  %mask = vector.splati 7 : vector<4xi8>
+  %c_lo = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+  %c_hi = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+  %i_lo = vector.andi %c_lo, %mask : vector<4xi8>
+  %i_hi = vector.andi %c_hi, %mask : vector<4xi8>
+  %lut = vector.constanti [-127, -79, -45, -14, 14, 45, 79, 127] : vector<8xi8>
+  %v_lo = vector.table.lookup %lut[%i_lo] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %v_hi = vector.table.lookup %lut[%i_hi] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %f_lo = vector.sitofp %v_lo : vector<4xi8> to vector<4xf32>
+  %f_hi = vector.sitofp %v_hi : vector<4xi8> to vector<4xf32>
+  %recon = vector.concat<0> %f_lo, %f_hi : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %xd = vector.mulf %x, %recon : vector<8xf32>
+  %dot0 = vector.reduce<addf> %xd, %c0_f : vector<8xf32>, f32
+  %dp_d1, %du_d1 = kernel.subgroup.shuffle<xor> %dot0, %cm_s1, %w32 : f32, i32, i32
+  %dot_n1 = scalar.addf %dot0, %dp_d1 : f32
+  %dp_d2, %du_d2 = kernel.subgroup.shuffle<xor> %dot_n1, %cm_s2, %w32 : f32, i32, i32
+  %dot_n2 = scalar.addf %dot_n1, %dp_d2 : f32
+  %dp_d4, %du_d4 = kernel.subgroup.shuffle<xor> %dot_n2, %cm_s4, %w32 : f32, i32, i32
+  %dot_n4 = scalar.addf %dot_n2, %dp_d4 : f32
+  %pos = scalar.cmpf ogt, %dot_n4, %c0_f : f32
+  %safe_dot = scalar.maxnumf %dot_n4, %eps_dot : f32
+  %raw_sc = scalar.divf %ss_n4, %safe_dot : f32
+  %scaled = scalar.mulf %raw_sc, %lut_one : f32
+  %sc_f32 = scf.select %pos, %scaled, %c0_f : f32
+  %sc_f16 = scalar.fptrunc %sc_f32 : f32 to f16
+  func.return %codes, %sc_f16 : vector<8xi8>, f16
+}
+
+func.def public inline @octave_quantize_4bit_64(%x: vector<8xf32>) -> (vector<8xi8>, f16) {
+  %c0_f = scalar.constant 0.0 : f32
+  %w32 = scalar.constant 32 : i32
+  %inv_n = scalar.constant 0.015625 : f32
+  %eps_rms = scalar.constant 9.9999999999999998e-13 : f32
+  %eps_dot = scalar.constant 1.0000000000000001e-30 : f32
+  %mult = scalar.constant 46.0 : f32
+  %lut_one = scalar.constant 64.0 : f32
+  %xx = vector.mulf %x, %x : vector<8xf32>
+  %ss0 = vector.reduce<addf> %xx, %c0_f : vector<8xf32>, f32
+  %cm_s1 = scalar.constant 1 : i32
+  %sp_s1, %su_s1 = kernel.subgroup.shuffle<xor> %ss0, %cm_s1, %w32 : f32, i32, i32
+  %ss_n1 = scalar.addf %ss0, %sp_s1 : f32
+  %cm_s2 = scalar.constant 2 : i32
+  %sp_s2, %su_s2 = kernel.subgroup.shuffle<xor> %ss_n1, %cm_s2, %w32 : f32, i32, i32
+  %ss_n2 = scalar.addf %ss_n1, %sp_s2 : f32
+  %cm_s4 = scalar.constant 4 : i32
+  %sp_s4, %su_s4 = kernel.subgroup.shuffle<xor> %ss_n2, %cm_s4, %w32 : f32, i32, i32
+  %ss_n4 = scalar.addf %ss_n2, %sp_s4 : f32
+  %mean_sq = scalar.mulf %ss_n4, %inv_n : f32
+  %sqrt_ms = scalar.sqrtf %mean_sq : f32
+  %rms = scalar.maxnumf %sqrt_ms, %eps_rms : f32
+  %to_lut = scalar.divf %mult, %rms : f32
+  %to_lut_v = vector.splat %to_lut : vector<8xf32>
+  %y = vector.mulf %x, %to_lut_v : vector<8xf32>
+  %thr = vector.constantf [-110.5, -84.5, -66.0, -50.5, -36.5, -24.0, -12.0, 0.0, 12.0, 24.0, 36.5, 50.5, 66.0, 84.5, 110.5] : vector<15xf32>
+  %codes = vector.table.quantize %y, %thr {nan = zero, tie = lower} : vector<8xf32>, vector<15xf32> -> vector<8xi8>
+  %mask = vector.splati 15 : vector<4xi8>
+  %c_lo = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+  %c_hi = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+  %i_lo = vector.andi %c_lo, %mask : vector<4xi8>
+  %i_hi = vector.andi %c_hi, %mask : vector<4xi8>
+  %lut = vector.constanti [-126, -95, -74, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 74, 95, 126] : vector<16xi8>
+  %v_lo = vector.table.lookup %lut[%i_lo] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %v_hi = vector.table.lookup %lut[%i_hi] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %f_lo = vector.sitofp %v_lo : vector<4xi8> to vector<4xf32>
+  %f_hi = vector.sitofp %v_hi : vector<4xi8> to vector<4xf32>
+  %recon = vector.concat<0> %f_lo, %f_hi : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %xd = vector.mulf %x, %recon : vector<8xf32>
+  %dot0 = vector.reduce<addf> %xd, %c0_f : vector<8xf32>, f32
+  %dp_d1, %du_d1 = kernel.subgroup.shuffle<xor> %dot0, %cm_s1, %w32 : f32, i32, i32
+  %dot_n1 = scalar.addf %dot0, %dp_d1 : f32
+  %dp_d2, %du_d2 = kernel.subgroup.shuffle<xor> %dot_n1, %cm_s2, %w32 : f32, i32, i32
+  %dot_n2 = scalar.addf %dot_n1, %dp_d2 : f32
+  %dp_d4, %du_d4 = kernel.subgroup.shuffle<xor> %dot_n2, %cm_s4, %w32 : f32, i32, i32
+  %dot_n4 = scalar.addf %dot_n2, %dp_d4 : f32
+  %pos = scalar.cmpf ogt, %dot_n4, %c0_f : f32
+  %safe_dot = scalar.maxnumf %dot_n4, %eps_dot : f32
+  %raw_sc = scalar.divf %ss_n4, %safe_dot : f32
+  %scaled = scalar.mulf %raw_sc, %lut_one : f32
+  %sc_f32 = scf.select %pos, %scaled, %c0_f : f32
+  %sc_f16 = scalar.fptrunc %sc_f32 : f32 to f16
+  func.return %codes, %sc_f16 : vector<8xi8>, f16
+}
+
+func.def public inline @octave_quantize_4bit_256(%x: vector<8xf32>) -> (vector<8xi8>, f16) {
+  %c0_f = scalar.constant 0.0 : f32
+  %w32 = scalar.constant 32 : i32
+  %inv_n = scalar.constant 0.00390625 : f32
+  %eps_rms = scalar.constant 9.9999999999999998e-13 : f32
+  %eps_dot = scalar.constant 1.0000000000000001e-30 : f32
+  %mult = scalar.constant 46.0 : f32
+  %lut_one = scalar.constant 64.0 : f32
+  %xx = vector.mulf %x, %x : vector<8xf32>
+  %ss0 = vector.reduce<addf> %xx, %c0_f : vector<8xf32>, f32
+  %cm_s1 = scalar.constant 1 : i32
+  %sp_s1, %su_s1 = kernel.subgroup.shuffle<xor> %ss0, %cm_s1, %w32 : f32, i32, i32
+  %ss_n1 = scalar.addf %ss0, %sp_s1 : f32
+  %cm_s2 = scalar.constant 2 : i32
+  %sp_s2, %su_s2 = kernel.subgroup.shuffle<xor> %ss_n1, %cm_s2, %w32 : f32, i32, i32
+  %ss_n2 = scalar.addf %ss_n1, %sp_s2 : f32
+  %cm_s4 = scalar.constant 4 : i32
+  %sp_s4, %su_s4 = kernel.subgroup.shuffle<xor> %ss_n2, %cm_s4, %w32 : f32, i32, i32
+  %ss_n4 = scalar.addf %ss_n2, %sp_s4 : f32
+  %cm_s8 = scalar.constant 8 : i32
+  %sp_s8, %su_s8 = kernel.subgroup.shuffle<xor> %ss_n4, %cm_s8, %w32 : f32, i32, i32
+  %ss_n8 = scalar.addf %ss_n4, %sp_s8 : f32
+  %cm_s16 = scalar.constant 16 : i32
+  %sp_s16, %su_s16 = kernel.subgroup.shuffle<xor> %ss_n8, %cm_s16, %w32 : f32, i32, i32
+  %ss_n16 = scalar.addf %ss_n8, %sp_s16 : f32
+  %mean_sq = scalar.mulf %ss_n16, %inv_n : f32
+  %sqrt_ms = scalar.sqrtf %mean_sq : f32
+  %rms = scalar.maxnumf %sqrt_ms, %eps_rms : f32
+  %to_lut = scalar.divf %mult, %rms : f32
+  %to_lut_v = vector.splat %to_lut : vector<8xf32>
+  %y = vector.mulf %x, %to_lut_v : vector<8xf32>
+  %thr = vector.constantf [-110.5, -84.5, -66.0, -50.5, -36.5, -24.0, -12.0, 0.0, 12.0, 24.0, 36.5, 50.5, 66.0, 84.5, 110.5] : vector<15xf32>
+  %codes = vector.table.quantize %y, %thr {nan = zero, tie = lower} : vector<8xf32>, vector<15xf32> -> vector<8xi8>
+  %mask = vector.splati 15 : vector<4xi8>
+  %c_lo = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+  %c_hi = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+  %i_lo = vector.andi %c_lo, %mask : vector<4xi8>
+  %i_hi = vector.andi %c_hi, %mask : vector<4xi8>
+  %lut = vector.constanti [-126, -95, -74, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 74, 95, 126] : vector<16xi8>
+  %v_lo = vector.table.lookup %lut[%i_lo] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %v_hi = vector.table.lookup %lut[%i_hi] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %f_lo = vector.sitofp %v_lo : vector<4xi8> to vector<4xf32>
+  %f_hi = vector.sitofp %v_hi : vector<4xi8> to vector<4xf32>
+  %recon = vector.concat<0> %f_lo, %f_hi : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  %xd = vector.mulf %x, %recon : vector<8xf32>
+  %dot0 = vector.reduce<addf> %xd, %c0_f : vector<8xf32>, f32
+  %dp_d1, %du_d1 = kernel.subgroup.shuffle<xor> %dot0, %cm_s1, %w32 : f32, i32, i32
+  %dot_n1 = scalar.addf %dot0, %dp_d1 : f32
+  %dp_d2, %du_d2 = kernel.subgroup.shuffle<xor> %dot_n1, %cm_s2, %w32 : f32, i32, i32
+  %dot_n2 = scalar.addf %dot_n1, %dp_d2 : f32
+  %dp_d4, %du_d4 = kernel.subgroup.shuffle<xor> %dot_n2, %cm_s4, %w32 : f32, i32, i32
+  %dot_n4 = scalar.addf %dot_n2, %dp_d4 : f32
+  %dp_d8, %du_d8 = kernel.subgroup.shuffle<xor> %dot_n4, %cm_s8, %w32 : f32, i32, i32
+  %dot_n8 = scalar.addf %dot_n4, %dp_d8 : f32
+  %dp_d16, %du_d16 = kernel.subgroup.shuffle<xor> %dot_n8, %cm_s16, %w32 : f32, i32, i32
+  %dot_n16 = scalar.addf %dot_n8, %dp_d16 : f32
+  %pos = scalar.cmpf ogt, %dot_n16, %c0_f : f32
+  %safe_dot = scalar.maxnumf %dot_n16, %eps_dot : f32
+  %raw_sc = scalar.divf %ss_n16, %safe_dot : f32
+  %scaled = scalar.mulf %raw_sc, %lut_one : f32
+  %sc_f32 = scf.select %pos, %scaled, %c0_f : f32
+  %sc_f16 = scalar.fptrunc %sc_f32 : f32 to f16
+  func.return %codes, %sc_f16 : vector<8xi8>, f16
+}
+
+func.def public inline @octave_pack_4bit(%codes: vector<8xi8>) -> (i32) {
+  %c4 = vector.splati 4 : vector<4xi8>
+  %m15 = vector.splati 15 : vector<4xi8>
+  %lo_r = vector.slice %codes[0] : vector<8xi8> -> vector<4xi8>
+  %hi_r = vector.slice %codes[4] : vector<8xi8> -> vector<4xi8>
+  %lo = vector.andi %lo_r, %m15 : vector<4xi8>
+  %hi = vector.andi %hi_r, %m15 : vector<4xi8>
+  %hish = vector.shli %hi, %c4 : vector<4xi8>
+  %pk = vector.ori %lo, %hish : vector<4xi8>
+  %w1 = vector.bitcast %pk : vector<4xi8> to vector<1xi32>
+  %w = vector.extract %w1[0] : vector<1xi32> -> i32
+  func.return %w : i32
+}
+
+// Returns (lo_2bit_word, hi_1bit_word) gathered across lane^1 (for lo) and lane^{1,2} (for hi).
+func.def public inline @octave_pack_3bit_words(%codes: vector<8xi8>, %lane: index) -> (i32, i32) {
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %d1 = scalar.constant 1 : i32
+  %d2 = scalar.constant 2 : i32
+  %w32 = scalar.constant 32 : i32
+  %m3 = vector.splati 3 : vector<8xi8>
+  %m1 = vector.splati 1 : vector<4xi8>
+  %sh2_v = vector.splati 2 : vector<4xi8>
+  %sh1_v = vector.splati 1 : vector<4xi8>
+  %sh2r_v = vector.splati 2 : vector<8xi8>
+
+  %lo2 = vector.andi %codes, %m3 : vector<8xi8>
+  %p0 = vector.slice %lo2[0] : vector<8xi8> -> vector<4xi8>
+  %p1 = vector.slice %lo2[4] : vector<8xi8> -> vector<4xi8>
+  %p1s = vector.shli %p1, %sh2_v : vector<4xi8>
+  %lb = vector.ori %p0, %p1s : vector<4xi8>
+  %lw1 = vector.bitcast %lb : vector<4xi8> to vector<1xi32>
+  %lw0 = vector.extract %lw1[0] : vector<1xi32> -> i32
+  %lane_p2 = index.andi %lane, %c1 : index
+  %lsh_i = index.cast %lane_p2 : index to i32
+  %c4_i32 = scalar.constant 4 : i32
+  %lsh = scalar.muli %lsh_i, %c4_i32 : i32
+  %lo_mine = scalar.shli %lw0, %lsh : i32
+  %lo_peer, %lo_u = kernel.subgroup.shuffle<xor> %lo_mine, %d1, %w32 : i32, i32, i32
+  %lo_word = scalar.ori %lo_mine, %lo_peer : i32
+
+  %hi_all = vector.shrui %codes, %sh2r_v : vector<8xi8>
+  %q0r = vector.slice %hi_all[0] : vector<8xi8> -> vector<4xi8>
+  %q1r = vector.slice %hi_all[4] : vector<8xi8> -> vector<4xi8>
+  %q0 = vector.andi %q0r, %m1 : vector<4xi8>
+  %q1 = vector.andi %q1r, %m1 : vector<4xi8>
+  %q1s = vector.shli %q1, %sh1_v : vector<4xi8>
+  %hb = vector.ori %q0, %q1s : vector<4xi8>
+  %hw1 = vector.bitcast %hb : vector<4xi8> to vector<1xi32>
+  %hw0 = vector.extract %hw1[0] : vector<1xi32> -> i32
+  %lane_p4 = index.andi %lane, %c3 : index
+  %hsh_i = index.cast %lane_p4 : index to i32
+  %c2_i32 = scalar.constant 2 : i32
+  %hsh = scalar.muli %hsh_i, %c2_i32 : i32
+  %hi_mine = scalar.shli %hw0, %hsh : i32
+  %hi_p1, %hi_u1 = kernel.subgroup.shuffle<xor> %hi_mine, %d1, %w32 : i32, i32, i32
+  %hi_1 = scalar.ori %hi_mine, %hi_p1 : i32
+  %hi_p2, %hi_u2 = kernel.subgroup.shuffle<xor> %hi_1, %d2, %w32 : i32, i32, i32
+  %hi_word = scalar.ori %hi_1, %hi_p2 : i32
+  func.return %lo_word, %hi_word : i32, i32
+}
+
+// Decode 8 contiguous 3-bit values for %lane from 2-bit word %lo_w and 1-bit word %hi_w -> LUT3 values (unscaled).
+func.def public inline @octave_lut3_8(%lo_w: i32, %hi_w: i32, %lane: index) -> (vector<8xf32>) {
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %lp2 = index.andi %lane, %c1 : index
+  %lp4 = index.andi %lane, %c3 : index
+  %lsh_i = index.cast %lp2 : index to i32
+  %hsh_i = index.cast %lp4 : index to i32
+  %c4_i32 = scalar.constant 4 : i32
+  %c2_i32 = scalar.constant 2 : i32
+  %lsh = scalar.muli %lsh_i, %c4_i32 : i32
+  %hsh = scalar.muli %hsh_i, %c2_i32 : i32
+  %lw = scalar.shrui %lo_w, %lsh : i32
+  %hw = scalar.shrui %hi_w, %hsh : i32
+  %lw_v = vector.from_elements %lw : vector<1xi32>
+  %hw_v = vector.from_elements %hw : vector<1xi32>
+  %lb = vector.bitcast %lw_v : vector<1xi32> to vector<4xi8>
+  %hb = vector.bitcast %hw_v : vector<1xi32> to vector<4xi8>
+  %m3 = vector.splati 3 : vector<4xi8>
+  %m4 = vector.splati 4 : vector<4xi8>
+  %m7 = vector.splati 7 : vector<4xi8>
+  %s1 = vector.splati 1 : vector<4xi8>
+  %s2 = vector.splati 2 : vector<4xi8>
+  %l0 = vector.andi %lb, %m3 : vector<4xi8>
+  %lb_s = vector.shrui %lb, %s2 : vector<4xi8>
+  %l1 = vector.andi %lb_s, %m3 : vector<4xi8>
+  %h0_s = vector.shli %hb, %s2 : vector<4xi8>
+  %h0 = vector.andi %h0_s, %m4 : vector<4xi8>
+  %h1_s = vector.shli %hb, %s1 : vector<4xi8>
+  %h1 = vector.andi %h1_s, %m4 : vector<4xi8>
+  %c0_o = vector.ori %l0, %h0 : vector<4xi8>
+  %c1_o = vector.ori %l1, %h1 : vector<4xi8>
+  %c0_i = vector.andi %c0_o, %m7 : vector<4xi8>
+  %c1_i = vector.andi %c1_o, %m7 : vector<4xi8>
+  %lut3 = vector.constanti [-127, -79, -45, -14, 14, 45, 79, 127] : vector<8xi8>
+  %v0 = vector.table.lookup %lut3[%c0_i] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %v1 = vector.table.lookup %lut3[%c1_i] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %f0 = vector.sitofp %v0 : vector<4xi8> to vector<4xf32>
+  %f1 = vector.sitofp %v1 : vector<4xi8> to vector<4xf32>
+  %out = vector.concat<0> %f0, %f1 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+// Decode 8 contiguous 4-bit values from 1 dword %w -> LUT4 values (unscaled).
+func.def public inline @octave_lut4_8(%w: i32) -> (vector<8xf32>) {
+  %wv = vector.from_elements %w : vector<1xi32>
+  %raw = vector.bitcast %wv : vector<1xi32> to vector<4xi8>
+  %m15 = vector.splati 15 : vector<4xi8>
+  %s4 = vector.splati 4 : vector<4xi8>
+  %c0_i = vector.andi %raw, %m15 : vector<4xi8>
+  %hi_raw = vector.shrui %raw, %s4 : vector<4xi8>
+  %c1_i = vector.andi %hi_raw, %m15 : vector<4xi8>
+  %lut4 = vector.constanti [-126, -95, -74, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 74, 95, 126] : vector<16xi8>
+  %v0 = vector.table.lookup %lut4[%c0_i] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %v1 = vector.table.lookup %lut4[%c1_i] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %f0 = vector.sitofp %v0 : vector<4xi8> to vector<4xf32>
+  %f1 = vector.sitofp %v1 : vector<4xi8> to vector<4xf32>
+  %out = vector.concat<0> %f0, %f1 : vector<4xf32>, vector<4xf32> -> vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+func.def public inline @octave_store_slot_octave_k3v3_compact(%arena: buffer, %slot_off: offset, %k_rot: vector<8xf32>, %v_rot: vector<8xf32>, %lane: index) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %lp2 = index.andi %lb, %c1 : index
+  %lp4 = index.andi %lb, %c3 : index
+  %c64_o = index.constant 64 : offset
+  %c96_o = index.constant 96 : offset
+  %c192_o = index.constant 192 : offset
+  %c160_o = index.constant 160 : offset
+  %vc, %v_sc = func.call @octave_quantize_3bit_256(%v_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %v_lo, %v_hi = func.call @octave_pack_3bit_words(%vc, %lb) : (vector<8xi8>, index) -> (i32, i32)
+  %v_even = index.cmp eq, %lp2, %c0 : index
+  scf.if %v_even {
+    %v_off = index.add %slot_off, %c96_o : offset
+    %vw_i = index.div %lb, %c2 : index
+    %vw_b = index.assume %vw_i [range(%vw_i, 0, 15)] : index
+    %v_lo_v = buffer.view %arena[%v_off] : buffer -> view<16xi32>
+    view.store %v_lo, %v_lo_v[%vw_b] : i32, view<16xi32>
+  }
+  %v_q0 = index.cmp eq, %lp4, %c0 : index
+  scf.if %v_q0 {
+    %vhi_off = index.add %slot_off, %c160_o : offset
+    %vhi_i = index.div %lb, %c4 : index
+    %vhi_b = index.assume %vhi_i [range(%vhi_i, 0, 7)] : index
+    %v_hi_v = buffer.view %arena[%vhi_off] : buffer -> view<8xi32>
+    view.store %v_hi, %v_hi_v[%vhi_b] : i32, view<8xi32>
+  }
+  %kc, %k_sc = func.call @octave_quantize_3bit_256(%k_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %k_lo, %k_hi = func.call @octave_pack_3bit_words(%kc, %lb) : (vector<8xi8>, index) -> (i32, i32)
+  %k_even = index.cmp eq, %lp2, %c0 : index
+  scf.if %k_even {
+    %kw_i = index.div %lb, %c2 : index
+    %kw_b = index.assume %kw_i [range(%kw_i, 0, 15)] : index
+    %k_lo_v = buffer.view %arena[%slot_off] : buffer -> view<16xi32>
+    view.store %k_lo, %k_lo_v[%kw_b] : i32, view<16xi32>
+  }
+  %k_q0 = index.cmp eq, %lp4, %c0 : index
+  scf.if %k_q0 {
+    %khi_off = index.add %slot_off, %c64_o : offset
+    %k_hi_i = index.div %lb, %c4 : index
+    %k_hi_b = index.assume %k_hi_i [range(%k_hi_i, 0, 7)] : index
+    %k_hi_v = buffer.view %arena[%khi_off] : buffer -> view<8xi32>
+    view.store %k_hi, %k_hi_v[%k_hi_b] : i32, view<8xi32>
+  }
+  %sc_off = index.add %slot_off, %c192_o : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<2xf16>
+  %is_l0 = index.cmp eq, %lb, %c0 : index
+  scf.if %is_l0 {
+    view.store %k_sc, %sc_v[%c0] : f16, view<2xf16>
+    view.store %v_sc, %sc_v[%c1] : f16, view<2xf16>
+  }
+  func.return
+}
+
+func.def public inline @octave_store_slot_octave_k3v4(%arena: buffer, %slot_off: offset, %k_rot: vector<8xf32>, %v_rot: vector<8xf32>, %lane: index) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %lp2 = index.andi %lb, %c1 : index
+  %lp4 = index.andi %lb, %c3 : index
+  %c32_o = index.constant 32 : offset
+  %c80_o = index.constant 80 : offset
+  %c10_o = index.constant 10 : offset
+  %c104_o = index.constant 104 : offset
+  %c232_o = index.constant 232 : offset
+  %vc, %v_sc = func.call @octave_quantize_4bit_256(%v_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %v_w4 = func.call @octave_pack_4bit(%vc) : (vector<8xi8>) -> (i32)
+  %v_off = index.add %slot_off, %c104_o : offset
+  %v_view = buffer.view %arena[%v_off] : buffer -> view<32xi32>
+  view.store %v_w4, %v_view[%lb] : i32, view<32xi32>
+  %c8 = index.constant 8 : index
+  %c7 = index.constant 7 : index
+  %is_rope = index.cmp ult, %lb, %c8 : index
+  %kc3, %k_sc3 = func.call @octave_quantize_3bit_64(%k_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %kc4, %k_sc4 = func.call @octave_quantize_4bit_64(%k_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %kc = scf.select %is_rope, %kc4, %kc3 : vector<8xi8>
+  %k_sc = scf.select %is_rope, %k_sc4, %k_sc3 : f16
+  %k_lo, %k_hi = func.call @octave_pack_3bit_words(%kc3, %lb) : (vector<8xi8>, index) -> (i32, i32)
+  %k_w4 = func.call @octave_pack_4bit(%kc4) : (vector<8xi8>) -> (i32)
+  scf.if %is_rope {
+    %lb_r = index.assume %lb [range(%lb, 0, 7)] : index
+    %kr_v = buffer.view %arena[%slot_off] : buffer -> view<8xi32>
+    view.store %k_w4, %kr_v[%lb_r] : i32, view<8xi32>
+  } else {
+    %nl_r = index.sub %lb, %c8 : index
+    %nl = index.assume %nl_r [range(%nl_r, 0, 23)] : index
+    %kn_even = index.cmp eq, %lp2, %c0 : index
+    scf.if %kn_even {
+      %kno_off = index.add %slot_off, %c32_o : offset
+      %kn_lo_i = index.div %nl, %c2 : index
+      %kn_lo_b = index.assume %kn_lo_i [range(%kn_lo_i, 0, 11)] : index
+      %kn_lo_v = buffer.view %arena[%kno_off] : buffer -> view<12xi32>
+      view.store %k_lo, %kn_lo_v[%kn_lo_b] : i32, view<12xi32>
+    }
+    %kn_q0 = index.cmp eq, %lp4, %c0 : index
+    scf.if %kn_q0 {
+      %knhi_off = index.add %slot_off, %c80_o : offset
+      %kn_hi_i = index.div %nl, %c4 : index
+      %kn_hi_b = index.assume %kn_hi_i [range(%kn_hi_i, 0, 5)] : index
+      %kn_hi_v = buffer.view %arena[%knhi_off] : buffer -> view<6xi32>
+      view.store %k_hi, %kn_hi_v[%kn_hi_b] : i32, view<6xi32>
+    }
+  }
+  %sc_off = index.add %slot_off, %c232_o : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<5xf16>
+  %lp8 = index.andi %lb, %c7 : index
+  %is_sc = index.cmp eq, %lp8, %c0 : index
+  scf.if %is_sc {
+    %kb = index.div %lb, %c8 : index
+    %kb_b = index.assume %kb [range(%kb, 0, 3)] : index
+    view.store %k_sc, %sc_v[%kb_b] : f16, view<5xf16>
+  }
+  %is_l0 = index.cmp eq, %lb, %c0 : index
+  scf.if %is_l0 {
+    view.store %v_sc, %sc_v[%c4] : f16, view<5xf16>
+    %pad_off = index.add %sc_off, %c10_o : offset
+    %pad_v = buffer.view %arena[%pad_off] : buffer -> view<3xi16>
+    %z16 = scalar.constant 0 : i16
+    view.store %z16, %pad_v[%c0] : i16, view<3xi16>
+    view.store %z16, %pad_v[%c1] : i16, view<3xi16>
+    view.store %z16, %pad_v[%c2] : i16, view<3xi16>
+  }
+  func.return
+}
+
+func.def public inline @octave_store_slot_octave_k3v3(%arena: buffer, %slot_off: offset, %k_rot: vector<8xf32>, %v_rot: vector<8xf32>, %lane: index) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %lp2 = index.andi %lb, %c1 : index
+  %lp4 = index.andi %lb, %c3 : index
+  %c32_o = index.constant 32 : offset
+  %c80_o = index.constant 80 : offset
+  %c10_o = index.constant 10 : offset
+  %c104_o = index.constant 104 : offset
+  %c200_o = index.constant 200 : offset
+  %c168_o = index.constant 168 : offset
+  %vc, %v_sc = func.call @octave_quantize_3bit_256(%v_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %v_lo, %v_hi = func.call @octave_pack_3bit_words(%vc, %lb) : (vector<8xi8>, index) -> (i32, i32)
+  %v_even = index.cmp eq, %lp2, %c0 : index
+  scf.if %v_even {
+    %v_off = index.add %slot_off, %c104_o : offset
+    %vw_i = index.div %lb, %c2 : index
+    %vw_b = index.assume %vw_i [range(%vw_i, 0, 15)] : index
+    %v_lo_v = buffer.view %arena[%v_off] : buffer -> view<16xi32>
+    view.store %v_lo, %v_lo_v[%vw_b] : i32, view<16xi32>
+  }
+  %v_q0 = index.cmp eq, %lp4, %c0 : index
+  scf.if %v_q0 {
+    %vhi_off = index.add %slot_off, %c168_o : offset
+    %vhi_i = index.div %lb, %c4 : index
+    %vhi_b = index.assume %vhi_i [range(%vhi_i, 0, 7)] : index
+    %v_hi_v = buffer.view %arena[%vhi_off] : buffer -> view<8xi32>
+    view.store %v_hi, %v_hi_v[%vhi_b] : i32, view<8xi32>
+  }
+  %c8 = index.constant 8 : index
+  %c7 = index.constant 7 : index
+  %is_rope = index.cmp ult, %lb, %c8 : index
+  %kc3, %k_sc3 = func.call @octave_quantize_3bit_64(%k_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %kc4, %k_sc4 = func.call @octave_quantize_4bit_64(%k_rot) : (vector<8xf32>) -> (vector<8xi8>, f16)
+  %kc = scf.select %is_rope, %kc4, %kc3 : vector<8xi8>
+  %k_sc = scf.select %is_rope, %k_sc4, %k_sc3 : f16
+  %k_lo, %k_hi = func.call @octave_pack_3bit_words(%kc3, %lb) : (vector<8xi8>, index) -> (i32, i32)
+  %k_w4 = func.call @octave_pack_4bit(%kc4) : (vector<8xi8>) -> (i32)
+  scf.if %is_rope {
+    %lb_r = index.assume %lb [range(%lb, 0, 7)] : index
+    %kr_v = buffer.view %arena[%slot_off] : buffer -> view<8xi32>
+    view.store %k_w4, %kr_v[%lb_r] : i32, view<8xi32>
+  } else {
+    %nl_r = index.sub %lb, %c8 : index
+    %nl = index.assume %nl_r [range(%nl_r, 0, 23)] : index
+    %kn_even = index.cmp eq, %lp2, %c0 : index
+    scf.if %kn_even {
+      %kno_off = index.add %slot_off, %c32_o : offset
+      %kn_lo_i = index.div %nl, %c2 : index
+      %kn_lo_b = index.assume %kn_lo_i [range(%kn_lo_i, 0, 11)] : index
+      %kn_lo_v = buffer.view %arena[%kno_off] : buffer -> view<12xi32>
+      view.store %k_lo, %kn_lo_v[%kn_lo_b] : i32, view<12xi32>
+    }
+    %kn_q0 = index.cmp eq, %lp4, %c0 : index
+    scf.if %kn_q0 {
+      %knhi_off = index.add %slot_off, %c80_o : offset
+      %kn_hi_i = index.div %nl, %c4 : index
+      %kn_hi_b = index.assume %kn_hi_i [range(%kn_hi_i, 0, 5)] : index
+      %kn_hi_v = buffer.view %arena[%knhi_off] : buffer -> view<6xi32>
+      view.store %k_hi, %kn_hi_v[%kn_hi_b] : i32, view<6xi32>
+    }
+  }
+  %sc_off = index.add %slot_off, %c200_o : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<5xf16>
+  %lp8 = index.andi %lb, %c7 : index
+  %is_sc = index.cmp eq, %lp8, %c0 : index
+  scf.if %is_sc {
+    %kb = index.div %lb, %c8 : index
+    %kb_b = index.assume %kb [range(%kb, 0, 3)] : index
+    view.store %k_sc, %sc_v[%kb_b] : f16, view<5xf16>
+  }
+  %is_l0 = index.cmp eq, %lb, %c0 : index
+  scf.if %is_l0 {
+    view.store %v_sc, %sc_v[%c4] : f16, view<5xf16>
+    %pad_off = index.add %sc_off, %c10_o : offset
+    %pad_v = buffer.view %arena[%pad_off] : buffer -> view<3xi16>
+    %z16 = scalar.constant 0 : i16
+    view.store %z16, %pad_v[%c0] : i16, view<3xi16>
+    view.store %z16, %pad_v[%c1] : i16, view<3xi16>
+    view.store %z16, %pad_v[%c2] : i16, view<3xi16>
+  }
+  func.return
+}
+
+func.def public inline @octave_load_k_octave_k3v3_compact(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c64_o = index.constant 64 : offset
+  %c192_o = index.constant 192 : offset
+  %lo_i = index.div %lb, %c2 : index
+  %lo_b = index.assume %lo_i [range(%lo_i, 0, 15)] : index
+  %hi_i = index.div %lb, %c4 : index
+  %hi_b = index.assume %hi_i [range(%hi_i, 0, 7)] : index
+  %lo_v = buffer.view %arena[%slot_off] : buffer -> view<16xi32>
+  %lo_w = view.load %lo_v[%lo_b] : view<16xi32> -> i32
+  %hi_off = index.add %slot_off, %c64_o : offset
+  %hi_v = buffer.view %arena[%hi_off] : buffer -> view<8xi32>
+  %hi_w = view.load %hi_v[%hi_b] : view<8xi32> -> i32
+  %vals = func.call @octave_lut3_8(%lo_w, %hi_w, %lb) : (i32, i32, index) -> (vector<8xf32>)
+  %sc_off = index.add %slot_off, %c192_o : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<2xf16>
+  %sh = view.load %sc_v[%c0] : view<2xf16> -> f16
+  %sf = scalar.extf %sh : f16 to f32
+  %inv = scalar.constant 0.015625 : f32
+  %sc = scalar.mulf %sf, %inv : f32
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def inline @octave_load_k_block(%arena: buffer, %slot_off: offset, %sc_off_const: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c32_o = index.constant 32 : offset
+  %c80_o = index.constant 80 : offset
+  %is_rope = index.cmp ult, %lb, %c8 : index
+  %vals = scf.if %is_rope -> (vector<8xf32>) {
+    %lb_r = index.assume %lb [range(%lb, 0, 7)] : index
+    %kr_v = buffer.view %arena[%slot_off] : buffer -> view<8xi32>
+    %w4 = view.load %kr_v[%lb_r] : view<8xi32> -> i32
+    %v4 = func.call @octave_lut4_8(%w4) : (i32) -> (vector<8xf32>)
+    scf.yield %v4 : vector<8xf32>
+  } else {
+    %nl_r = index.sub %lb, %c8 : index
+    %nl = index.assume %nl_r [range(%nl_r, 0, 23)] : index
+    %lo_i = index.div %nl, %c2 : index
+    %lo_b = index.assume %lo_i [range(%lo_i, 0, 11)] : index
+    %hi_i = index.div %nl, %c4 : index
+    %hi_b = index.assume %hi_i [range(%hi_i, 0, 5)] : index
+    %lo_off = index.add %slot_off, %c32_o : offset
+    %lo_v = buffer.view %arena[%lo_off] : buffer -> view<12xi32>
+    %lo_w = view.load %lo_v[%lo_b] : view<12xi32> -> i32
+    %hi_off = index.add %slot_off, %c80_o : offset
+    %hi_v = buffer.view %arena[%hi_off] : buffer -> view<6xi32>
+    %hi_w = view.load %hi_v[%hi_b] : view<6xi32> -> i32
+    %v3 = func.call @octave_lut3_8(%lo_w, %hi_w, %lb) : (i32, i32, index) -> (vector<8xf32>)
+    scf.yield %v3 : vector<8xf32>
+  }
+  %sc_off = index.add %slot_off, %sc_off_const : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<5xf16>
+  %kb = index.div %lb, %c8 : index
+  %kb_b = index.assume %kb [range(%kb, 0, 3)] : index
+  %sh = view.load %sc_v[%kb_b] : view<5xf16> -> f16
+  %sf = scalar.extf %sh : f16 to f32
+  %inv = scalar.constant 0.015625 : f32
+  %sc = scalar.mulf %sf, %inv : f32
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def public inline @octave_load_k_octave_k3v4(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %sc_c = index.constant 232 : offset
+  %vals, %sc = func.call @octave_load_k_block(%arena, %slot_off, %sc_c, %lane) : (buffer, offset, offset, index) -> (vector<8xf32>, f32)
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def public inline @octave_load_k_octave_k3v3(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %sc_c = index.constant 200 : offset
+  %vals, %sc = func.call @octave_load_k_block(%arena, %slot_off, %sc_c, %lane) : (buffer, offset, offset, index) -> (vector<8xf32>, f32)
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def inline @octave_load_v_3bit(%arena: buffer, %slot_off: offset, %v_off_const: offset, %sv_off_const: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c64_o = index.constant 64 : offset
+  %lo_i = index.div %lb, %c2 : index
+  %lo_b = index.assume %lo_i [range(%lo_i, 0, 15)] : index
+  %hi_i = index.div %lb, %c4 : index
+  %hi_b = index.assume %hi_i [range(%hi_i, 0, 7)] : index
+  %lo_off = index.add %slot_off, %v_off_const : offset
+  %lo_v = buffer.view %arena[%lo_off] : buffer -> view<16xi32>
+  %lo_w = view.load %lo_v[%lo_b] : view<16xi32> -> i32
+  %hi_off = index.add %lo_off, %c64_o : offset
+  %hi_v = buffer.view %arena[%hi_off] : buffer -> view<8xi32>
+  %hi_w = view.load %hi_v[%hi_b] : view<8xi32> -> i32
+  %vals = func.call @octave_lut3_8(%lo_w, %hi_w, %lb) : (i32, i32, index) -> (vector<8xf32>)
+  %sc_off = index.add %slot_off, %sv_off_const : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<1xf16>
+  %sh = view.load %sc_v[0] : view<1xf16> -> f16
+  %sf = scalar.extf %sh : f16 to f32
+  %inv = scalar.constant 0.015625 : f32
+  %sc = scalar.mulf %sf, %inv : f32
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def inline @octave_load_v_4bit(%arena: buffer, %slot_off: offset, %v_off_const: offset, %sv_off_const: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %lb = index.assume %lane [range(%lane, 0, 31)] : index
+  %v_off = index.add %slot_off, %v_off_const : offset
+  %v_view = buffer.view %arena[%v_off] : buffer -> view<32xi32>
+  %w = view.load %v_view[%lb] : view<32xi32> -> i32
+  %vals = func.call @octave_lut4_8(%w) : (i32) -> (vector<8xf32>)
+  %sc_off = index.add %slot_off, %sv_off_const : offset
+  %sc_v = buffer.view %arena[%sc_off] : buffer -> view<1xf16>
+  %sh = view.load %sc_v[0] : view<1xf16> -> f16
+  %sf = scalar.extf %sh : f16 to f32
+  %inv = scalar.constant 0.015625 : f32
+  %sc = scalar.mulf %sf, %inv : f32
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def public inline @octave_load_v_octave_k3v3_compact(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %vo = index.constant 96 : offset
+  %so = index.constant 194 : offset
+  %vals, %sc = func.call @octave_load_v_3bit(%arena, %slot_off, %vo, %so, %lane) : (buffer, offset, offset, offset, index) -> (vector<8xf32>, f32)
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def public inline @octave_load_v_octave_k3v4(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %vo = index.constant 104 : offset
+  %so = index.constant 240 : offset
+  %vals, %sc = func.call @octave_load_v_4bit(%arena, %slot_off, %vo, %so, %lane) : (buffer, offset, offset, offset, index) -> (vector<8xf32>, f32)
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+func.def public inline @octave_load_v_octave_k3v3(%arena: buffer, %slot_off: offset, %lane: index) -> (vector<8xf32>, f32) {
+  %vo = index.constant 104 : offset
+  %so = index.constant 208 : offset
+  %vals, %sc = func.call @octave_load_v_3bit(%arena, %slot_off, %vo, %so, %lane) : (buffer, offset, offset, offset, index) -> (vector<8xf32>, f32)
+  func.return %vals, %sc : vector<8xf32>, f32
+}
+
+// Internal helper: load scaled f32 from a static scale byte offset in an arena slot.
+func.def inline @octave_load_scale_at(%arena: buffer, %slot_off: offset, %sc_off_const: offset) -> (f32) {
+  %inv_lut_one = scalar.constant 0.015625 : f32
+  %sc_off = index.add %slot_off, %sc_off_const : offset
+  %sc_view = buffer.view %arena[%sc_off] : buffer -> view<1xf16>
+  %sh_f16 = view.load %sc_view[0] : view<1xf16> -> f16
+  %sh_f32 = scalar.extf %sh_f16 : f16 to f32
+  %scale = scalar.mulf %sh_f32, %inv_lut_one : f32
+  func.return %scale : f32
+}
+
+// Internal helper: decode 4 3-bit elements from already-isolated low (0..3) and high (0|4) lanes.
+func.def inline @octave_decode_3bit_quad_f16(%lo_bits: vector<4xi8>, %hi_bit: vector<4xi8>, %lut3: vector<8xi8>, %sv: vector<4xf32>) -> (vector<4xf16>) {
+  %idx = vector.ori %lo_bits, %hi_bit : vector<4xi8>
+  %vals_i8 = vector.table.lookup %lut3[%idx] : vector<8xi8>, vector<4xi8> -> vector<4xi8>
+  %vals_f32 = vector.sitofp %vals_i8 : vector<4xi8> to vector<4xf32>
+  %scaled = vector.mulf %vals_f32, %sv : vector<4xf32>
+  %out = vector.fptrunc %scaled : vector<4xf32> to vector<4xf16>
+  func.return %out : vector<4xf16>
+}
+
+// Internal helper: decode 8 scaled 4-bit values from one packed dword into f16.
+func.def inline @octave_decode_4bit_word_f16(%w: i32, %scale: f32) -> (vector<8xf16>) {
+  %lut4 = vector.constanti [-126, -95, -74, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 74, 95, 126] : vector<16xi8>
+  %m15 = vector.splati 15 : vector<4xi8>
+  %sh4 = vector.splati 4 : vector<4xi8>
+  %sv = vector.splat %scale : vector<4xf32>
+  %wv = vector.from_elements %w : vector<1xi32>
+  %raw = vector.bitcast %wv : vector<1xi32> to vector<4xi8>
+  %lo_idx = vector.andi %raw, %m15 : vector<4xi8>
+  %hi_raw = vector.shrui %raw, %sh4 : vector<4xi8>
+  %hi_idx = vector.andi %hi_raw, %m15 : vector<4xi8>
+  %lo_i8 = vector.table.lookup %lut4[%lo_idx] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %hi_i8 = vector.table.lookup %lut4[%hi_idx] : vector<16xi8>, vector<4xi8> -> vector<4xi8>
+  %lo_f = vector.sitofp %lo_i8 : vector<4xi8> to vector<4xf32>
+  %hi_f = vector.sitofp %hi_i8 : vector<4xi8> to vector<4xf32>
+  %lo_s = vector.mulf %lo_f, %sv : vector<4xf32>
+  %hi_s = vector.mulf %hi_f, %sv : vector<4xf32>
+  %lo_h = vector.fptrunc %lo_s : vector<4xf32> to vector<4xf16>
+  %hi_h = vector.fptrunc %hi_s : vector<4xf32> to vector<4xf16>
+  %res = vector.concat<0> %lo_h, %hi_h : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  func.return %res : vector<8xf16>
+}
+
+// Internal helper: decode 16 scaled 3-bit values from 1 lo dword and a nibble-aligned hi dword.
+func.def inline @octave_decode_3bit_word_f16(%lo_w: i32, %hi_w: i32, %scale: f32) -> (vector<16xf16>) {
+  %lut3 = vector.constanti [-127, -79, -45, -14, 14, 45, 79, 127] : vector<8xi8>
+  %m3 = vector.splati 3 : vector<4xi8>
+  %m4 = vector.splati 4 : vector<4xi8>
+  %s1 = vector.splati 1 : vector<4xi8>
+  %s2 = vector.splati 2 : vector<4xi8>
+  %s4 = vector.splati 4 : vector<4xi8>
+  %s6 = vector.splati 6 : vector<4xi8>
+  %sv = vector.splat %scale : vector<4xf32>
+  %lwv = vector.from_elements %lo_w : vector<1xi32>
+  %lb = vector.bitcast %lwv : vector<1xi32> to vector<4xi8>
+  %hwv = vector.from_elements %hi_w : vector<1xi32>
+  %hb = vector.bitcast %hwv : vector<1xi32> to vector<4xi8>
+
+  %l0 = vector.andi %lb, %m3 : vector<4xi8>
+  %hs0 = vector.shli %hb, %s2 : vector<4xi8>
+  %h0 = vector.andi %hs0, %m4 : vector<4xi8>
+  %fh0 = func.call @octave_decode_3bit_quad_f16(%l0, %h0, %lut3, %sv) : (vector<4xi8>, vector<4xi8>, vector<8xi8>, vector<4xf32>) -> (vector<4xf16>)
+
+  %ls1 = vector.shrui %lb, %s2 : vector<4xi8>
+  %l1 = vector.andi %ls1, %m3 : vector<4xi8>
+  %hs1 = vector.shli %hb, %s1 : vector<4xi8>
+  %h1 = vector.andi %hs1, %m4 : vector<4xi8>
+  %fh1 = func.call @octave_decode_3bit_quad_f16(%l1, %h1, %lut3, %sv) : (vector<4xi8>, vector<4xi8>, vector<8xi8>, vector<4xf32>) -> (vector<4xf16>)
+
+  %ls2 = vector.shrui %lb, %s4 : vector<4xi8>
+  %l2 = vector.andi %ls2, %m3 : vector<4xi8>
+  %h2 = vector.andi %hb, %m4 : vector<4xi8>
+  %fh2 = func.call @octave_decode_3bit_quad_f16(%l2, %h2, %lut3, %sv) : (vector<4xi8>, vector<4xi8>, vector<8xi8>, vector<4xf32>) -> (vector<4xf16>)
+
+  %ls3 = vector.shrui %lb, %s6 : vector<4xi8>
+  %l3 = vector.andi %ls3, %m3 : vector<4xi8>
+  %hs3 = vector.shrui %hb, %s1 : vector<4xi8>
+  %h3 = vector.andi %hs3, %m4 : vector<4xi8>
+  %fh3 = func.call @octave_decode_3bit_quad_f16(%l3, %h3, %lut3, %sv) : (vector<4xi8>, vector<4xi8>, vector<8xi8>, vector<4xf32>) -> (vector<4xf16>)
+
+  %lo_pair = vector.concat<0> %fh0, %fh1 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %hi_pair = vector.concat<0> %fh2, %fh3 : vector<4xf16>, vector<4xf16> -> vector<8xf16>
+  %res = vector.concat<0> %lo_pair, %hi_pair : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  func.return %res : vector<16xf16>
+}
+
+// Internal helper: stage a 16-lane 3-bit segment.
+func.def inline @octave_stage_3bit_16(%arena: buffer, %slot_off: offset, %lo_base: offset, %hi_base: offset, %seg: index, %scale: f32) -> (vector<16xf16>) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c4_o = index.constant 4 : offset
+  %c4_i32 = scalar.constant 4 : i32
+  %lo_rel = index.scale %seg, %c4_o : index, offset -> offset
+  %lo_off0 = index.add %slot_off, %lo_base : offset
+  %lo_off = index.add %lo_off0, %lo_rel : offset
+  %lo_view = buffer.view %arena[%lo_off] : buffer -> view<1xi32>
+  %lo_w = view.load %lo_view[%c0] : view<1xi32> -> i32
+  %hi_wi = index.div %seg, %c2 : index
+  %hi_par = index.rem %seg, %c2 : index
+  %hi_rel = index.scale %hi_wi, %c4_o : index, offset -> offset
+  %hi_off0 = index.add %slot_off, %hi_base : offset
+  %hi_off = index.add %hi_off0, %hi_rel : offset
+  %hi_view = buffer.view %arena[%hi_off] : buffer -> view<1xi32>
+  %hi_w_raw = view.load %hi_view[%c0] : view<1xi32> -> i32
+  %hi_p32 = index.cast %hi_par : index to i32
+  %hi_sh = scalar.muli %hi_p32, %c4_i32 : i32
+  %hi_w = scalar.shrui %hi_w_raw, %hi_sh : i32
+  %res = func.call @octave_decode_3bit_word_f16(%lo_w, %hi_w, %scale) : (i32, i32, f32) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+// Internal helper: stage a 32-lane 3-bit segment.
+func.def inline @octave_stage_3bit_32(%arena: buffer, %slot_off: offset, %lo_base: offset, %hi_base: offset, %seg: index, %scale: f32) -> (vector<32xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4_o = index.constant 4 : offset
+  %c8_o = index.constant 8 : offset
+  %c4_i32 = scalar.constant 4 : i32
+  %lo_rel = index.scale %seg, %c8_o : index, offset -> offset
+  %lo_off0 = index.add %slot_off, %lo_base : offset
+  %lo_off = index.add %lo_off0, %lo_rel : offset
+  %lo_view = buffer.view %arena[%lo_off] : buffer -> view<2xi32>
+  %lo_vec = vector.load %lo_view[%c0] : view<2xi32> -> vector<2xi32>
+  %lo_w0 = vector.extract %lo_vec[%c0] : vector<2xi32> -> i32
+  %lo_w1 = vector.extract %lo_vec[%c1] : vector<2xi32> -> i32
+  %hi_rel = index.scale %seg, %c4_o : index, offset -> offset
+  %hi_off0 = index.add %slot_off, %hi_base : offset
+  %hi_off = index.add %hi_off0, %hi_rel : offset
+  %hi_view = buffer.view %arena[%hi_off] : buffer -> view<1xi32>
+  %hi_w0 = view.load %hi_view[%c0] : view<1xi32> -> i32
+  %hi_w1 = scalar.shrui %hi_w0, %c4_i32 : i32
+  %dec0 = func.call @octave_decode_3bit_word_f16(%lo_w0, %hi_w0, %scale) : (i32, i32, f32) -> (vector<16xf16>)
+  %dec1 = func.call @octave_decode_3bit_word_f16(%lo_w1, %hi_w1, %scale) : (i32, i32, f32) -> (vector<16xf16>)
+  %res = vector.concat<0> %dec0, %dec1 : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+  func.return %res : vector<32xf16>
+}
+
+// Internal helper: stage a 16-lane 4-bit segment.
+func.def inline @octave_stage_4bit_16(%arena: buffer, %slot_off: offset, %w_base: offset, %seg: index, %scale: f32) -> (vector<16xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8_o = index.constant 8 : offset
+  %w_rel = index.scale %seg, %c8_o : index, offset -> offset
+  %w_off0 = index.add %slot_off, %w_base : offset
+  %w_off = index.add %w_off0, %w_rel : offset
+  %w_view = buffer.view %arena[%w_off] : buffer -> view<2xi32>
+  %w_vec = vector.load %w_view[%c0] : view<2xi32> -> vector<2xi32>
+  %w0 = vector.extract %w_vec[%c0] : vector<2xi32> -> i32
+  %w1 = vector.extract %w_vec[%c1] : vector<2xi32> -> i32
+  %d0 = func.call @octave_decode_4bit_word_f16(%w0, %scale) : (i32, f32) -> (vector<8xf16>)
+  %d1 = func.call @octave_decode_4bit_word_f16(%w1, %scale) : (i32, f32) -> (vector<8xf16>)
+  %res = vector.concat<0> %d0, %d1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  func.return %res : vector<16xf16>
+}
+
+// Internal helper: stage a 32-lane 4-bit segment.
+func.def inline @octave_stage_4bit_32(%arena: buffer, %slot_off: offset, %w_base: offset, %seg: index, %scale: f32) -> (vector<32xf16>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c16_o = index.constant 16 : offset
+  %w_rel = index.scale %seg, %c16_o : index, offset -> offset
+  %w_off0 = index.add %slot_off, %w_base : offset
+  %w_off = index.add %w_off0, %w_rel : offset
+  %w_view = buffer.view %arena[%w_off] : buffer -> view<4xi32>
+  %w_vec = vector.load %w_view[%c0] : view<4xi32> -> vector<4xi32>
+  %w0 = vector.extract %w_vec[%c0] : vector<4xi32> -> i32
+  %w1 = vector.extract %w_vec[%c1] : vector<4xi32> -> i32
+  %w2 = vector.extract %w_vec[%c2] : vector<4xi32> -> i32
+  %w3 = vector.extract %w_vec[%c3] : vector<4xi32> -> i32
+  %d0 = func.call @octave_decode_4bit_word_f16(%w0, %scale) : (i32, f32) -> (vector<8xf16>)
+  %d1 = func.call @octave_decode_4bit_word_f16(%w1, %scale) : (i32, f32) -> (vector<8xf16>)
+  %d2 = func.call @octave_decode_4bit_word_f16(%w2, %scale) : (i32, f32) -> (vector<8xf16>)
+  %d3 = func.call @octave_decode_4bit_word_f16(%w3, %scale) : (i32, f32) -> (vector<8xf16>)
+  %lo_half = vector.concat<0> %d0, %d1 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  %hi_half = vector.concat<0> %d2, %d3 : vector<8xf16>, vector<8xf16> -> vector<16xf16>
+  %res = vector.concat<0> %lo_half, %hi_half : vector<16xf16>, vector<16xf16> -> vector<32xf16>
+  func.return %res : vector<32xf16>
+}
+
+// Internal helper: stage a 16-lane mixed 4-bit RoPE + 3-bit NoPE K block (k3v4 and k3v3).
+func.def inline @octave_stage_k_block_16(%arena: buffer, %slot_off: offset, %s_base_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 15)] : index
+  %c0 = index.constant 0 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %inv_lut_one = scalar.constant 0.015625 : f32
+  %sc_off = index.add %slot_off, %s_base_off : offset
+  %sc_view = buffer.view %arena[%sc_off] : buffer -> view<5xf16>
+  %k_blk = index.div %seg, %c4 : index
+  %k_blk_b = index.assume %k_blk [range(%k_blk, 0, 3)] : index
+  %sh_f16 = view.load %sc_view[%k_blk_b] : view<5xf16> -> f16
+  %sh_f32 = scalar.extf %sh_f16 : f16 to f32
+  %scale = scalar.mulf %sh_f32, %inv_lut_one : f32
+  %is_rope = index.cmp ult, %seg, %c4 : index
+  %res = scf.if %is_rope -> (vector<16xf16>) {
+    %rseg_c = index.min %seg, %c3 : index
+    %rseg = index.assume %rseg_c [range(%rseg_c, 0, 3)] : index
+    %w_base = index.constant 0 : offset
+    %rope_res = func.call @octave_stage_4bit_16(%arena, %slot_off, %w_base, %rseg, %scale) : (buffer, offset, offset, index, f32) -> (vector<16xf16>)
+    scf.yield %rope_res : vector<16xf16>
+  } else {
+    %nseg_raw = index.sub %seg, %c4 : index
+    %nseg_pos = index.max %nseg_raw, %c0 : index
+    %nseg = index.assume %nseg_pos [range(%nseg_pos, 0, 11)] : index
+    %lo_base = index.constant 32 : offset
+    %hi_base = index.constant 80 : offset
+    %nope_res = func.call @octave_stage_3bit_16(%arena, %slot_off, %lo_base, %hi_base, %nseg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<16xf16>)
+    scf.yield %nope_res : vector<16xf16>
+  }
+  func.return %res : vector<16xf16>
+}
+
+// Internal helper: stage a 32-lane mixed 4-bit RoPE + 3-bit NoPE K block (k3v4 and k3v3).
+func.def inline @octave_stage_k_block_32(%arena: buffer, %slot_off: offset, %s_base_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 7)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %inv_lut_one = scalar.constant 0.015625 : f32
+  %sc_off = index.add %slot_off, %s_base_off : offset
+  %sc_view = buffer.view %arena[%sc_off] : buffer -> view<5xf16>
+  %k_blk = index.div %seg, %c2 : index
+  %k_blk_b = index.assume %k_blk [range(%k_blk, 0, 3)] : index
+  %sh_f16 = view.load %sc_view[%k_blk_b] : view<5xf16> -> f16
+  %sh_f32 = scalar.extf %sh_f16 : f16 to f32
+  %scale = scalar.mulf %sh_f32, %inv_lut_one : f32
+  %is_rope = index.cmp ult, %seg, %c2 : index
+  %res = scf.if %is_rope -> (vector<32xf16>) {
+    %rseg_c = index.min %seg, %c1 : index
+    %rseg = index.assume %rseg_c [range(%rseg_c, 0, 1)] : index
+    %w_base = index.constant 0 : offset
+    %rope_res = func.call @octave_stage_4bit_32(%arena, %slot_off, %w_base, %rseg, %scale) : (buffer, offset, offset, index, f32) -> (vector<32xf16>)
+    scf.yield %rope_res : vector<32xf16>
+  } else {
+    %nseg_raw = index.sub %seg, %c2 : index
+    %nseg_pos = index.max %nseg_raw, %c0 : index
+    %nseg = index.assume %nseg_pos [range(%nseg_pos, 0, 5)] : index
+    %lo_base = index.constant 32 : offset
+    %hi_base = index.constant 80 : offset
+    %nope_res = func.call @octave_stage_3bit_32(%arena, %slot_off, %lo_base, %hi_base, %nseg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<32xf16>)
+    scf.yield %nope_res : vector<32xf16>
+  }
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v3_compact_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 15)] : index
+  %sc_off = index.constant 192 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 0 : offset
+  %hi_base = index.constant 64 : offset
+  %res = func.call @octave_stage_3bit_16(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v3_compact_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 15)] : index
+  %sc_off = index.constant 194 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 96 : offset
+  %hi_base = index.constant 160 : offset
+  %res = func.call @octave_stage_3bit_16(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v3_compact_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 7)] : index
+  %sc_off = index.constant 192 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 0 : offset
+  %hi_base = index.constant 64 : offset
+  %res = func.call @octave_stage_3bit_32(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v3_compact_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 7)] : index
+  %sc_off = index.constant 194 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 96 : offset
+  %hi_base = index.constant 160 : offset
+  %res = func.call @octave_stage_3bit_32(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v4_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %s_base = index.constant 232 : offset
+  %res = func.call @octave_stage_k_block_16(%arena, %slot_off, %s_base, %st_seg) : (buffer, offset, offset, index) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v4_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 15)] : index
+  %sc_off = index.constant 240 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %w_base = index.constant 104 : offset
+  %res = func.call @octave_stage_4bit_16(%arena, %slot_off, %w_base, %seg, %scale) : (buffer, offset, offset, index, f32) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v4_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %s_base = index.constant 232 : offset
+  %res = func.call @octave_stage_k_block_32(%arena, %slot_off, %s_base, %st_seg) : (buffer, offset, offset, index) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v4_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 7)] : index
+  %sc_off = index.constant 240 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %w_base = index.constant 104 : offset
+  %res = func.call @octave_stage_4bit_32(%arena, %slot_off, %w_base, %seg, %scale) : (buffer, offset, offset, index, f32) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v3_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %s_base = index.constant 200 : offset
+  %res = func.call @octave_stage_k_block_16(%arena, %slot_off, %s_base, %st_seg) : (buffer, offset, offset, index) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v3_16(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<16xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 15)] : index
+  %sc_off = index.constant 208 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 104 : offset
+  %hi_base = index.constant 168 : offset
+  %res = func.call @octave_stage_3bit_16(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<16xf16>)
+  func.return %res : vector<16xf16>
+}
+
+func.def public inline @octave_stage_k_octave_k3v3_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %s_base = index.constant 200 : offset
+  %res = func.call @octave_stage_k_block_32(%arena, %slot_off, %s_base, %st_seg) : (buffer, offset, offset, index) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
+
+func.def public inline @octave_stage_v_octave_k3v3_32(%arena: buffer, %slot_off: offset, %st_seg: index) -> (vector<32xf16>) {
+  %seg = index.assume %st_seg [range(%st_seg, 0, 7)] : index
+  %sc_off = index.constant 208 : offset
+  %scale = func.call @octave_load_scale_at(%arena, %slot_off, %sc_off) : (buffer, offset, offset) -> (f32)
+  %lo_base = index.constant 104 : offset
+  %hi_base = index.constant 168 : offset
+  %res = func.call @octave_stage_3bit_32(%arena, %slot_off, %lo_base, %hi_base, %seg, %scale) : (buffer, offset, offset, offset, index, f32) -> (vector<32xf16>)
+  func.return %res : vector<32xf16>
+}
