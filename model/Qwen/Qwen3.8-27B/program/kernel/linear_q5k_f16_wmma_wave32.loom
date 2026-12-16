@@ -5,6 +5,8 @@
 
 func.decl @ggml_q4_k_load_scale_minimum(%weight: buffer, %block_byte_base: offset, %group: index) -> (f32, f32)
 
+template.decl @tensor.matrix.store_transposed_f32_strip_packets(%rows: index, %columns: index, %first_row: index, %first_column: index, %lane: index, %count: index, %elements: index, %packet_width: index, %add_to_output: i1, %fragments: vector<[%count]x[%elements]xf32>, %output: view<[%rows]x[%columns]xf32>, %scratch: buffer, %scratch_offset: offset)
+
 template.decl @qwen38.dense_q5k_f16_wmma.wave32_x128.compute(%input_is_f16: i1, %token_count: index, %input_size0: index, %output_size0: index, %channel_tile: index, %token_tile: index, %channel_tile_width: index, %token_tile_width: index, %channel_group_count: index, %workgroup_size: index, %workitem: index, %subgroup: index, %input: buffer, %weight: buffer) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
 
 template.decl @qwen38.dense_q5k_f16_wmma.wave32_x128.publish(%result00: vector<8xf32>, %result01: vector<8xf32>, %result10: vector<8xf32>, %result11: vector<8xf32>, %token_count: index, %output_size0: index, %channel_tile: index, %token_tile: index, %channel_tile_width: index, %token_tile_width: index, %channel_group_count: index, %subgroup_count: index, %subgroup: index, %lane: index, %output: buffer)
@@ -191,31 +193,19 @@ template.def<@qwen38.dense_q5k_f16_wmma.wave32_x128.compute> device @qwen38_dens
   template.return %result00, %result01, %result10, %result11 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
 }
 
-// WMMA owns [channel][token] fragments. Each wave transposes one fragment
-// through its private LDS slice so every lane publishes eight contiguous F32
-// channels for one logical token.
+// Each subgroup owns one 64-row strip and publishes eight channels per lane.
 template.def<@qwen38.dense_q5k_f16_wmma.wave32_x128.publish> device @qwen38_dense_q5k_f16_wmma_wave32_x128_publish(%result00: vector<8xf32>, %result01: vector<8xf32>, %result10: vector<8xf32>, %result11: vector<8xf32>, %token_count: index, %output_size0: index, %channel_tile: index, %token_tile: index, %channel_tile_width: index, %token_tile_width: index, %channel_group_count: index, %subgroup_count: index, %subgroup: index, %lane: index, %output: buffer) {
   %bounded_token_count = index.assume %token_count [range(%token_count, 1, 512)] : index
   %bounded_output_size = index.assume %output_size0 [range(%output_size0, 1, 32768)] : index
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
-  %c32 = index.constant 32 : index
-  %c48 = index.constant 48 : index
   %c64 = index.constant 64 : index
   %c0_offset = index.constant 0 : offset
   %wave_result_stage_bytes = index.constant 1024 : offset
   %result_stage_bytes = index.scale %subgroup_count, %wave_result_stage_bytes : index, offset -> offset
-  %m = index.constant 16 : index
-  %n = index.constant 16 : index
   %output_view = buffer.view %output[%c0_offset] : buffer -> view<[%bounded_token_count]x[%bounded_output_size]xf32>
   %result_stage = buffer.alloca<workgroup> align(16) %result_stage_bytes : buffer
   %wave_result_stage_offset = index.scale %subgroup, %wave_result_stage_bytes : index, offset -> offset
-  %result_fragment_layout = encoding.layout.strided [1, %c16] : encoding<layout>
-  %result_fragment_view = buffer.view %result_stage[%wave_result_stage_offset] : buffer -> view<16x16xf32, %result_fragment_layout>
-  %result_physical_view = buffer.view %result_stage[%wave_result_stage_offset] : buffer -> view<16x16xf32>
   %channel_tile_base = index.mul %channel_tile, %channel_tile_width : index
   %token_tile_base = index.mul %token_tile, %token_tile_width : index
   %channel_group0 = index.rem %subgroup, %channel_group_count : index
@@ -224,65 +214,16 @@ template.def<@qwen38.dense_q5k_f16_wmma.wave32_x128.publish> device @qwen38_dens
   %token_group0 = index.div %subgroup, %channel_group_count : index
   %token_group = index.assume %token_group0 [range(%token_group0, 0, 1)] : index
   %subgroup_token_add = index.mul %token_group, %c64 : index
-  %publish_token0 = index.div %lane, %c2 : index
-  %publish_token = index.assume %publish_token0 [range(%publish_token0, 0, 15)] : index
-  %publish_packet0 = index.rem %lane, %c2 : index
-  %publish_packet = index.assume %publish_packet0 [range(%publish_packet0, 0, 1)] : index
-  %publish_channel_add = index.mul %publish_packet, %c8 : index
   %wave_token_base = index.add %token_tile_base, %subgroup_token_add : index
-  %token0 = index.add %wave_token_base, %publish_token : index
-  %publish_token1 = index.add %publish_token, %c16 : index
-  %token1 = index.add %wave_token_base, %publish_token1 : index
-  %publish_token2 = index.add %publish_token, %c32 : index
-  %token2 = index.add %wave_token_base, %publish_token2 : index
-  %publish_token3 = index.add %publish_token, %c48 : index
-  %token3 = index.add %wave_token_base, %publish_token3 : index
   %subgroup_channel_base = index.add %channel_tile_base, %subgroup_channel_add : index
-  %channel0 = index.add %subgroup_channel_base, %publish_channel_add : index
-  %valid_token0 = index.cmp ult, %token0, %bounded_token_count : index
-  %valid_token1 = index.cmp ult, %token1, %bounded_token_count : index
-  %valid_token2 = index.cmp ult, %token2, %bounded_token_count : index
-  %valid_token3 = index.cmp ult, %token3, %bounded_token_count : index
-  %valid_channel0 = index.cmp ult, %channel0, %bounded_output_size : index
-  %writes00 = scalar.andi %valid_token0, %valid_channel0 : i1
-  %writes01 = scalar.andi %valid_token1, %valid_channel0 : i1
-  %writes10 = scalar.andi %valid_token2, %valid_channel0 : i1
-  %writes11 = scalar.andi %valid_token3, %valid_channel0 : i1
-  vector.fragment.store<result> %result00, %result_fragment_view[%c0, %c0] shape [%m, %n] : vector<8xf32>, view<16x16xf32, %result_fragment_layout>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  scf.if %writes00 {
-    %bounded_token, %output_token_count = index.assume %token0, %bounded_token_count [lt(%token0, %bounded_token_count)] : index, index
-    %values = vector.load %result_physical_view[%publish_token, %publish_channel_add] : view<16x16xf32> -> vector<8xf32>
-    %mask = vector.mask.range [%channel0 to %bounded_output_size step %c1] : index -> vector<8xi1>
-    vector.store.mask %values, %output_view[%bounded_token, %channel0], %mask : vector<8xf32>, view<[%bounded_token_count]x[%bounded_output_size]xf32>, vector<8xi1>
-  }
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  vector.fragment.store<result> %result01, %result_fragment_view[%c0, %c0] shape [%m, %n] : vector<8xf32>, view<16x16xf32, %result_fragment_layout>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  scf.if %writes01 {
-    %bounded_token, %output_token_count = index.assume %token1, %bounded_token_count [lt(%token1, %bounded_token_count)] : index, index
-    %values = vector.load %result_physical_view[%publish_token, %publish_channel_add] : view<16x16xf32> -> vector<8xf32>
-    %mask = vector.mask.range [%channel0 to %bounded_output_size step %c1] : index -> vector<8xi1>
-    vector.store.mask %values, %output_view[%bounded_token, %channel0], %mask : vector<8xf32>, view<[%bounded_token_count]x[%bounded_output_size]xf32>, vector<8xi1>
-  }
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  vector.fragment.store<result> %result10, %result_fragment_view[%c0, %c0] shape [%m, %n] : vector<8xf32>, view<16x16xf32, %result_fragment_layout>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  scf.if %writes10 {
-    %bounded_token, %output_token_count = index.assume %token2, %bounded_token_count [lt(%token2, %bounded_token_count)] : index, index
-    %values = vector.load %result_physical_view[%publish_token, %publish_channel_add] : view<16x16xf32> -> vector<8xf32>
-    %mask = vector.mask.range [%channel0 to %bounded_output_size step %c1] : index -> vector<8xi1>
-    vector.store.mask %values, %output_view[%bounded_token, %channel0], %mask : vector<8xf32>, view<[%bounded_token_count]x[%bounded_output_size]xf32>, vector<8xi1>
-  }
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  vector.fragment.store<result> %result11, %result_fragment_view[%c0, %c0] shape [%m, %n] : vector<8xf32>, view<16x16xf32, %result_fragment_layout>
-  kernel.barrier<workgroup> scope(subgroup) ordering(acq_rel)
-  scf.if %writes11 {
-    %bounded_token, %output_token_count = index.assume %token3, %bounded_token_count [lt(%token3, %bounded_token_count)] : index, index
-    %values = vector.load %result_physical_view[%publish_token, %publish_channel_add] : view<16x16xf32> -> vector<8xf32>
-    %mask = vector.mask.range [%channel0 to %bounded_output_size step %c1] : index -> vector<8xi1>
-    vector.store.mask %values, %output_view[%bounded_token, %channel0], %mask : vector<8xf32>, view<[%bounded_token_count]x[%bounded_output_size]xf32>, vector<8xi1>
-  }
+  %count = index.constant 4 : index
+  %overwrite = scalar.constant false : i1
+  %empty = vector.splatf 0.0 : vector<4x8xf32>
+  %first = vector.insert %result00 into %empty[0] : vector<8xf32>, vector<4x8xf32>
+  %second = vector.insert %result01 into %first[1] : vector<8xf32>, vector<4x8xf32>
+  %third = vector.insert %result10 into %second[2] : vector<8xf32>, vector<4x8xf32>
+  %fragments = vector.insert %result11 into %third[3] : vector<8xf32>, vector<4x8xf32>
+  template.apply<@tensor.matrix.store_transposed_f32_strip_packets>(%bounded_token_count, %bounded_output_size, %wave_token_base, %subgroup_channel_base, %lane, %count, %c8, %c8, %overwrite, %fragments, %output_view, %result_stage, %wave_result_stage_offset) : (index, index, index, index, index, index, index, index, i1, vector<4x8xf32>, view<[%bounded_token_count]x[%bounded_output_size]xf32>, buffer, offset)
   template.return
 }
 

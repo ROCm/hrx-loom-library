@@ -1,0 +1,148 @@
+// Two logical keys occupy physical slots two and zero of layer one. The
+// second key scores ln(4) for marked rows, split across the first and last
+// channel. A missing query partition changes both the mass and numerator.
+config.def @test.parts = 2 : %value: index where [range(%value, 1, 2)]
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+template.decl @attention.prefill.planar_f32(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %rows: index, %query_heads: index, %queries: buffer, %row: index, %head: index, %slots: index, %kv_heads: index, %cache: buffer, %layer: index, %kv: index, %page_size: index, %page_count: index, %pages: view<[%page_count]xi32>, %first_query: i32, %last_key: index, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+
+func.def pure inline @geometry() -> (index, index) {
+  %parts = config.get @test.parts : index
+  %strip = index.constant 32 : index
+  %width = index.mul %parts, %strip : index
+  func.return %parts, %width : index, index
+}
+
+func.def @prepare(%queries: buffer, %cache: buffer) {
+  %parts, %width = func.call pure @geometry() : () -> (index, index)
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %tile = index.constant 16 : index
+  %strip = index.constant 32 : index
+  %last = index.sub %width, %c1 : index
+  %q = buffer.view %queries[%origin] : buffer -> view<16x2x[%width]xf32>
+  %kv = buffer.view %cache[%origin] : buffer -> view<2x2x3x2x[%width]xf16>
+  %unit = scalar.constant 1.0 : f16
+  %c1_f = scalar.constant 1.0 : f32
+  %c4_f = scalar.constant 4.0 : f32
+  scf.for %h = [%c0 to %c2 step %c1] {
+    view.store %unit, %kv[1, 0, 0, %h, 0] : f16, view<2x2x3x2x[%width]xf16>
+    view.store %unit, %kv[1, 0, 0, %h, %last] : f16, view<2x2x3x2x[%width]xf16>
+    scf.for %p = [%c0 to %parts step %c1] {
+      %id = index.add %h, %p : index
+      %id_i = index.cast %id : index to i32
+      %id_f = scalar.sitofp %id_i : i32 to f32
+      %first = scalar.addf %id_f, %c1_f : f32
+      %second = scalar.addf %id_f, %c4_f : f32
+      %v0 = scalar.fptrunc %first : f32 to f16
+      %v1 = scalar.fptrunc %second : f32 to f16
+      scf.for %i = [%c0 to %strip step %c1] {
+        %c = index.madd %p, %strip, %i : index
+        view.store %v0, %kv[1, 1, 2, %h, %c] : f16, view<2x2x3x2x[%width]xf16>
+        view.store %v1, %kv[1, 1, 0, %h, %c] : f16, view<2x2x3x2x[%width]xf16>
+      }
+    }
+    scf.for %r = [%c0 to %tile step %c1] {
+      %sum = index.add %r, %h : index
+      %parity = index.rem %sum, %c2 : index
+      %marked = index.cmp ne, %parity, %c0 : index
+      scf.if %marked {
+        view.store %c1_f, %q[%r, %h, 0] : f32, view<16x2x[%width]xf32>
+        view.store %c1_f, %q[%r, %h, %last] : f32, view<16x2x[%width]xf32>
+      }
+    }
+  }
+  func.return
+}
+
+func.def @reference(%queries: buffer, %cache: buffer, %table: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %tile = index.constant 16 : index
+  %parts, %width = func.call pure @geometry() : () -> (index, index)
+  %out = buffer.view %output[%origin] : buffer -> view<2x[%parts]x16x2xf32>
+  %quarter = scalar.constant 0.25 : f32
+  %c1_f = scalar.constant 1.0 : f32
+  %c4_f = scalar.constant 4.0 : f32
+  scf.for %h = [%c0 to %c2 step %c1] {
+    scf.for %p = [%c0 to %parts step %c1] {
+      %id = index.add %h, %p : index
+      %id_i = index.cast %id : index to i32
+      %id_f = scalar.sitofp %id_i : i32 to f32
+      %first = scalar.addf %id_f, %c1_f : f32
+      %second = scalar.addf %id_f, %c4_f : f32
+      scf.for %r = [%c0 to %tile step %c1] {
+        %sum = index.add %r, %h : index
+        %parity = index.rem %sum, %c2 : index
+        %marked = index.cmp ne, %parity, %c0 : index
+        %weight = scf.select %marked, %quarter, %c1_f : f32
+        %mass = scalar.addf %weight, %c1_f : f32
+        %scaled = scalar.mulf %weight, %first : f32
+        %numerator = scalar.addf %scaled, %second : f32
+        view.store %mass, %out[%h, %p, %r, 0] : f32, view<2x[%parts]x16x2xf32>
+        view.store %numerator, %out[%h, %p, %r, 1] : f32, view<2x[%parts]x16x2xf32>
+      }
+    }
+  }
+  func.return
+}
+
+kernel.def @attend() {
+  %heads = index.constant 2 : index
+  %c1 = index.constant 1 : index
+  %parts = config.get @test.parts : index
+  %wave = index.constant 32 : index
+  %threads = index.mul %parts, %wave : index
+  kernel.launch.config workgroups(%heads, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%queries: buffer, %cache: buffer, %table: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %slots = index.constant 3 : index
+  %packet = index.constant 8 : index
+  %rows = index.constant 16 : index
+  %last = index.constant 15 : index
+  %parts, %width = func.call pure @geometry() : () -> (index, index)
+  %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %lane = kernel.subgroup.lane.id : index
+  %column = index.rem %lane, %rows : index
+  %row = index.sub %last, %column : index
+  %part = kernel.subgroup.id : index
+  %head = kernel.workgroup.id<x> : index
+  %start = scalar.constant 2 : i32
+  %history = scalar.constant 32 : i32
+  %scale = scalar.constant 0.69314718055994529 : f32
+  %off = scalar.constant false : i1
+  %pages = buffer.view %table[%origin] : buffer -> view<[%c2]xi32>
+  %peak, %mass, %bank = template.apply<@attention.prefill.planar_f32>(%c2, %off, %off, %c2, %elements, %packet, %width, %rows, %c2, %queries, %row, %head, %slots, %c2, %cache, %c1, %head, %c1, %c2, %pages, %start, %c1, %history, %scale) : (index, i1, i1, index, index, index, index, index, index, buffer, index, index, index, index, buffer, index, index, index, index, view<[%c2]xi32>, i32, index, i32, f32) -> (f32, f32, vector<[%c2]x8xf32>)
+  %writer = index.cmp ult, %lane, %rows : index
+  scf.if %writer {
+    %fragment = vector.extract %bank[0] : vector<[%c2]x8xf32> -> vector<8xf32>
+    %value = vector.extract %fragment[0] : vector<8xf32> -> f32
+    %out = buffer.view %output[%origin] : buffer -> view<2x[%parts]x16x2xf32>
+    view.store %mass, %out[%head, %part, %row, 0] : f32, view<2x[%parts]x16x2xf32>
+    view.store %value, %out[%head, %part, %row, 1] : f32, view<2x[%parts]x16x2xf32>
+  }
+  kernel.return
+}
+
+check.scenario public @planar_cache {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %parts, %width = check.generate<@geometry>() : () -> (index, index)
+    %q = check.generate.fill value(0.0) : tensor<16x2x[%width]xf32>
+    %cache = check.generate.fill value(0.0) : tensor<2x2x3x2x[%width]xf16>
+    %pages = check.generate.iota offset(2) step(-2) : tensor<2xi32>
+    %got = check.generate.fill value(-2.0) : tensor<2x[%parts]x16x2xf32>
+    check.generate<@prepare>(%q, %cache) : (tensor<16x2x[%width]xf32>, tensor<2x2x3x2x[%width]xf16>) -> ()
+    check.compare<@attend, @reference>(%q, %cache, %pages, %got) : (tensor<16x2x[%width]xf32>, tensor<2x2x3x2x[%width]xf16>, tensor<2xi32>, tensor<2x[%parts]x16x2xf32>) -> () {
+      check.expect.approximate actual(%got) expected(%got) atol(0.0001) rtol(0.0001) nan(different) : tensor<2x[%parts]x16x2xf32>, tensor<2x[%parts]x16x2xf32>
+    }
+  }
+  check.return
+}

@@ -1,0 +1,123 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @test.weighted_rms.width : index
+
+config.decl @test.weighted_rms.packet : index
+
+config.def @test.weighted_rms.silu = false : i1
+
+template.decl pure @normalization.weighted_rms_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+
+template.decl pure @normalization.weighted_rms_silu_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>, %logits: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+
+// Each group owns one row. Extra lanes contribute zero to the collective and
+// leave the unused channels untouched. Inputs and weights differ by channel.
+kernel.def @weighted_rows() {
+  %unit = index.constant 1 : index
+  %rows = index.constant 3 : index
+  %threads = index.constant 128 : index
+  kernel.launch.config workgroups(%rows, %unit, %unit) workgroup_size(%threads, %unit, %unit) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer) {
+  %width = config.get @test.weighted_rms.width : index
+  %packet = config.get @test.weighted_rms.packet : index
+  %row = kernel.workgroup.id<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %column = index.mul %thread, %packet : index
+  %step = index.constant 1 : index
+  %mask = vector.mask.range [%column to %width step %step] : index -> vector<[%packet]xi1>
+  %inactive_channels = vector.splatf 0.0 : vector<[%packet]xf32>
+  %origin = index.constant 0 : offset
+  %source = buffer.view %input[%origin] : buffer -> view<3x256xf32>
+  %gamma = buffer.view %weight[%origin] : buffer -> view<256xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<3x256xf32>
+  %values = vector.load.mask %source[%row, %column], %mask, %inactive_channels : view<3x256xf32>, vector<[%packet]xi1>, vector<[%packet]xf32>
+  %squares = vector.mulf %values, %values : vector<[%packet]xf32>
+  %initial_sum = scalar.constant 0.0 : f32
+  %partial = vector.reduce<addf> %squares, %initial_sum : vector<[%packet]xf32>, f32
+  %total = kernel.workgroup.reduce<addf> %partial : f32
+  %weights = vector.load.mask %gamma[%column], %mask, %inactive_channels : view<256xf32>, vector<[%packet]xi1>, vector<[%packet]xf32>
+  %epsilon = scalar.constant 0.0625 : f32
+  %width_word = index.cast %width : index to i32
+  %width_f32 = scalar.uitofp %width_word : i32 to f32
+  %numerator = scalar.constant 1.0 : f32
+  %inverse_width = scalar.divf %numerator, %width_f32 : f32
+  %silu = config.get @test.weighted_rms.silu : i1
+  %result = scf.if %silu -> (vector<[%packet]xf32>) {
+    %logits = vector.subf %values, %weights : vector<[%packet]xf32>
+    %gated = template.apply<@normalization.weighted_rms_silu_f32>(%packet, %inverse_width, %total, %epsilon, %values, %weights, %logits) pure : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+    scf.yield %gated : vector<[%packet]xf32>
+  } else {
+    %weighted = template.apply<@normalization.weighted_rms_f32>(%packet, %inverse_width, %total, %epsilon, %values, %weights) pure : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+    scf.yield %weighted : vector<[%packet]xf32>
+  }
+  vector.store.mask %result, %destination[%row, %column], %mask : vector<[%packet]xf32>, view<3x256xf32>, vector<[%packet]xi1>
+  kernel.return
+}
+
+// Evaluate each complete row serially in F64, using sqrt and division.
+func.def @reference(%input: buffer, %weight: buffer, %output: buffer) {
+  %width = config.get @test.weighted_rms.width : index
+  %width_word = index.cast %width : index to i32
+  %count = scalar.uitofp %width_word : i32 to f64
+  %epsilon = scalar.constant 0.0625 : f64
+  %initial_sum = scalar.constant 0.0 : f64
+  %silu = config.get @test.weighted_rms.silu : i1
+  %numerator = scalar.constant 1.0 : f64
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %rows = index.constant 3 : index
+  %source = buffer.view %input[%origin] : buffer -> view<3x256xf32>
+  %gamma = buffer.view %weight[%origin] : buffer -> view<256xf32>
+  %destination = buffer.view %output[%origin] : buffer -> view<3x256xf32>
+  scf.for %row = [%begin to %rows step %step] {
+    %total = scf.for %channel = [%begin to %width step %step](%sum = %initial_sum : f64) -> (f64) {
+      %x = view.load %source[%row, %channel] : view<3x256xf32> -> f32
+      %wide = scalar.extf %x : f32 to f64
+      %next = scalar.fmaf %wide, %wide, %sum : f64
+      scf.yield %next : f64
+    }
+    %mean = scalar.divf %total, %count : f64
+    %biased = scalar.addf %mean, %epsilon : f64
+    %root = scalar.sqrtf %biased : f64
+    scf.for %channel = [%begin to %width step %step] {
+      %x = view.load %source[%row, %channel] : view<3x256xf32> -> f32
+      %w = view.load %gamma[%channel] : view<256xf32> -> f32
+      %value = scalar.extf %x : f32 to f64
+      %scale = scalar.extf %w : f32 to f64
+      %unit = scalar.divf %value, %root : f64
+      %product = scalar.mulf %unit, %scale : f64
+      %output_value = scf.if %silu -> (f64) {
+        %logit = scalar.subf %value, %scale : f64
+        %negative = scalar.negf %logit : f64
+        %exp = scalar.expf %negative : f64
+        %denominator = scalar.addf %numerator, %exp : f64
+        %gate = scalar.divf %logit, %denominator : f64
+        %gated = scalar.mulf %product, %gate : f64
+        scf.yield %gated : f64
+      } else {
+        scf.yield %product : f64
+      }
+      %result = scalar.fptrunc %output_value : f64 to f32
+      view.store %result, %destination[%row, %channel] : f32, view<3x256xf32>
+    }
+  }
+  func.return
+}
+
+// Dyadic inputs make the reference independent of the lane assignment. The F32
+// reduction and native inverse square root together allow eight F32 epsilons.
+check.scenario public @weighted_head_packets {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(-4.0) step(0.015625) : tensor<3x256xf32>
+    %weight = check.generate.iota offset(1.0) step(-0.015625) : tensor<256xf32>
+    %output = check.generate.fill value(-128.0) : tensor<3x256xf32>
+    check.compare<@weighted_rows, @reference>(%input, %weight, %output) : (tensor<3x256xf32>, tensor<256xf32>, tensor<3x256xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(9.5367431640625e-07) rtol(9.5367431640625e-07) nan(different) : tensor<3x256xf32>, tensor<3x256xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@weighted_head_packets> @weighted_rms_packets

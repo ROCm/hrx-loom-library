@@ -4,9 +4,7 @@
 // suffix, breaking ties toward the newest occurrence. Selection returns an
 // exclusive history end and a matched length, not a verified target token.
 // Cohort publication owns whether the complete remaining tail can be copied.
-// All scratch is overwritten by its producer; no buffer clear is required.
-
-amdgpu.target<gfx11-generic> @flash_next_lookup_wave32 {subgroup_size = 32}
+// The scan publishes a fresh summary for each block before selection.
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
@@ -108,10 +106,31 @@ kernel.def @flash_next_lookup_query(%round_owners: index) {
   kernel.return
 }
 
-// One ID per lane plus three boundary-halo loads per wave. Each 1024-token
-// workgroup writes every owned bitset word and its 32-word summary, including
-// empty words. The bit index names a three-token window's first position.
-kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owners: index) {
+// Lanes sharing 32 consecutive positions receive the same match word.
+template.decl @flash_next.lookup.match_word(%matched: i1) -> (i32)
+
+template.def<@flash_next.lookup.match_word> device requires [#target.subgroup.size<32>] @flash_next_match_word32(%matched: i1) -> (i32) {
+  %word = kernel.subgroup.vote.ballot %matched : i1 -> i32
+  template.return %word : i32
+}
+
+template.def<@flash_next.lookup.match_word> device requires [#target.subgroup.size<64>] @flash_next_match_word64(%matched: i1) -> (i32) {
+  %mask = kernel.subgroup.vote.ballot %matched : i1 -> i64
+  %low = scalar.trunci %mask : i64 to i32
+  %shift = scalar.constant 32 : i64
+  %upper = scalar.shrui %mask, %shift : i64
+  %high = scalar.trunci %upper : i64 to i32
+  %lane = kernel.subgroup.lane.id : index
+  %width = index.constant 32 : index
+  %first = index.cmp ult, %lane, %width : index
+  %word = scf.select %first, %low, %high : i32
+  template.return %word : i32
+}
+
+// One bit names the first position of a matching trigram with a committed
+// successor. Each workgroup publishes a summary for its 1024 positions.
+// Only words named by that summary are read by the selector.
+kernel.def @flash_next_lookup_scan(%round_owners: index) {
   %capacity = config.get @flash_next.token_count : index
   %rows = index.min %round_owners, %capacity : index
   %context = config.get @flash_next.context_capacity : index
@@ -131,15 +150,19 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owne
   %c3 = index.constant 3 : index
   %c32 = index.constant 32 : index
   %block = index.constant 1024 : index
-  %threads = index.constant 128 : index
+  %words_per_iteration = index.constant 4 : index
   %block_tail = index.constant 1023 : index
   %rounded_capacity = index.add %capacity, %block_tail : index
   %groups = index.div %rounded_capacity, %block : index
   %words = index.mul %groups, %c32 : index
   %group = kernel.workgroup.id<x> : index
   %row = kernel.workgroup.id<y> : index
-  %thread = kernel.workitem.id<x> : index
+  %subgroup = kernel.subgroup.id : index
+  %subgroup_size = target.subgroup.size : index
   %lane = kernel.subgroup.lane.id : index
+  %words_per_subgroup = index.div %subgroup_size, %c32 : index
+  %half = index.div %lane, %c32 : index
+  %first_word = index.madd %subgroup, %words_per_subgroup, %half : index
   %origin = index.constant 0 : offset
   %records = buffer.view %parameters[%origin] : buffer -> view<[%rows]x16xi32>
   %queries = buffer.view %query[%origin] : buffer -> view<[%rows]x65xi32>
@@ -158,11 +181,20 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owne
   %c3_i32 = scalar.constant 3 : i32
   %width_word = scalar.constant 32 : i32
   %enough_query = scalar.cmpi uge, %maximum, %c3_i32 : i32
-  %base = index.mul %group, %block : index
-  %lane_leader = index.cmp eq, %lane, %c0 : index
-  %local_summary = scf.for %iteration = [%c0 to %block step %threads](%accumulated = %c0_i32 : i32) -> (i32) {
-    %local = index.add %iteration, %thread : index
-    %position = index.add %base, %local : index
+  %word_base = index.mul %group, %c32 : index
+  %block_end = index.add %word_base, %c32 : index
+  %suffix = index.min %indexed, %c3 : index
+  %starts = index.sub %indexed, %suffix : index
+  %c31 = index.constant 31 : index
+  %rounded_starts = index.add %starts, %c31 : index
+  %indexed_words = index.div %rounded_starts, %c32 : index
+  %available_end = index.min %indexed_words, %block_end : index
+  %word_end = scf.select %enough_query, %available_end, %c0 : index
+  %word_lane = index.rem %lane, %c32 : index
+  %word_leader = index.cmp eq, %word_lane, %c0 : index
+  %local_summary = scf.for %batch = [%word_base to %word_end step %words_per_iteration](%accumulated = %c0_i32 : i32) -> (i32) {
+    %word = index.add %batch, %first_word : index
+    %position = index.madd %word, %c32, %word_lane : index
     %readable = index.cmp ult, %position, %indexed : index
     %token = scf.if %readable -> (i32) {
       %loaded = func.call @flash_next_lookup_id(%maps, %history, %parameters, %row, %position) : (buffer, buffer, buffer, index, index) -> (i32)
@@ -200,19 +232,17 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owne
     }
     %end = index.add %position, %c3 : index
     %has_continuation = index.cmp ult, %end, %indexed : index
-    %eligible = scalar.andi %has_continuation, %enough_query : i1
     %equal0 = scalar.cmpi eq, %token, %key0 : i32
     %equal1 = scalar.cmpi eq, %next1, %key1 : i32
     %equal2 = scalar.cmpi eq, %next2, %key2 : i32
     %equal01 = scalar.andi %equal0, %equal1 : i1
     %equal012 = scalar.andi %equal01, %equal2 : i1
-    %matched = scalar.andi %eligible, %equal012 : i1
-    %mask = kernel.subgroup.vote.ballot %matched : i1 -> i32
-    %local_word = index.div %local, %c32 : index
-    %word = index.div %position, %c32 : index
-    scf.if %lane_leader {
+    %matched = scalar.andi %has_continuation, %equal012 : i1
+    %mask = template.apply<@flash_next.lookup.match_word>(%matched) : (i1) -> (i32)
+    scf.if %word_leader {
       view.store %mask, %bits[%row, %word] : i32, view<[%rows]x[%words]xi32>
     }
+    %local_word = index.rem %word, %c32 : index
     %shift = index.cast %local_word : index to i32
     %word_bit = scalar.shli %c1_i32, %shift : i32
     %nonempty = scalar.cmpi ne, %mask, %c0_i32 : i32
@@ -221,6 +251,7 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owne
     scf.yield %combined : i32
   }
   %combined_summary = kernel.workgroup.reduce<ori> %local_summary : i32
+  %thread = kernel.workitem.id<x> : index
   %leader = index.cmp eq, %thread, %c0 : index
   scf.if %leader {
     view.store %combined_summary, %summary[%row, %group] : i32, view<[%rows]x[%groups]xi32>
@@ -231,7 +262,7 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_scan(%round_owne
 // All lanes enumerate the same newest sixteen occurrences; one candidate
 // belongs to each of the first sixteen lanes. The backward match is parallel,
 // and the final score prefers longer matches, then the newest occurrence.
-kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_select(%round_owners: index) {
+kernel.def @flash_next_lookup_select(%round_owners: index) {
   %capacity = config.get @flash_next.token_count : index
   %rows = index.min %round_owners, %capacity : index
   %c1 = index.constant 1 : index
@@ -241,7 +272,7 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_select(%round_ow
   %capacity = config.get @flash_next.context_capacity : index
   %rows = config.get @flash_next.token_count : index
   %row = kernel.workgroup.id<x> : index
-  %lane = kernel.subgroup.lane.id : index
+  %thread = kernel.workitem.id<x> : index
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c3 = index.constant 3 : index
@@ -292,7 +323,7 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_select(%round_ow
         %within = index.cast %position_bit : i32 to index
         %position = index.madd %word, %c32, %within : index
         %end = index.add %position, %c3 : index
-        %owns = index.cmp eq, %lane, %position_count : index
+        %owns = index.cmp eq, %thread, %position_count : index
         %next_selected = scf.select %owns, %end, %position_selected : index
         %next_count = index.add %position_count, %c1 : index
         %selected_bit = scalar.shli %c1_i32, %position_bit : i32
@@ -355,8 +386,8 @@ kernel.def target(@flash_next_lookup_wave32) @flash_next_lookup_select(%round_ow
   %length_score = scalar.shli %length_word, %position_bits : i32
   %score = scalar.ori %length_score, %end_word : i32
   %qualified_score = scf.select %allowed, %score, %c0_i32 : i32
-  %best_word = kernel.subgroup.reduce<maxui> %qualified_score : i32
-  %leader = index.cmp eq, %lane, %c0 : index
+  %best_word = kernel.workgroup.reduce<maxui> %qualified_score : i32
+  %leader = index.cmp eq, %thread, %c0 : index
   scf.if %leader {
     %position_mask = scalar.constant 262143 : i32
     %best_end_word = scalar.andi %best_word, %position_mask : i32

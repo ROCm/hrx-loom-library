@@ -1,0 +1,95 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @ggml.scaled_f16.publish_row(%rows: index, %row: index, %width: index, %input: buffer, %scales: buffer, %output: buffer)
+
+template.decl @ggml.scaled_f16.publish_padding(%rows: index, %row: index, %width: index, %scale: f32, %scales: buffer, %output: buffer)
+
+template.decl pure @schedule.workgroup_budget(%units: index, %groups_per_unit: index, %portable_groups: index) -> (index)
+
+// Each lane can read four adjacent activations. Short rows fit in a single
+// pass across 128 lanes. Wider rows benefit from more lanes and more groups
+// working on the same occupied tile. Either geometry can pack any width.
+template.decl pure @ggml.scaled_f16.routed_geometry(%width: index) -> (index, index)
+
+template.def<@ggml.scaled_f16.routed_geometry> pure @short_row(%width: index) -> (index, index) where [le(%width, 512)] {
+  %threads = index.constant 128 : index
+  %stripes = index.constant 8 : index
+  template.return %threads, %stripes : index, index
+}
+
+template.def<@ggml.scaled_f16.routed_geometry> pure priority(-1) @streaming_row(%width: index) -> (index, index) {
+  %threads = index.constant 256 : index
+  %stripes = index.constant 32 : index
+  template.return %threads, %stripes : index, index
+}
+
+// The directory contains (expert ID, live row count) for each fixed-size
+// tile. Negative IDs preserve caller-owned storage, including holes. In
+// occupied tiles, only the live prefix reads input. The remaining rows get
+// positive zero halves and unit scales so a matrix consumer can load a whole
+// tile. All buffers are disjoint. The row width is a multiple of four.
+kernel.def export("ggml_quantize_scaled_f16_f32_routed") @ggml_quantize_scaled_f16_f32_routed(%tiles: index, %tile_rows: index, %width: index) {
+  %c1 = index.constant 1 : index
+  %threads, %minimum_stripes = template.apply<@ggml.scaled_f16.routed_geometry>(%width) pure : (index) -> (index, index)
+  %units = target.execution.unit.count : index
+  %per_unit = index.constant 8 : index
+  %portable = index.constant 256 : index
+  %resident = template.apply<@schedule.workgroup_budget>(%units, %per_unit, %portable) pure : (index, index, index) -> (index)
+  %limit = index.constant 8192 : index
+  %budget = index.min %resident, %limit : index
+  %tiles_nonzero = index.max %tiles, %c1 : index
+  %available_per_tile = index.div %budget, %tiles_nonzero : index
+  %desired = index.max %minimum_stripes, %available_per_tile : index
+  %bounded = index.min %desired, %budget : index
+  %rows = index.assume %tile_rows [range(%tile_rows, 1, 2097152)] : index
+  // Neighboring rows share the directory read when there are spare groups.
+  %c2 = index.constant 2 : index
+  %rounded_rows = index.add %rows, %c1 : index
+  %row_pairs = index.div %rounded_rows, %c2 : index
+  %stripes = index.min %row_pairs, %bounded : index
+  %tile_budget = index.div %budget, %stripes : index
+  %workers = index.min %tiles, %tile_budget : index
+  kernel.launch.config workgroups(%stripes, %workers, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tile_count: index, %rows_per_tile: index, %row_width: index, %input: buffer, %scales: buffer, %output: buffer, %directory: buffer) {
+  %tiles = index.assume %tile_count [range(%tile_count, 1, 2097152)] : index
+  %tile_rows = index.assume %rows_per_tile [range(%rows_per_tile, 1, 2097152)] : index
+  %row_count = index.mul %tiles, %tile_rows : index
+  %rows = index.assume %row_count [range(%row_count, 1, 2097152)] : index
+  %width = index.assume %row_width [range(%row_width, 4, 65536), multiple_of(%row_width, 4)] : index
+  %origin = index.constant 0 : offset
+  %first_expert_id = scalar.constant 0 : i32
+  %entries = buffer.view %directory[%origin] : buffer -> view<[%tiles]x2xi32>
+  %stripe = kernel.workgroup.id<x> : index
+  %stripes = kernel.workgroup.count<x> : index
+  %first_tile = kernel.workgroup.id<y> : index
+  %tile_stride = kernel.workgroup.count<y> : index
+  scf.for %ordinal = [%first_tile to %tiles step %tile_stride] {
+    %tile = index.assume %ordinal [lt(%ordinal, %tiles)] : index
+    %expert = view.load %entries[%tile, 0] : view<[%tiles]x2xi32> -> i32
+    %used = scalar.cmpi sge, %expert, %first_expert_id : i32
+    scf.if %used {
+      %base_row = index.mul %tile, %tile_rows : index
+      %count_word = view.load %entries[%tile, 1] : view<[%tiles]x2xi32> -> i32
+      %nonnegative = scalar.assume %count_word [range(%count_word, 0, 2097152)] : i32
+      %count = index.cast %nonnegative : i32 to index
+      %live = index.assume %count [le(%count, %tile_rows)] : index
+      scf.for %local = [%stripe to %live step %stripes] {
+        %row = index.add %base_row, %local : index
+        template.apply<@ggml.scaled_f16.publish_row>(%rows, %row, %width, %input, %scales, %output) : (index, index, index, buffer, buffer, buffer)
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      }
+      %padded = index.cmp ult, %live, %tile_rows : index
+      scf.if %padded {
+        %unit_scale = scalar.constant 1.0 : f32
+        %first_padding = index.add %live, %stripe : index
+        scf.for %local = [%first_padding to %tile_rows step %stripes] {
+          %row = index.add %base_row, %local : index
+          %bounded_row = index.assume %row [lt(%row, %rows)] : index
+          template.apply<@ggml.scaled_f16.publish_padding>(%rows, %bounded_row, %width, %unit_scale, %scales, %output) : (index, index, index, f32, buffer, buffer)
+        }
+      }
+    }
+  }
+  kernel.return
+}

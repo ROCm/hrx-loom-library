@@ -1,0 +1,145 @@
+// A 256-workitem group projects 64 rows onto 64 output channels. Eight
+// wave32 subgroups reuse each staged panel in four K16 matrix steps.
+// The fused schedule shares the activation between gate and up.
+// Input [rows,K] is row-major F16. Scales [rows,2] holds the F32 packing
+// scale and its inverse. When all 64 scales are zero, output is untouched.
+// Otherwise the inverse restores each row before activation and storage.
+// Inputs and output are disjoint. Rows (64..8192) and output channels
+// (64..262144) are multiples of 64. K is a positive multiple of 64.
+// The weight reader takes 16 channels at a time from rows with the given
+// byte stride. For affine weights, contract_weights selects FMA rounding.
+
+func.decl @ggml.scaled_f16.publish_scale(%scaled_output: i1, %output_group: index, %in_tile: i1, %rows: index, %row: index, %packing_scale: f32, %output_scales: buffer)
+
+func.decl pure @ggml.scaled_f16.gated_product(%gelu: i1, %gate: vector<8xf32>, %up: vector<8xf32>) -> (vector<8xf32>)
+
+func.decl @ggml.scaled_f16.store_fragment(%half: i1, %first: index, %tile_rows: index, %tile_columns: index, %stride: index, %output: buffer, %row: index, %column: index, %fragment: vector<8xf32>)
+
+template.decl @tensor.matrix.f16_16x32.accumulate_pair_f32(%depth: index, %rows: index, %columns: index, %pitch: index, %left: buffer, %first: buffer, %second: buffer, %row: index, %column: index, %first_low: vector<8xf32>, %first_high: vector<8xf32>, %second_low: vector<8xf32>, %second_high: vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+
+template.decl @ggml.scaled_f16.weight_packet16(%format: index, %contract_weights: i1, %weight: buffer, %row_origin: offset, %column: index) -> (vector<16xf16>)
+
+template.decl @ggml.linear.scaled_f16_matrix64.gated(%row_tile: index, %output_tile: index, %format: index, %contract_weights: i1, %row_bytes: offset, %rows_arg: index, %k: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %w2: buffer, %y: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer)
+
+template.decl @ggml.linear.scaled_f16_matrix64.gated.panels(%row_tile: index, %first_output: index, %panel_extent: index, %panel_stride: index, %format: index, %contract_weights: i1, %row_bytes: offset, %rows_arg: index, %k: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %w2: buffer, %y: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer)
+
+template.def<@ggml.linear.scaled_f16_matrix64.gated> device requires [#target.subgroup.size<32>] @matrix64_gated(%row_tile: index, %output_tile: index, %format: index, %contract_weights: i1, %row_bytes: offset, %rows_arg: index, %k: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %w2: buffer, %y: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer) {
+  %c1 = index.constant 1 : index
+  template.apply<@ggml.linear.scaled_f16_matrix64.gated.panels>(%row_tile, %output_tile, %c1, %c1, %format, %contract_weights, %row_bytes, %rows_arg, %k, %n_arg, %x, %scales, %w, %w2, %y, %gelu, %scaled_output, %output_scales) : (index, index, index, index, index, i1, offset, index, index, index, buffer, buffer, buffer, buffer, buffer, i1, i1, buffer)
+  template.return
+}
+
+template.def<@ggml.linear.scaled_f16_matrix64.gated.panels> device requires [#target.subgroup.size<32>] @matrix64_panels_gated(%row_tile: index, %first_output: index, %panel_extent: index, %panel_stride: index, %format: index, %contract_weights: i1, %row_bytes: offset, %rows_arg: index, %k: index, %n_arg: index, %x: buffer, %scales: buffer, %w: buffer, %w2: buffer, %y: buffer, %gelu: i1, %scaled_output: i1, %output_scales: buffer) {
+  %rows = index.assume %rows_arg [range(%rows_arg, 64, 8192), multiple_of(%rows_arg, 64)] : index
+  %n = index.assume %n_arg [range(%n_arg, 64, 262144), multiple_of(%n_arg, 64)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %stage_bytes = index.constant 9216 : offset
+  %row_tile_count = index.div %rows, %c64 : index
+  %out_tile_count = index.div %n, %c64 : index
+  %row_group = index.assume %row_tile [lt(%row_tile, %row_tile_count)] : index
+  %x_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %w_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %w2_stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+  %inv_bytes = index.constant 4096 : offset
+  %inv_tile = buffer.alloca<workgroup> align(16) %inv_bytes : buffer
+  // The same workgroup storage serves each successive output panel.
+  scf.for %panel = [%c0 to %panel_extent step %panel_stride] {
+    %reusing = index.cmp ne, %panel, %c0 : index
+    scf.if %reusing {
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    }
+    %output_tile = index.add %first_output, %panel : index
+    %out_group = index.assume %output_tile [lt(%output_tile, %out_tile_count)] : index
+    %workitem_id = kernel.workitem.id<x> : index
+    %workitem = index.assume %workitem_id [range(%workitem_id, 0, 255)] : index
+    %subgroup = kernel.subgroup.id : index
+    %bounded_subgroup = index.assume %subgroup [range(%subgroup, 0, 7)] : index
+    %wave_row_group = index.div %bounded_subgroup, %c2 : index
+    %wave_out_group = index.rem %bounded_subgroup, %c2 : index
+    %wave_row = index.mul %wave_row_group, %c16 : index
+    %wave_out = index.mul %wave_out_group, %c32 : index
+    %row_origin = index.mul %row_group, %c64 : index
+    %out_origin = index.mul %out_group, %c64 : index
+    %x_view = buffer.view %x[%origin] : buffer -> view<[%rows]x[%k]xf16>
+    // 64x64 output tile with the full row stride n.
+    %tile_first = index.madd %row_origin, %n, %out_origin : index
+    %bounded_wave_row = index.assume %wave_row [range(%wave_row, 0, 48)] : index
+    %bounded_wave_out = index.assume %wave_out [range(%wave_out, 0, 32)] : index
+    %wave_out1 = index.add %bounded_wave_out, %c16 : index
+    %x_stage_view = buffer.view %x_stage[%origin] : buffer -> view<64x72xf16>
+    %w_stage_view = buffer.view %w_stage[%origin] : buffer -> view<64x72xf16>
+    %c72 = index.constant 72 : index
+    %w2_stage_view = buffer.view %w2_stage[%origin] : buffer -> view<64x72xf16>
+    // Thread t stages 16 values: row t/4, columns (t%4)*16.
+    %stage_row = index.div %workitem, %c4 : index
+    %stage_quarter = index.rem %workitem, %c4 : index
+    %stage_col = index.mul %stage_quarter, %c16 : index
+    %x_row = index.add %row_origin, %stage_row : index
+    %bounded_x_row = index.assume %x_row [lt(%x_row, %rows)] : index
+    %w_out_row = index.add %out_origin, %stage_row : index
+    %bounded_w_out_row = index.assume %w_out_row [lt(%w_out_row, %n)] : index
+    %w_row_origin = index.scale %bounded_w_out_row, %row_bytes : index, offset -> offset
+    %zero8 = vector.splatf 0.0 : vector<8xf32>
+    %init = vector.fragment<init> %zero8 shape [%c16, %c16] : vector<8xf32>
+    %k_steps = index.div %k, %c64 : index
+    %s_view = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+    %skip_tid0 = kernel.workitem.id<x> : index
+    %skip_tid = index.assume %skip_tid0 [range(%skip_tid0, 0, 511)] : index
+    %skip_tm = index.constant 64 : index
+    %skip_in = index.cmp ult, %skip_tid, %skip_tm : index
+    %skip_row = index.add %row_origin, %skip_tid : index
+    %skip_rc = scf.select %skip_in, %skip_row, %row_origin : index
+    %tile_row = index.assume %skip_rc [lt(%skip_rc, %rows)] : index
+    %tile_scale = view.load %s_view[%tile_row, %c0] : view<[%rows]x2xf32> -> f32
+    %tile_abs = scalar.absf %tile_scale : f32
+    %tile_any = kernel.workgroup.reduce<maxnumf> %tile_abs : f32
+    %no_scale = scalar.constant 0.0 : f32
+    %tile_live = scalar.cmpf one, %tile_any, %no_scale : f32
+    func.call @ggml.scaled_f16.publish_scale(%scaled_output, %out_group, %skip_in, %rows, %tile_row, %tile_scale, %output_scales) : (i1, index, i1, index, index, f32, buffer)
+    scf.if %tile_live {
+      %g0_raw, %g1_raw, %u0_raw, %u1_raw = scf.for %step = [%c0 to %k_steps step %c1](%g0_acc = %init : vector<8xf32>, %g1_acc = %init : vector<8xf32>, %u0_acc = %init : vector<8xf32>, %u1_acc = %init : vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) {
+        %k_origin = index.mul %step, %c64 : index
+        %x_col = index.add %k_origin, %stage_col : index
+        %x_half = vector.load %x_view[%bounded_x_row, %x_col] : view<[%rows]x[%k]xf16> -> vector<16xf16>
+        vector.store %x_half, %x_stage_view[%stage_row, %stage_col] : vector<16xf16>, view<64x72xf16>
+        %w_col = index.add %k_origin, %stage_col : index
+        %weight_values = template.apply<@ggml.scaled_f16.weight_packet16>(%format, %contract_weights, %w, %w_row_origin, %w_col) : (index, i1, buffer, offset, index) -> (vector<16xf16>)
+        vector.store %weight_values, %w_stage_view[%stage_row, %stage_col] : vector<16xf16>, view<64x72xf16>
+        %up_values = template.apply<@ggml.scaled_f16.weight_packet16>(%format, %contract_weights, %w2, %w_row_origin, %w_col) : (index, i1, buffer, offset, index) -> (vector<16xf16>)
+        vector.store %up_values, %w2_stage_view[%stage_row, %stage_col] : vector<16xf16>, view<64x72xf16>
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %gate0, %gate1, %up0, %up1 = template.apply<@tensor.matrix.f16_16x32.accumulate_pair_f32>(%c64, %c64, %c64, %c72, %x_stage, %w_stage, %w2_stage, %wave_row, %bounded_wave_out, %g0_acc, %g1_acc, %u0_acc, %u1_acc) : (index, index, index, index, buffer, buffer, buffer, index, index, vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>)
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        scf.yield %gate0, %gate1, %up0, %up1 : vector<8xf32>, vector<8xf32>, vector<8xf32>, vector<8xf32>
+      }
+      %inv_view = buffer.view %inv_tile[%origin] : buffer -> view<64x16xf32>
+      %writer = index.cmp ult, %workitem, %c64 : index
+      scf.if %writer {
+        %inv_row_value = index.add %row_origin, %workitem : index
+        %inv_row = index.assume %inv_row_value [lt(%inv_row_value, %rows)] : index
+        %inverse = view.load %s_view[%inv_row, %c1] : view<[%rows]x2xf32> -> f32
+        %inverse16 = vector.splat %inverse : vector<16xf32>
+        %bw = index.assume %workitem [range(%workitem, 0, 63)] : index
+        vector.store %inverse16, %inv_view[%bw, %c0] : vector<16xf32>, view<64x16xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %inv_frag = vector.fragment.load<result> %inv_view[%wave_row, %c0] shape [%c16, %c16] : view<64x16xf32> -> vector<8xf32>
+      %g0 = vector.mulf %g0_raw, %inv_frag : vector<8xf32>
+      %g1 = vector.mulf %g1_raw, %inv_frag : vector<8xf32>
+      %u0 = vector.mulf %u0_raw, %inv_frag : vector<8xf32>
+      %u1 = vector.mulf %u1_raw, %inv_frag : vector<8xf32>
+      %act0 = func.call pure @ggml.scaled_f16.gated_product(%gelu, %g0, %u0) : (i1, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      %act1 = func.call pure @ggml.scaled_f16.gated_product(%gelu, %g1, %u1) : (i1, vector<8xf32>, vector<8xf32>) -> (vector<8xf32>)
+      func.call @ggml.scaled_f16.store_fragment(%scaled_output, %tile_first, %c64, %c64, %n, %y, %bounded_wave_row, %bounded_wave_out, %act0) : (i1, index, index, index, index, buffer, index, index, vector<8xf32>)
+      func.call @ggml.scaled_f16.store_fragment(%scaled_output, %tile_first, %c64, %c64, %n, %y, %bounded_wave_row, %wave_out1, %act1) : (i1, index, index, index, index, buffer, index, index, vector<8xf32>)
+    }
+  }
+  template.return
+}

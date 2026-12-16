@@ -1,0 +1,173 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %tokens: index where [range(%tokens, 1, 1048576)]
+
+template.decl @inkling.depth.layer_gain(%weights: buffer, %layer: index, %role: index, %full: i1) -> (buffer, i1)
+
+template.decl @inkling.depth.output_weights(%weights: buffer) -> (buffer, buffer, i1)
+
+func.decl pure @inkling_weight_layer(%visit: index) -> (index)
+
+func.decl pure @inkling_visit_depth(%visit: i32, %layer: i32) -> (i32, i32, i32, i32, i32, i32)
+
+kernel.decl @inkling_depth_snapshot(%rows: i32, %units: i32) launch(%epoch: buffer, %hidden: buffer, %slot: i32, %bank: buffer)
+
+command.decl @inkling_norm_input(%rows: i32, %units: i32, %bf16_gain: i1) launch(%epoch: buffer, %input: buffer, %gain: buffer, %output: buffer)
+
+command.decl @inkling_target_depth_input(%visit: index, %role: index, %live: index, %units: i32, %order: i32, %count: i32, %previous: i32) launch(%weights: buffer, %epoch: buffer, %bank: buffer, %current: buffer, %output: buffer)
+
+command.decl @inkling_target_attention(%visit: index, %rows: i32, %longest: i32, %spans: i32, %units: i32) launch(%weights: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %sharing: buffer, %query: buffer, %key: buffer, %value: buffer, %projection: buffer, %key_value: buffer, %gated: buffer)
+
+command.decl @inkling_attention_output(%layer: index, %rows: index) launch(%parameters: buffer, %count: buffer, %gated: buffer, %output: buffer)
+
+kernel.decl @inkling_lora_attention(%rows: index, %units: i32) launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %strength: f32, %result: buffer)
+
+kernel.decl @inkling_depth_post(%rows: i32, %units: i32) launch(%boundary: i1, %visit: i32, %epoch: buffer, %coordinates: buffer, %hidden: buffer, %projected: buffer, %history: buffer, %origins: buffer, %taps: buffer, %residual: buffer)
+
+kernel.decl @inkling_depth_post_norm(%rows: i32, %units: i32) launch(%epoch: buffer, %residual: buffer, %bank: buffer)
+
+command.decl @inkling_target_experts(%visit: index, %live: index, %units: i32, %matrix: i1, %adapted: i1, %strength: f32) launch(%weights: buffer, %epoch: buffer, %input: buffer, %out: buffer)
+
+kernel.decl @inkling_depth_finish(%rows: i32, %units: i32) launch(%visit: i32, %epoch: buffer, %coordinates: buffer, %experts: buffer, %history: buffer, %origins: buffer, %taps: buffer, %residual: buffer, %hidden: buffer)
+
+kernel.decl @inkling_state_commit(%rows: i32, %units: i32) launch(%visit: i32, %epoch: buffer, %coordinates: buffer, %origins: buffer, %projection: buffer, %attention_out: buffer, %expert_out: buffer, %key_value: buffer, %history: buffer)
+
+command.decl @inkling_depth_input(%rows: i32, %units: i32, %bf16_gain: i1, %order: i32, %count: i32, %channel: i32) launch(%epoch: buffer, %bank: buffer, %query: buffer, %gain: buffer, %output: buffer)
+
+// The 24 checkpoint layers expand to 48 visits. Each visit owns its history,
+// and its local projections live until the attention and convolution commit.
+// The mutable embedding and one other row set alternate except where the
+// prelude or the drafter retains a visit's result directly. The final output
+// buffer holds the query input until the last normalization overwrites it.
+command.def public @inkling_target_layers(%live: index, %longest: i32, %spans: i32, %units: i32, %matrix: i1, %adapted: i1, %strength: f32) launch(%weights: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %sharing: buffer, %embedding: buffer, %other: buffer, %visit5: buffer, %visit23: buffer, %visit41: buffer, %final: buffer) {
+  %capacity = config.get @inkling.tokens : index
+  %rows = index.cast %live : index to i32
+  %narrow_stride = index.constant 4608 : offset
+  %bank_stride = index.constant 73728 : offset
+  %residual_stride = index.constant 9216 : offset
+  %mixture_stride = index.constant 9232 : offset
+  %projection_stride = index.constant 17152 : offset
+  %kv_stride = index.constant 4112 : offset
+  %gated_stride = index.constant 6144 : offset
+  %narrow_bytes = index.scale %capacity, %narrow_stride : index, offset -> offset
+  %bank_bytes = index.scale %capacity, %bank_stride : index, offset -> offset
+  %residual_bytes = index.scale %capacity, %residual_stride : index, offset -> offset
+  %mixture_bytes = index.scale %capacity, %mixture_stride : index, offset -> offset
+  %projection_bytes = index.scale %capacity, %projection_stride : index, offset -> offset
+  %kv_bytes = index.scale %capacity, %kv_stride : index, offset -> offset
+  %gated_bytes = index.scale %capacity, %gated_stride : index, offset -> offset
+  %bank = buffer.alloca<global> align(256) %bank_bytes : buffer
+  %prelude = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %key_rows = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %value_rows = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %residual = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %experts = buffer.alloca<global> align(256) %narrow_bytes : buffer
+  %raw = buffer.alloca<global> align(256) %mixture_bytes : buffer
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c18 = index.constant 18 : index
+  %c30 = index.constant 30 : index
+  %c42 = index.constant 42 : index
+  %visits = index.constant 48 : index
+
+  %last = scf.for %visit = [%c0 to %visits step %c1](%carried = %embedding : buffer) -> (buffer) unroll {
+    %layer = func.call pure @inkling_weight_layer(%visit) : (index) -> (index)
+    %ordinal = index.cast %visit : index to i32
+    %physical = index.cast %layer : index to i32
+    %saved, %attention_order, %attention_count, %expert_order, %expert_count, %prior = func.call pure @inkling_visit_depth(%ordinal, %physical) : (i32, i32) -> (i32, i32, i32, i32, i32, i32)
+    %restart_a = index.cmp eq, %visit, %c18 : index
+    %restart_b = index.cmp eq, %visit, %c30 : index
+    %restart = scalar.ori %restart_a, %restart_b : i1
+    %input = scf.if %restart -> (buffer) {
+      // Retain the preceding pass endpoint before restarting from the prelude.
+      %slot_shift = scalar.constant 3 : i32
+      %previous_end = scalar.shrui %prior, %slot_shift : i32
+      kernel.launch @inkling_depth_snapshot[%rows, %units](%epoch, %carried, %previous_end, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+      scf.yield %prelude : buffer
+    } else {
+      scf.yield %carried : buffer
+    }
+    kernel.launch @inkling_depth_snapshot[%rows, %units](%epoch, %input, %saved, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+    %first = index.cmp eq, %visit, %c0 : index
+    scf.if %first {
+      %sliding = scalar.constant false : i1
+      %gamma, %bf16_gain = template.apply<@inkling.depth.layer_gain>(%weights, %c0, %c0, %sliding) : (buffer, index, index, i1) -> (buffer, i1)
+      command.launch @inkling_norm_input[%rows, %units, %bf16_gain](%epoch, %input, %gamma, %final) : [i32, i32, i1](buffer, buffer, buffer, buffer)
+    } else {
+      command.launch @inkling_target_depth_input[%visit, %c0, %live, %units, %attention_order, %attention_count, %prior](%weights, %epoch, %bank, %raw, %final) : [index, index, index, i32, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+    }
+    %pos = index.rem %layer, %c6 : index
+    %boundary = index.cmp eq, %pos, %c0 : index
+    %full = index.cmp eq, %pos, %c5 : index
+    %repeat = index.cmp sge, %visit, %c18 : index
+    %before_coda = index.cmp slt, %visit, %c42 : index
+    %recurrent = scalar.andi %repeat, %before_coda : i1
+    %multiple_inputs = scalar.ori %full, %recurrent : i1
+    %key, %value = scf.if %multiple_inputs -> (buffer, buffer) {
+      command.launch @inkling_target_depth_input[%visit, %c1, %live, %units, %attention_order, %attention_count, %prior](%weights, %epoch, %bank, %raw, %key_rows) : [index, index, index, i32, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+      command.launch @inkling_target_depth_input[%visit, %c2, %live, %units, %attention_order, %attention_count, %prior](%weights, %epoch, %bank, %raw, %value_rows) : [index, index, index, i32, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+      scf.yield %key_rows, %value_rows : buffer, buffer
+    } else {
+      scf.yield %final, %final : buffer, buffer
+    }
+    %projected = buffer.alloca<global> align(256) %projection_bytes : buffer
+    %kv = buffer.alloca<global> align(256) %kv_bytes : buffer
+    %gated = buffer.alloca<global> align(256) %gated_bytes : buffer
+    command.launch @inkling_target_attention[%visit, %rows, %longest, %spans, %units](%weights, %epoch, %coordinates, %origins, %history, %sharing, %final, %key, %value, %projected, %kv, %gated) : [index, i32, i32, i32, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    %attention = buffer.alloca<global> align(256) %narrow_bytes : buffer
+    command.launch @inkling_attention_output[%layer, %live](%weights, %epoch, %gated, %attention) : [index, index](buffer, buffer, buffer, buffer)
+    scf.if %adapted {
+      %a_view = command.parameter %weights, "blk.{}.attn_output.weight.lora_a"[%layer] : view<1x3072xf32>
+      %b_view = command.parameter %weights, "blk.{}.attn_output.weight.lora_b"[%layer] : view<2304x1xf32>
+      %a = command.parameter.base %a_view : view<1x3072xf32> -> buffer
+      %b = command.parameter.base %b_view : view<2304x1xf32> -> buffer
+      kernel.launch @inkling_lora_attention[%live, %units](%epoch, %gated, %a, %b, %strength, %attention) : [index, i32](buffer, buffer, buffer, buffer, f32, buffer)
+    }
+    %attention_taps = command.parameter %weights, "blk.{}.attn_post_conv.weight"[%layer] : view<2304x4xf32>
+    %at = command.parameter.base %attention_taps : view<2304x4xf32> -> buffer
+    kernel.launch @inkling_depth_post[%rows, %units](%boundary, %ordinal, %epoch, %coordinates, %input, %attention, %history, %origins, %at, %residual) : [i32, i32](i1, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_depth_post_norm[%rows, %units](%epoch, %residual, %bank) : [i32, i32](buffer, buffer, buffer)
+    %feed = buffer.alloca<global> align(256) %narrow_bytes : buffer
+    command.launch @inkling_target_depth_input[%visit, %c3, %live, %units, %expert_order, %expert_count, %prior](%weights, %epoch, %bank, %raw, %feed) : [index, index, index, i32, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+    command.launch @inkling_target_experts[%visit, %live, %units, %matrix, %adapted, %strength](%weights, %epoch, %feed, %experts) : [index, index, i32, i1, i1, f32](buffer, buffer, buffer, buffer)
+    %expert_taps = command.parameter %weights, "blk.{}.ffn_post_conv.weight"[%layer] : view<2304x4xf32>
+    %et = command.parameter.base %expert_taps : view<2304x4xf32> -> buffer
+    %next = scf.switch %visit -> (buffer) {
+      case 4 {
+        scf.yield %visit5 : buffer
+      }
+      case 5 {
+        scf.yield %prelude : buffer
+      }
+      case 22 {
+        scf.yield %visit23 : buffer
+      }
+      case 40 {
+        scf.yield %visit41 : buffer
+      }
+      default {
+        %parity = index.rem %visit, %c2 : index
+        %even = index.cmp eq, %parity, %c0 : index
+        %write = scf.select %even, %other, %embedding : buffer
+        scf.yield %write : buffer
+      }
+    }
+    kernel.launch @inkling_depth_finish[%rows, %units](%ordinal, %epoch, %coordinates, %experts, %history, %origins, %et, %residual, %next) : [i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @inkling_state_commit[%rows, %units](%ordinal, %epoch, %coordinates, %origins, %projected, %attention, %experts, %kv, %history) : [i32, i32](i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+    scf.yield %next : buffer
+  }
+  %current_slot = scalar.constant 7 : i32
+  kernel.launch @inkling_depth_snapshot[%rows, %units](%epoch, %last, %current_slot, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+  %last_visit = scalar.constant 47 : i32
+  %last_layer = scalar.constant 23 : i32
+  %final_slot, %before, %before_count, %order, %count, %previous = func.call pure @inkling_visit_depth(%last_visit, %last_layer) : (i32, i32) -> (i32, i32, i32, i32, i32, i32)
+  %output_query, %output_norm, %bf16_gain = template.apply<@inkling.depth.output_weights>(%weights) : (buffer) -> (buffer, buffer, i1)
+  %row0 = scalar.constant 0 : i32
+  command.launch @inkling_depth_input[%rows, %units, %bf16_gain, %order, %count, %row0](%epoch, %bank, %output_query, %output_norm, %final) : [i32, i32, i1, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}

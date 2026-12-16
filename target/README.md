@@ -1,16 +1,7 @@
-# Qualification Targets
+# Target bindings
 
-This layer is reserved for target or execution policy that this library owns
-and HRX's public profiles cannot express. A target profile provides the typed
-facts used to prove that a linked kernel reaches a loader-ready artifact and
-structured compile report; an execution profile names the requirements and
-runner arguments for correctness execution.
+A motif can declare a target and use it to specialize a template. The caller supplies the concrete identity. Kernels, programs, and numerical tests that compose the same motifs can share these definitions by depending on the same library. The linker then sees each definition once, including when independent dependencies both bring it in.
 
-These declarations are qualification policy, not target implementation. The
-compiler owns architecture lowering and emission; kernel packages merely name
-the profiles they promise to support.
+`//target:matrix` supplies `@tensor_matrix_rdna3` and `@tensor_matrix_rdna4` for the tensor matrix templates. They bind the gfx11 and gfx12 families. Kernel launches specify subgroup size where required. A composition that supplies these symbols itself can use the underlying motifs directly.
 
-There is currently no repository-specific target package. Kernels and tests
-consume HRX's canonical AMDGPU target and execution profiles directly; adding
-a local package requires a concrete policy difference rather than an alias or
-copy of upstream state.
+A `loom_target_bindings` library contains only named hardware families. The checked-in Loom source travels with source-form packages and the same library compiles to a single relocatable module for archive packages. HRX target and execution profiles still specify which artifacts to build and which hardware to exercise.

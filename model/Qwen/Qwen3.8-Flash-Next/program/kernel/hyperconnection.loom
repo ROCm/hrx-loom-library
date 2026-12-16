@@ -4,7 +4,7 @@
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-amdgpu.target<gfx11-generic> @flash_next_hc_wave32 {subgroup_size = 32}
+func.decl @flash_next_row_team32() -> (index, index)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
@@ -12,16 +12,39 @@ func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: in
 
 func.decl @flash_next_q8_batch_partial(%width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
 
+// Each subgroup owns one complete stream. Reduce its FMA partials in F32
+// before applying the checkpoint's folded scales and rounding to BF16.
+func.def inline @hc_stream_inverse_rms(%partial: vector<8xf32>) -> (f32) {
+  %initial_sum = scalar.constant 0.0 : f32
+  %lane = vector.reduce<addf> %partial, %initial_sum : vector<8xf32>, f32
+  %sum = kernel.subgroup.reduce<addf> %lane : f32
+  %inverse_width = scalar.constant 0.00039062500000000002 : f32
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %mean = scalar.mulf %sum, %inverse_width : f32
+  %variance = scalar.addf %mean, %epsilon : f32
+  %inverse = scalar.rsqrtf<afn> %variance : f32
+  func.return %inverse : f32
+}
+
+func.def pure inline @hc_normalized_bf16(%stored: vector<8xbf16>, %inverse: f32, %scales: vector<8xf32>) -> (vector<8xbf16>) {
+  %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
+  %inverses = vector.splat %inverse : vector<8xf32>
+  %unit = vector.mulf %values, %inverses : vector<8xf32>
+  %scaled = vector.mulf %unit, %scales : vector<8xf32>
+  %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+  func.return %packed : vector<8xbf16>
+}
+
 // One wave normalizes each residual stream. GGUF already folded 1+gamma;
 // multiplication retains that F32 value until the BF16 output publication.
 // Each stream has its own norm. Independent wave workgroups distribute the
 // four streams of even one live token across available compute units.
-kernel.def target(@flash_next_hc_wave32) @hc_normalize(%neural_enabled: i1, %row_capacity: index) {
+kernel.def @hc_normalize(%neural_enabled: i1, %row_capacity: index) {
   %c1 = index.constant 1 : index
   %streams = index.constant 4 : index
   %units = target.execution.unit.count : index
   %workers = func.call pure @flash_next_token_workers(%row_capacity, %streams, %units) : (index, index, index) -> (index)
-  %threads = index.constant 32 : index
+  %threads = target.subgroup.size : index
   %c0_index = index.constant 0 : index
   %active_groups = scf.select %neural_enabled, %workers, %c0_index : index
   kernel.launch.config workgroups(%active_groups, %streams, %c1) workgroup_size(%threads, %c1, %c1) : index
@@ -36,13 +59,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_normalize(%neural_enabled: i1, %row
     %lane = kernel.subgroup.lane.id : index
     %origin = index.constant 0 : offset
     %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
+    %lanes = target.subgroup.size : index
+    %stride = index.mul %lanes, %c8 : index
     %width = index.constant 2560 : index
     %first = index.mul %lane, %c8 : index
     %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
     %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
     %output_view = buffer.view %normalized[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
     %c0_vector = vector.splatf 0.0 : vector<8xf32>
     %partial = scf.for %channel = [%first to %width step %stride](%accumulator = %c0_vector : vector<8xf32>) -> (vector<8xf32>) {
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
@@ -50,21 +73,11 @@ kernel.def target(@flash_next_hc_wave32) @hc_normalize(%neural_enabled: i1, %row
       %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
       scf.yield %next : vector<8xf32>
     }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
+    %inverse = func.call @hc_stream_inverse_rms(%partial) : (vector<8xf32>) -> (f32)
     scf.for %channel = [%first to %width step %stride] {
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
       %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+      %packed = func.call pure @hc_normalized_bf16(%stored, %inverse, %scales) : (vector<8xbf16>, f32, vector<8xf32>) -> (vector<8xbf16>)
       vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
     }
   }
@@ -90,9 +103,11 @@ func.def pure inline @hc_down_token_batch_size() -> (index) {
 // The output head and layers with a fused injection both need only the
 // rank-320 projection. Four tokens reuse each decoded Q8 block. The storage
 // capacity determines the view shape while the live count selects workers.
-kernel.def target(@flash_next_hc_wave32) @hc_down(%active_rows: index) {
+kernel.def @hc_down(%active_rows: index) {
   %groups = index.constant 80 : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   %c1 = index.constant 1 : index
   %batch = index.constant 4 : index
   %tail = index.constant 3 : index
@@ -115,7 +130,7 @@ kernel.def target(@flash_next_hc_wave32) @hc_down(%active_rows: index) {
   %first = index.mul %worker, %batch : index
   %stride = index.mul %workers, %batch : index
   %width = index.constant 10240 : index
-  %wave_size = index.constant 32 : index
+  %wave_size = target.subgroup.size : index
   %origin = index.constant 0 : offset
   %result = buffer.view %output[%origin] : buffer -> view<[%tokens]x320xbf16>
   %c0 = index.constant 0 : index
@@ -165,8 +180,8 @@ func.def inline @hc_down_inject_body(%first_row: index, %q8_injection: i1, %span
     %c0_index = index.constant 0 : index
     %c4 = index.constant 4 : index
     %c8 = index.constant 8 : index
-    %wave_size = index.constant 32 : index
-    %stride = index.constant 256 : index
+    %wave_size = target.subgroup.size : index
+    %stride = index.mul %wave_size, %c8 : index
     %rank = index.constant 320 : index
     %width = index.constant 10240 : index
     %origin = index.constant 0 : offset
@@ -279,7 +294,8 @@ func.def inline @hc_down_inject_parallel(%span_arg: buffer, %normalized_arg: buf
         %origin = index.constant 0 : offset
         %c0_index_2 = index.constant 0 : index
         %c8_index = index.constant 8 : index
-        %stride = index.constant 1024 : index
+        %threads = kernel.workgroup.size<x> : index
+        %stride = index.mul %threads, %c8_index : index
         %width = index.constant 10240 : index
         %first = index.mul %workitem, %c8_index : index
         %input_view = buffer.view %normalized[%origin] : buffer -> view<[%capacity]x10240xbf16>
@@ -324,9 +340,11 @@ func.def inline @hc_down_inject_parallel(%span_arg: buffer, %normalized_arg: buf
   func.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_down_inject(%active_rows: index) {
+kernel.def @hc_down_inject(%active_rows: index) {
   %c1 = index.constant 1 : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   %batch_size = func.call pure @hc_down_token_batch_size() : () -> (index)
   %projection_groups = index.constant 80 : index
   %injection_rows = index.constant 4 : index
@@ -340,11 +358,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_down_inject(%active_rows: index) {
   kernel.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_down_inject_q8(%neural_enabled: i1) {
+kernel.def @hc_down_inject_q8(%neural_enabled: i1) {
   %tokens = config.get @flash_next.token_count : index
   %groups = index.constant 81 : index
   %c1 = index.constant 1 : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   %batch_size = func.call pure @hc_down_token_batch_size() : () -> (index)
   %tail = index.sub %batch_size, %c1 : index
   %padded = index.add %tokens, %tail : index
@@ -362,11 +382,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_down_inject_q8(%neural_enabled: i1)
 // Four injection waves retain the same F32/Q8 arithmetic when the low-rank
 // projection runs as a matrix. Down weights and low-rank storage are unused
 // after specialization; the command's complete HC bindings remain disjoint.
-kernel.def target(@flash_next_hc_wave32) @hc_inject_only(%neural_enabled: i1) {
+kernel.def @hc_inject_only(%neural_enabled: i1) {
   %tokens = config.get @flash_next.token_count : index
   %groups = index.constant 1 : index
   %c1 = index.constant 1 : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   %batch_size = func.call pure @hc_down_token_batch_size() : () -> (index)
   %tail = index.sub %batch_size, %c1 : index
   %padded = index.add %tokens, %tail : index
@@ -381,11 +403,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_inject_only(%neural_enabled: i1) {
   kernel.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_inject_only_q8(%neural_enabled: i1) {
+kernel.def @hc_inject_only_q8(%neural_enabled: i1) {
   %tokens = config.get @flash_next.token_count : index
   %groups = index.constant 1 : index
   %c1 = index.constant 1 : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   %batch_size = func.call pure @hc_down_token_batch_size() : () -> (index)
   %tail = index.sub %batch_size, %c1 : index
   %padded = index.add %tokens, %tail : index
@@ -400,11 +424,12 @@ kernel.def target(@flash_next_hc_wave32) @hc_inject_only_q8(%neural_enabled: i1)
   kernel.return
 }
 
-// Four eight-lane clusters compute the four gates for one feature. Up to four
+// Each group of 32 lanes forms four eight-lane stream dots for one feature.
+// Wider subgroups own multiple independent features. Up to four
 // tokens share each decoded weight block, including small verification cohorts.
 // Each token retains its original contraction and four-stream reduction order;
 // the wave publishes mixed values without materializing a gate tensor.
-kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1, %row_capacity: index) {
+kernel.def @hc_up_mix(%neural_enabled: i1, %row_capacity: index) {
   %tokens = index.assume %row_capacity [range(%row_capacity, 0, 32768)] : index
   %groups = index.constant 640 : index
   %c1 = index.constant 1 : index
@@ -442,15 +467,14 @@ kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1, %row_ca
     %token_group = index.div %panel, %groups : index
     %group = index.rem %panel, %groups : index
     %first = index.mul %token_group, %batch_size : index
-    %wave = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
+    %feature_group, %lane = func.call @flash_next_row_team32() : () -> (index, index)
     %c0_index = index.constant 0 : index
     %c4 = index.constant 4 : index
     %cluster = index.constant 8 : index
     %rank = index.constant 320 : index
     %hidden = index.constant 2560 : index
     %origin = index.constant 0 : offset
-    %feature = index.madd %group, %c4, %wave : index
+    %feature = index.madd %group, %c4, %feature_group : index
     %stream = index.div %lane, %cluster : index
     %cluster_lane = index.rem %lane, %cluster : index
     %row = index.madd %stream, %hidden, %feature : index
@@ -486,7 +510,7 @@ kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1, %row_ca
     } else {
       scf.yield %empty : vector<[%c4]xf32>
     }
-    %sums = kernel.subgroup.reduce<addf> %contribution : vector<[%c4]xf32>
+    %sums = kernel.subgroup.reduce<addf> %contribution {cluster_size = 32} : vector<[%c4]xf32>
     %leader = index.cmp eq, %lane, %c0_index : index
     scf.if %leader {
       scf.for %ordinal = [%c0_index to %batch_size step %step] unroll schedule(linear) {
@@ -508,7 +532,7 @@ kernel.def target(@flash_next_hc_wave32) @hc_up_mix(%neural_enabled: i1, %row_ca
 // Small residual shapes keep direct panel ownership; larger shapes stride
 // live rows within the same physical worker budget. Stream and feature identity
 // stay fixed per worker, keeping each injection gate uniform across its lanes.
-kernel.def target(@flash_next_hc_wave32) @hc_combine(%neural_enabled: i1) {
+kernel.def @hc_combine(%neural_enabled: i1) {
   %groups = index.constant 20 : index
   %tokens = config.get @flash_next.token_count : index
   %units = target.execution.unit.count : index
@@ -574,12 +598,12 @@ template.def<@flash_next.hc_combine.panel> device @hc_combine_panel(%tokens: ind
   template.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize(%live_rows: index) {
+kernel.def @hc_combine_normalize(%live_rows: index) {
   %c1 = index.constant 1 : index
   %streams = index.constant 4 : index
   %units = target.execution.unit.count : index
   %workers = func.call pure @flash_next_token_workers(%live_rows, %streams, %units) : (index, index, index) -> (index)
-  %threads = index.constant 32 : index
+  %threads = target.subgroup.size : index
   kernel.launch.config workgroups(%workers, %streams, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer) {
   %span, %residual, %projected, %injection, %gamma, %output, %normalized = buffer.assume.noalias %span_arg, %residual_arg, %projected_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
@@ -592,13 +616,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize(%live_rows: index
     %lane = kernel.subgroup.lane.id : index
     %origin = index.constant 0 : offset
     %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
+    %lanes = target.subgroup.size : index
+    %stride = index.mul %lanes, %c8 : index
     %width = index.constant 2560 : index
     %first = index.mul %lane, %c8 : index
     %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
     %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
     %output_view = buffer.view %normalized[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
     %c0_vector = vector.splatf 0.0 : vector<8xf32>
     %projected_view = buffer.view %projected[%origin] : buffer -> view<[%tokens]x2560xbf16>
     %injection_view = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
@@ -607,10 +631,10 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize(%live_rows: index
     %gates = vector.splat %gate : vector<8xf32>
     %c0_index = index.constant 0 : index
     %c1_index = index.constant 1 : index
-    %chunks = index.constant 10 : index
-    %initial = vector.splatf 0.0 : vector<10x8xbf16>
+    %chunks = index.div %width, %stride : index
+    %initial = vector.splatf 0.0 : vector<[%chunks]x8xbf16>
     // Preserve the published BF16 residual before computing its norm.
-    %partial, %retained = scf.for %chunk = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>, %prior = %initial : vector<10x8xbf16>) -> (vector<8xf32>, vector<10x8xbf16>) unroll schedule(linear) {
+    %partial, %retained = scf.for %chunk = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>, %prior = %initial : vector<[%chunks]x8xbf16>) -> (vector<8xf32>, vector<[%chunks]x8xbf16>) unroll schedule(linear) {
       %channel = index.madd %chunk, %stride, %first : index
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
       %branch = vector.load %projected_view[%token, %channel] : view<[%tokens]x2560xbf16> -> vector<8xbf16>
@@ -621,25 +645,15 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize(%live_rows: index
       vector.store %packed_residual, %residual_output[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
       %values = vector.extf %packed_residual : vector<8xbf16> to vector<8xf32>
       %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
-      %retained_next = vector.insert %packed_residual into %prior[%chunk] : vector<8xbf16>, vector<10x8xbf16>
-      scf.yield %next, %retained_next : vector<8xf32>, vector<10x8xbf16>
+      %retained_next = vector.insert %packed_residual into %prior[%chunk] : vector<8xbf16>, vector<[%chunks]x8xbf16>
+      scf.yield %next, %retained_next : vector<8xf32>, vector<[%chunks]x8xbf16>
     }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
+    %inverse = func.call @hc_stream_inverse_rms(%partial) : (vector<8xf32>) -> (f32)
     scf.for %chunk = [%c0_index to %chunks step %c1_index] unroll schedule(linear) {
       %channel = index.madd %chunk, %stride, %first : index
-      %stored = vector.extract %retained[%chunk] : vector<10x8xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
+      %stored = vector.extract %retained[%chunk] : vector<[%chunks]x8xbf16> -> vector<8xbf16>
       %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+      %packed = func.call pure @hc_normalized_bf16(%stored, %inverse, %scales) : (vector<8xbf16>, f32, vector<8xf32>) -> (vector<8xbf16>)
       vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
     }
   }
@@ -719,18 +733,14 @@ func.def inline @hc_injection_publish(%token: index, %stream: index, %lane: inde
   func.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_normalize_inject(%live_rows: index) {
-  %c1 = index.constant 1 : index
-  %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer) {
-  %span, %residual, %gamma, %normalized, %next_weight, %next_injection = buffer.assume.noalias %span_arg, %residual_arg, %gamma_arg, %normalized_arg, %next_weight_arg, %next_injection_arg : buffer, buffer, buffer, buffer, buffer, buffer
+// Publish the BF16 stream and its four injection contributions in one pass.
+// The packed sibling also emits an INT8 record from those same rounded values.
+func.def inline @hc_normalize_inject_rows(%pack_int8: i1, %span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer, %next_weight: buffer, %next_injection: buffer, %quantized: buffer) {
   %tokens = config.get @flash_next.token_count : index
   %worker = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %normalized_rows = scf.select %pack_int8, %end, %tokens : index
   %exchange_bytes = index.constant 64 : offset
   %exchange = buffer.alloca<workgroup> align(16) %exchange_bytes : buffer
   scf.for %token = [%worker to %end step %workers] {
@@ -738,13 +748,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_normalize_inject(%live_rows: index)
     %lane = kernel.subgroup.lane.id : index
     %origin = index.constant 0 : offset
     %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
+    %lanes = target.subgroup.size : index
+    %stride = index.mul %lanes, %c8 : index
     %width = index.constant 2560 : index
     %first = index.mul %lane, %c8 : index
     %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
     %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
-    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
+    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%normalized_rows]x4x2560xbf16>
     %c0_vector = vector.splatf 0.0 : vector<8xf32>
     %partial = scf.for %channel = [%first to %width step %stride](%accumulator = %c0_vector : vector<8xf32>) -> (vector<8xf32>) {
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
@@ -752,43 +762,63 @@ kernel.def target(@flash_next_hc_wave32) @hc_normalize_inject(%live_rows: index)
       %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
       scf.yield %next : vector<8xf32>
     }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
+    %inverse = func.call @hc_stream_inverse_rms(%partial) : (vector<8xf32>) -> (f32)
     %initial_dots = vector.splatf 0.0 : vector<4x8xf32>
     %dots = scf.for %channel = [%first to %width step %stride](%current_dots = %initial_dots : vector<4x8xf32>) -> (vector<4x8xf32>) {
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
       %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
-      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
+      %packed = func.call pure @hc_normalized_bf16(%stored, %inverse, %scales) : (vector<8xbf16>, f32, vector<8xf32>) -> (vector<8xbf16>)
+      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%normalized_rows]x4x2560xbf16>
+      scf.if %pack_int8 {
+        func.call @hc_quantize_chunk(%token, %stream, %channel, %packed, %quantized) : (index, index, index, vector<8xbf16>, buffer)
+      }
       %next_dots = func.call @hc_injection_chunk(%stream, %channel, %packed, %next_weight, %current_dots) : (index, index, vector<8xbf16>, buffer, vector<4x8xf32>) -> (vector<4x8xf32>)
       scf.yield %next_dots : vector<4x8xf32>
     }
     func.call @hc_injection_publish(%token, %stream, %lane, %dots, %exchange, %next_injection) : (index, index, index, vector<4x8xf32>, buffer, buffer)
   }
-  kernel.return
+  func.return
 }
 
-kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize_inject(%live_rows: index) {
+kernel.def @hc_normalize_inject(%live_rows: index) {
   %c1 = index.constant 1 : index
   %units = target.execution.unit.count : index
   %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
   kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer) {
-  %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection = buffer.assume.noalias %span_arg, %residual_arg, %projected_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg, %next_weight_arg, %next_injection_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+} launch(%span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer) {
+  %span, %residual, %gamma, %normalized, %next_weight, %next_injection = buffer.assume.noalias %span_arg, %residual_arg, %gamma_arg, %normalized_arg, %next_weight_arg, %next_injection_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %pack_int8 = scalar.constant false : i1
+  %quantized = buffer.null : buffer
+  func.call @hc_normalize_inject_rows(%pack_int8, %span, %residual, %gamma, %normalized, %next_weight, %next_injection, %quantized) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @hc_normalize_inject_int8(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer, %quantized_arg: buffer) {
+  %span, %residual, %gamma, %normalized, %next_weight, %next_injection, %quantized = buffer.assume.noalias %span_arg, %residual_arg, %gamma_arg, %normalized_arg, %next_weight_arg, %next_injection_arg, %quantized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %pack_int8 = scalar.constant true : i1
+  func.call @hc_normalize_inject_rows(%pack_int8, %span, %residual, %gamma, %normalized, %next_weight, %next_injection, %quantized) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Retain the rounded residual across both passes. The ordinary and INT8
+// publications share its statistics, normalized values, and gate products.
+func.def inline @hc_combine_normalize_inject_rows(%pack_int8: i1, %span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer, %next_weight: buffer, %next_injection: buffer, %quantized: buffer) {
   %tokens = config.get @flash_next.token_count : index
   %worker = kernel.workgroup.id<x> : index
   %workers = kernel.workgroup.count<x> : index
   %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %normalized_rows = scf.select %pack_int8, %end, %tokens : index
   %exchange_bytes = index.constant 64 : offset
   %exchange = buffer.alloca<workgroup> align(16) %exchange_bytes : buffer
   scf.for %token = [%worker to %end step %workers] {
@@ -796,13 +826,13 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize_inject(%live_rows
     %lane = kernel.subgroup.lane.id : index
     %origin = index.constant 0 : offset
     %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
+    %lanes = target.subgroup.size : index
+    %stride = index.mul %lanes, %c8 : index
     %width = index.constant 2560 : index
     %first = index.mul %lane, %c8 : index
     %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
     %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
-    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
+    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%normalized_rows]x4x2560xbf16>
     %c0_vector = vector.splatf 0.0 : vector<8xf32>
     %projected_view = buffer.view %projected[%origin] : buffer -> view<[%tokens]x2560xbf16>
     %injection_view = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
@@ -811,10 +841,10 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize_inject(%live_rows
     %gates = vector.splat %gate : vector<8xf32>
     %c0_index = index.constant 0 : index
     %c1_index = index.constant 1 : index
-    %chunks = index.constant 10 : index
-    %initial = vector.splatf 0.0 : vector<10x8xbf16>
+    %chunks = index.div %width, %stride : index
+    %initial = vector.splatf 0.0 : vector<[%chunks]x8xbf16>
     // Preserve the published BF16 residual before computing its norm.
-    %partial, %retained = scf.for %chunk = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>, %prior = %initial : vector<10x8xbf16>) -> (vector<8xf32>, vector<10x8xbf16>) unroll schedule(linear) {
+    %partial, %retained = scf.for %chunk = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>, %prior = %initial : vector<[%chunks]x8xbf16>) -> (vector<8xf32>, vector<[%chunks]x8xbf16>) unroll schedule(linear) {
       %channel = index.madd %chunk, %stride, %first : index
       %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
       %branch = vector.load %projected_view[%token, %channel] : view<[%tokens]x2560xbf16> -> vector<8xbf16>
@@ -825,32 +855,56 @@ kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize_inject(%live_rows
       vector.store %packed_residual, %residual_output[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
       %values = vector.extf %packed_residual : vector<8xbf16> to vector<8xf32>
       %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
-      %retained_next = vector.insert %packed_residual into %prior[%chunk] : vector<8xbf16>, vector<10x8xbf16>
-      scf.yield %next, %retained_next : vector<8xf32>, vector<10x8xbf16>
+      %retained_next = vector.insert %packed_residual into %prior[%chunk] : vector<8xbf16>, vector<[%chunks]x8xbf16>
+      scf.yield %next, %retained_next : vector<8xf32>, vector<[%chunks]x8xbf16>
     }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
+    %inverse = func.call @hc_stream_inverse_rms(%partial) : (vector<8xf32>) -> (f32)
     %initial_dots = vector.splatf 0.0 : vector<4x8xf32>
     %dots = scf.for %chunk = [%c0_index to %chunks step %c1_index](%current_dots = %initial_dots : vector<4x8xf32>) -> (vector<4x8xf32>) unroll schedule(linear) {
       %channel = index.madd %chunk, %stride, %first : index
-      %stored = vector.extract %retained[%chunk] : vector<10x8xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
+      %stored = vector.extract %retained[%chunk] : vector<[%chunks]x8xbf16> -> vector<8xbf16>
       %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
-      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
+      %packed = func.call pure @hc_normalized_bf16(%stored, %inverse, %scales) : (vector<8xbf16>, f32, vector<8xf32>) -> (vector<8xbf16>)
+      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%normalized_rows]x4x2560xbf16>
+      scf.if %pack_int8 {
+        func.call @hc_quantize_chunk(%token, %stream, %channel, %packed, %quantized) : (index, index, index, vector<8xbf16>, buffer)
+      }
       %next_dots = func.call @hc_injection_chunk(%stream, %channel, %packed, %next_weight, %current_dots) : (index, index, vector<8xbf16>, buffer, vector<4x8xf32>) -> (vector<4x8xf32>)
       scf.yield %next_dots : vector<4x8xf32>
     }
     func.call @hc_injection_publish(%token, %stream, %lane, %dots, %exchange, %next_injection) : (index, index, index, vector<4x8xf32>, buffer, buffer)
   }
+  func.return
+}
+
+kernel.def @hc_combine_normalize_inject(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer) {
+  %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection = buffer.assume.noalias %span_arg, %residual_arg, %projected_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg, %next_weight_arg, %next_injection_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %pack_int8 = scalar.constant false : i1
+  %quantized = buffer.null : buffer
+  func.call @hc_combine_normalize_inject_rows(%pack_int8, %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection, %quantized) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @hc_combine_normalize_inject_int8(%live_rows: index) {
+  %c1 = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
+  %lanes = target.subgroup.size : index
+  %waves = index.constant 4 : index
+  %threads = index.mul %lanes, %waves : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer, %quantized_arg: buffer) {
+  %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection, %quantized = buffer.assume.noalias %span_arg, %residual_arg, %projected_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg, %next_weight_arg, %next_injection_arg, %quantized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
+  %pack_int8 = scalar.constant true : i1
+  func.call @hc_combine_normalize_inject_rows(%pack_int8, %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection, %quantized) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
   kernel.return
 }
 
@@ -904,7 +958,7 @@ func.def public pure inline @flash_next_hc_workspace(%capacity: index, %allow_qu
   func.return %bound, %tiles, %origin, %workspace : index, index, offset, offset
 }
 
-amdgpu.target<gfx11-generic> @hc_int8_wave32 {subgroup_size = 32}
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 func.def inline @hc_quantize_chunk(%token: index, %stream: index, %channel: index, %values: vector<8xbf16>, %output: buffer) {
   %c0 = index.constant 0 : index
@@ -915,7 +969,7 @@ func.def inline @hc_quantize_chunk(%token: index, %stream: index, %channel: inde
   %c320 = index.constant 320 : index
   %exchange1 = scalar.constant 1 : i32
   %exchange2 = scalar.constant 2 : i32
-  %width = scalar.constant 32 : i32
+  %width = scalar.constant 4 : i32
   %c0_f32 = scalar.constant 0.0 : f32
   %c1_f32 = scalar.constant 1.0 : f32
   %divisor = scalar.constant 127.0 : f32
@@ -989,7 +1043,7 @@ func.def inline @hc_int8_record(%input: buffer, %record_base: index, %first_bloc
   func.return %codes, %scale : vector<4xi32>, f32
 }
 
-kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
+kernel.def @hc_matrix_down_int8(%active_rows: index) {
   %c1 = index.constant 1 : index
   %c128 = index.constant 128 : index
   %rounding = index.constant 127 : index
@@ -1001,6 +1055,7 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
 } launch(%epoch_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
   %epoch, %input, %weight, %output = buffer.assume.noalias %epoch_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
   %capacity = config.get @flash_next.token_count : index
+  %elements, %row_stride, %half_stride = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
@@ -1024,6 +1079,10 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
     %lane = kernel.subgroup.lane.id : index
     %sub_lane = index.rem %lane, %c16 : index
     %half_lane = index.div %lane, %c16 : index
+    %words = index.div %elements, %c4 : index
+    %word_stride = index.sub %c4, %words : index
+    %word = index.mul %half_lane, %word_stride : index
+    %row_base = index.mul %half_lane, %half_stride : index
     %wave_feature = index.div %wave, %c4 : index
     %wave_token = index.rem %wave, %c4 : index
     %feature_base = index.mul %group, %c64 : index
@@ -1035,7 +1094,10 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
     %weight_high_lane = index.add %weight_lane, %c16 : index
     %weight_scale_half = index.rem %weight_lane, %c2 : index
     %weight_scale_lane = index.div %weight_lane, %c2 : index
-    %weight_scale_position = index.madd %weight_scale_half, %c8, %weight_scale_lane : index
+    // Coalesce the eight feature scales consumed by each result half-wave.
+    %interleaved = index.madd %weight_scale_half, %c8, %weight_scale_lane : index
+    %contiguous = index.cmp eq, %row_stride, %c1 : index
+    %weight_scale_position = scf.select %contiguous, %weight_lane, %interleaved : index
     %input_local_token = index.madd %wave, %c16, %sub_lane : index
     %input_token = index.add %first, %input_local_token : index
     %input_live = index.cmp ult, %input_token, %end : index
@@ -1060,7 +1122,10 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
     %code_delta = index.constant 2 : offset
     %initial = vector.splatf 0.0 : vector<2x2x8xf32>
     %integer_zero = vector.splati 0 : vector<8xi32>
-    %schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+    %replicated_schema = encoding.define #encoding.operand<element_format=i8, payload_elements=16, payload_registers=4> : encoding<schema>
+    %split_schema = encoding.define #encoding.operand<element_format=i8, payload_elements=8, payload_registers=2> : encoding<schema>
+    %split = index.cmp eq, %elements, %c8 : index
+    %schema = scf.select %split, %split_schema, %replicated_schema : encoding<schema>
     %integer_init = vector.fragment<init> %integer_zero shape [%c16, %c16] : vector<8xi32>
     %result = scf.for %stage = [%c0 to %c80 step %c1](%accumulators = %initial : vector<2x2x8xf32>) -> (vector<2x2x8xf32>) pipeline(%c2) {
       %first_block = index.mul %stage, %c4 : index
@@ -1101,20 +1166,20 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
         %updated = scf.for %token_fragment = [%c0 to %c2 step %c1](%tile = %current : vector<2x2x8xf32>) -> (vector<2x2x8xf32>) unroll schedule(linear) {
           %token_tile = index.madd %wave_token, %c2, %token_fragment : index
           %high_lane = index.add %sub_lane, %c16 : index
-          %b0_data = vector.load %b[%part, %token_tile, %sub_lane, %c0] : view<4x8x32x4xi32> -> vector<4xi32>
-          %b1_data = vector.load %b[%part, %token_tile, %high_lane, %c0] : view<4x8x32x4xi32> -> vector<4xi32>
-          %b0 = vector.fragment<rhs> %b0_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
-          %b1 = vector.fragment<rhs> %b1_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
+          %b0_data = vector.load %b[%part, %token_tile, %sub_lane, %word] : view<4x8x32x4xi32> -> vector<[%words]xi32>
+          %b1_data = vector.load %b[%part, %token_tile, %high_lane, %word] : view<4x8x32x4xi32> -> vector<[%words]xi32>
+          %b0 = vector.fragment<rhs> %b0_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<[%words]xi32>
+          %b1 = vector.fragment<rhs> %b1_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<[%words]xi32>
           %activation_scale = view.load %dx[%part, %token_tile, %sub_lane] : view<4x8x16xf32> -> f32
           %activation_scales = vector.splat %activation_scale : vector<8xf32>
           %next_tile = scf.for %feature_fragment = [%c0 to %c2 step %c1](%values = %tile : vector<2x2x8xf32>) -> (vector<2x2x8xf32>) unroll schedule(linear) {
             %feature_tile = index.madd %wave_feature, %c2, %feature_fragment : index
-            %a0_data = vector.load %a[%part, %feature_tile, %sub_lane, %c0] : view<4x4x32x4xi32> -> vector<4xi32>
-            %a1_data = vector.load %a[%part, %feature_tile, %high_lane, %c0] : view<4x4x32x4xi32> -> vector<4xi32>
-            %a0 = vector.fragment<lhs> %a0_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
-            %a1 = vector.fragment<lhs> %a1_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<4xi32>
-            %dot0 = vector.mma %a0, %b0, %integer_init : vector<4xi32>, vector<4xi32>, vector<8xi32>
-            %dot1 = vector.mma %a1, %b1, %dot0 : vector<4xi32>, vector<4xi32>, vector<8xi32>
+            %a0_data = vector.load %a[%part, %feature_tile, %sub_lane, %word] : view<4x4x32x4xi32> -> vector<[%words]xi32>
+            %a1_data = vector.load %a[%part, %feature_tile, %high_lane, %word] : view<4x4x32x4xi32> -> vector<[%words]xi32>
+            %a0 = vector.fragment<lhs> %a0_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<[%words]xi32>
+            %a1 = vector.fragment<lhs> %a1_data shape [%c16, %c16] using {schema = %schema : encoding<schema>} : vector<[%words]xi32>
+            %dot0 = vector.mma %a0, %b0, %integer_init : vector<[%words]xi32>, vector<[%words]xi32>, vector<8xi32>
+            %dot1 = vector.mma %a1, %b1, %dot0 : vector<[%words]xi32>, vector<[%words]xi32>, vector<8xi32>
             %dot = vector.sitofp %dot1 : vector<8xi32> to vector<8xf32>
             %scale_first = index.mul %half_lane, %c8 : index
             %weight_scales = vector.load %dw[%part, %feature_tile, %scale_first] : view<4x4x16xf32> -> vector<8xf32>
@@ -1147,7 +1212,7 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
         %values = vector.extract %result[%feature_fragment, %token_fragment] : vector<2x2x8xf32> -> vector<8xf32>
         %feature_offset = index.mul %feature_fragment, %c16 : index
         scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
-          %within = index.madd %element, %c2, %half_lane : index
+          %within = index.madd %element, %row_stride, %row_base : index
           %feature = index.add %feature_offset, %within : index
           %value = vector.extract %values[%element] : vector<8xf32> -> f32
           view.store %value, %transpose[%wave, %sub_lane, %feature] : f32, view<8x16x36xf32>
@@ -1170,143 +1235,6 @@ kernel.def target(@hc_int8_wave32) @hc_matrix_down_int8(%active_rows: index) {
       }
       kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
     }
-  }
-  kernel.return
-}
-
-kernel.def target(@flash_next_hc_wave32) @hc_normalize_inject_int8(%live_rows: index) {
-  %c1 = index.constant 1 : index
-  %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer, %quantized_arg: buffer) {
-  %span, %residual, %gamma, %normalized, %next_weight, %next_injection, %quantized = buffer.assume.noalias %span_arg, %residual_arg, %gamma_arg, %normalized_arg, %next_weight_arg, %next_injection_arg, %quantized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer
-  %tokens = config.get @flash_next.token_count : index
-  %worker = kernel.workgroup.id<x> : index
-  %workers = kernel.workgroup.count<x> : index
-  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
-  %exchange_bytes = index.constant 64 : offset
-  %exchange = buffer.alloca<workgroup> align(16) %exchange_bytes : buffer
-  scf.for %token = [%worker to %end step %workers] {
-    %stream = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
-    %origin = index.constant 0 : offset
-    %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
-    %width = index.constant 2560 : index
-    %first = index.mul %lane, %c8 : index
-    %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
-    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%end]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
-    %c0_vector = vector.splatf 0.0 : vector<8xf32>
-    %partial = scf.for %channel = [%first to %width step %stride](%accumulator = %c0_vector : vector<8xf32>) -> (vector<8xf32>) {
-      %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
-      %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
-      scf.yield %next : vector<8xf32>
-    }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
-    %initial_dots = vector.splatf 0.0 : vector<4x8xf32>
-    %dots = scf.for %channel = [%first to %width step %stride](%current_dots = %initial_dots : vector<4x8xf32>) -> (vector<4x8xf32>) {
-      %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
-      %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
-      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%end]x4x2560xbf16>
-      func.call @hc_quantize_chunk(%token, %stream, %channel, %packed, %quantized) : (index, index, index, vector<8xbf16>, buffer)
-      %next_dots = func.call @hc_injection_chunk(%stream, %channel, %packed, %next_weight, %current_dots) : (index, index, vector<8xbf16>, buffer, vector<4x8xf32>) -> (vector<4x8xf32>)
-      scf.yield %next_dots : vector<4x8xf32>
-    }
-    func.call @hc_injection_publish(%token, %stream, %lane, %dots, %exchange, %next_injection) : (index, index, index, vector<4x8xf32>, buffer, buffer)
-  }
-  kernel.return
-}
-
-kernel.def target(@flash_next_hc_wave32) @hc_combine_normalize_inject_int8(%live_rows: index) {
-  %c1 = index.constant 1 : index
-  %units = target.execution.unit.count : index
-  %workers = func.call pure @flash_next_token_workers(%live_rows, %c1, %units) : (index, index, index) -> (index)
-  %threads = index.constant 128 : index
-  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
-} launch(%span_arg: buffer, %residual_arg: buffer, %projected_arg: buffer, %injection_arg: buffer, %gamma_arg: buffer, %output_arg: buffer, %normalized_arg: buffer, %next_weight_arg: buffer, %next_injection_arg: buffer, %quantized_arg: buffer) {
-  %span, %residual, %projected, %injection, %gamma, %output, %normalized, %next_weight, %next_injection, %quantized = buffer.assume.noalias %span_arg, %residual_arg, %projected_arg, %injection_arg, %gamma_arg, %output_arg, %normalized_arg, %next_weight_arg, %next_injection_arg, %quantized_arg : buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer
-  %tokens = config.get @flash_next.token_count : index
-  %worker = kernel.workgroup.id<x> : index
-  %workers = kernel.workgroup.count<x> : index
-  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
-  %exchange_bytes = index.constant 64 : offset
-  %exchange = buffer.alloca<workgroup> align(16) %exchange_bytes : buffer
-  scf.for %token = [%worker to %end step %workers] {
-    %stream = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
-    %origin = index.constant 0 : offset
-    %c8 = index.constant 8 : index
-    %stride = index.constant 256 : index
-    %width = index.constant 2560 : index
-    %first = index.mul %lane, %c8 : index
-    %input_view = buffer.view %residual[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %gamma_view = buffer.view %gamma[%origin] : buffer -> view<4x2560xf32>
-    %output_view = buffer.view %normalized[%origin] : buffer -> view<[%end]x4x2560xbf16>
-    %c0 = scalar.constant 0.0 : f32
-    %c0_vector = vector.splatf 0.0 : vector<8xf32>
-    %projected_view = buffer.view %projected[%origin] : buffer -> view<[%tokens]x2560xbf16>
-    %injection_view = buffer.view %injection[%origin] : buffer -> view<[%tokens]x4xf32>
-    %residual_output = buffer.view %output[%origin] : buffer -> view<[%tokens]x4x2560xbf16>
-    %gate = view.load %injection_view[%token, %stream] : view<[%tokens]x4xf32> -> f32
-    %gates = vector.splat %gate : vector<8xf32>
-    %c0_index = index.constant 0 : index
-    %c1_index = index.constant 1 : index
-    %chunks = index.constant 10 : index
-    %initial = vector.splatf 0.0 : vector<10x8xbf16>
-    // Preserve the published BF16 residual before computing its norm.
-    %partial, %retained = scf.for %chunk = [%c0_index to %chunks step %c1_index](%accumulator = %c0_vector : vector<8xf32>, %prior = %initial : vector<10x8xbf16>) -> (vector<8xf32>, vector<10x8xbf16>) unroll schedule(linear) {
-      %channel = index.madd %chunk, %stride, %first : index
-      %stored = vector.load %input_view[%token, %stream, %channel] : view<[%tokens]x4x2560xbf16> -> vector<8xbf16>
-      %branch = vector.load %projected_view[%token, %channel] : view<[%tokens]x2560xbf16> -> vector<8xbf16>
-      %old = vector.extf %stored : vector<8xbf16> to vector<8xf32>
-      %branch_values = vector.extf %branch : vector<8xbf16> to vector<8xf32>
-      %combined = vector.fmaf %branch_values, %gates, %old : vector<8xf32>
-      %packed_residual = vector.fptrunc %combined : vector<8xf32> to vector<8xbf16>
-      vector.store %packed_residual, %residual_output[%token, %stream, %channel] : vector<8xbf16>, view<[%tokens]x4x2560xbf16>
-      %values = vector.extf %packed_residual : vector<8xbf16> to vector<8xf32>
-      %next = vector.fmaf %values, %values, %accumulator : vector<8xf32>
-      %retained_next = vector.insert %packed_residual into %prior[%chunk] : vector<8xbf16>, vector<10x8xbf16>
-      scf.yield %next, %retained_next : vector<8xf32>, vector<10x8xbf16>
-    }
-    %lane_sum = vector.reduce<addf> %partial, %c0 : vector<8xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %lane_sum : f32
-    %reciprocal_width = scalar.constant 0.00039062500000000002 : f32
-    %epsilon = scalar.constant 9.9999999999999995e-07 : f32
-    %mean = scalar.mulf %sum, %reciprocal_width : f32
-    %variance = scalar.addf %mean, %epsilon : f32
-    %inverse = scalar.rsqrtf<afn> %variance : f32
-    %inverse_vector = vector.splat %inverse : vector<8xf32>
-    %initial_dots = vector.splatf 0.0 : vector<4x8xf32>
-    %dots = scf.for %chunk = [%c0_index to %chunks step %c1_index](%current_dots = %initial_dots : vector<4x8xf32>) -> (vector<4x8xf32>) unroll schedule(linear) {
-      %channel = index.madd %chunk, %stride, %first : index
-      %stored = vector.extract %retained[%chunk] : vector<10x8xbf16> -> vector<8xbf16>
-      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
-      %scales = vector.load %gamma_view[%stream, %channel] : view<4x2560xf32> -> vector<8xf32>
-      %unit = vector.mulf %values, %inverse_vector : vector<8xf32>
-      %scaled = vector.mulf %unit, %scales : vector<8xf32>
-      %packed = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
-      vector.store %packed, %output_view[%token, %stream, %channel] : vector<8xbf16>, view<[%end]x4x2560xbf16>
-      func.call @hc_quantize_chunk(%token, %stream, %channel, %packed, %quantized) : (index, index, index, vector<8xbf16>, buffer)
-      %next_dots = func.call @hc_injection_chunk(%stream, %channel, %packed, %next_weight, %current_dots) : (index, index, vector<8xbf16>, buffer, vector<4x8xf32>) -> (vector<4x8xf32>)
-      scf.yield %next_dots : vector<4x8xf32>
-    }
-    func.call @hc_injection_publish(%token, %stream, %lane, %dots, %exchange, %next_injection) : (index, index, index, vector<4x8xf32>, buffer, buffer)
   }
   kernel.return
 }

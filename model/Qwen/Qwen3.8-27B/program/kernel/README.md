@@ -1,7 +1,7 @@
 # Qwen numerical leaves
 
 These leaves bind checkpoint layouts, model geometry, and launch ABIs to shared
-format, tensor, sequence, and vision algorithms. They own explicit storage and
+format, tensor, and sequence algorithms. They own explicit storage and
 target contracts; model commands own complete layer ordering and intermediate
 lifetimes. A projection's packed representation and rounding boundaries remain
 part of its contract when selecting a native matrix implementation.
@@ -20,7 +20,6 @@ names the families it calls; there is no aggregate numerical provider.
 | `mtp` | NextN input pairing and accepted hidden-carry transitions. |
 | `dflash` | Target feature capture, draft attention/convolution, candidate selection, and private proposal state. |
 | `output` | Vocabulary projection, sampling, and selected-output ownership. It consumes the normalization provider. |
-| `vision` | Checkpoint-shaped adapters for shared encoder algorithms. Resize has its own `vision_resize` provider. |
 
 These providers stay model-local because they bind checkpoint geometry and
 storage contracts. Their shared motif and kernel dependencies own reusable
@@ -34,6 +33,14 @@ raw and channel-eight operands share the same contraction. The shared kernel
 owns staging, native matrix fragments, and output publication. Wider model
 schedules also use the shared packed-code accessor, so their physical Q5
 interpretation remains identical.
+
+In gated-delta prefill, the wave32 Q5_K projection writes eight adjacent
+channels per lane. The wave64 Q4_K and Q6_K projections in attention and
+drafting write four. Each passes its native accumulator strip to the
+same tensor store, which transposes it into token-major output and clips
+the final tile. Q6_K can add directly to the existing residual. Wide
+channel tiles divide their subgroups into rounds to share four scratch
+slots.
 
 The narrow alpha projection retains seven aligned K partitions and its ordered
 reducer. Four subgroups share each decoded panel; their width determines the
@@ -59,6 +66,12 @@ crossover. Other targets retain their matrix providers. The enclosing command
 samples the live count once and forwards it through the layers, allowing all
 indirect launch counts to share one device producer.
 
+DFlash attention assigns a workgroup to a query and a 128-channel head. Its
+subgroups traverse disjoint keys. At 32 lanes, a lane reads four adjacent
+channels and eight subgroups share a workgroup. At 64 lanes, it reads two
+channels and four subgroups share the group. The JIT specializes the vector
+loads, key stride, and scratch size from the target's subgroup width.
+
 Four/eight-row DFlash projections bind the shared Q4_K and Q6_K F32 panel
 templates to 512-workitem wave64 kernels. Every raw weight packet serves the
 complete row bank, and K1024 activation panels serve 64 Q4 or 48 Q6 channels.
@@ -69,11 +82,20 @@ tail masking, and arithmetic remain in the shared motifs. Native command
 selection preserves the other targets' matrix and cohort providers.
 
 Wide RDNA gate/up prefill calls the shared paired Q5_K/F16 kernel directly.
-Its 256-token/128-channel tile retains K64 activations and both projections in
-64 KiB of workgroup memory, then publishes SwiGLU without intermediate global
-gate/up matrices. The model supplies prepared channel-eight weights and its
-live-prefix contract. Numerical and tile-boundary checks belong to the shared
-kernel; the model checks in-place preparation followed by consumption.
+Each tile covers 128 channels and up to 256 live tokens. It stages K64
+operands in 64 KiB of workgroup memory and writes the fused SwiGLU result
+directly to the down projection. The model supplies weights in groups of
+eight channels and the live token count. The shared kernel checks numerical
+accuracy and tile boundaries. The model checks its in-place preparation
+followed by consumption.
+
+Query and key preparation share a 256-channel head transform in decode and
+prefill. The workgroup reduces the full head's sum of squares, then each lane
+applies the shared weighted RMS to its own channel. The first 64 lanes exchange
+partners 32 channels apart for rotary position encoding. The other 192 carry
+their normalized values straight to the output. The caller supplies each
+pair's text or media position independently of where the key is cached.
+[Query and key preparation](attention_common.loom)
 
 Attention separates preparation, cache publication, history partitions, and
 merge. Four subgroups share each 16-query by 64-cache-row panel. Their actual
@@ -110,12 +132,6 @@ sharing each selected weight row across an owner's proposal positions.
 Greedy and sampled partial selection receive explicit logical
 row/tile coordinates, allowing their groups to stride under the composition's
 budget while preserving tie-breaking, excluded tokens, and output ownership.
-
-Vision leaves specialize the [shared encoder](../../../../../motif/vision/qwen3_8/)
-with original F16 weights and the dense model's feature width. The command owner
-can reuse K/V and temporary banks after their consumers retire while preserving
-each image's output range. Shared preprocessing and numerical checks live with
-those providers; model tests retain composition and learned service behavior.
 
 The [program overview](../README.md) explains model-wide ownership.
 [Component authoring](../../../../../docs/component-authoring.md) covers

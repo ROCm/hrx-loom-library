@@ -23,6 +23,11 @@ LAYER_OPERATION_PATTERN = re.compile(
     r"[A-Za-z_][A-Za-z0-9_.]*\.target|target\.generic)"
     r"(?![\w.-])"
 )
+# Bindings associate a library symbol with a canonical hardware family. Execution
+# attributes, templates, and kernels belong to the composition using them.
+TARGET_BINDING_PATTERN = re.compile(
+    r"\s*(?:[a-z][a-z0-9_]*\.target\s*<\s*[-.\w]+\s*>\s+@[\w.$-]+\s*)+"
+)
 LOCAL_RULES_LABEL = '"//build_tools/bazel:defs.bzl"'
 UPSTREAM_RULES_LABEL = '"@hrx//loom/build_tools/bazel:defs.bzl"'
 MAX_FIXTURE_BYTES = 32 * 1024
@@ -67,6 +72,12 @@ def _source_ownership_violations(name: str, operations: set[str]) -> list[str]:
 
 def check_sources(layer: str, sources: Iterable[tuple[str, str]]) -> list[str]:
     """Returns policy violations for named Loom source strings."""
+    if layer == "target":
+        return [
+            f"{name}: target bindings must contain only named <family>.target identities"
+            for name, source in sources
+            if not TARGET_BINDING_PATTERN.fullmatch(re.sub(r"//[^\r\n]*", "", source))
+        ]
     source_definitions = [
         (
             name,
@@ -148,6 +159,8 @@ def check_fixture_size(paths: Iterable[Path]) -> list[str]:
 
 
 def _package_policy(layer: str, relative_directory: Path) -> tuple[str, str]:
+    if layer == "target":
+        return "target", "loom_target_bindings"
     if "test" in relative_directory.parts:
         return "test", "loom_test"
     if layer == "kernel":
@@ -191,14 +204,7 @@ def _check_scoped_readmes(repository_root: Path) -> list[str]:
 def check_repository(repository_root: Path) -> list[str]:
     """Returns architecture-policy violations in a library checkout."""
     violations = _check_scoped_readmes(repository_root)
-    for source_path in sorted((repository_root / "target").rglob("*")):
-        if source_path.suffix not in SOURCE_SUFFIXES:
-            continue
-        violations.append(
-            f"{source_path.relative_to(repository_root)}: source-bearing "
-            "target packages require a repository admission rule"
-        )
-    for layer in ("kernel", "model", "motif", "program"):
+    for layer in ("kernel", "model", "motif", "program", "target"):
         layer_root = repository_root / layer
         if not layer_root.is_dir():
             continue
@@ -212,6 +218,13 @@ def check_repository(repository_root: Path) -> list[str]:
             sources_by_owner: dict[str, list[tuple[str, str]]] = defaultdict(list)
             owner_rules: set[tuple[str, str]] = set()
             for path in sorted(source_paths):
+                if layer == "target" and (
+                    path.suffix != ".loom" or path.name.endswith(TEST_SOURCE_SUFFIXES)
+                ):
+                    violations.append(
+                        f"{path.relative_to(repository_root)}: target bindings require a production .loom source"
+                    )
+                    continue
                 owner = (
                     "test" if path.name.endswith(TEST_SOURCE_SUFFIXES) else source_layer
                 )
@@ -330,7 +343,7 @@ def check_staged_sources(repository_root: Path) -> list[str]:
 def _create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars="@")
     parser.add_argument(
-        "--layer", choices=["kernel", "model", "motif", "program", "test"]
+        "--layer", choices=["kernel", "model", "motif", "program", "target", "test"]
     )
     parser.add_argument("--repository-root", type=Path)
     parser.add_argument(

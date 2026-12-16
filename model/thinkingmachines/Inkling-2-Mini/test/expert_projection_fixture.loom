@@ -1,0 +1,153 @@
+// Expert zero owns a prefix of seventeen assignments in reverse token order. Each
+// input has one active channel. Its up weight is twice its gate weight.
+// The first down column in the second panel doubles its first sixteen weights.
+func.def @expert_inputs(%active: index, %gate_bytes: index, %down_bytes: index, %code_at: index, %scale_at: index, %up_code: i8, %double_scale: i8, %plan: buffer, %x: buffer, %weights: buffer, %down_weights: buffer) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %rows = index.constant 17 : index
+  %last = index.constant 16 : index
+  %choices = index.constant 8 : index
+  %expert_count = index.constant 128 : index
+  %channels = index.constant 1152 : index
+  %count = index.cast %active : index to i32
+  %directory = buffer.view %plan[%origin] : buffer -> view<2304xi32>
+  %acts = buffer.view %x[%origin] : buffer -> view<17x2304xbf16>
+  %packed = buffer.view %weights[%origin] : buffer -> view<2304x[%gate_bytes]xi8>
+  %down = buffer.view %down_weights[%origin] : buffer -> view<2304x[%down_bytes]xi8>
+  view.store %count, %directory[0] : i32, view<2304xi32>
+  view.store %double_scale, %down[64, %scale_at] : i8, view<2304x[%down_bytes]xi8>
+  scf.for %row = [%begin to %rows step %step] {
+    %ordinal = index.sub %last, %row : index
+    %entry = index.add %ordinal, %expert_count : index
+    %choice = index.rem %row, %choices : index
+    %first = index.mul %row, %choices : index
+    %slot = index.add %first, %choice : index
+    %id = index.cast %slot : index to i32
+    view.store %id, %directory[%entry] : i32, view<2304xi32>
+    %amplitude = index.add %row, %step : index
+    %word = index.cast %amplitude : index to i32
+    %value = scalar.sitofp %word : i32 to bf16
+    view.store %value, %acts[%row, 0] : bf16, view<17x2304xbf16>
+  }
+  scf.for %column = [%begin to %channels step %step] {
+    %upper = index.add %column, %channels : index
+    view.store %up_code, %packed[%upper, %code_at] : i8, view<2304x[%gate_bytes]xi8>
+  }
+  func.return
+}
+
+// Apply the trained BF16 projection boundaries and clipped SwiGLU with scalar
+// arithmetic. All unassigned token/choice rows retain their sentinels.
+func.def @expert_reference(%plan: buffer, %mid: buffer, %out: buffer, %coefficient: f32, %up_coefficient: f32, %down_sum: f32, %second_sum: f32) {
+  %origin = index.constant 0 : offset
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %counts = buffer.view %plan[%origin] : buffer -> view<128xi32>
+  %active = view.load %counts[0] : view<128xi32> -> i32
+  %row_count = index.cast %active : i32 to index
+  %rows = index.constant 17 : index
+  %start = index.sub %rows, %row_count : index
+  %active_start = index.assume %start [range(%start, 0, 17)] : index
+  %choices = index.constant 8 : index
+  %intermediate = index.constant 1152 : index
+  %hidden = index.constant 2304 : index
+  %c1_f32 = scalar.constant 1.0 : f32
+  %gate_limit = scalar.constant 4.0 : f32
+  %up_limit = scalar.constant 25.0 : f32
+  %second_column = index.constant 64 : index
+  %gated = buffer.view %mid[%origin] : buffer -> view<17x8x1152xbf16>
+  %projected = buffer.view %out[%origin] : buffer -> view<17x8x2304xbf16>
+  scf.for %row = [%active_start to %rows step %step] {
+    %choice = index.rem %row, %choices : index
+    %amplitude = index.add %row, %step : index
+    %word = index.cast %amplitude : index to i32
+    %x_value = scalar.sitofp %word : i32 to f32
+    %gate_f32 = scalar.mulf %x_value, %coefficient : f32
+    %up_f32 = scalar.mulf %x_value, %up_coefficient : f32
+    %gate_bf16 = scalar.fptrunc %gate_f32 : f32 to bf16
+    %gate = scalar.extf %gate_bf16 : bf16 to f32
+    %up_bf16 = scalar.fptrunc %up_f32 : f32 to bf16
+    %up = scalar.extf %up_bf16 : bf16 to f32
+    %negative = scalar.negf %gate : f32
+    %exp = scalar.expf %negative : f32
+    %denominator = scalar.addf %c1_f32, %exp : f32
+    %gate_input = scalar.divf %gate, %gate_limit : f32
+    %up_input = scalar.divf %up, %up_limit : f32
+    %gate_tanh = scalar.tanhf %gate_input : f32
+    %up_tanh = scalar.tanhf %up_input : f32
+    %capped_gate = scalar.mulf %gate_limit, %gate_tanh : f32
+    %capped_up = scalar.mulf %up_limit, %up_tanh : f32
+    %activated = scalar.divf %capped_gate, %denominator : f32
+    %product = scalar.mulf %activated, %capped_up : f32
+    %activation = scalar.fptrunc %product : f32 to bf16
+    %rounded = scalar.extf %activation : bf16 to f32
+    %total = scalar.mulf %rounded, %down_sum : f32
+    %result = scalar.fptrunc %total : f32 to bf16
+    %second_total = scalar.mulf %rounded, %second_sum : f32
+    %second_result = scalar.fptrunc %second_total : f32 to bf16
+    scf.for %column = [%begin to %intermediate step %step] {
+      view.store %activation, %gated[%row, %choice, %column] : bf16, view<17x8x1152xbf16>
+    }
+    scf.for %column = [%begin to %hidden step %step] {
+      %second = index.cmp eq, %column, %second_column : index
+      %value = scf.select %second, %second_result, %result : bf16
+      view.store %value, %projected[%row, %choice, %column] : bf16, view<17x8x2304xbf16>
+    }
+  }
+  func.return
+}
+
+// GGML byte 0x22 encodes a UE4M3 scale of 5/32 and E2M1 weights of one.
+// Changing the low nibble of the up projection to four doubles that weight.
+// The ordinary down row sums 1,152 coefficients of 5/32. At column 64
+// the larger scale adds another sixteen coefficients of 5/32 to that sum.
+func.def @inputs_nvfp4(%active: index, %plan: buffer, %x: buffer, %weights: buffer, %down: buffer) {
+  %gate_bytes = index.constant 1296 : index
+  %down_bytes = index.constant 648 : index
+  %code_at = index.constant 4 : index
+  %scale_at = index.constant 0 : index
+  %up_code = scalar.constant 36 : i8
+  %double_scale = scalar.constant 42 : i8
+  func.call @expert_inputs(%active, %gate_bytes, %down_bytes, %code_at, %scale_at, %up_code, %double_scale, %plan, %x, %weights, %down) : (index, index, index, index, index, i8, i8, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @reference_nvfp4(%epoch: buffer, %plan: buffer, %x: buffer, %gate_weights: buffer, %down_weights: buffer, %scales: buffer, %mid: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %table = buffer.view %scales[%origin] : buffer -> view<128xf32>
+  %scale = view.load %table[0] : view<128xf32> -> f32
+  %gate = scalar.constant 0.15625 : f32
+  %up = scalar.constant 0.3125 : f32
+  %down = scalar.constant 180.0 : f32
+  %second = scalar.constant 182.5 : f32
+  %coefficient = scalar.mulf %gate, %scale : f32
+  %up_coefficient = scalar.mulf %up, %scale : f32
+  %down_sum = scalar.mulf %down, %scale : f32
+  %second_sum = scalar.mulf %second, %scale : f32
+  func.call @expert_reference(%plan, %mid, %out, %coefficient, %up_coefficient, %down_sum, %second_sum) : (buffer, buffer, buffer, f32, f32, f32, f32)
+  func.return
+}
+
+// GGML Q8_0 byte 0x20 gives a 0x2020 half scale times signed code 32,
+// or 33/128 per weight. The up impulse doubles its code. Down column
+// 64 doubles its first block scale, affecting 32 weights.
+func.def @inputs_q8(%active: index, %plan: buffer, %x: buffer, %weights: buffer, %down: buffer) {
+  %gate_bytes = index.constant 2448 : index
+  %down_bytes = index.constant 1224 : index
+  %code_at = index.constant 2 : index
+  %scale_at = index.constant 1 : index
+  %up_code = scalar.constant 64 : i8
+  %double_scale = scalar.constant 36 : i8
+  func.call @expert_inputs(%active, %gate_bytes, %down_bytes, %code_at, %scale_at, %up_code, %double_scale, %plan, %x, %weights, %down) : (index, index, index, index, index, i8, i8, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @reference_q8(%epoch: buffer, %plan: buffer, %x: buffer, %gate_weights: buffer, %down_weights: buffer, %mid: buffer, %out: buffer) {
+  %coefficient = scalar.constant 0.2578125 : f32
+  %up_coefficient = scalar.constant 0.515625 : f32
+  %down_sum = scalar.constant 297.0 : f32
+  %second_sum = scalar.constant 305.25 : f32
+  func.call @expert_reference(%plan, %mid, %out, %coefficient, %up_coefficient, %down_sum, %second_sum) : (buffer, buffer, buffer, f32, f32, f32, f32)
+  func.return
+}

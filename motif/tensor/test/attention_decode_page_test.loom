@@ -1,0 +1,262 @@
+// Head 1 has two keys in different lanes and pages. Distinct values in each
+// channel make both cache addressing and the subgroup reductions observable.
+template.decl @attention.decode_page_f16(%heads: index, %width: index, %keys: view<16x[%heads]x32x[%width]xf16>, %values: view<16x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %page_position: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.decl @attention.decode_tile_f16(%positions: index, %heads: index, %width: index, %keys: view<[%positions]x[%heads]x32x[%width]xf16>, %values: view<[%positions]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %query: vector<[%width]xf32>, %position_base: index, %begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.decl @attention.load_decode_f16(%rows: index, %heads: index, %width: index, %keys: view<[%rows]x[%heads]x32x[%width]xf16>, %values: view<[%rows]x[%heads]x32x[%width]xf16>, %head: index, %lane: index, %position: index, %begin: index, %end: index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+
+template.decl @attention.decode_rows_f32(%rows: index, %width: index, %lane: index, %query: vector<[%width]xf32>, %visible: vector<[%rows]xi1>, %keys: vector<[%rows]x[%width]xf32>, %values: vector<[%rows]x[%width]xf32>, %old_peak: f32, %old_mass: f32, %old_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.decl pure @softmax.merge_f32(%width: index, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+config.decl @test.decode.registers : i1
+
+config.decl @test.decode.rows : %value: index where [range(%value, 1, 32), power_of_two(%value)]
+
+config.def @test.decode.split = false : i1
+
+config.def @test.decode.width = 2 : %value: index where [gt(%value, 0)]
+
+func.def pure inline @decode_channels() -> (index, index) {
+  %width = config.get @test.decode.width : index
+  %statistics = index.constant 2 : index
+  %columns = index.add %statistics, %width : index
+  func.return %width, %columns : index, index
+}
+
+kernel.def @decode() {
+  %c1 = index.constant 1 : index
+  %wave = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%wave, %c1, %c1) : index
+} launch(%begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %keys: buffer, %values: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %head = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %page = index.constant 32 : index
+  %lane = kernel.subgroup.lane.id : index
+  %width, %columns = func.call pure @decode_channels() : () -> (index, index)
+  %k = buffer.view %keys[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %v = buffer.view %values[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %dst = buffer.view %out[%origin] : buffer -> view<32x[%columns]xf32>
+  %query = vector.splatf 1.0 : vector<[%width]xf32>
+  %initial = vector.splat %prior_mass : vector<[%width]xf32>
+  %use_registers = config.get @test.decode.registers : i1
+  %rows = config.get @test.decode.rows : index
+  %split = config.get @test.decode.split : i1
+  %empty_peak = scalar.constant -inf : f32
+  %empty_mass = scalar.constant 0.0 : f32
+  %empty_sum = vector.splatf 0.0 : vector<[%width]xf32>
+  %page_rows = index.constant 16 : index
+  %whole_page = index.cmp eq, %rows, %page_rows : index
+  %first = index.constant 0 : index
+  %positions = index.constant 32 : index
+  %peak, %mass, %sums = scf.for %row = [%first to %positions step %rows](%prior = %prior_peak : f32, %weight = %prior_mass : f32, %numerator = %initial : vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>) {
+    %position = index.add %page, %row : index
+    // Independent splits start from empty state and merge after each panel.
+    %start_peak = scf.select %split, %empty_peak, %prior : f32
+    %start_mass = scf.select %split, %empty_mass, %weight : f32
+    %start_sum = scf.select %split, %empty_sum, %numerator : vector<[%width]xf32>
+    %ks = view.subview %k[%row, 0, 0, 0] : view<32x2x32x[%width]xf16> -> view<[%rows]x2x32x[%width]xf16>
+    %vs = view.subview %v[%row, 0, 0, 0] : view<32x2x32x[%width]xf16> -> view<[%rows]x2x32x[%width]xf16>
+    %panel_peak, %panel_mass, %panel_sum = scf.if %use_registers -> (f32, f32, vector<[%width]xf32>) {
+      %visible, %key_rows, %value_rows = template.apply<@attention.load_decode_f16>(%rows, %c2, %width, %ks, %vs, %head, %lane, %position, %begin, %end) : (index, index, index, view<[%rows]x2x32x[%width]xf16>, view<[%rows]x2x32x[%width]xf16>, index, index, index, index, index) -> (vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>)
+      %next_peak, %next_mass, %next_sum = template.apply<@attention.decode_rows_f32>(%rows, %width, %lane, %query, %visible, %key_rows, %value_rows, %start_peak, %start_mass, %start_sum) : (index, index, index, vector<[%width]xf32>, vector<[%rows]xi1>, vector<[%rows]x[%width]xf32>, vector<[%rows]x[%width]xf32>, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+      scf.yield %next_peak, %next_mass, %next_sum : f32, f32, vector<[%width]xf32>
+    } else {
+      %selected_peak, %selected_mass, %selected_sum = scf.if %whole_page -> (f32, f32, vector<[%width]xf32>) {
+        %page_keys = view.subview %k[%row, 0, 0, 0] : view<32x2x32x[%width]xf16> -> view<16x2x32x[%width]xf16>
+        %page_values = view.subview %v[%row, 0, 0, 0] : view<32x2x32x[%width]xf16> -> view<16x2x32x[%width]xf16>
+        %page_peak, %page_mass, %page_sum = template.apply<@attention.decode_page_f16>(%c2, %width, %page_keys, %page_values, %head, %lane, %query, %position, %begin, %end, %start_peak, %start_mass, %start_sum) : (index, index, view<16x2x32x[%width]xf16>, view<16x2x32x[%width]xf16>, index, index, vector<[%width]xf32>, index, index, index, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+        scf.yield %page_peak, %page_mass, %page_sum : f32, f32, vector<[%width]xf32>
+      } else {
+        %tile_peak, %tile_mass, %tile_sum = template.apply<@attention.decode_tile_f16>(%rows, %c2, %width, %ks, %vs, %head, %lane, %query, %position, %begin, %end, %start_peak, %start_mass, %start_sum) : (index, index, index, view<[%rows]x2x32x[%width]xf16>, view<[%rows]x2x32x[%width]xf16>, index, index, vector<[%width]xf32>, index, index, index, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+        scf.yield %tile_peak, %tile_mass, %tile_sum : f32, f32, vector<[%width]xf32>
+      }
+      scf.yield %selected_peak, %selected_mass, %selected_sum : f32, f32, vector<[%width]xf32>
+    }
+    %result_peak, %result_mass, %result_sum = scf.if %split -> (f32, f32, vector<[%width]xf32>) {
+      %joined_peak, %joined_mass, %joined_sum = template.apply<@softmax.merge_f32>(%width, %prior, %weight, %numerator, %panel_peak, %panel_mass, %panel_sum) pure : (index, f32, f32, vector<[%width]xf32>, f32, f32, vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+      scf.yield %joined_peak, %joined_mass, %joined_sum : f32, f32, vector<[%width]xf32>
+    } else {
+      scf.yield %panel_peak, %panel_mass, %panel_sum : f32, f32, vector<[%width]xf32>
+    }
+    scf.yield %result_peak, %result_mass, %result_sum : f32, f32, vector<[%width]xf32>
+  }
+  view.store %peak, %dst[%lane, 0] : f32, view<32x[%columns]xf32>
+  view.store %mass, %dst[%lane, 1] : f32, view<32x[%columns]xf32>
+  vector.store %sums, %dst[%lane, 2] : vector<[%width]xf32>, view<32x[%columns]xf32>
+  kernel.return
+}
+
+func.def @prepare(%trial: index, %keys: buffer, %values: buffer) -> (index, index, f32, f32) {
+  %origin = index.constant 0 : offset
+  %width = config.get @test.decode.width : index
+  %c1 = index.constant 1 : index
+  %last_channel = index.sub %width, %c1 : index
+  %k = buffer.view %keys[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %v = buffer.view %values[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %unit_score = scalar.constant 1.0 : f16
+  // Two large scores keep both pages relevant while exp(score) overflows F32.
+  // The negative scores exercise underflow and a visible key with zero weight.
+  %extreme_start = index.constant 10 : index
+  %extreme = index.cmp uge, %trial, %extreme_start : index
+  %first_score, %last_score = scf.if %extreme -> (f16, f16) {
+    %case = index.sub %trial, %extreme_start : index
+    %first_scores = vector.constantf [96.0, 98.0, -104.0, -inf, -inf] : vector<5xf16>
+    %last_scores = vector.constantf [98.0, 96.0, 1.0, 1.0, 1.0] : vector<5xf16>
+    %first = vector.extract %first_scores[%case] : vector<5xf16> -> f16
+    %last = vector.extract %last_scores[%case] : vector<5xf16> -> f16
+    scf.yield %first, %last : f16, f16
+  } else {
+    scf.yield %unit_score, %unit_score : f16, f16
+  }
+  view.store %first_score, %k[8, 1, 0, 0] : f16, view<32x2x32x[%width]xf16>
+  view.store %last_score, %k[28, 1, 31, %last_channel] : f16, view<32x2x32x[%width]xf16>
+  %begins = vector.constanti [32, 33, 40, 47, 48, 48, 39, 32, 46, 52, 35, 35, 40, 40, 40] : vector<15xi32>
+  %ends = vector.constanti [48, 35, 41, 48, 48, 48, 42, 64, 53, 63, 63, 63, 41, 41, 42] : vector<15xi32>
+  %lo = vector.extract %begins[%trial] : vector<15xi32> -> i32
+  %hi = vector.extract %ends[%trial] : vector<15xi32> -> i32
+  %begin = index.cast %lo : i32 to index
+  %end = index.cast %hi : i32 to index
+  %page = index.constant 32 : index
+  %next = index.constant 48 : index
+  %nan = scalar.constant nan : f16
+  %inf = scalar.constant inf : f16
+  %skip_first = index.cmp ugt, %begin, %page : index
+  scf.if %skip_first {
+    view.store %nan, %k[0, 1, 0, 0] : f16, view<32x2x32x[%width]xf16>
+    view.store %inf, %v[0, 1, 0, %last_channel] : f16, view<32x2x32x[%width]xf16>
+  }
+  %skip_last = index.cmp ult, %end, %next : index
+  scf.if %skip_last {
+    view.store %inf, %k[15, 1, 31, %last_channel] : f16, view<32x2x32x[%width]xf16>
+    view.store %nan, %v[15, 1, 31, 0] : f16, view<32x2x32x[%width]xf16>
+  }
+  %limit = index.constant 64 : index
+  %skip_final = index.cmp ult, %end, %limit : index
+  scf.if %skip_final {
+    view.store %nan, %k[31, 1, 9, 0] : f16, view<32x2x32x[%width]xf16>
+    view.store %inf, %v[31, 1, 9, %last_channel] : f16, view<32x2x32x[%width]xf16>
+  }
+  %visible_nan_trial = index.constant 6 : index
+  %visible_nan = index.cmp eq, %trial, %visible_nan_trial : index
+  scf.if %visible_nan {
+    view.store %nan, %v[8, 1, 3, 0] : f16, view<32x2x32x[%width]xf16>
+  }
+  %first_cold_trial = index.constant 5 : index
+  %cold = index.cmp uge, %trial, %first_cold_trial : index
+  %empty_peak = scalar.constant -inf : f32
+  %c0_f32 = scalar.constant 0.0 : f32
+  %prior_weight = scalar.constant 2.0 : f32
+  %prior_peak = scf.select %cold, %empty_peak, %c0_f32 : f32
+  %prior_mass = scf.select %cold, %c0_f32, %prior_weight : f32
+  func.return %begin, %end, %prior_peak, %prior_mass : index, index, f32, f32
+}
+
+func.def @reference(%begin: index, %end: index, %prior_peak: f32, %prior_mass: f32, %keys: buffer, %values: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %page = index.constant 32 : index
+  %width, %columns = func.call pure @decode_channels() : () -> (index, index)
+  %k = buffer.view %keys[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %v = buffer.view %values[%origin] : buffer -> view<32x2x32x[%width]xf16>
+  %dst = buffer.view %out[%origin] : buffer -> view<32x[%columns]xf32>
+  %prior_peak_wide = scalar.extf %prior_peak : f32 to f64
+  %prior_mass_wide = scalar.extf %prior_mass : f32 to f64
+  %c0_f64 = scalar.constant 0.0 : f64
+  %c1_f64 = scalar.constant 1.0 : f64
+  %negative_infinity = scalar.constant -inf : f64
+  %empty_scores = vector.splatf 0.0 : vector<32xf64>
+  %peak, %scores = scf.for %position = [%begin to %end step %c1](%prior = %prior_peak_wide : f64, %dots = %empty_scores : vector<32xf64>) -> (f64, vector<32xf64>) {
+    %row = index.sub %position, %page : index
+    %local = index.assume %row [range(%row, 0, 31)] : index
+    // The query is all ones. Sum the visible key's channels in F64 before
+    // computing any exponential, independently of the device tile size.
+    %score = scf.for %lane = [%c0 to %page step %c1](%partial = %c0_f64 : f64) -> (f64) {
+      %packet = vector.load %k[%local, 1, %lane, 0] : view<32x2x32x[%width]xf16> -> vector<[%width]xf16>
+      %wide = vector.extf %packet : vector<[%width]xf16> to vector<[%width]xf64>
+      %sum = vector.reduce<addf> %wide, %partial : vector<[%width]xf64>, f64
+      scf.yield %sum : f64
+    }
+    %next_scores = vector.insert %score into %dots[%local] : f64, vector<32xf64>
+    %max = scalar.maxnumf %prior, %score : f64
+    scf.yield %max, %next_scores : f64, vector<32xf64>
+  }
+  %delta = scalar.subf %prior_peak_wide, %peak : f64
+  %scale = scalar.expf %delta : f64
+  %unchanged = scalar.cmpf oeq, %prior_peak_wide, %peak : f64
+  %factor = scf.select %unchanged, %c1_f64, %scale : f64
+  %initial = scalar.mulf %prior_mass_wide, %factor : f64
+  scf.for %lane = [%c0 to %page step %c1] {
+    scf.for %channel = [%c0 to %width step %c1] {
+      %mass, %sum = scf.for %position = [%begin to %end step %c1](%m = %initial : f64, %s = %initial : f64) -> (f64, f64) {
+        %row = index.sub %position, %page : index
+        %local = index.assume %row [range(%row, 0, 31)] : index
+        %half = view.load %v[%local, 1, %lane, %channel] : view<32x2x32x[%width]xf16> -> f16
+        %value = scalar.extf %half : f16 to f64
+        %score = vector.extract %scores[%local] : vector<32xf64> -> f64
+        %shifted = scalar.subf %score, %peak : f64
+        %exponential = scalar.expf %shifted : f64
+        %zero_weight = scalar.cmpf oeq, %score, %negative_infinity : f64
+        %weight = scf.select %zero_weight, %c0_f64, %exponential : f64
+        %weighted = scalar.fmaf %weight, %value, %s : f64
+        %total = scalar.addf %m, %weight : f64
+        scf.yield %total, %weighted : f64, f64
+      }
+      %column = index.add %c2, %channel : index
+      %peak_out = scalar.fptrunc %peak : f64 to f32
+      %mass_out = scalar.fptrunc %mass : f64 to f32
+      %sum_out = scalar.fptrunc %sum : f64 to f32
+      view.store %peak_out, %dst[%lane, 0] : f32, view<32x[%columns]xf32>
+      view.store %mass_out, %dst[%lane, 1] : f32, view<32x[%columns]xf32>
+      view.store %sum_out, %dst[%lane, %column] : f32, view<32x[%columns]xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @decode_page {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[15](%trial: index, %entropy: check.entropy) {
+    %width, %columns = check.generate<@decode_channels>() : () -> (index, index)
+    %keys = check.generate.fill value(0.0) : tensor<32x2x32x[%width]xf16>
+    %values = check.generate.iota offset(-2.0) step(0.25) period(97) : tensor<32x2x32x[%width]xf16>
+    %begin, %end, %peak, %mass = check.generate<@prepare>(%trial, %keys, %values) : (index, tensor<32x2x32x[%width]xf16>, tensor<32x2x32x[%width]xf16>) -> (index, index, f32, f32)
+    %output = check.generate.fill value(-999.0) : tensor<32x[%columns]xf32>
+    check.compare<@decode, @reference>(%begin, %end, %peak, %mass, %keys, %values, %output) : (index, index, f32, f32, tensor<32x2x32x[%width]xf16>, tensor<32x2x32x[%width]xf16>, tensor<32x[%columns]xf32>) -> () {
+      check.expect.approximate actual(%output) expected(%output) atol(0.0001) rtol(2.0000000000000002e-05) nan(same) : tensor<32x[%columns]xf32>, tensor<32x[%columns]xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@decode_page> @decode_key_value_panel
+
+func.def pure @long_history_tile() -> (index, index, f32, f32) {
+  %begin = index.constant 32 : index
+  %rows = config.get @test.decode.rows : index
+  %end = index.add %begin, %rows : index
+  %peak = scalar.constant 8.0 : f32
+  %mass = scalar.constant 8192.0 : f32
+  func.return %begin, %end, %peak, %mass : index, index, f32, f32
+}
+
+// Each score is zero, so exp(-8) contributes less than half an F32 ULP at
+// the incoming mass. The visible tile's total must survive rounding to F32.
+check.scenario public @long_history_keeps_tile_mass {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %width, %columns = check.generate<@decode_channels>() : () -> (index, index)
+    %begin, %end, %peak, %mass = check.generate<@long_history_tile>() : () -> (index, index, f32, f32)
+    %keys = check.generate.fill value(0.0) : tensor<32x2x32x[%width]xf16>
+    %values = check.generate.fill value(0.0) : tensor<32x2x32x[%width]xf16>
+    %output = check.generate.fill value(-999.0) : tensor<32x[%columns]xf32>
+    check.compare<@decode, @reference>(%begin, %end, %peak, %mass, %keys, %values, %output) : (index, index, f32, f32, tensor<32x2x32x[%width]xf16>, tensor<32x2x32x[%width]xf16>, tensor<32x[%columns]xf32>) -> () {
+      check.expect.equal actual(%output) expected(%output) : tensor<32x[%columns]xf32>
+    }
+  }
+  check.return
+}

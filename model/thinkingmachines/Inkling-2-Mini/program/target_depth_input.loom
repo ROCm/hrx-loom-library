@@ -1,0 +1,75 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @inkling.tokens : %tokens: index where [range(%tokens, 1, 1048576)]
+
+template.decl @inkling.controller.weights(%weights: buffer, %layer: index, %role: index, %kv: i1) -> (buffer, buffer, buffer, buffer)
+
+template.decl @inkling.depth.layer_gain(%weights: buffer, %layer: index, %role: index, %full: i1) -> (buffer, i1)
+
+template.decl @inkling.depth.layer_query(%weights: buffer, %layer: index, %expert: i1, %separate: i1) -> (buffer)
+
+func.decl pure @inkling_weight_layer(%visit: index) -> (index)
+
+command.decl @inkling_depth_input(%rows: i32, %units: i32, %bf16_gain: i1, %order: i32, %count: i32, %channel: i32) launch(%epoch: buffer, %bank: buffer, %query: buffer, %gain: buffer, %output: buffer)
+
+kernel.decl @inkling_depth_raw(%rows: i32, %units: i32) launch(%epoch: buffer, %bank: buffer, %order: i32, %count: i32, %queries: buffer, %row: i32, %output: buffer)
+
+command.decl @inkling_target_controller(%rows: index, %units: i32, %bf16_gain: i1) launch(%epoch: buffer, %current: buffer, %previous: buffer, %down: buffer, %gain: buffer, %forget: buffer, %norm: buffer, %output: buffer)
+
+// The checkpoint trains separate controllers for query, key, value, and experts.
+// Sliding attention shares one current mixture across its three controllers.
+// Full attention gives each projection its own depth query and normalization.
+command.def public @inkling_target_depth_input(%visit: index, %role: index, %live: index, %units: i32, %order: i32, %count: i32, %previous: i32) launch(%weights: buffer, %epoch: buffer, %bank: buffer, %current: buffer, %output: buffer) {
+  %layer = func.call pure @inkling_weight_layer(%visit) : (index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %paged_position = index.constant 5 : index
+  %group_length = index.constant 6 : index
+  %second_pass = index.constant 18 : index
+  %coda = index.constant 42 : index
+  %position = index.rem %layer, %group_length : index
+  %full = index.cmp eq, %position, %paged_position : index
+  %after_first = index.cmp sge, %visit, %second_pass : index
+  %in_core = index.cmp slt, %visit, %coda : index
+  %controlled = scalar.andi %after_first, %in_core : i1
+  %query = index.cmp eq, %role, %c0 : index
+  %key = index.cmp eq, %role, %c1 : index
+  %value = index.cmp eq, %role, %c2 : index
+  %expert = index.cmp eq, %role, %c3 : index
+  %attention = index.cmp ult, %role, %c3 : index
+  %independent = scalar.andi %full, %attention : i1
+  %query_row = scf.select %independent, %role, %c0 : index
+  %channel = index.cast %query_row : index to i32
+  %rows = index.cast %live : index to i32
+
+  %depth_query = template.apply<@inkling.depth.layer_query>(%weights, %layer, %expert, %independent) : (buffer, index, i1, i1) -> (buffer)
+  %norm, %bf16_gain = template.apply<@inkling.depth.layer_gain>(%weights, %layer, %role, %full) : (buffer, index, index, i1) -> (buffer, i1)
+
+  scf.if %controlled {
+    %own_attention = scalar.ori %full, %query : i1
+    %own = scalar.ori %own_attention, %expert : i1
+    scf.if %own {
+      kernel.launch @inkling_depth_raw[%rows, %units](%epoch, %bank, %order, %count, %depth_query, %channel, %current) : [i32, i32](buffer, buffer, i32, i32, buffer, i32, buffer)
+    }
+    %kv = scalar.ori %key, %value : i1
+    %message_query, %d, %g, %f = template.apply<@inkling.controller.weights>(%weights, %layer, %role, %kv) : (buffer, index, index, i1) -> (buffer, buffer, buffer, buffer)
+    %block = index.sub %layer, %group_length : index
+    %second = index.cmp uge, %role, %c2 : index
+    %part = scf.select %second, %c1, %c0 : index
+    %message_index = index.madd %block, %c2, %part : index
+    %message_row = index.cast %message_index : index to i32
+    %pair = scalar.constant 2 : i32
+    %capacity = config.get @inkling.tokens : index
+    %mixture_stride = index.constant 9232 : offset
+    %message_bytes = index.scale %capacity, %mixture_stride : index, offset -> offset
+    %message = buffer.alloca<global> align(256) %message_bytes : buffer
+    kernel.launch @inkling_depth_raw[%rows, %units](%epoch, %bank, %previous, %pair, %message_query, %message_row, %message) : [i32, i32](buffer, buffer, i32, i32, buffer, i32, buffer)
+    command.launch @inkling_target_controller[%live, %units, %bf16_gain](%epoch, %current, %message, %d, %g, %f, %norm, %output) : [index, i32, i1](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  } else {
+    command.launch @inkling_depth_input[%rows, %units, %bf16_gain, %order, %count, %channel](%epoch, %bank, %depth_query, %norm, %output) : [i32, i32, i1, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

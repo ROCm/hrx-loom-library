@@ -38,25 +38,78 @@ func.def public inline @ggml_q8_1_planar_load_block32(%row_count0: index, %row0:
   func.return %codes, %scale, %sum : vector<32xi8>, f32, f32
 }
 
-// Publishes one complete block retained by the calling lane.
-func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
+// Gather one 32-code block for each requested row, preserving the order of
+// the coordinates, including repeated rows. Out-of-range rows or blocks
+// contribute zero codes, scale, and sum. Counts describe the full planar
+// input even when the requested rows come from a smaller tile. The matrix
+// has at most 8192 rows and 8192 groups per row. Either count may be zero.
+template.decl @ggml.q8_1_planar.gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+
+template.def<@ggml.q8_1_planar.gather_rows32> device @gather_rows32(%tile_rows: index, %row_count: index, %row_indices: vector<[%tile_rows]xindex>, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>) {
+  %c0 = index.constant 0 : index
+  %group_live = index.cmp ult, %group, %group_count : index
+  %codes, %scales, %sums = func.call @gather_row_blocks32(%tile_rows, %row_count, %row_indices, %c0, %c0, %group_count, %group, %group_live, %input) : (index, index, vector<[%tile_rows]xindex>, index, index, index, index, i1, buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+  template.return %codes, %scales, %sums : vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>
+}
+
+// Read one block per tile row in lane-local order. Slot i reads
+// first_row + (i XOR row_xor). A zero mask walks consecutive rows.
+// Form each row address alongside its load to keep wide tiles in registers.
+template.decl @ggml.q8_1_planar.load_rows32(%tile_rows: index, %row_count: index, %first_row: index, %row_xor: index, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+
+template.def<@ggml.q8_1_planar.load_rows32> device @load_rows32(%tile_rows: index, %row_count: index, %first_row: index, %row_xor: index, %group_count: index, %group: index, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %offsets = vector.iota %c0 step %c1 : vector<[%tile_rows]xindex>
+  %last_group = index.sub %group_count, %c1 : index
+  %address_group = index.min %group, %last_group : index
+  %group_live = index.cmp ult, %group, %group_count : index
+  %codes, %scales, %sums = func.call @gather_row_blocks32(%tile_rows, %row_count, %offsets, %first_row, %row_xor, %group_count, %address_group, %group_live, %input) : (index, index, vector<[%tile_rows]xindex>, index, index, index, index, i1, buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>)
+  template.return %codes, %scales, %sums : vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>
+}
+
+func.def inline @gather_row_blocks32(%tile_rows: index, %row_count: index, %offsets: vector<[%tile_rows]xindex>, %first_row: index, %row_xor: index, %group_count: index, %group: index, %group_live: i1, %input: buffer) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %empty_codes = vector.splati 0 : vector<[%tile_rows]x32xi8>
+  %empty_rows = vector.splatf 0.0 : vector<[%tile_rows]xf32>
+  %padding_codes = vector.splati 0 : vector<32xi8>
+  %padding_value = scalar.constant 0.0 : f32
+  %codes, %scales, %sums = scf.for %slot = [%c0 to %tile_rows step %c1](%code_rows = %empty_codes : vector<[%tile_rows]x32xi8>, %scale_rows = %empty_rows : vector<[%tile_rows]xf32>, %sum_rows = %empty_rows : vector<[%tile_rows]xf32>) -> (vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>) unroll {
+    %offset = vector.extract %offsets[%slot] : vector<[%tile_rows]xindex> -> index
+    %permuted = index.xori %offset, %row_xor : index
+    %row = index.add %first_row, %permuted : index
+    %row_live = index.cmp ult, %row, %row_count : index
+    %live = scalar.andi %row_live, %group_live : i1
+    %block_codes, %block_scale, %block_sum = scf.if %live -> (vector<32xi8>, f32, f32) {
+      %loaded_codes, %loaded_scale, %loaded_sum = func.call @ggml_q8_1_planar_load_block32(%row_count, %row, %group_count, %group, %input) : (index, index, index, index, buffer) -> (vector<32xi8>, f32, f32)
+      scf.yield %loaded_codes, %loaded_scale, %loaded_sum : vector<32xi8>, f32, f32
+    } else {
+      scf.yield %padding_codes, %padding_value, %padding_value : vector<32xi8>, f32, f32
+    }
+    %next_codes = vector.insert %block_codes into %code_rows[%slot] : vector<32xi8>, vector<[%tile_rows]x32xi8>
+    %next_scales = vector.insert %block_scale into %scale_rows[%slot] : f32, vector<[%tile_rows]xf32>
+    %next_sums = vector.insert %block_sum into %sum_rows[%slot] : f32, vector<[%tile_rows]xf32>
+    scf.yield %next_codes, %next_scales, %next_sums : vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>
+  }
+  func.return %codes, %scales, %sums : vector<[%tile_rows]x32xi8>, vector<[%tile_rows]xf32>, vector<[%tile_rows]xf32>
+}
+
+// Rounds and publishes one complete block held by one lane. The quantization
+// operation preserves the exact code and scale contract until target lowering.
+template.decl @ggml.q8_1_planar.publish_block32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer)
+
+template.def<@ggml.q8_1_planar.publish_block32> device @publish_complete_block(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
   %row_count, %row, %block_count, %block = index.assume %row_count0, %row0, %block_count0, %block0 [range(%row_count0, 1, 8192), lt(%row0, %row_count0), range(%block_count0, 1, 8192), lt(%block0, %block_count0)] : index, index, index, index
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
   %elements_per_block = index.constant 32 : index
   %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
-  %c0_v32f32 = vector.splatf 0.0 : vector<32xf32>
   %absolute = vector.absf %values : vector<32xf32>
   %maximum = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<32xf32>, f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
-  %scales = vector.splat %scale : vector<32xf32>
-  %scaled = vector.divf %values, %scales : vector<32xf32>
-  %rounded = vector.roundf %scaled : vector<32xf32>
-  %nonzero_values = vector.splat %nonzero : vector<32xi1>
-  %selected = vector.select %nonzero_values, %rounded, %c0_v32f32 : vector<32xf32>
-  %codes = vector.fptosi %selected : vector<32xf32> to vector<32xi8>
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %codes, %block_scales = vector.symmetric.quantize %values, %maxima : vector<32xf32>, vector<1xf32> -> vector<32xi8>, vector<1xf32>
+  %scale = vector.extract %block_scales[0] : vector<1xf32> -> f32
   %words = vector.bitcast %codes : vector<32xi8> to vector<8xi32>
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x8xi32>
   vector.store %words, %payload[%row, %block, %begin] : vector<8xi32>, view<[%row_count]x[%block_count]x8xi32>
@@ -74,6 +127,12 @@ func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %ro
   %metadata_origin = index.scale %row_count, %row_bytes : index, offset -> offset
   %metadata = buffer.view %output[%metadata_origin] : buffer -> view<[%row_count]x[%block_count]x2xf32>
   vector.store %metadata_values, %metadata[%row, %block, %begin] : vector<2xf32>, view<[%row_count]x[%block_count]x2xf32>
+  template.return
+}
+
+// A fused producer can publish its register packet without a separate launch.
+func.def public inline @ggml_q8_1_planar_publish_block32(%row_count0: index, %row0: index, %block_count0: index, %block0: index, %values: vector<32xf32>, %output: buffer) {
+  template.apply<@ggml.q8_1_planar.publish_block32>(%row_count0, %row0, %block_count0, %block0, %values, %output) : (index, index, index, index, vector<32xf32>, buffer)
   func.return
 }
 
@@ -86,19 +145,12 @@ func.def public inline @ggml_q8_1_planar_publish_packet8_cluster4(%row_count0: i
   %words_per_lane = index.constant 2 : index
   %elements_per_block = index.constant 32 : index
   %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
-  %c0_v8f32 = vector.splatf 0.0 : vector<8xf32>
   %absolute = vector.absf %values : vector<8xf32>
   %lane_maximum = vector.reduce<maxnumf> %absolute, %c0_f32 : vector<8xf32>, f32
   %maximum = kernel.subgroup.reduce<maxnumf> %lane_maximum {cluster_size = 4} : f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
-  %scales = vector.splat %scale : vector<8xf32>
-  %scaled = vector.divf %values, %scales : vector<8xf32>
-  %rounded = vector.roundf %scaled : vector<8xf32>
-  %nonzero_values = vector.splat %nonzero : vector<8xi1>
-  %selected = vector.select %nonzero_values, %rounded, %c0_v8f32 : vector<8xf32>
-  %codes = vector.fptosi %selected : vector<8xf32> to vector<8xi8>
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %codes, %block_scales = vector.symmetric.quantize %values, %maxima : vector<8xf32>, vector<1xf32> -> vector<8xi8>, vector<1xf32>
+  %scale = vector.extract %block_scales[0] : vector<1xf32> -> f32
   %words = vector.bitcast %codes : vector<8xi8> to vector<2xi32>
   %word = index.mul %lane_in_block, %words_per_lane : index
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x8xi32>
@@ -131,16 +183,13 @@ func.def public inline @ggml_q8_1_planar_publish_value_cluster32(%row_count0: in
   %c0_offset = index.constant 0 : offset
   %begin = index.constant 0 : index
   %elements_per_block = index.constant 32 : index
-  %c0_f32 = scalar.constant 0.0 : f32
-  %c127_f32 = scalar.constant 127.0 : f32
   %absolute = scalar.absf %value : f32
   %maximum = kernel.subgroup.reduce<maxnumf> %absolute {cluster_size = 32} : f32
-  %scale = scalar.divf %maximum, %c127_f32 : f32
-  %nonzero = scalar.cmpf one, %maximum, %c0_f32 : f32
-  %scaled = scalar.divf %value, %scale : f32
-  %rounded = scalar.roundf %scaled : f32
-  %selected = scf.select %nonzero, %rounded, %c0_f32 : f32
-  %code = scalar.fptosi %selected : f32 to i8
+  %maxima = vector.splat %maximum : vector<1xf32>
+  %as_vector = vector.splat %value : vector<1xf32>
+  %codes, %block_scales = vector.symmetric.quantize %as_vector, %maxima : vector<1xf32>, vector<1xf32> -> vector<1xi8>, vector<1xf32>
+  %scale = vector.extract %block_scales[0] : vector<1xf32> -> f32
+  %code = vector.extract %codes[0] : vector<1xi8> -> i8
   %payload = buffer.view %output[%c0_offset] : buffer -> view<[%row_count]x[%block_count]x32xi8>
   view.store %code, %payload[%row, %block, %lane_in_block] : i8, view<[%row_count]x[%block_count]x32xi8>
   %wide_code = scalar.extsi %code : i8 to i32
@@ -171,16 +220,9 @@ func.def public inline @ggml_q8_1_planar_publish_columns4_cluster32(%row_count0:
   %c2 = index.constant 2 : index
   %c3 = index.constant 3 : index
   %elements_per_block = index.constant 32 : index
-  %c0_v4f32 = vector.splatf 0.0 : vector<4xf32>
-  %c127_v4f32 = vector.splatf 127.0 : vector<4xf32>
   %absolute = vector.absf %values : vector<4xf32>
   %maximum = kernel.subgroup.reduce<maxnumf> %absolute {cluster_size = 32} : vector<4xf32>
-  %scale = vector.divf %maximum, %c127_v4f32 : vector<4xf32>
-  %nonzero = vector.cmpf one, %maximum, %c0_v4f32 : vector<4xf32> -> vector<4xi1>
-  %scaled = vector.divf %values, %scale : vector<4xf32>
-  %rounded = vector.roundf %scaled : vector<4xf32>
-  %selected = vector.select %nonzero, %rounded, %c0_v4f32 : vector<4xf32>
-  %codes = vector.fptosi %selected : vector<4xf32> to vector<4xi8>
+  %codes, %scale = vector.symmetric.quantize %values, %maximum : vector<4xf32>, vector<4xf32> -> vector<4xi8>, vector<4xf32>
   %wide_codes = vector.extsi %codes : vector<4xi8> to vector<4xi32>
   %sums = kernel.subgroup.reduce<addi> %wide_codes {cluster_size = 32} : vector<4xi32>
   %half_scale = vector.fptrunc %scale : vector<4xf32> to vector<4xf16>

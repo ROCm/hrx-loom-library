@@ -1,0 +1,116 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @text.ascii.trim_start(%text: buffer, %begin: offset, %end: offset) -> (offset)
+
+func.decl @text.ascii.trim_end(%text: buffer, %begin: offset, %end: offset) -> (offset)
+
+func.decl @text.marker.find(%text: buffer, %start: offset, %marker: buffer, %streaming: i1) -> (offset)
+
+// Returns the end to publish and the position after any trained separator.
+// Until the tool opener is complete, trailing ASCII whitespace can still be
+// framing. A final response releases those bytes as ordinary content.
+func.def inline @content_end(%response: buffer, %begin: offset, %stop: offset, %complete: i1, %streaming: i1, %separator: buffer) -> (offset, offset) {
+  %origin = index.constant 0 : offset
+  %size = buffer.length %separator
+  %framed = index.cmp ne, %size, %origin : offset
+  %emit, %consume = scf.if %framed -> (offset, offset) {
+    %end, %next = scf.if %complete -> (offset, offset) {
+      %length = index.sub %stop, %begin : offset
+      %fits = index.cmp uge, %length, %size : offset
+      %cut = scf.if %fits -> (offset) {
+        %before = index.sub %stop, %size : offset
+        %difference = buffer.compare %response[%before], %separator[%origin], %size
+        %equal = scalar.constant 0 : i32
+        %matches = scalar.cmpi eq, %difference, %equal : i32
+        %shown = scf.select %matches, %before, %stop : offset
+        scf.yield %shown : offset
+      } else {
+        scf.yield %stop : offset
+      }
+      scf.yield %cut, %stop : offset, offset
+    } else {
+      %ready = scf.if %streaming -> (offset) {
+        %end = func.call @text.ascii.trim_end(%response, %begin, %stop) : (buffer, offset, offset) -> (offset)
+        scf.yield %end : offset
+      } else {
+        scf.yield %stop : offset
+      }
+      scf.yield %ready, %ready : offset, offset
+    }
+    scf.yield %end, %next : offset, offset
+  } else {
+    scf.yield %stop, %stop : offset, offset
+  }
+  func.return %emit, %consume : offset, offset
+}
+
+// Advances one span of the text service's growing UTF-8 response. State 1
+// searches for the reasoning terminator. Other states search for the tool
+// opener. State 2 skips whitespace after a reasoning terminator. The
+// separator is the exact ASCII whitespace trained immediately before a tool
+// call, or empty when that whitespace belongs to the answer.
+func.def public inline @text.output.tagged(%response: buffer, %previous: i64, %state: i64, %phase: i32, %reason_end: buffer, %tool_begin: buffer, %separator: buffer) -> (i64, i64, i64, i64) {
+  %hidden = scalar.constant 0 : i64
+  %content = scalar.constant 1 : i64
+  %reasoning = scalar.constant 2 : i64
+  %ordinary = scalar.constant 0 : i64
+  %inside_reasoning = scalar.constant 1 : i64
+  %after_reasoning = scalar.constant 2 : i64
+  %active = scalar.constant 0 : i32
+  %streaming = scalar.cmpi eq, %phase, %active : i32
+  %bounded = scalar.assume %previous [range(%previous, 0, 9223372036854775807)] : i64
+  %start = index.cast %bounded : i64 to offset
+  %thinking = scalar.cmpi eq, %state, %inside_reasoning : i64
+  %spacing = scalar.cmpi eq, %state, %after_reasoning : i64
+  %length = buffer.length %response
+  %kind, %begin, %end, %next = scf.if %thinking -> (i64, offset, offset, i64) {
+    %stop = func.call @text.marker.find(%response, %start, %reason_end, %streaming) : (buffer, offset, buffer, i1) -> (offset)
+    %available = index.sub %length, %stop : offset
+    %marker_size = buffer.length %reason_end
+    %complete = index.cmp uge, %available, %marker_size : offset
+    %at_marker = index.cmp eq, %start, %stop : offset
+    %consume = scalar.andi %at_marker, %complete : i1
+    %no_bytes = index.constant 0 : offset
+    %used = scf.select %consume, %marker_size, %no_bytes : offset
+    %after = index.add %stop, %used : offset
+    %channel = scf.select %consume, %hidden, %reasoning : i64
+    %next_state = scf.select %consume, %after_reasoning, %state : i64
+    scf.yield %channel, %start, %after, %next_state : i64, offset, offset, i64
+  } else {
+    %begin = scf.if %spacing -> (offset) {
+      %text = func.call @text.ascii.trim_start(%response, %start, %length) : (buffer, offset, offset) -> (offset)
+      scf.yield %text : offset
+    } else {
+      scf.yield %start : offset
+    }
+    %stop = func.call @text.marker.find(%response, %begin, %tool_begin, %streaming) : (buffer, offset, buffer, i1) -> (offset)
+    %available = index.sub %length, %stop : offset
+    %marker_size = buffer.length %tool_begin
+    %complete = index.cmp uge, %available, %marker_size : offset
+    %emit, %skip = func.call @content_end(%response, %begin, %stop, %complete, %streaming, %separator) : (buffer, offset, offset, i1, i1, buffer) -> (offset, offset)
+    %has_text = index.cmp ne, %begin, %emit : offset
+    %has_separator = index.cmp ne, %emit, %skip : offset
+    %in_content = scalar.cmpi ne, %state, %after_reasoning : i64
+    %only_separator = index.cmp eq, %begin, %emit : offset
+    %hidden_separator = scalar.andi %only_separator, %has_separator : i1
+    %consume = scalar.andi %in_content, %hidden_separator : i1
+    %channel = scf.select %consume, %hidden, %content : i64
+    %after = scf.select %consume, %skip, %emit : offset
+    %resume = scalar.andi %spacing, %has_text : i1
+    %next_state = scf.select %resume, %ordinary, %state : i64
+    scf.yield %channel, %begin, %after, %next_state : i64, offset, offset, i64
+  }
+  %begin_bytes = index.cast %begin : offset to i64
+  %end_bytes = index.cast %end : offset to i64
+  func.return %kind, %begin_bytes, %end_bytes, %next : i64, i64, i64, i64
+}
+
+// Both spellings are fixed for checkpoints using this pair of tags. The
+// checkpoint supplies its exact separator before tool calls.
+func.def public inline @text.output.think_tool_call(%response: buffer, %previous: i64, %state: i64, %phase: i32, %separator: buffer) -> (i64, i64, i64, i64) {
+  %reason_end = buffer.constant utf8("</think>") : buffer
+  %tool_begin = buffer.constant utf8("<tool_call>") : buffer
+  %kind, %begin, %end, %next = func.call @text.output.tagged(%response, %previous, %state, %phase, %reason_end, %tool_begin, %separator) : (buffer, i64, i64, i32, buffer, buffer, buffer) -> (i64, i64, i64, i64)
+  func.return %kind, %begin, %end, %next : i64, i64, i64, i64
+}

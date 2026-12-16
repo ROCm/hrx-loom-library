@@ -1,9 +1,15 @@
 // Qwen3.8 text input encoding and exact upload planning.
-// The host supplies validated ownership events and first/continuation plans.
+// The host supplies validated first/continuation plans.
 // Retained control, metadata, and token buffers belong to model preparation.
 // Encoding mutates these host buffers before submission, allocates nothing,
 // and returns borrowed upload descriptors valid until queued transfers retire.
 // This unit never calls the runner or observes incomplete device feedback.
+
+func.decl readonly @text.plan.span(%count: index, %plan: view<[%count]x9xi32>, %record: index) -> (i32, i32, i32, i32, i32, i32, i32, i32)
+
+func.decl readonly @text.plan.first_span(%count: index, %plan: view<[%count]x9xi32>, %record: index) -> (i32)
+
+func.decl @text.plan.select_outputs(%capacity: index, %selections: view<[%capacity]xi32>, %identities: view<[%capacity]x2xi32>, %owner: i32, %position: i32, %begin: i32, %length: i32, %outputs: i32, %selected: i1, %verify: i1, %write_identity: i1) -> (i32)
 
 func.decl pure @qwen38.transfer_bytes() -> (offset)
 
@@ -27,37 +33,8 @@ func.decl @qwen38.speculation_choose(%state: buffer, %plan: buffer, %first_count
 
 func.decl @encode_media_plan(%plan: buffer, %inputs: buffer, %media_plan: buffer, %media_begin: index, %media_end: index, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer)
 
-// Ownership events provide {row, read_origin, write_origin, fork_position}.
-// The retained payload is source-owned; KV origins and unchanged rows survive.
-func.def public @text_encode_state_v2(%bindings: buffer, %count: i32, %origins: buffer) {
-  %origin = index.constant 0 : offset
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %length = index.cast %count : i32 to index
-  %origin_bytes = buffer.length %origins
-  %origin_length = index.cast %origin_bytes : offset to index
-  %record_length = index.constant 40 : index
-  %capacity = index.div %origin_length, %record_length : index
-  %records = buffer.view %bindings[%origin] : buffer -> view<[%length]x4xi64>
-  %rows = buffer.view %origins[%origin] : buffer -> view<[%capacity]x5xi64>
-  scf.for %i = [%c0 to %length step %c1] {
-    %row_word = view.load %records[%i, 0] : view<[%length]x4xi64> -> i64
-    %row_value = index.cast %row_word : i64 to index
-    %row = index.assume %row_value [range(%row_value, 0, 2147483647), lt(%row_value, %capacity)] : index
-    %read = view.load %records[%i, 1] : view<[%length]x4xi64> -> i64
-    %write = view.load %records[%i, 2] : view<[%length]x4xi64> -> i64
-    %position = view.load %records[%i, 3] : view<[%length]x4xi64> -> i64
-    view.store %read, %rows[%row, 0] : i64, view<[%capacity]x5xi64>
-    view.store %write, %rows[%row, 1] : i64, view<[%capacity]x5xi64>
-    view.store %position, %rows[%row, 3] : i64, view<[%capacity]x5xi64>
-  }
-  func.return
-}
-
-// Host plans carry {length, position, source_position, row, input_begin,
-// input_count, flags, output_credit, first_span}. Flags are SELECT=1 and
-// PROPOSE=2. The second plan follows the first cohort; known IDs form one
-// contiguous host stream. Six-word descriptors preserve source position and
+// The second plan follows the first cohort. Known IDs form one contiguous
+// host stream. Six-word descriptors preserve source position and
 // selected output independently; neither field steals bits from the other.
 func.def @encode_plan(%plan: buffer, %inputs: buffer, %count: index, %first: index, %metadata: buffer, %metadata_origin: offset, %tokens: buffer, %token_origin: offset, %record_origin: i32, %ordinary: i1, %target_width: i32, %neural_width: i32) -> (i32, i32) {
   %origin = index.constant 0 : offset
@@ -91,14 +68,7 @@ func.def @encode_plan(%plan: buffer, %inputs: buffer, %count: index, %first: ind
   %token_count, %output_count = scf.for %i = [%c0 to %span_count step %c1](%cursor = %zero32 : i32, %outputs = %zero32 : i32) -> (i32, i32) {
     %record_value = index.add %first, %i : index
     %record = index.assume %record_value [ge(%record_value, 0), lt(%record_value, %plan_capacity)] : index
-    %reserved_length = view.load %requests[%record, 0] : view<[%plan_capacity]x9xi32> -> i32
-    %position = view.load %requests[%record, 1] : view<[%plan_capacity]x9xi32> -> i32
-    %source_position = view.load %requests[%record, 2] : view<[%plan_capacity]x9xi32> -> i32
-    %row = view.load %requests[%record, 3] : view<[%plan_capacity]x9xi32> -> i32
-    %input_begin = view.load %requests[%record, 4] : view<[%plan_capacity]x9xi32> -> i32
-    %input_count = view.load %requests[%record, 5] : view<[%plan_capacity]x9xi32> -> i32
-    %flags = view.load %requests[%record, 6] : view<[%plan_capacity]x9xi32> -> i32
-    %credit = view.load %requests[%record, 7] : view<[%plan_capacity]x9xi32> -> i32
+    %reserved_length, %position, %source_position, %row, %input_begin, %input_count, %flags, %credit = func.call readonly @text.plan.span(%plan_capacity, %requests, %record) : (index, view<[%plan_capacity]x9xi32>, index) -> (i32, i32, i32, i32, i32, i32, i32, i32)
     %select_bits = scalar.andi %flags, %one32 : i32
     %selected = scalar.cmpi ne, %select_bits, %zero32 : i32
     %propose_bits = scalar.andi %flags, %two32 : i32
@@ -138,28 +108,8 @@ func.def @encode_plan(%plan: buffer, %inputs: buffer, %count: index, %first: ind
       buffer.fill %zero32, %tokens[%unknown_begin], %unknown_bytes : i32
     }
     %end = scalar.addi %cursor, %length : i32
-    %selected_count = scf.select %speculative, %length, %one32 : i32
-    %active_selections = scf.select %selected, %selected_count, %zero32 : i32
-    %bounded_selections = scalar.assume %active_selections [range(%active_selections, 0, 16)] : i32
-    %selection_count = index.cast %bounded_selections : i32 to index
-    %selection_first = scalar.subi %end, %active_selections : i32
-    scf.for %j = [%c0 to %selection_count step %c1] {
-      %j32 = index.cast %j : index to i32
-      %slot32 = scalar.addi %outputs, %j32 : i32
-      %slot_value = index.cast %slot32 : i32 to index
-      %slot = index.assume %slot_value [ge(%slot_value, 0), lt(%slot_value, %capacity)] : index
-      %token = scalar.addi %selection_first, %j32 : i32
-      view.store %token, %selections[%slot] : i32, view<[%capacity]xi32>
-      scf.if %primary {
-        %relative = scalar.subi %token, %cursor : i32
-        %input_position = scalar.addi %position, %relative : i32
-        %target_position = scalar.addi %input_position, %one32 : i32
-        %owner = index.cast %i : index to i32
-        view.store %owner, %identities[%slot, 0] : i32, view<[%capacity]x2xi32>
-        view.store %target_position, %identities[%slot, 1] : i32, view<[%capacity]x2xi32>
-      }
-    }
-    %next_outputs = scalar.addi %outputs, %active_selections : i32
+    %owner = index.cast %i : index to i32
+    %next_outputs = func.call @text.plan.select_outputs(%capacity, %selections, %identities, %owner, %position, %cursor, %length, %outputs, %selected, %speculative, %primary) : (index, view<[%capacity]xi32>, view<[%capacity]x2xi32>, i32, i32, i32, i32, i32, i1, i1, i1) -> (i32)
     scf.yield %end, %next_outputs : i32, i32
   }
   %header = buffer.view %metadata[%metadata_origin] : buffer -> view<3xi32>
@@ -227,7 +177,7 @@ func.def public @text_encode_epoch_v2(%control_state: buffer, %plan: buffer, %in
     %indices = buffer.view %metadata[%indices_origin] : buffer -> view<[%capacity]xi32>
     scf.for %i = [%c0 to %next step %c1] {
       %record = index.add %first, %i : index
-      %first_span = view.load %requests[%record, 8] : view<[%plan_count]x9xi32> -> i32
+      %first_span = func.call readonly @text.plan.first_span(%plan_count, %requests, %record) : (index, view<[%plan_count]x9xi32>, index) -> (i32)
       view.store %first_span, %indices[%i] : i32, view<[%capacity]xi32>
     }
     scf.yield %next_outputs, %next_tokens : i32, i32

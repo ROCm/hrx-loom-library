@@ -1,0 +1,189 @@
+config.decl @expert_test.tile_rows : %value: index where [range(%value, 1, 128), power_of_two(%value)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.decl pure @expert_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset)
+
+func.decl @quantized_finite_headers(%format: index, %width: index, %rows: index, %scale: f16, %minimum: f16, %weight: buffer)
+
+func.decl @quantized_sparse_input(%capacity: index, %count: index, %width: index, %input: buffer)
+
+func.decl @quantized_sparse_dot_arithmetic(%half_coefficients: i1, %format: index, %width: index, %input_row: index, %weight_row: index, %input: buffer, %weight: buffer) -> (f64)
+
+// The first five configurations exercise every gate/up and down format with a
+// full panel and a one-row tail. Two empty and two single-token configurations
+// also exercise both the epoch and the inactive output suffix.
+func.def public pure @expert_sample(%sample: index) -> (i1, index, index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c7 = index.constant 7 : index
+  %projection = index.rem %sample, %c5 : index
+  %format = index.rem %projection, %c4 : index
+  %q51 = index.cmp eq, %projection, %c1 : index
+  %q8_down = index.cmp eq, %projection, %c4 : index
+  %down = scalar.ori %q51, %q8_down : i1
+  %rows = config.get @expert_test.tile_rows : index
+  %tail = index.add %rows, %c1 : index
+  %full = index.cmp ult, %sample, %c5 : index
+  %single = index.cmp uge, %sample, %c7 : index
+  %edge = scf.select %single, %c1, %c0 : index
+  %active = scf.select %full, %tail, %edge : index
+  func.return %down, %format, %active : i1, index, index
+}
+
+// For each token the ten slots permute ten experts. Raw IDs, reversed full
+// records, and partial records encode exactly the same logical route set.
+// Both activation layouts retain NaNs in their inactive suffixes.
+func.def public @expert_projection_fixture(%sample: index, %selection: buffer, %epoch: buffer, %input: buffer, %weight: buffer, %up_weight: buffer, %tasks: buffer) {
+  %origin = index.constant 0 : offset
+  %case_word = index.cast %sample : index to i32
+  %case_view = buffer.view %selection[%origin] : buffer -> view<1xi32>
+  view.store %case_word, %case_view[0] : i32, view<1xi32>
+  %down, %format, %active_tokens = func.call pure @expert_sample(%sample) : (index) -> (i1, index, index)
+  %record_rows = config.get @expert_test.tile_rows : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c10 = index.constant 10 : index
+  %tokens = config.get @flash_next.token_count : index
+  %hidden = index.constant 640 : index
+  %model = index.constant 2560 : index
+  %width = scf.select %down, %hidden, %model : index
+  %features = scf.select %down, %model, %hidden : index
+  %route_count = index.mul %active_tokens, %c10 : index
+  %route_capacity = index.mul %tokens, %c10 : index
+  %count = scf.select %down, %route_count, %active_tokens : index
+  %capacity = scf.select %down, %route_capacity, %tokens : index
+  %weight_rows = index.mul %features, %c10 : index
+  // Non-power-of-two headers exercise original scale and affine-bias arithmetic.
+  %scale = scalar.constant 0.00125 : f16
+  %minimum = scalar.constant 0.00072999999999999996 : f16
+  func.call @quantized_finite_headers(%format, %width, %weight_rows, %scale, %minimum, %weight) : (index, index, index, f16, f16, buffer)
+  %is_gate = scalar.constant false : i1
+  %gate = scalar.cmpi eq, %down, %is_gate : i1
+  scf.if %gate {
+    func.call @quantized_finite_headers(%format, %width, %weight_rows, %scale, %minimum, %up_weight) : (index, index, index, f16, f16, buffer)
+  }
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %live_word = index.cast %active_tokens : index to i32
+  view.store %live_word, %header[0] : i32, view<3xi32>
+  %raw = index.cmp eq, %record_rows, %c1 : index
+  scf.if %raw {
+    %ids = buffer.view %tasks[%origin] : buffer -> view<[%tokens]x10xi32>
+    %c3 = index.constant 3 : index
+    scf.for %token = [%c0 to %active_tokens step %c1] {
+      scf.for %slot = [%c0 to %c10 step %c1] {
+        %key = index.madd %slot, %c3, %token : index
+        %expert = index.rem %key, %c10 : index
+        %id = index.cast %expert : index to i32
+        view.store %id, %ids[%token, %slot] : i32, view<[%tokens]x10xi32>
+      }
+    }
+  } else {
+    %padding = index.sub %record_rows, %c1 : index
+    %rounded = index.add %active_tokens, %padding : index
+    %panels = index.div %rounded, %record_rows : index
+    %total = index.mul %panels, %c10 : index
+    %count_word = index.cast %total : index to i32
+    %directory = buffer.view %tasks[%origin] : buffer -> view<1xi32>
+    view.store %count_word, %directory[0] : i32, view<1xi32>
+    %record_origin = index.constant 4 : offset
+    %record_capacity, %fields, %record_bytes = func.call pure @expert_record_extent(%tokens, %record_rows) : (index, index) -> (index, index, offset)
+    %records = buffer.view %tasks[%record_origin] : buffer -> view<[%record_capacity]x[%fields]xi32>
+    %c2 = index.constant 2 : index
+    %c7 = index.constant 7 : index
+    %padding_word = scalar.constant 0 : i32
+    scf.for %expert = [%c0 to %c10 step %c1] {
+      %expert_word = index.cast %expert : index to i32
+      scf.for %panel = [%c0 to %panels step %c1] {
+        %record = index.madd %expert, %panels, %panel : index
+        %begin = index.mul %panel, %record_rows : index
+        %limit = index.add %begin, %record_rows : index
+        %end = index.min %limit, %active_tokens : index
+        %live = index.sub %end, %begin : index
+        %word = index.cast %live : index to i32
+        view.store %expert_word, %records[%record, 0] : i32, view<[%record_capacity]x[%fields]xi32>
+        view.store %word, %records[%record, 1] : i32, view<[%record_capacity]x[%fields]xi32>
+        %last = index.sub %end, %c1 : index
+        scf.for %ordinal = [%c0 to %record_rows step %c1] {
+          %valid = index.cmp ult, %ordinal, %live : index
+          %route_word = scf.if %valid -> (i32) {
+            %token = index.sub %last, %ordinal : index
+            // Invert expert = (3 * slot + token) modulo ten.
+            %phase = index.rem %token, %c10 : index
+            %biased = index.add %expert, %c10 : index
+            %delta = index.sub %biased, %phase : index
+            %key = index.mul %delta, %c7 : index
+            %slot = index.rem %key, %c10 : index
+            %route = index.madd %token, %c10, %slot : index
+            %id = index.cast %route : index to i32
+            scf.yield %id : i32
+          } else {
+            scf.yield %padding_word : i32
+          }
+          %field = index.add %ordinal, %c2 : index
+          view.store %route_word, %records[%record, %field] : i32, view<[%record_capacity]x[%fields]xi32>
+        }
+      }
+    }
+  }
+  func.call @quantized_sparse_input(%capacity, %count, %width, %input) : (index, index, index, buffer)
+  func.return
+}
+
+// Original route identity determines the expected expert and activation row;
+// the oracle uses neither the packed IDs nor the epoch header.
+// The 128-row path reconstructs F16 coefficients. All others retain original
+// scales. Each uses independent scalar decoding and F64 accumulation.
+func.def public @expert_projection_reference(%selection: buffer, %epoch: buffer, %input: buffer, %tasks: buffer, %weight: buffer, %up_weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %case_view = buffer.view %selection[%origin] : buffer -> view<1xi32>
+  %case_word = view.load %case_view[0] : view<1xi32> -> i32
+  %sample = index.cast %case_word : i32 to index
+  %down, %format, %active_tokens = func.call pure @expert_sample(%sample) : (index) -> (i1, index, index)
+  %record_rows = config.get @expert_test.tile_rows : index
+  %wide_rows = index.constant 128 : index
+  %half_coefficients = index.cmp eq, %record_rows, %wide_rows : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c10 = index.constant 10 : index
+  %tokens = config.get @flash_next.token_count : index
+  %count = index.mul %active_tokens, %c10 : index
+  %route_capacity = index.mul %tokens, %c10 : index
+  %hidden = index.constant 640 : index
+  %model = index.constant 2560 : index
+  %width = scf.select %down, %hidden, %model : index
+  %features = scf.select %down, %model, %hidden : index
+  %outputs = buffer.view %output[%origin] : buffer -> view<[%route_capacity]x[%features]xbf16>
+  %one_float = scalar.constant 1.0 : f32
+  scf.for %route = [%c0 to %count step %c1] {
+    %slot = index.rem %route, %c10 : index
+    %token = index.div %route, %c10 : index
+    %c3 = index.constant 3 : index
+    %key = index.madd %slot, %c3, %token : index
+    %expert = index.rem %key, %c10 : index
+    %input_row = scf.select %down, %route, %token : index
+    scf.for %channel = [%c0 to %features step %c1] {
+      %weight_row = index.madd %expert, %features, %channel : index
+      %sum = func.call @quantized_sparse_dot_arithmetic(%half_coefficients, %format, %width, %input_row, %weight_row, %input, %weight) : (i1, index, index, index, index, buffer, buffer) -> (f64)
+      %value = scf.if %down -> (f32) {
+        %rounded = scalar.fptrunc %sum : f64 to f32
+        scf.yield %rounded : f32
+      } else {
+        %up_sum = func.call @quantized_sparse_dot_arithmetic(%half_coefficients, %format, %width, %input_row, %weight_row, %input, %up_weight) : (i1, index, index, index, index, buffer, buffer) -> (f64)
+        %gate = scalar.fptrunc %sum : f64 to f32
+        %up = scalar.fptrunc %up_sum : f64 to f32
+        %negative = scalar.negf %gate : f32
+        %exponential = scalar.expf<afn> %negative : f32
+        %denominator = scalar.addf %one_float, %exponential : f32
+        %silu = scalar.divf %gate, %denominator : f32
+        %product = scalar.mulf %silu, %up : f32
+        scf.yield %product : f32
+      }
+      %packed = scalar.fptrunc %value : f32 to bf16
+      view.store %packed, %outputs[%route, %channel] : bf16, view<[%route_capacity]x[%features]xbf16>
+    }
+  }
+  func.return
+}

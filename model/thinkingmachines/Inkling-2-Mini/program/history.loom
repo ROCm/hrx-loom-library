@@ -1,0 +1,90 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Full attention keeps BF16 precision unless a model instance opts into
+// smaller shared pages. The same setting controls the VM forecast and GPU kernels.
+config.def @inkling.attention.history.compact = false : i1
+
+config.decl @inkling.epoch.lookahead : i32
+
+// A four-tap convolution needs three prior rows. Tentative successors must
+// survive alongside those rows until their span is committed.
+func.def pure inline @convolution_shape(%lookahead: i32) -> (i32, i32) {
+  %prior = scalar.constant 3 : i32
+  %rows = scalar.addi %prior, %lookahead : i32
+  %channels = scalar.constant 6656 : i32
+  func.return %rows, %channels : i32, i32
+}
+
+// Each target visit owns convolution history. Its sliding K/V window and
+// the shared full-attention pages are measured in 16-bit words.
+func.def pure inline @kv_shape(%lookahead: i32) -> (i32, i32, i32, i1) {
+  %visits = scalar.constant 48 : i32
+  %rows, %channels = func.call pure @convolution_shape(%lookahead) : (i32) -> (i32, i32)
+  %rows_all_visits = scalar.muli %visits, %rows : i32
+  %window_origin = scalar.muli %rows_all_visits, %channels : i32
+  %window = scalar.constant 1024 : i32
+  %window_positions = scalar.addi %window, %lookahead : i32
+  // Each full target head stores 128 keys and 128 values. Compact heads
+  // add an FP16 key scale per position. The full draft layer retains BF16.
+  %target_heads = scalar.constant 64 : i32
+  %compact = config.get @inkling.attention.history.compact : i1
+  %byte_head = scalar.constant 129 : i32
+  %bf16_head = scalar.constant 256 : i32
+  %head_words = scf.select %compact, %byte_head, %bf16_head : i32
+  %c0 = scalar.constant 0 : i32
+  %drafting = scalar.cmpi ne, %lookahead, %c0 : i32
+  %draft_head = scalar.constant 2048 : i32
+  %draft_words = scf.select %drafting, %draft_head, %c0 : i32
+  %target_words = scalar.muli %target_heads, %head_words : i32
+  %token_stride = scalar.addi %target_words, %draft_words : i32
+  func.return %token_stride, %window_origin, %window_positions, %compact : i32, i32, i32, i1
+}
+
+// Kernel callers consume the same shapes as the VM allocation forecast.
+func.def public pure inline @inkling_target_convolution_geometry() -> (i32, i32) {
+  %lookahead = config.get @inkling.epoch.lookahead : i32
+  %rows, %channels = func.call pure @convolution_shape(%lookahead) : (i32) -> (i32, i32)
+  func.return %rows, %channels : i32, i32
+}
+
+func.def public pure inline @inkling_target_kv_geometry() -> (i32, i32, i32, i1) {
+  %lookahead = config.get @inkling.epoch.lookahead : i32
+  %stride, %origin, %window, %compact = func.call pure @kv_shape(%lookahead) : (i32) -> (i32, i32, i32, i1)
+  func.return %stride, %origin, %window, %compact : i32, i32, i32, i1
+}
+
+// Offsets and pitches are 16-bit words. Eight full target visits precede
+// the full draft layer in every page. Each endpoint holds convolution taps,
+// forty sliding target visits, two sliding draft layers, and recurrent anchors.
+func.def public pure inline @inkling_history_geometry(%lookahead: i32) -> (i32, i32, i32, i32) {
+  %token_stride, %convolution, %window_positions, %compact = func.call pure @kv_shape(%lookahead) : (i32) -> (i32, i32, i32, i1)
+  %kv_words = scalar.constant 2048 : i32
+  %window_words = scalar.muli %window_positions, %kv_words : i32
+  %target_windows = scalar.constant 40 : i32
+  %target_words = scalar.muli %target_windows, %window_words : i32
+  %first_draft = scalar.addi %convolution, %target_words : i32
+  %second_draft = scalar.addi %first_draft, %window_words : i32
+  %anchors = scalar.addi %second_draft, %window_words : i32
+  func.return %token_stride, %first_draft, %second_draft, %anchors : i32, i32, i32, i32
+}
+
+// The trained drafter alternates sliding, full, sliding. Its full layer
+// occupies the tail of each page after all the target K/V head planes.
+// Sliding fields are relative to a private endpoint.
+func.def public pure inline @inkling_draft_history_layout(%layer: index) -> (i1, i32, i32) {
+  %lookahead = config.get @inkling.epoch.lookahead : i32
+  %token_stride, %first, %second, %anchors = func.call pure @inkling_history_geometry(%lookahead) : (i32) -> (i32, i32, i32, i32)
+  %middle = index.constant 1 : index
+  %paged = index.cmp eq, %layer, %middle : index
+  %last = index.cmp ugt, %layer, %middle : index
+  %kv_words = scalar.constant 2048 : i32
+  %target_words_per_position = scalar.subi %token_stride, %kv_words : i32
+  %page_positions = scalar.constant 16 : i32
+  %full_field = scalar.muli %target_words_per_position, %page_positions : i32
+  %window_field = scf.select %last, %second, %first : i32
+  %field = scf.select %paged, %full_field, %window_field : i32
+  %head_pair = scalar.constant 256 : i32
+  %stride = scf.select %paged, %token_stride, %head_pair : i32
+  func.return %paged, %field, %stride : i1, i32, i32
+}

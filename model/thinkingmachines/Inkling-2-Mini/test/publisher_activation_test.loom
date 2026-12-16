@@ -1,0 +1,150 @@
+config.def @test.nvfp4 = false : i1
+
+config.def @test.middle = false : i1
+
+kernel.decl @inkling_publisher_nvfp4_pack_hidden(%tokens: i32, %units: i32) launch(%epoch: buffer, %input: buffer, %out: buffer)
+
+kernel.decl @inkling_publisher_nvfp4_pack_middle(%tokens: i32, %units: i32) launch(%epoch: buffer, %input: buffer, %out: buffer)
+
+kernel.decl @inkling_publisher_mxfp8_round_hidden(%tokens: i32, %units: i32) launch(%epoch: buffer, %input: buffer, %out: buffer)
+
+kernel.decl @inkling_publisher_mxfp8_round_middle(%tokens: i32, %units: i32) launch(%epoch: buffer, %input: buffer, %out: buffer)
+
+command.def @prepare_rows() launch(%epoch: buffer, %input: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  %tokens = view.load %header[0] : view<1xi32> -> i32
+  // One unit forces the sixteen routed rows to span two grid iterations.
+  %unit = scalar.constant 1 : i32
+  %nv = config.get @test.nvfp4 : i1
+  %middle = config.get @test.middle : i1
+  scf.if %nv {
+    scf.if %middle {
+      kernel.launch @inkling_publisher_nvfp4_pack_middle[%tokens, %unit](%epoch, %input, %out) : [i32, i32](buffer, buffer, buffer)
+    } else {
+      kernel.launch @inkling_publisher_nvfp4_pack_hidden[%tokens, %unit](%epoch, %input, %out) : [i32, i32](buffer, buffer, buffer)
+    }
+  } else {
+    scf.if %middle {
+      kernel.launch @inkling_publisher_mxfp8_round_middle[%tokens, %unit](%epoch, %input, %out) : [i32, i32](buffer, buffer, buffer)
+    } else {
+      kernel.launch @inkling_publisher_mxfp8_round_hidden[%tokens, %unit](%epoch, %input, %out) : [i32, i32](buffer, buffer, buffer)
+    }
+  }
+  command.return
+}
+
+func.def @prepare_inputs(%trial: index, %epoch: buffer, %input: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  %count = vector.constanti [0, 2] : vector<2xi32>
+  %tokens = vector.extract %count[%trial] : vector<2xi32> -> i32
+  view.store %tokens, %header[0] : i32, view<1xi32>
+  %values = buffer.view %input[%origin] : buffer -> view<20736xbf16>
+  %c0 = index.constant 0 : index
+  %packet = index.constant 32 : index
+  %middle = config.get @test.middle : i1
+  %hidden_width = index.constant 2304 : index
+  %middle_width = index.constant 1152 : index
+  %width = scf.select %middle, %middle_width, %hidden_width : index
+  %clear = vector.splatf 0.0 : vector<32xbf16>
+  scf.for %column = [%c0 to %width step %packet] {
+    vector.store %clear, %values[%column] : vector<32xbf16>, view<20736xbf16>
+  }
+  %nv = config.get @test.nvfp4 : i1
+  %true = scalar.constant true : i1
+  %mxfp8 = scalar.xori %nv, %true : i1
+  scf.if %mxfp8 {
+    // In the second 32-lane block, BF16 bit patterns 1 through 127
+    // are subnormal. The peak is the smallest normal BF16.
+    %input_bits = buffer.view %input[%origin] : buffer -> view<20736xi16>
+    %tiny = vector.constanti [-32768, 1, 17, 19, 31, 33, -32641, 128] : vector<8xi16>
+    vector.store %tiny, %input_bits[%packet] : vector<8xi16>, view<20736xi16>
+  }
+  func.return
+}
+
+// Row zero exercises zero and BF16 subnormal blocks. The other rows repeat -10 through 21. Searching
+// the E2M1 and E4M3 grids picks the six-based scale for the negative half
+// and the four-based scale for the positive half. MX rounds the same 32
+// values with one power-of-two scale and ties-to-even at 17, 19, and 21.
+func.def @reference(%epoch: buffer, %input: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  %word = view.load %header[0] : view<1xi32> -> i32
+  %raw_tokens = index.cast %word : i32 to index
+  %tokens = index.assume %raw_tokens [range(%raw_tokens, 0, 2)] : index
+  %nv = config.get @test.nvfp4 : i1
+  %middle = config.get @test.middle : i1
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %words_per_pair = index.constant 6 : index
+  %choices_per_token = index.constant 8 : index
+  %channels = index.constant 32 : index
+  %choices = scf.select %middle, %choices_per_token, %c1 : index
+  %rows = index.mul %tokens, %choices : index
+  %hidden_blocks = index.constant 72 : index
+  %middle_blocks = index.constant 36 : index
+  %blocks = scf.select %middle, %middle_blocks, %hidden_blocks : index
+  %words = buffer.view %out[%origin] : buffer -> view<10368xi32>
+  %values = buffer.view %out[%origin] : buffer -> view<20736xbf16>
+  %input_values = buffer.view %input[%origin] : buffer -> view<20736xbf16>
+  %width = index.mul %blocks, %channels : index
+  %bf16_origin = scalar.constant 0.0 : bf16
+  %packed = vector.constanti [-857805057, 1413615770, 111, 1145320242, 1717917013, 124] : vector<6xi32>
+  %empty_words = vector.splati 0 : vector<6xi32>
+  %rounded = vector.constantf [-10.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 16.0, 18.0, 20.0, 20.0, 20.0] : vector<32xbf16>
+  %empty_values = vector.splatf 0.0 : vector<32xbf16>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %row_begin = index.mul %row, %width : index
+    %first_value = view.load %input_values[%row_begin] : view<20736xbf16> -> bf16
+    %empty = scalar.cmpf oeq, %first_value, %bf16_origin : bf16
+    scf.if %nv {
+      %payload = index.mul %blocks, %words_per_pair : index
+      %stride = index.add %payload, %c1 : index
+      %base = index.mul %row, %stride : index
+      %empty_peak = scalar.constant 0 : i32
+      %peak_bits = scalar.constant 1101529088 : i32
+      %peak = scf.select %empty, %empty_peak, %peak_bits : i32
+      view.store %peak, %words[%base] : i32, view<10368xi32>
+      %first = index.add %base, %c1 : index
+      %codes = scf.select %empty, %empty_words, %packed : vector<6xi32>
+      scf.for %block = [%c0 to %blocks step %c1] {
+        %offset = index.mul %block, %words_per_pair : index
+        %at = index.add %first, %offset : index
+        vector.store %codes, %words[%at] : vector<6xi32>, view<10368xi32>
+      }
+    } else {
+      %first = index.mul %row, %blocks : index
+      %data = scf.select %empty, %empty_values, %rounded : vector<32xbf16>
+      scf.for %block = [%c0 to %blocks step %c1] {
+        %ordinal = index.add %first, %block : index
+        %at = index.mul %ordinal, %channels : index
+        vector.store %data, %values[%at] : vector<32xbf16>, view<20736xbf16>
+      }
+    }
+  }
+  %true = scalar.constant true : i1
+  %mxfp8 = scalar.xori %nv, %true : i1
+  %live = index.cmp ugt, %rows, %c0 : index
+  %tiny_block = scalar.andi %mxfp8, %live : i1
+  scf.if %tiny_block {
+    %output_bits = buffer.view %out[%origin] : buffer -> view<20736xi16>
+    %tiny = vector.constanti [-32768, 1, 16, 20, 32, 32, -32640, 128] : vector<8xi16>
+    vector.store %tiny, %output_bits[%channels] : vector<8xi16>, view<20736xi16>
+  }
+  func.return
+}
+
+check.scenario public @publisher_activation {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    %input = check.generate.iota offset(-10.0) step(1.0) period(32) : tensor<20736xbf16>
+    %out = check.generate.fill value(-77) : tensor<10368xi32>
+    check.generate<@prepare_inputs>(%trial, %epoch, %input) : (index, tensor<1xi32>, tensor<20736xbf16>) -> ()
+    check.compare<@prepare_rows, @reference>(%epoch, %input, %out) : (tensor<1xi32>, tensor<20736xbf16>, tensor<10368xi32>) -> () {
+      check.expect.bitwise actual(%out) expected(%out) : tensor<10368xi32>
+    }
+  }
+  check.return
+}

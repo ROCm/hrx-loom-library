@@ -6,11 +6,13 @@ func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: in
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
-amdgpu.target<gfx11-generic> @flash_next_projection_wave32 {subgroup_size = 32}
+func.decl @flash_next_row_team32() -> (index, index)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
 
 func.decl @flash_next_q8_projection_partial(%prepared: i1, %width: index, %group_size: index, %batch_size: index, %first: index, %end: index, %row: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<[%group_size]xf32>)
+
+func.decl @projection_store_panel_bf16(%panel: index, %rows: index, %columns: index, %first: index, %column: index, %partial: vector<[%panel]xf32>, %output: buffer)
 
 // Larger reserved cohorts reuse each decoded block across eight tokens.
 func.def pure inline @flash_next_q8_dot_batch_size(%capacity: index) -> (index) {
@@ -24,7 +26,7 @@ func.def pure inline @flash_next_q8_dot_batch_size(%capacity: index) -> (index) 
 // A subgroup contracts one output column across a packed token panel.
 // Four-token panels cover small capacities; larger reservations reuse each
 // decoded block across eight tokens. Every token keeps its reduction order.
-kernel.def target(@flash_next_projection_wave32) @flash_next_linear_q8(%workload_count: index, %output_width: index) {
+kernel.def @flash_next_linear_q8(%workload_count: index, %output_width: index) {
   %capacity = config.get @flash_next.token_count : index
   %count = index.assume %workload_count [range(%workload_count, 0, %capacity)] : index
   %outputs = index.assume %output_width [range(%output_width, 4, 262144), multiple_of(%output_width, 4)] : index
@@ -35,7 +37,8 @@ kernel.def target(@flash_next_projection_wave32) @flash_next_linear_q8(%workload
   %rounding = index.sub %batch_size, %unit : index
   %padded = index.add %count, %rounding : index
   %batches = index.div %padded, %batch_size : index
-  %threads = index.constant 128 : index
+  %lanes = target.subgroup.size : index
+  %threads = index.mul %c4, %lanes : index
   %c1 = index.constant 1 : index
   kernel.launch.config workgroups(%groups, %batches, %c1) workgroup_size(%threads, %c1, %c1) : index
 } launch(%split_scales: i1, %input_width: index, %output_width: index, %span_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
@@ -53,28 +56,12 @@ kernel.def target(@flash_next_projection_wave32) @flash_next_linear_q8(%workload
     %group = kernel.workgroup.id<x> : index
     %wave = kernel.subgroup.id : index
     %lane = kernel.subgroup.lane.id : index
-    %c1 = index.constant 1 : index
-    %stride = index.constant 32 : index
-    %c0 = index.constant 0 : index
+    %stride = kernel.subgroup.size : index
     %row = index.madd %group, %c4, %wave : index
     %valid = index.cmp ult, %row, %outputs : index
     scf.if %valid {
       %partial = func.call @flash_next_q8_projection_partial(%split_scales, %inputs, %batch_size, %batch_size, %first, %end, %row, %lane, %stride, %input, %weight) : (i1, index, index, index, index, index, index, index, index, buffer, buffer) -> (vector<[%batch_size]xf32>)
-      %sums = kernel.subgroup.reduce<addf> %partial : vector<[%batch_size]xf32>
-      %leader = index.cmp eq, %lane, %c0 : index
-      scf.if %leader {
-        %origin = index.constant 0 : offset
-        %view = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%outputs]xbf16>
-        scf.for %ordinal = [%c0 to %batch_size step %c1] unroll schedule(linear) {
-          %token = index.add %first, %ordinal : index
-          %live = index.cmp ult, %token, %end : index
-          scf.if %live {
-            %sum = vector.extract %sums[%ordinal] : vector<[%batch_size]xf32> -> f32
-            %packed = scalar.fptrunc %sum : f32 to bf16
-            view.store %packed, %view[%token, %row] : bf16, view<[%tokens]x[%outputs]xbf16>
-          }
-        }
-      }
+      func.call @projection_store_panel_bf16(%batch_size, %end, %outputs, %first, %row, %partial, %output) : (index, index, index, index, index, vector<[%batch_size]xf32>, buffer)
     }
   }
   kernel.return
@@ -89,15 +76,14 @@ func.def inline @flash_next_alpha_beta_panels(%capacity: index, %span_arg: buffe
   %group = kernel.workgroup.id<x> : index
   %panel = kernel.workgroup.id<y> : index
   %workers = kernel.workgroup.count<y> : index
-  %wave = kernel.subgroup.id : index
-  %lane = kernel.subgroup.lane.id : index
+  %team, %lane = func.call @flash_next_row_team32() : () -> (index, index)
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %width = index.constant 2560 : index
   %channel_step = index.constant 256 : index
-  %head = index.madd %group, %c4, %wave : index
+  %head = index.madd %group, %c4, %team : index
   %first_channel = index.mul %lane, %c8 : index
   %first_token = index.mul %panel, %c4 : index
   %token_step = index.mul %workers, %c4 : index
@@ -143,8 +129,8 @@ func.def inline @flash_next_alpha_beta_panels(%capacity: index, %span_arg: buffe
         %beta_row = vector.extract %beta_partial[%ordinal] : vector<4x8xf32> -> vector<8xf32>
         %alpha_lane = vector.reduce<addf> %alpha_row, %c0_f32 : vector<8xf32>, f32
         %beta_lane = vector.reduce<addf> %beta_row, %c0_f32 : vector<8xf32>, f32
-        %alpha_result = kernel.subgroup.reduce<addf> %alpha_lane : f32
-        %beta_result = kernel.subgroup.reduce<addf> %beta_lane : f32
+        %alpha_result = kernel.subgroup.reduce<addf> %alpha_lane {cluster_size = 32} : f32
+        %beta_result = kernel.subgroup.reduce<addf> %beta_lane {cluster_size = 32} : f32
         scf.if %leader {
           view.store %alpha_result, %alpha_view[%token, %head] : f32, view<[%capacity]x48xf32>
           view.store %beta_result, %beta_view[%token, %head] : f32, view<[%capacity]x48xf32>
@@ -155,8 +141,8 @@ func.def inline @flash_next_alpha_beta_panels(%capacity: index, %span_arg: buffe
   func.return
 }
 
-// One wave owns both F32 coefficients for one head and token.
-kernel.def target(@flash_next_projection_wave32) @gdn_alpha_beta_dot(%active_rows: index) {
+// One 32-lane team owns both F32 coefficients for one head and token.
+kernel.def @gdn_alpha_beta_dot(%active_rows: index) {
   %rows = index.constant 12 : index
   %c1 = index.constant 1 : index
   %threads = index.constant 128 : index
@@ -169,14 +155,13 @@ kernel.def target(@flash_next_projection_wave32) @gdn_alpha_beta_dot(%active_row
   %active = index.cmp ult, %token, %end : index
   scf.if %active {
     %group = kernel.workgroup.id<x> : index
-    %wave = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
+    %team, %lane = func.call @flash_next_row_team32() : () -> (index, index)
     %c0_index = index.constant 0 : index
     %c4 = index.constant 4 : index
     %c8 = index.constant 8 : index
     %stride = index.constant 256 : index
     %width = index.constant 2560 : index
-    %head = index.madd %group, %c4, %wave : index
+    %head = index.madd %group, %c4, %team : index
     %first = index.mul %lane, %c8 : index
     %origin = index.constant 0 : offset
     %input_view = buffer.view %input[%origin] : buffer -> view<[%tokens]x2560xbf16>
@@ -197,8 +182,8 @@ kernel.def target(@flash_next_projection_wave32) @gdn_alpha_beta_dot(%active_row
     }
     %alpha_lane = vector.reduce<addf> %alpha_partial, %c0 : vector<8xf32>, f32
     %beta_lane = vector.reduce<addf> %beta_partial, %c0 : vector<8xf32>, f32
-    %alpha_result = kernel.subgroup.reduce<addf> %alpha_lane : f32
-    %beta_result = kernel.subgroup.reduce<addf> %beta_lane : f32
+    %alpha_result = kernel.subgroup.reduce<addf> %alpha_lane {cluster_size = 32} : f32
+    %beta_result = kernel.subgroup.reduce<addf> %beta_lane {cluster_size = 32} : f32
     %leader = index.cmp eq, %lane, %c0_index : index
     scf.if %leader {
       view.store %alpha_result, %alpha_view[%token, %head] : f32, view<[%tokens]x48xf32>
@@ -209,7 +194,7 @@ kernel.def target(@flash_next_projection_wave32) @gdn_alpha_beta_dot(%active_row
 }
 
 // Each workgroup reuses the coefficients over a four-token panel.
-kernel.def target(@flash_next_projection_wave32) @gdn_alpha_beta_panels(%active_rows: index) {
+kernel.def @gdn_alpha_beta_panels(%active_rows: index) {
   %rows = index.constant 12 : index
   %tile = index.constant 4 : index
   %tail = index.constant 3 : index

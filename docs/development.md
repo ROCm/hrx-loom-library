@@ -134,8 +134,11 @@ combined. Native `--config=asan` instruments tools built from HRX source;
 programs. An installed SDK retains its own native instrumentation. Additional
 sanitizer execution profiles are rejected by the library rules.
 
-Large regressions live in `_stress.loom` sources with `manual` and `stress`
-tags. Select their labels explicitly to run them with or without a sanitizer.
+Larger workloads carry the `manual` and `stress` tags. A stress suite can
+select new configurations of an existing test with
+`module = ":<test_name>_module"`. Both suites then execute the same linked
+program and oracle. A workload with its own source uses `_stress.loom`.
+Select stress labels explicitly to run them with or without a sanitizer.
 The `stress` tag allows a scheduled runner to discover this set; Bazel's
 wildcard expansion excludes manual targets even with `--test_tag_filters=stress`.
 Correctness runs execute scenarios once. Their benchmark declarations remain
@@ -365,17 +368,21 @@ those immutable records.
 
 ### Inspect compiler evidence
 
-Cross-compile the module closure and retain a detailed report as an
-optimization baseline:
+Link the quantization kernel with its format motif, then compile the linked
+kernel for the target and save its report. Linking resolves the template that
+the kernel applies to each quantization group.
 
 ```shell
-LOOM_COMPILE_TOOL="@loom_sdk//:loom-compile"
 LOOM_REPORT_TOOL="@loom_sdk//:loom-compile-report"
+ROOT=ggml_quantize_q8_1_x4_f32
 
-bazelisk run --config=opt "$LOOM_COMPILE_TOOL" -- \
+bazelisk run --config=opt @loom_sdk//:loom-link -- \
   "$LOOM_MODULE" \
   --library="$LOOM_LIBRARY" \
-  --root=@ggml_quantize_q8_1_x4_f32 \
+  --root="$ROOT" --to=bc --output=/tmp/q8_1_x4_f32.linked.loombc
+
+bazelisk run --config=opt @loom_sdk//:loom-compile -- \
+  /tmp/q8_1_x4_f32.linked.loombc --root="$ROOT" \
   --format=amdgpu-hsaco \
   --target=amdgpu:gfx11-generic \
   --compile-report=details \

@@ -1,0 +1,54 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @attention.query_lane_channel(%lane: index, %elements: index) -> (index)
+
+template.decl @attention.pack_query_f32(%steps: index, %elements: index, %rows: index, %heads: index, %queries: view<[%rows]x[%heads]x[%steps]x16xf32>, %row: index, %head: index, %channel: index) -> (vector<[%steps]x[%elements]xf16>)
+
+template.decl @attention.prefill.paged_f16.mapped(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %slots: index, %heads: index, %head: index, %keys: view<[%slots]x[%heads]x[%width]xf16>, %values: view<[%slots]x[%heads]x[%width]xf16>, %page_size: index, %page_stride: index, %page_count: index, %pages: view<[%page_count]xi32>, %queries: vector<[%steps]x[%elements]xf16>, %begin: index, %end: index, %query_position: i32, %first_query: i32, %last_query: i32, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+
+// Each workgroup attends over the same 16 consecutive logical query positions
+// and one KV head. The caller selects a packed F32 row for each lane and a
+// query head for each group of cooperating waves. Its page table maps logical
+// pages onto contiguous physical pages in [layer, K/V, slot, KV head, channel]
+// F16 storage. last_key is inclusive. history is the maximum lookback in keys.
+//
+// Each wave owns steps * 16 channels of a head. Adjacent waves supply the
+// other partitions. The result contains the online peak and mass, followed by
+// this wave's unnormalized value fragments in channel order.
+template.decl @attention.prefill.planar_f32(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %rows: index, %query_heads: index, %queries: buffer, %row: index, %head: index, %slots: index, %kv_heads: index, %cache: buffer, %layer: index, %kv: index, %page_size: index, %page_count: index, %pages: view<[%page_count]xi32>, %first_query: i32, %last_key: index, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>)
+
+template.def<@attention.prefill.planar_f32> device requires [#target.subgroup.size<32>] @attention_prefill_planar_f32(%key_tiles: index, %separate_prefix: i1, %extend_probability_range: i1, %steps: index, %elements: index, %packet: index, %width: index, %rows: index, %query_heads: index, %queries: buffer, %row: index, %head: index, %slots: index, %kv_heads: index, %cache: buffer, %layer: index, %kv: index, %page_size: index, %page_count: index, %pages: view<[%page_count]xi32>, %first_query: i32, %last_key: index, %history: i32, %scale: f32) -> (f32, f32, vector<[%steps]x8xf32>) where [gt(%steps, 0)] {
+  %c0 = index.constant 0 : offset
+  %c2 = index.constant 2 : index
+  %tile = index.constant 16 : index
+  %part_width = index.mul %steps, %tile : index
+  %parts = index.div %width, %part_width : index
+  %wave = kernel.subgroup.id : index
+  %part = index.rem %wave, %parts : index
+  %slices = index.mul %query_heads, %parts : index
+  %slice = index.madd %head, %parts, %part : index
+  %q = buffer.view %queries[%c0] : buffer -> view<[%rows]x[%slices]x[%steps]x16xf32>
+  %lane = kernel.subgroup.lane.id : index
+  %channel = func.call pure @attention.query_lane_channel(%lane, %elements) : (index, index) -> (index)
+  %bank = template.apply<@attention.pack_query_f32>(%steps, %elements, %rows, %slices, %q, %row, %slice, %channel) : (index, index, index, index, view<[%rows]x[%slices]x[%steps]x16xf32>, index, index, index) -> (vector<[%steps]x[%elements]xf16>)
+
+  %half_bytes = index.constant 2 : offset
+  %head_bytes = index.scale %width, %half_bytes : index, offset -> offset
+  %slot_bytes = index.scale %kv_heads, %head_bytes : index, offset -> offset
+  %plane_bytes = index.scale %slots, %slot_bytes : index, offset -> offset
+  %key_plane = index.mul %layer, %c2 : index
+  %key_origin = index.scale %key_plane, %plane_bytes : index, offset -> offset
+  %value_origin = index.add %key_origin, %plane_bytes : offset
+  %keys = buffer.view %cache[%key_origin] : buffer -> view<[%slots]x[%kv_heads]x[%width]xf16>
+  %values = buffer.view %cache[%value_origin] : buffer -> view<[%slots]x[%kv_heads]x[%width]xf16>
+
+  %c0_i = scalar.constant 0 : i32
+  %tail = scalar.constant 15 : i32
+  %difference = scalar.subi %first_query, %history : i32
+  %first_key = scalar.maxsi %difference, %c0_i : i32
+  %begin = index.cast %first_key : i32 to index
+  %last_query = scalar.addi %first_query, %tail : i32
+  %peak, %mass, %numerators = template.apply<@attention.prefill.paged_f16.mapped>(%key_tiles, %separate_prefix, %extend_probability_range, %steps, %elements, %packet, %width, %slots, %kv_heads, %kv, %keys, %values, %page_size, %page_size, %page_count, %pages, %bank, %begin, %last_key, %first_query, %first_query, %last_query, %history, %scale) : (index, i1, i1, index, index, index, index, index, index, index, view<[%slots]x[%kv_heads]x[%width]xf16>, view<[%slots]x[%kv_heads]x[%width]xf16>, index, index, index, view<[%page_count]xi32>, vector<[%steps]x[%elements]xf16>, index, index, i32, i32, i32, i32, f32) -> (f32, f32, vector<[%steps]x8xf32>)
+  template.return %peak, %mass, %numerators : f32, f32, vector<[%steps]x8xf32>
+}

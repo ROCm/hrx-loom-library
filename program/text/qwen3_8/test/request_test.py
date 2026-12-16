@@ -86,6 +86,7 @@ class RequestCheckTest(unittest.TestCase):
         defaults=None,
         truncated=False,
         count_only=False,
+        preset="fixture",
     ):
         request_path = self.directory / "request.json"
         request_path.write_text(
@@ -99,6 +100,7 @@ class RequestCheckTest(unittest.TestCase):
         command = [
             str(CHECKER),
             f"--model={MODEL_CARD}",
+            f"--preset={preset}",
             f"--tokenizer={self.tokenizer}",
             f"--request={request_path}",
             f"--capacity={capacity}",
@@ -354,6 +356,68 @@ class RequestCheckTest(unittest.TestCase):
                         self.success(self.execute(request))["prompt"], expected
                     )
 
+    def test_coding_preset_resolves_prompt_count_sampling_and_history(self):
+        request = self.request(tools=TOOLS, messages=self.history())
+        del request["enable_thinking"]
+        for fields, effort in (
+            ({}, "xhigh"),
+            ({"enable_thinking": True}, "xhigh"),
+            ({"reasoning_effort": None}, "xhigh"),
+            ({"enable_thinking": False}, "none"),
+            ({"chat_template_kwargs": {"enable_thinking": False}}, "none"),
+            ({"reasoning_effort": "none"}, "none"),
+            ({"reasoning_effort": "low"}, "low"),
+            ({"chat_template_kwargs": {"reasoning_effort": "medium"}}, "medium"),
+        ):
+            with self.subTest(fields=fields):
+                body = {**request, **fields}
+                result = self.success(self.execute(body, preset="coding"))
+                reference = self.success(
+                    self.execute({**request, "reasoning_effort": effort})
+                )
+                self.assertEqual(result["tokens"], reference["tokens"])
+                self.assertEqual(result["prompt"], reference["prompt"])
+                self.assertIn("Old thought λ.", result["prompt"])
+                count = self.execute(body, count_only=True, preset="coding")
+                self.assertEqual(count.returncode, 0, count.stderr)
+                self.assertEqual(
+                    json.loads(count.stdout)["input_tokens"], len(result["tokens"])
+                )
+                sampling = (0.7, 0.8, 20) if effort == "none" else (1.0, 0.95, 20)
+                self.assertEqual(
+                    bytes(result["request_options"]),
+                    struct.pack("<ffiiq", *sampling, 0, 1),
+                )
+        trimmed = self.success(
+            self.execute({**request, "preserve_thinking": False}, preset="coding")
+        )
+        self.assertNotIn("Old thought λ.", trimmed["prompt"])
+        self.assertIn("Current thought λ.", trimmed["prompt"])
+        conflict = {**request, "enable_thinking": False, "reasoning_effort": "xhigh"}
+        self.assertNotEqual(self.execute(conflict, preset="coding").returncode, 0)
+
+    def test_coding_sampler_overlays_each_explicit_field(self):
+        defaults = {"sampling": {"top_p": 0.5, "seed": 73}}
+        for fields in ({"reasoning_effort": "xhigh"}, {"enable_thinking": False}):
+            request = self.request(**fields)
+            if "reasoning_effort" in fields:
+                del request["enable_thinking"]
+            expected_t = 1.0 if "reasoning_effort" in fields else 0.7
+            for override, t, p, k in (
+                ({"top_p": None}, expected_t, 0.5, 20),
+                ({"temperature": 0, "top_k": 0}, 0, 0.5, 0),
+                ({"top_p": 0.25}, expected_t, 0.25, 20),
+            ):
+                result = self.success(
+                    self.execute(
+                        {**request, **override}, defaults=defaults, preset="coding"
+                    )
+                )
+                self.assertEqual(
+                    bytes(result["request_options"]),
+                    struct.pack("<ffiiq", t, p, k, 1, 73),
+                )
+
     def test_reasoning_aliases_preserve_tools_and_instruction_order(self):
         for alias, canonical in (
             ("minimal", "low"),
@@ -590,6 +654,33 @@ class RequestCheckTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, "")
 
+    def test_history_boundary_uses_decoded_delimiters(self):
+        messages = self.history()
+        messages[-1] = {"role": "user", "content": "WIRE_CONTENT"}
+        request = self.request(tools=TOOLS, messages=messages, preserve_thinking=False)
+        wire = json.dumps(request)
+        for spelling, is_tool in (
+            (r'"<tool_response>A \"quote\" and \u03bb.</tool_response>"', True),
+            (r'"\t\u003ctool\u005fresponse>A<\/tool_response\u003e\r"', True),
+            (r'"\\u003ctool_response>A</tool_response>"', False),
+            (r'"<tool_response>A</tool_respons\u0058>"', False),
+        ):
+            with self.subTest(spelling=spelling):
+                received = self.success(
+                    self.execute(wire.replace('"WIRE_CONTENT"', spelling))
+                )
+                messages[-1]["content"] = json.loads(spelling)
+                canonical = self.success(self.execute(request))
+                self.assertEqual(received, canonical)
+                self.assertNotIn("Old thought λ.", received["prompt"])
+                self.assertEqual("Current thought λ." in received["prompt"], is_tool)
+
+        for spelling in (r'"A\ud800."', r'"<tool_response>\ud800</tool_response>"'):
+            with self.subTest(spelling=spelling):
+                rejected = self.execute(wire.replace('"WIRE_CONTENT"', spelling))
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("surrogate", rejected.stderr)
+
     def test_real_user_parts_end_previous_reasoning_cycle_without_losing_images(self):
         for content in (
             "",
@@ -665,17 +756,20 @@ class RequestCheckTest(unittest.TestCase):
         self.assertEqual(actual["media_spans"], [])
 
     def test_ordered_multiple_images_preserve_input_spans(self):
+        # Each ordinary segment crosses the tokenizer's streaming boundary.
+        before = "Compare λ. " * 40 + "First: "
+        between = " Next λ." * 50 + " Second: "
         parts = [
-            {"type": "text", "text": "  Compare first: "},
+            {"type": "text", "text": "  " + before},
             self.image((255, 0, 0)),
-            {"type": "text", "text": " with second: "},
+            {"type": "text", "text": between},
             self.image((0, 0, 255)),
             {"type": "text", "text": " and explain.  "},
         ]
         request = self.request(messages=[{"role": "user", "content": parts}])
         value = self.success(self.execute(request))
         marker = "<|vision_start|>" + "<|image_pad|>" * 64 + "<|vision_end|>"
-        expected = "Compare first: " + marker + " with second: " + marker
+        expected = before + marker + between + marker
         self.assertIn(expected + " and explain.<|im_end|>", value["prompt"])
         spans = value["media_spans"]
         self.assertEqual([span[0] for span in spans], [0, 1])
@@ -685,6 +779,9 @@ class RequestCheckTest(unittest.TestCase):
             self.assertNotEqual(value["tokens"][offset - 1], 131)
             self.assertNotEqual(value["tokens"][offset + count], 131)
         self.assertGreater(spans[1][1], spans[0][1] + 64)
+        measured = self.execute(request, capacity=1, count_only=True)
+        self.assertEqual(measured.returncode, 0, measured.stderr)
+        self.assertEqual(json.loads(measured.stdout)["media_spans"], spans)
 
     def test_images_across_turns_preserve_projection_ordinals(self):
         image = self.image((0, 255, 0))
@@ -1029,9 +1126,16 @@ class RequestCheckTest(unittest.TestCase):
             }
             for index in range(33)
         ]
-        value = self.success(self.execute(self.request(tools=tools), capacity=8192))
+        # Escapes and whitespace inside each object feed the tokenizer verbatim.
+        # The template supplies the separator between objects.
+        spellings = [json.dumps(tool, separators=(",  ", ":  ")) for tool in tools]
+        spellings[0] = spellings[0].replace("tool_0", r"tool_\u0030")
+        request = json.dumps(self.request(tools=[])).replace(
+            '"tools": []', '"tools": [\n' + ",\n    ".join(spellings) + "\n]"
+        )
+        value = self.success(self.execute(request, capacity=8192))
         catalog = value["prompt"].split("<tools>\n", 1)[1].split("\n</tools>", 1)[0]
-        self.assertEqual([json.loads(line) for line in catalog.splitlines()], tools)
+        self.assertEqual(catalog, "\n".join(spellings))
 
     def test_thinking_stream_fragments_and_retained_tool_history(self):
         call = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>"
@@ -1205,6 +1309,39 @@ class RequestCheckTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
 
+    def test_sampler_requires_neutral_values_for_unimplemented_modifiers(self):
+        neutral = {
+            "min_p": 0,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
+            "repetition_penalty": 1,
+        }
+        expected = self.success(self.execute(self.request()))
+        for options in (neutral, dict.fromkeys(neutral)):
+            self.assertEqual(
+                self.success(self.execute(self.request(**options))), expected
+            )
+        self.assertEqual(
+            self.success(self.execute(self.request(), defaults={"sampling": neutral})),
+            expected,
+        )
+        for field, value in (
+            ("min_p", 0.03),
+            ("presence_penalty", 1.5),
+            ("frequency_penalty", -0.5),
+            ("repetition_penalty", 1.1),
+            ("presence_penalty", "0"),
+        ):
+            with self.subTest(field=field, value=value):
+                result = self.execute(self.request(**{field: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("this sampler supports only", result.stderr)
+        result = self.execute(
+            self.request(), defaults={"sampling": {"presence_penalty": 1.5}}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("presence_penalty=0", result.stderr)
+
     def test_nullable_sampling_controls_still_reject_duplicates(self):
         request = json.dumps(self.request(temperature=None))
         request = request.replace(
@@ -1306,6 +1443,31 @@ class RequestCheckTest(unittest.TestCase):
         value = self.success(self.execute(request, capacity=1048576))
         self.assertGreater(len(value["tokens"]), 262144)
 
+    def test_expanding_normalizer_preserves_tokens_and_context_limits(self):
+        tokenizer = json.loads(self.tokenizer.read_text(encoding="utf-8"))
+        replacement = "seventeen letters"
+        tokenizer["normalizer"] = {
+            "type": "Replace",
+            "pattern": {"String": "x"},
+            "content": replacement,
+        }
+        self.tokenizer.write_text(json.dumps(tokenizer), encoding="utf-8")
+        request = self.request(messages=[{"role": "user", "content": "x" * 97}])
+        result = self.execute(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prepared = json.loads(result.stdout)
+        expected = list(prepared["prompt"].replace("x", replacement).encode("ascii"))
+        self.assertEqual(prepared["tokens"], expected)
+        exact = self.execute(request, capacity=len(expected))
+        self.assertEqual(exact.returncode, 0, exact.stderr)
+        self.assertEqual(json.loads(exact.stdout)["tokens"], expected)
+        overflow = self.execute(request, capacity=len(expected) - 1)
+        self.assertNotEqual(overflow.returncode, 0)
+        self.assertIn("input exceeds the available context size", overflow.stderr)
+        count = self.execute(request, capacity=1, count_only=True)
+        self.assertEqual(count.returncode, 0, count.stderr)
+        self.assertEqual(json.loads(count.stdout)["input_tokens"], len(expected))
+
     def test_oversized_count_matches_complete_generation_input(self):
         cases = {
             "text": self.request(),
@@ -1350,6 +1512,25 @@ class RequestCheckTest(unittest.TestCase):
         )
         for capacity, count_only in ((4096, False), (16, True)):
             with self.subTest(capacity=capacity):
+                result = self.execute(request, capacity=capacity, count_only=count_only)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("media marker does not encode", result.stderr)
+
+    def test_contextual_merge_cannot_replace_the_last_image_position(self):
+        tokenizer = json.loads(self.tokenizer.read_text(encoding="utf-8"))
+        pad = next(t for t in tokenizer["added_tokens"] if t["id"] == 131)
+        merged = pad["content"] + "<|vision_end|>"
+        tokenizer["model"]["vocab"][merged] = 133
+        tokenizer["added_tokens"].append({**pad, "id": 133, "content": merged})
+        self.tokenizer.write_text(json.dumps(tokenizer), encoding="utf-8")
+        request = self.request(
+            messages=[{"role": "user", "content": [self.image((255, 0, 0))]}]
+        )
+        # All 64 pads encode in isolation. In the complete prompt the last
+        # position holds the merged ID, so its embedding cannot be replaced.
+        for capacity, count_only in ((4096, False), (16, True)):
+            with self.subTest(count_only=count_only):
                 result = self.execute(request, capacity=capacity, count_only=count_only)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")

@@ -12,12 +12,11 @@ and specialize them with the value facts available at their composition roots.
 | [`cache/`](cache/) | Immutable payload reservation and publication across ordered cohorts. |
 | [`format/`](format/) | Physical tensor representations and their reusable operations. |
 | [`linear/`](linear/) | Packed-weight contractions and reusable row schedules. |
+| [`schedule/`](schedule/) | Workgroup budgets for reported and unreported device partitions. |
 | [`text/`](text/) | Unicode properties, full uppercase, UTF-8 traversal, and trimming. |
-| [`tensor/`](tensor/) | Sampling, ordered selection, normalization, matrix tiles, convolution, BF16 activations, and diffusion updates. |
+| [`tensor/`](tensor/) | Paged attention for prefill and decode, softmax, sampling, normalization, matrix tiles, convolution, and diffusion updates. |
 | [`sequence/`](sequence/) | Model-family sequence records and retained-state coordinates. |
-| `quantize/` | Representation-independent quantization algorithms once concrete formats establish a shared contract. |
-| `attention/` | Reusable attention algorithms and schedules. |
-| `target/` | Target-specific realizations of otherwise shared motifs. |
+| [`vision/`](vision/) | Image coordinates, patch geometry, and pixel sampling. |
 
 Only namespaces with an implemented owner are created. Their scoped READMEs
 become the durable home for specifications, source provenance, design

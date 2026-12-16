@@ -1,0 +1,104 @@
+func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
+
+kernel.decl @inkling_router_project(%rows: i32, %compute_units: i32) launch(%epoch: buffer, %activations: buffer, %weights: buffer, %logits: buffer)
+
+kernel.decl @inkling_bf16_router_project(%rows: i32, %compute_units: i32) launch(%epoch: buffer, %activations: buffer, %weights: buffer, %logits: buffer)
+
+command.def @project() launch(%epoch: buffer, %activations: buffer, %weights: buffer, %bf16_weights: buffer, %logits: buffer, %bf16_logits: buffer) {
+  %count = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %rows = index.cast %count : index to i32
+  %units = scalar.constant 1 : i32
+  kernel.launch @inkling_router_project[%rows, %units](%epoch, %activations, %weights, %logits) : [i32, i32](buffer, buffer, buffer, buffer)
+  kernel.launch @inkling_bf16_router_project[%rows, %units](%epoch, %activations, %bf16_weights, %bf16_logits) : [i32, i32](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @choose_packet(%trial: index, %epoch: buffer) {
+  %counts = vector.constanti [0, 1, 63, 64, 65, 129] : vector<6xi32>
+  %rows = vector.extract %counts[%trial] : vector<6xi32> -> i32
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<1xi32>
+  view.store %rows, %header[0] : i32, view<1xi32>
+  func.return
+}
+
+// The first coefficient is 1 + 2^-9 + 2^-19. Its low bits distinguish
+// FP32 weights that would tie if they were rounded to one or two BF16 terms.
+// The original BF16 matrix stores exactly 1 in that position. Each GPU K16
+// dot rounds before the FP32 sum; both results use the same absolute bound.
+func.def @weight_impulses(%weights: buffer, %bf16_weights: buffer) {
+  %origin = index.constant 0 : offset
+  %matrix = buffer.view %weights[%origin] : buffer -> view<128x2304xf32>
+  %bf16_matrix = buffer.view %bf16_weights[%origin] : buffer -> view<128x2304xbf16>
+  %begin = index.constant 0 : index
+  %end = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  %stride = index.constant 13 : index
+  %phase = index.constant 9 : index
+  %gap = index.constant 531 : index
+  %gain = scalar.constant 1.0019550323486328 : f32
+  %second_weight = scalar.constant -2.0 : f32
+  %bf16_gain = scalar.constant 1.0 : bf16
+  %bf16_second = scalar.constant -2.0 : bf16
+  scf.for %expert = [%begin to %end step %c1] {
+    %k0 = index.madd %expert, %stride, %phase : index
+    %k1 = index.add %k0, %gap : index
+    view.store %gain, %matrix[%expert, %k0] : f32, view<128x2304xf32>
+    view.store %second_weight, %matrix[%expert, %k1] : f32, view<128x2304xf32>
+    view.store %bf16_gain, %bf16_matrix[%expert, %k0] : bf16, view<128x2304xbf16>
+    view.store %bf16_second, %bf16_matrix[%expert, %k1] : bf16, view<128x2304xbf16>
+  }
+  func.return
+}
+
+func.def @reference(%epoch: buffer, %activations: buffer, %weights: buffer, %bf16_weights: buffer, %logits: buffer, %bf16_logits: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %inputs = buffer.view %activations[%origin] : buffer -> view<[%rows]x2304xbf16>
+  %scores = buffer.view %logits[%origin] : buffer -> view<[%rows]x128xf32>
+  %bf16_scores = buffer.view %bf16_logits[%origin] : buffer -> view<[%rows]x128xf32>
+  %begin = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %experts = index.constant 128 : index
+  %stride = index.constant 13 : index
+  %phase = index.constant 9 : index
+  %gap = index.constant 531 : index
+  %gain = scalar.constant 1.0019550323486328 : f64
+  %second_weight = scalar.constant -2.0 : f64
+  scf.for %row = [%begin to %rows step %c1] {
+    scf.for %expert = [%begin to %experts step %c1] {
+      %k0 = index.madd %expert, %stride, %phase : index
+      %k1 = index.add %k0, %gap : index
+      %a = view.load %inputs[%row, %k0] : view<[%rows]x2304xbf16> -> bf16
+      %b = view.load %inputs[%row, %k1] : view<[%rows]x2304xbf16> -> bf16
+      %a64 = scalar.extf %a : bf16 to f64
+      %b64 = scalar.extf %b : bf16 to f64
+      %right = scalar.mulf %b64, %second_weight : f64
+      %dot = scalar.fmaf %a64, %gain, %right : f64
+      %score = scalar.fptrunc %dot : f64 to f32
+      view.store %score, %scores[%row, %expert] : f32, view<[%rows]x128xf32>
+      %bf16_dot = scalar.addf %a64, %right : f64
+      %bf16_score = scalar.fptrunc %bf16_dot : f64 to f32
+      view.store %bf16_score, %bf16_scores[%row, %expert] : f32, view<[%rows]x128xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @project_expert_scores {
+  check.trial[6](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    check.generate<@choose_packet>(%trial, %epoch) : (index, tensor<1xi32>) -> ()
+    %input = check.generate.iota offset(-13.0) step(1.0) period(29) : tensor<130x2304xbf16>
+    %weights = check.generate.fill value(0.0) : tensor<128x2304xf32>
+    %bf16_weights = check.generate.fill value(0.0) : tensor<128x2304xbf16>
+    check.generate<@weight_impulses>(%weights, %bf16_weights) : (tensor<128x2304xf32>, tensor<128x2304xbf16>) -> ()
+    %out = check.generate.fill value(-512.0) : tensor<130x128xf32>
+    %bf16_out = check.generate.fill value(-512.0) : tensor<130x128xf32>
+    check.compare<@project, @reference>(%epoch, %input, %weights, %bf16_weights, %out, %bf16_out) : (tensor<1xi32>, tensor<130x2304xbf16>, tensor<128x2304xf32>, tensor<128x2304xbf16>, tensor<130x128xf32>, tensor<130x128xf32>) -> () {
+      check.expect.approximate actual(%bf16_out) expected(%bf16_out) atol(1.9999999999999999e-06) rtol(0.0) nan(different) : tensor<130x128xf32>, tensor<130x128xf32>
+      check.expect.approximate actual(%out) expected(%out) atol(1.9999999999999999e-06) rtol(0.0) nan(different) : tensor<130x128xf32>, tensor<130x128xf32>
+    }
+  }
+  check.return
+}

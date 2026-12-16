@@ -6,10 +6,11 @@ licenses, execution limits, and a complete fetch-to-request workflow.
 
 | Model | Use |
 | --- | --- |
+| [Inkling 2 Mini](thinkingmachines/Inkling-2-Mini/OVERVIEW.md) | Mixture-of-experts text chat with DSpark speculative decoding and an optional LoRA adapter. |
 | [Moonshine Streaming Tiny](moonshine-ai/moonshine-streaming-tiny/OVERVIEW.md) | English speech recognition. |
 | [Pocket TTS](kyutai/pocket-tts/OVERVIEW.md) | English speech synthesis with stock voices or uploaded voice samples. |
 | [Qwen3.8 27B](Qwen/Qwen3.8-27B/OVERVIEW.md) | Text and image-conditioned chat, with optional speculative drafting. |
-| [Qwen3.8 Flash-Next](Qwen/Qwen3.8-Flash-Next/OVERVIEW.md) | Mixture-of-experts text generation with optional multi-token prediction. |
+| [Qwen3.8 Flash-Next](Qwen/Qwen3.8-Flash-Next/OVERVIEW.md) | Mixture-of-experts text generation with an optional LoRA text preset or multi-token prediction. |
 | [Qwen3 Embedding 0.6B](Qwen/Qwen3-Embedding-0.6B/OVERVIEW.md) | Text embeddings on the Strix Halo NPU. |
 | [Krea 2 Turbo](krea/Krea-2-Turbo/OVERVIEW.md) | Image generation with BF16 or INT8 parameters and request-selected adapters. |
 

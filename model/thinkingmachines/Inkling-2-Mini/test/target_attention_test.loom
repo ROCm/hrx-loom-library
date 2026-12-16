@@ -1,0 +1,90 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @inkling_weight_layer(%visit: index) -> (index)
+
+func.decl pure @inkling_attention_partial_bytes(%tokens: index, %spans: index) -> (offset)
+
+// Independently walk the checkpoint's six prelude, twelve repeated core,
+// and six coda layers. The history index advances across each core repeat.
+func.def @reference_layer(%visit: index) -> (index) {
+  %prelude = index.constant 6 : index
+  %core = index.constant 12 : index
+  %coda = index.constant 42 : index
+  %first_coda_layer = index.constant 18 : index
+  %early = index.cmp slt, %visit, %prelude : index
+  %in_core = index.cmp slt, %visit, %coda : index
+  %result = scf.if %early -> (index) {
+    scf.yield %visit : index
+  } else {
+    %physical = scf.if %in_core -> (index) {
+      %offset = index.sub %visit, %prelude : index
+      %in_pass = index.rem %offset, %core : index
+      %layer = index.add %prelude, %in_pass : index
+      scf.yield %layer : index
+    } else {
+      %tail = index.sub %visit, %coda : index
+      %layer = index.add %first_coda_layer, %tail : index
+      scf.yield %layer : index
+    }
+    scf.yield %physical : index
+  }
+  func.return %result : index
+}
+
+check.case public @repeated_weights_by_visit {
+  %visit = check.param.range linear bounds(0 to 47) step(1) name("visit") : index
+  %actual = func.call pure @inkling_weight_layer(%visit) : (index) -> (index)
+  %expected = func.call @reference_layer(%visit) : (index) -> (index)
+  check.expect.equal actual(%actual) expected(%expected) : index
+  check.return
+}
+
+// Enumerate the largest legal verification dispatch at every packet length.
+// For wide packets the integer shard budget is divided across the live rows.
+// Prompt ranges may fill every reserved row in the same allocation.
+func.def @reference_bytes(%tokens: index, %spans: index) -> (offset) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %wide_packet = index.constant 128 : index
+  %shard_budget = index.constant 2048 : index
+  %verified_rows = index.mul %spans, %c8 : index
+  %threshold = index.max %c16, %verified_rows : index
+  %end = index.add %tokens, %c1 : index
+  %limit = index.min %threshold, %end : index
+  // Per query head, one prompt row stores 16 masses, a peak, and 128
+  // numerators. One verification shard holds one mass, peak and 128 numerators.
+  %prompt_words = index.constant 145 : index
+  %verification_words = index.constant 130 : index
+  %prefill = index.mul %tokens, %prompt_words : index
+  %words = scf.for %row_count = [%c1 to %limit step %c1](%largest = %prefill : index) -> (index) {
+    %divided = index.div %shard_budget, %row_count : index
+    %at_least_two = index.max %c2, %divided : index
+    %wide = index.cmp sgt, %row_count, %wide_packet : index
+    %normal = scf.select %wide, %at_least_two, %c16 : index
+    %up_to_sixteen = index.cmp sle, %row_count, %c16 : index
+    %up_to_eight = index.cmp sle, %row_count, %c8 : index
+    %middle = scf.select %up_to_sixteen, %c32, %normal : index
+    %shards = scf.select %up_to_eight, %c64, %middle : index
+    %records = index.mul %row_count, %shards : index
+    %candidate = index.mul %records, %verification_words : index
+    %next = index.max %candidate, %largest : index
+    scf.yield %next : index
+  }
+  %word_per_head = index.constant 96 : offset
+  %bytes = index.scale %words, %word_per_head : index, offset -> offset
+  func.return %bytes : offset
+}
+
+check.case public @attention_workspace_for_live_packets {
+  %tokens = check.param.choice values([1, 8, 16, 127, 129, 257, 4096]) name("tokens") : index
+  %spans = check.param.choice values([1, 4, 16, 32, 512]) name("spans") : index
+  %allocated = func.call pure @inkling_attention_partial_bytes(%tokens, %spans) : (index, index) -> (offset)
+  %required = func.call @reference_bytes(%tokens, %spans) : (index, index) -> (offset)
+  check.expect.equal actual(%allocated) expected(%required) : offset
+  check.return
+}

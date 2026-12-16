@@ -1,0 +1,198 @@
+// Three distinct visits contribute to the raw controller row. The ordinary
+// projection takes only the current state and the first saved visit.
+func.decl readonly @inkling_live_rows(%epoch: buffer) -> (index)
+
+command.decl @inkling_norm_input(%rows: i32, %units: i32, %bf16_gain: i1) launch(%epoch: buffer, %input: buffer, %gain: buffer, %output: buffer)
+
+kernel.decl @inkling_depth_snapshot(%rows: i32, %units: i32) launch(%epoch: buffer, %hidden: buffer, %slot: i32, %bank: buffer)
+
+kernel.decl @inkling_depth_raw(%rows: i32, %units: i32) launch(%epoch: buffer, %bank: buffer, %order: i32, %count: i32, %queries: buffer, %query: i32, %output: buffer)
+
+command.decl @inkling_depth_input(%rows: i32, %units: i32, %bf16_gain: i1, %order: i32, %count: i32, %channel: i32) launch(%epoch: buffer, %bank: buffer, %query: buffer, %gain: buffer, %output: buffer)
+
+command.def @apply() launch(%epoch: buffer, %a: buffer, %b: buffer, %c: buffer, %queries: buffer, %gamma: buffer, %bf16_gamma: buffer, %bank: buffer, %raw: buffer, %normalized: buffer, %from_bf16: buffer) {
+  %live = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %rows = index.cast %live : index to i32
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %c2 = scalar.constant 2 : i32
+  %c3 = scalar.constant 3 : i32
+  %c5 = scalar.constant 5 : i32
+  %c7 = scalar.constant 7 : i32
+  %current_b_a = scalar.constant 335 : i32
+  %current_a = scalar.constant 47 : i32
+  kernel.launch @inkling_depth_snapshot[%rows, %c1](%epoch, %a, %c5, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+  kernel.launch @inkling_depth_snapshot[%rows, %c1](%epoch, %b, %c1, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+  kernel.launch @inkling_depth_snapshot[%rows, %c1](%epoch, %c, %c7, %bank) : [i32, i32](buffer, buffer, i32, buffer)
+  kernel.launch @inkling_depth_raw[%rows, %c1](%epoch, %bank, %current_b_a, %c3, %queries, %c0, %raw) : [i32, i32](buffer, buffer, i32, i32, buffer, i32, buffer)
+  %wide = scalar.constant false : i1
+  %narrow = scalar.constant true : i1
+  command.launch @inkling_depth_input[%rows, %c1, %wide, %current_a, %c2, %c1](%epoch, %bank, %queries, %gamma, %normalized) : [i32, i32, i1, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+  command.launch @inkling_depth_input[%rows, %c1, %narrow, %current_a, %c2, %c1](%epoch, %bank, %queries, %bf16_gamma, %from_bf16) : [i32, i32, i1, i32, i32, i32](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @prepare(%trial: index, %epoch: buffer, %c: buffer, %queries: buffer) {
+  %counts = vector.constanti [0, 1, 6] : vector<3xi32>
+  %count = vector.extract %counts[%trial] : vector<3xi32> -> i32
+  %start = index.constant 0 : offset
+  %header = buffer.view %epoch[%start] : buffer -> view<1xi32>
+  view.store %count, %header[0] : i32, view<1xi32>
+  %current = buffer.view %c[%start] : buffer -> view<7x2304xbf16>
+  %q = buffer.view %queries[%start] : buffer -> view<2x2304xf32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %width = index.constant 2304 : index
+  %capacity = index.constant 7 : index
+  %period = index.constant 2 : index
+  %low = vector.constantf [-0.03125, 0.03125] : vector<2xf32>
+  %high = vector.constantf [-16.0, 16.0] : vector<2xf32>
+  %signs = vector.constantf [4.0, -4.0] : vector<2xbf16>
+  scf.for %channel = [%begin to %width step %step] {
+    %parity = index.rem %channel, %period : index
+    %lo = vector.extract %low[%parity] : vector<2xf32> -> f32
+    %hi = vector.extract %high[%parity] : vector<2xf32> -> f32
+    view.store %lo, %q[0, %channel] : f32, view<2x2304xf32>
+    view.store %hi, %q[1, %channel] : f32, view<2x2304xf32>
+  }
+  scf.for %row = [%begin to %capacity step %step] {
+    %parity = index.rem %row, %period : index
+    %v = vector.extract %signs[%parity] : vector<2xbf16> -> bf16
+    scf.for %channel = [%begin to %width step %step] {
+      view.store %v, %current[%row, %channel] : bf16, view<7x2304xbf16>
+    }
+  }
+  func.return
+}
+
+func.def @reference(%epoch: buffer, %a: buffer, %b: buffer, %c: buffer, %queries: buffer, %gamma: buffer, %bf16_gamma: buffer, %bank: buffer, %raw: buffer, %normalized: buffer, %from_bf16: buffer) {
+  %start = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%epoch) : (buffer) -> (index)
+  %av = buffer.view %a[%start] : buffer -> view<[%rows]x2304xbf16>
+  %bv = buffer.view %b[%start] : buffer -> view<[%rows]x2304xbf16>
+  %cv = buffer.view %c[%start] : buffer -> view<[%rows]x2304xbf16>
+  %weights = buffer.view %gamma[%start] : buffer -> view<2304xf32>
+  %states = buffer.view %bank[%start] : buffer -> view<[%rows]x8x2304xf32>
+  %mixtures = buffer.view %raw[%start] : buffer -> view<[%rows]x2308xf32>
+  %inputs = buffer.view %normalized[%start] : buffer -> view<[%rows]x2304xbf16>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %width = index.constant 2304 : index
+  // A alternates -2,+2, B cycles -3,-1,+1,+3, and C is constant within
+  // each row. Their mean squares are 4, 5, and 16. The moderate query's
+  // logits are 1.5 times their correlation with the alternating unit sign.
+  %a_ms = scalar.constant 4.0000010000000001 : f64
+  %b_ms = scalar.constant 5.0000010000000001 : f64
+  %c_ms = scalar.constant 16.000001000000001 : f64
+  %a_scale = scalar.rsqrtf %a_ms : f64
+  %b_scale = scalar.rsqrtf %b_ms : f64
+  %c_scale = scalar.rsqrtf %c_ms : f64
+  %c3 = scalar.constant 3.0 : f64
+  %query_scale = scalar.constant 1.5 : f64
+  %c1 = scalar.constant 1.0 : f64
+  %c0 = scalar.constant 0.0 : f64
+  %a_score = scalar.mulf %c3, %a_scale : f64
+  %b_score = scalar.mulf %query_scale, %b_scale : f64
+  %wa = scalar.expf %a_score : f64
+  %wb = scalar.expf %b_score : f64
+  %ab = scalar.addf %wa, %wb : f64
+  %mass = scalar.addf %ab, %c1 : f64
+  %n = scalar.constant 2304.0 : f64
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f64
+  scf.for %row = [%begin to %rows step %step] {
+    %squares = scf.for %channel = [%begin to %width step %step](%sum = %c0 : f64) -> (f64) {
+      %a16 = view.load %av[%row, %channel] : view<[%rows]x2304xbf16> -> bf16
+      %b16 = view.load %bv[%row, %channel] : view<[%rows]x2304xbf16> -> bf16
+      %c16 = view.load %cv[%row, %channel] : view<[%rows]x2304xbf16> -> bf16
+      %x = scalar.extf %a16 : bf16 to f64
+      %y = scalar.extf %b16 : bf16 to f64
+      %z = scalar.extf %c16 : bf16 to f64
+      %ax = scalar.mulf %x, %a_scale : f64
+      %by = scalar.mulf %y, %b_scale : f64
+      %cz = scalar.mulf %z, %c_scale : f64
+      %a32 = scalar.fptrunc %ax : f64 to f32
+      %b32 = scalar.fptrunc %by : f64 to f32
+      %c32 = scalar.fptrunc %cz : f64 to f32
+      view.store %a32, %states[%row, 5, %channel] : f32, view<[%rows]x8x2304xf32>
+      view.store %b32, %states[%row, 1, %channel] : f32, view<[%rows]x8x2304xf32>
+      view.store %c32, %states[%row, 7, %channel] : f32, view<[%rows]x8x2304xf32>
+      %partial = scalar.fmaf %ax, %wa, %cz : f64
+      %numerator = scalar.fmaf %by, %wb, %partial : f64
+      %value = scalar.divf %numerator, %mass : f64
+      %raw32 = scalar.fptrunc %value : f64 to f32
+      view.store %raw32, %mixtures[%row, %channel] : f32, view<[%rows]x2308xf32>
+      // The strong query scores A at roughly 768 and C at zero. After
+      // normalization the BF16 value is exactly the signed channel weight.
+      %weight = view.load %weights[%channel] : view<2304xf32> -> f32
+      %scaled = scalar.mulf %a32, %weight : f32
+      %input = scalar.fptrunc %scaled : f32 to bf16
+      view.store %input, %inputs[%row, %channel] : bf16, view<[%rows]x2304xbf16>
+      %next = scalar.fmaf %value, %value, %sum : f64
+      scf.yield %next : f64
+    }
+    %mean = scalar.divf %squares, %n : f64
+    %ms = scalar.addf %mean, %epsilon : f64
+    %scale = scalar.rsqrtf %ms : f64
+    %scale32 = scalar.fptrunc %scale : f64 to f32
+    view.store %scale32, %mixtures[%row, 2304] : f32, view<[%rows]x2308xf32>
+  }
+  func.return
+}
+
+check.scenario public @depth_bank {
+  check.trial[3](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(0) : tensor<1xi32>
+    %a = check.generate.iota offset(-2.0) step(4.0) period(2) : tensor<7x2304xbf16>
+    %b = check.generate.iota offset(-3.0) step(2.0) period(4) : tensor<7x2304xbf16>
+    %c = check.generate.fill value(0.0) : tensor<7x2304xbf16>
+    %queries = check.generate.fill value(0.0) : tensor<2x2304xf32>
+    check.generate<@prepare>(%trial, %epoch, %c, %queries) : (index, tensor<1xi32>, tensor<7x2304xbf16>, tensor<2x2304xf32>) -> ()
+    %gain = check.generate.iota offset(-0.75) step(0.25) period(7) : tensor<2304xf32>
+    %bf16_gain = check.generate.iota offset(-0.75) step(0.25) period(7) : tensor<2304xbf16>
+    %bank = check.generate.fill value(-19.0) : tensor<7x8x2304xf32>
+    %raw = check.generate.fill value(-23.0) : tensor<7x2308xf32>
+    %out = check.generate.fill value(-27.0) : tensor<7x2304xbf16>
+    %from_bf16 = check.generate.fill value(-27.0) : tensor<7x2304xbf16>
+    check.compare<@apply, @reference>(%epoch, %a, %b, %c, %queries, %gain, %bf16_gain, %bank, %raw, %out, %from_bf16) : (tensor<1xi32>, tensor<7x2304xbf16>, tensor<7x2304xbf16>, tensor<7x2304xbf16>, tensor<2x2304xf32>, tensor<2304xf32>, tensor<2304xbf16>, tensor<7x8x2304xf32>, tensor<7x2308xf32>, tensor<7x2304xbf16>, tensor<7x2304xbf16>) -> () {
+      check.expect.approximate actual(%bank) expected(%bank) atol(9.9999999999999995e-07) rtol(0.0) nan(different) : tensor<7x8x2304xf32>, tensor<7x8x2304xf32>
+      check.expect.approximate actual(%raw) expected(%raw) atol(1.9999999999999999e-06) rtol(0.0) nan(different) : tensor<7x2308xf32>, tensor<7x2308xf32>
+      check.expect.bitwise actual(%out) expected(%out) : tensor<7x2304xbf16>
+      check.expect.bitwise actual(%from_bf16) expected(%out) : tensor<7x2304xbf16>
+    }
+  }
+  check.return
+}
+
+command.def @scale_channels() launch(%epoch: buffer, %input: buffer, %fp32_gain: buffer, %bf16_gain: buffer, %from_fp32: buffer, %from_bf16: buffer) {
+  %c1 = scalar.constant 1 : i32
+  %wide = scalar.constant false : i1
+  %narrow = scalar.constant true : i1
+  command.launch @inkling_norm_input[%c1, %c1, %wide](%epoch, %input, %fp32_gain, %from_fp32) : [i32, i32, i1](buffer, buffer, buffer, buffer)
+  command.launch @inkling_norm_input[%c1, %c1, %narrow](%epoch, %input, %bf16_gain, %from_bf16) : [i32, i32, i1](buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @keep_channels(%epoch: buffer, %input: buffer, %fp32_gain: buffer, %bf16_gain: buffer, %from_fp32: buffer, %from_bf16: buffer) {
+  func.return
+}
+
+// The input alternates 1 and 2, so its mean square is 2.5. Both gains
+// give the same BF16 outputs when applied in FP32. For the first channel,
+// narrowing the FP32 gain first gives 0.5625. Rounding the normalized
+// channel before its BF16 gain gives 0.5703125.
+check.scenario public @round_after_channel_gain {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %epoch = check.generate.fill value(1) : tensor<1xi32>
+    %input = check.generate.iota offset(1.0) step(1.0) period(2) : tensor<2304xbf16>
+    %fp32_gain = check.generate.fill value(0.892578125) : tensor<2304xf32>
+    %bf16_gain = check.generate.fill value(0.8984375) : tensor<2304xbf16>
+    %from_fp32 = check.generate.fill value(-1.0) : tensor<2304xbf16>
+    %from_bf16 = check.generate.fill value(-1.0) : tensor<2304xbf16>
+    %expected = check.generate.iota offset(0.56640625) step(0.56640625) period(2) : tensor<2304xbf16>
+    check.compare<@scale_channels, @keep_channels>(%epoch, %input, %fp32_gain, %bf16_gain, %from_fp32, %from_bf16) : (tensor<1xi32>, tensor<2304xbf16>, tensor<2304xf32>, tensor<2304xbf16>, tensor<2304xbf16>, tensor<2304xbf16>) -> () {
+      check.expect.bitwise actual(%from_fp32) expected(%expected) : tensor<2304xbf16>
+      check.expect.bitwise actual(%from_bf16) expected(%expected) : tensor<2304xbf16>
+    }
+  }
+  check.return
+}

@@ -1,0 +1,88 @@
+// A softmax partition carries a peak, a mass (sum of weights), and a
+// numerator (sum of weight * value). Its weights are exp(score - peak).
+// To combine two partitions, first express both at the larger peak.
+//
+// Rescale both peaks at a finite origin so an empty partition has zero weight.
+func.def pure inline @softmax_weights_f32(%left_peak: f32, %right_peak: f32, %origin: f32) -> (f32, f32) {
+  %left_delta = scalar.subf %left_peak, %origin : f32
+  %right_delta = scalar.subf %right_peak, %origin : f32
+  %left_weight = scalar.expf<afn> %left_delta : f32
+  %right_weight = scalar.expf<afn> %right_delta : f32
+  func.return %left_weight, %right_weight : f32, f32
+}
+
+// Returns (common peak, left scale, right scale). Each scale uses the
+// target's approximate F32 exponential. A scalar caller adding a single
+// score can update mass as old_mass * left_scale + right_scale, keeping its
+// own accumulation order. At least one peak is finite. An empty peer with
+// peak -infinity has scale zero. Use merge_f32 for two partition states.
+func.def public pure inline @softmax.rescale_f32(%left_peak: f32, %right_peak: f32) -> (f32, f32, f32) {
+  %peak = scalar.maxnumf %left_peak, %right_peak : f32
+  %left_weight, %right_weight = func.call pure @softmax_weights_f32(%left_peak, %right_peak, %peak) : (f32, f32, f32) -> (f32, f32)
+  func.return %peak, %left_weight, %right_weight : f32, f32, f32
+}
+
+// Combine two masses and numerator packets at a supplied finite peak. The
+// origin is at least as large as both input peaks and can cover more splits.
+// Both packets cover the same channels in the same order. Each left product
+// rounds to F32 before the fused multiply-add incorporates the right product.
+template.decl pure @softmax.merge_at_f32(%width: index, %origin: f32, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+
+template.def<@softmax.merge_at_f32> pure @softmax_merge_at_f32(%width: index, %origin: f32, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, vector<[%width]xf32>) {
+  %left_scale, %right_scale = func.call pure @softmax_weights_f32(%left_peak, %right_peak, %origin) : (f32, f32, f32) -> (f32, f32)
+  %left_weight = scalar.mulf %left_mass, %left_scale : f32
+  %mass = scalar.fmaf %right_mass, %right_scale, %left_weight : f32
+  %left_scales = vector.splat %left_scale : vector<[%width]xf32>
+  %right_scales = vector.splat %right_scale : vector<[%width]xf32>
+  %previous = vector.mulf %left_sum, %left_scales : vector<[%width]xf32>
+  %sum = vector.fmaf %right_sum, %right_scales, %previous : vector<[%width]xf32>
+  template.return %mass, %sum : f32, vector<[%width]xf32>
+}
+
+// Returns (peak, mass, numerator) for two partitions with arbitrary visible
+// lengths. Two empty partitions keep their peak of -infinity. The finite
+// exponential origin gives both inputs zero weight. The result can feed
+// another merge directly. Divide a nonempty numerator by its mass to normalize.
+template.decl pure @softmax.merge_f32(%width: index, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>)
+
+template.def<@softmax.merge_f32> pure @softmax_merge_f32(%width: index, %left_peak: f32, %left_mass: f32, %left_sum: vector<[%width]xf32>, %right_peak: f32, %right_mass: f32, %right_sum: vector<[%width]xf32>) -> (f32, f32, vector<[%width]xf32>) {
+  %peak = scalar.maxnumf %left_peak, %right_peak : f32
+  %lowest = scalar.constant -3.4028234663852886e+38 : f32
+  %origin = scalar.maxnumf %peak, %lowest : f32
+  %mass, %sum = template.apply<@softmax.merge_at_f32>(%width, %origin, %left_peak, %left_mass, %left_sum, %right_peak, %right_mass, %right_sum) pure : (index, f32, f32, f32, vector<[%width]xf32>, f32, f32, vector<[%width]xf32>) -> (f32, vector<[%width]xf32>)
+  template.return %peak, %mass, %sum : f32, f32, vector<[%width]xf32>
+}
+
+// Express an online softmax numerator and mass at the supplied finite peak,
+// then add the keys in this panel. Scores and values are paired by row. A
+// masked row has score -infinity and zero values in every channel. The
+// caller can mask a loaded value packet once for all heads that share it.
+//
+// Sum the panel weights before adding them to the rescaled history. A tile
+// of individually small weights can still change the F32 mass. Weighted
+// value FMAs retain key order. An empty panel only rescales the incoming
+// state. A prior peak of -infinity represents zero mass and zero numerator.
+template.decl pure @softmax.accumulate_f32(%keys: index, %channels: index, %scores: vector<[%keys]xf32>, %values: vector<[%keys]x[%channels]xf32>, %origin: f32, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%channels]xf32>) -> (f32, vector<[%channels]xf32>)
+
+template.def<@softmax.accumulate_f32> pure @softmax_accumulate_f32(%keys: index, %channels: index, %scores: vector<[%keys]xf32>, %values: vector<[%keys]x[%channels]xf32>, %origin: f32, %prior_peak: f32, %prior_mass: f32, %prior_sum: vector<[%channels]xf32>) -> (f32, vector<[%channels]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %shift = scalar.subf %prior_peak, %origin : f32
+  %rescale = scalar.expf<afn> %shift : f32
+  %origins = vector.splat %origin : vector<[%keys]xf32>
+  %deltas = vector.subf %scores, %origins : vector<[%keys]xf32>
+  %weights = vector.expf<afn> %deltas : vector<[%keys]xf32>
+  %c0_f32 = scalar.constant 0.0 : f32
+  %panel_mass = vector.reduce<addf> %weights, %c0_f32 : vector<[%keys]xf32>, f32
+  %mass = scalar.fmaf %prior_mass, %rescale, %panel_mass : f32
+  %factors = vector.splat %rescale : vector<[%channels]xf32>
+  %initial_sum = vector.mulf %prior_sum, %factors : vector<[%channels]xf32>
+  %sum = scf.for %key = [%c0 to %keys step %c1](%running = %initial_sum : vector<[%channels]xf32>) -> (vector<[%channels]xf32>) unroll {
+    %weight = vector.extract %weights[%key] : vector<[%keys]xf32> -> f32
+    %value = vector.extract %values[%key] : vector<[%keys]x[%channels]xf32> -> vector<[%channels]xf32>
+    %broadcast = vector.splat %weight : vector<[%channels]xf32>
+    %next = vector.fmaf %value, %broadcast, %running : vector<[%channels]xf32>
+    scf.yield %next : vector<[%channels]xf32>
+  }
+  template.return %mass, %sum : f32, vector<[%channels]xf32>
+}

@@ -1,0 +1,65 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @qwen35_gdn_gate_q8_1(%heads: index, %rows: index) launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %output: buffer)
+
+// Exercise the model head counts at decode, short batches, and both sides
+// of the 16/17 and 63/64 boundaries used to select the projection format.
+func.def pure @shape(%configuration: index) -> (index, index) {
+  %row_choices = index.constant 7 : index
+  %head_step = index.constant 16 : index
+  %head_bin = index.div %configuration, %row_choices : index
+  %heads = index.madd %head_bin, %head_step, %head_step : index
+  %row_bin = index.rem %configuration, %row_choices : index
+  %single = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c17 = index.constant 17 : index
+  %c63 = index.constant 63 : index
+  %c64 = index.constant 64 : index
+  %tail = index.constant 129 : index
+  %sizes = vector.from_elements %single, %c4, %c16, %c17, %c63, %c64, %tail : vector<7xindex>
+  %rows = vector.extract %sizes[%row_bin] : vector<7xindex> -> index
+  func.return %heads, %rows : index, index
+}
+
+// With alternating -1/+1 activations, unit weights, and unit logits, the
+// block maximum is SiLU(1)/sqrt(1 + epsilon). Quantizing it gives alternating
+// -127/+127 codes, a zero signed sum, and this F16-rounded block scale.
+func.def @packed_reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %out: buffer) {
+  %origin = index.constant 0 : offset
+  %head_bytes = index.constant 128 : offset
+  %blocks_per_head = index.constant 4 : index
+  %head_count = index.mul %rows, %heads : index
+  %code_bytes = index.scale %head_count, %head_bytes : index, offset -> offset
+  %codes = scalar.constant 2139193217 : i32
+  buffer.fill %codes, %out[%origin], %code_bytes : i32
+  %scale = scalar.constant 0.005756378173828125 : f32
+  %sum = scalar.constant 0.0 : f32
+  %pair = vector.from_elements %scale, %sum : vector<2xf32>
+  %blocks = index.mul %head_count, %blocks_per_head : index
+  %metadata = buffer.view %out[%code_bytes] : buffer -> view<[%blocks]x2xf32>
+  %c0 = index.constant 0 : index
+  %unit = index.constant 1 : index
+  scf.for %block = [%c0 to %blocks step %unit] {
+    vector.store %pair, %metadata[%block, 0] : vector<2xf32>, view<[%blocks]x2xf32>
+  }
+  func.return
+}
+
+check.scenario public @projection_input_shapes configure[28](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %heads, %rows = check.generate<@shape>(%configuration) : (index) -> (index, index)
+    %info = check.generate.fill value(1) : tensor<[%rows]x4xi32>
+    %raw = check.generate.iota offset(-1.0) step(2.0) period(2) : tensor<[%rows]x[%heads]x128xf32>
+    %weights = check.generate.fill value(1.0) : tensor<128xf32>
+    %gate = check.generate.fill value(1.0) : tensor<[%rows]x[%heads]x128xf32>
+    %packed = check.generate.fill value(-73) : tensor<[%rows]x[%heads]x160xi8>
+    check.compare<@qwen35_gdn_gate_q8_1, @packed_reference>[%heads, %rows](%heads, %rows, %info, %raw, %weights, %gate, %packed) : [index, index](index, index, tensor<[%rows]x4xi32>, tensor<[%rows]x[%heads]x128xf32>, tensor<128xf32>, tensor<[%rows]x[%heads]x128xf32>, tensor<[%rows]x[%heads]x160xi8>) -> () {
+      check.expect.bitwise actual(%packed) expected(%packed) : tensor<[%rows]x[%heads]x160xi8>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@projection_input_shapes> @gated_q8_shapes

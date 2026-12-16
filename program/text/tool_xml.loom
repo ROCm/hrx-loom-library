@@ -1,0 +1,209 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Render one historical tool call as <function=name> and <parameter=key>
+// tags inside <tool_call>. Later calls begin with the checkpoint's separator.
+// The returned length counts the written prefix of the owned output buffer.
+// Compaction keeps reserialized arguments stable for prefix reuse.
+
+func.decl import("json") @compact(%text: buffer) -> (buffer)
+
+func.decl import("json") @members(%text: buffer) -> (buffer, i32, i64)
+
+func.decl import("json") @unescape(%source: buffer, %offset: i64, %length: i64, %target: buffer, %target_offset: i64) -> (i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+// The function name is decoded by the caller. JSON keys and string values
+// are decoded into literal tag text, as in the checkpoint template.
+func.def public @text.tools.xml(%name: buffer, %arguments: buffer, %ordinal: i64, %separator: buffer) -> (buffer, i64) {
+  %literal_names = scalar.constant false : i1
+  %output, %length = func.call @write_xml(%name, %arguments, %ordinal, %separator, %literal_names) : (buffer, buffer, i64, buffer, i1) -> (buffer, i64)
+  func.return %output, %length : buffer, i64
+}
+
+// The name and raw member keys must each contain 1 to 128 bytes from
+// [A-Za-z0-9_.-]. String values still use JSON decoding.
+func.def public @text.tools.xml_identifiers(%name: buffer, %arguments: buffer, %ordinal: i64, %separator: buffer) -> (buffer, i64) {
+  %literal_names = scalar.constant true : i1
+  %output, %length = func.call @write_xml(%name, %arguments, %ordinal, %separator, %literal_names) : (buffer, buffer, i64, buffer, i1) -> (buffer, i64)
+  func.return %output, %length : buffer, i64
+}
+
+// Each literal tag name uses the checkpoint's bounded ASCII alphabet. The
+// caller supplies content-free diagnostics that identify the source field.
+func.def @tool_identifier(%text: buffer, %begin: i64, %length: i64, %length_diagnostic: buffer, %character_diagnostic: buffer) {
+  %zero64 = scalar.constant 0 : i64
+  %limit = scalar.constant 128 : i64
+  %nonempty = scalar.cmpi ugt, %length, %zero64 : i64
+  %bounded = scalar.cmpi ule, %length, %limit : i64
+  %valid_length = scalar.andi %nonempty, %bounded : i1
+  %valid_length32 = scalar.extui %valid_length : i1 to i32
+  func.call @require(%valid_length32, %length_diagnostic) : (i32, buffer)
+  %count_value = scalar.assume %length [range(%length, 1, 128)] : i64
+  %count = index.cast %count_value : i64 to index
+  // begin is zero or an offset produced by json.members for this buffer.
+  %begin_value = scalar.assume %begin [range(%begin, 0, 9223372036854775807)] : i64
+  %start = index.cast %begin_value : i64 to offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %true = scalar.constant 1 : i1
+  %case_bit = scalar.constant 32 : i32
+  %a = scalar.constant 97 : i32
+  %z = scalar.constant 122 : i32
+  %digit_zero = scalar.constant 48 : i32
+  %digit_nine = scalar.constant 57 : i32
+  %underscore = scalar.constant 95 : i32
+  %dash = scalar.constant 45 : i32
+  %dot = scalar.constant 46 : i32
+  %valid = scf.for %i = [%c0 to %count step %c1](%prior = %true : i1) -> (i1) {
+    %relative = index.cast %i : index to offset
+    %offset = index.add %start, %relative : offset
+    %byte = buffer.load.i8.u %text[%offset]
+    %lower = scalar.ori %byte, %case_bit : i32
+    %after_a = scalar.cmpi uge, %lower, %a : i32
+    %before_z = scalar.cmpi ule, %lower, %z : i32
+    %letter = scalar.andi %after_a, %before_z : i1
+    %after_zero = scalar.cmpi uge, %byte, %digit_zero : i32
+    %before_nine = scalar.cmpi ule, %byte, %digit_nine : i32
+    %digit = scalar.andi %after_zero, %before_nine : i1
+    %under = scalar.cmpi eq, %byte, %underscore : i32
+    %hyphen = scalar.cmpi eq, %byte, %dash : i32
+    %period = scalar.cmpi eq, %byte, %dot : i32
+    %punctuation_a = scalar.ori %under, %hyphen : i1
+    %punctuation = scalar.ori %punctuation_a, %period : i1
+    %alphanumeric = scalar.ori %letter, %digit : i1
+    %allowed = scalar.ori %alphanumeric, %punctuation : i1
+    %next = scalar.andi %prior, %allowed : i1
+    scf.yield %next : i1
+  }
+  %valid32 = scalar.extui %valid : i1 to i32
+  func.call @require(%valid32, %character_diagnostic) : (i32, buffer)
+  func.return
+}
+
+func.def @append(%output: buffer, %position: offset, %text: buffer) -> (offset) {
+  %c0 = index.constant 0 : offset
+  %length = buffer.length %text
+  buffer.copy %text[%c0], %output[%position], %length
+  %end = index.add %position, %length : offset
+  func.return %end : offset
+}
+
+// json.unescape writes decoded UTF-8 directly at the final position.
+func.def @append_string(%source: buffer, %begin: i64, %length: i64, %output: buffer, %position: offset) -> (offset) {
+  %target = index.cast %position : offset to i64
+  %decoded = func.call @unescape(%source, %begin, %length, %output, %target) : (buffer, i64, i64, buffer, i64) -> (i64)
+  %bounded = scalar.assume %decoded [range(%decoded, 0, 9223372036854775807)] : i64
+  %bytes = index.cast %bounded : i64 to offset
+  %next = index.add %position, %bytes : offset
+  func.return %next : offset
+}
+
+func.def inline @write_xml(%name: buffer, %raw_arguments: buffer, %ordinal: i64, %separator: buffer, %literal_names: i1) -> (buffer, i64) {
+  // Clients may reserialize decoded arguments. Compact nested values so
+  // equivalent whitespace produces the same history bytes.
+  %arguments = func.call @compact(%raw_arguments) : (buffer) -> (buffer)
+  %zero64 = scalar.constant 0 : i64
+  %name_bytes = buffer.length %name
+  %name_length = index.cast %name_bytes : offset to i64
+  %name_length_diagnostic = buffer.constant utf8("tool function name must be 1 to 128 bytes") : buffer
+  %name_character_diagnostic = buffer.constant utf8("tool function name must contain only ASCII letters, digits, '_', '-', or '.'") : buffer
+  scf.if %literal_names {
+    func.call @tool_identifier(%name, %zero64, %name_length, %name_length_diagnostic, %name_character_diagnostic) : (buffer, i64, i64, buffer, buffer)
+  }
+  %members, %type, %count = func.call @members(%arguments) : (buffer) -> (buffer, i32, i64)
+  %object = scalar.constant 2 : i32
+  %is_object = scalar.cmpi eq, %type, %object : i32
+  %is_object32 = scalar.extui %is_object : i1 to i32
+  %object_error = buffer.constant utf8("tool arguments must be one JSON object") : buffer
+  func.call @require(%is_object32, %object_error) : (i32, buffer)
+  %argument_bytes = buffer.length %arguments
+  %argument_length = index.cast %argument_bytes : offset to i64
+  %byte_limit = scalar.constant 2147483647 : i64
+  %member_limit = scalar.constant 33554431 : i64
+  %fits_bytes = scalar.cmpi ule, %argument_length, %byte_limit : i64
+  %fits_members = scalar.cmpi ule, %count, %member_limit : i64
+  %fits = scalar.andi %fits_bytes, %fits_members : i1
+  %fits32 = scalar.extui %fits : i1 to i32
+  %size_error = buffer.constant utf8("tool arguments exceed formatting capacity") : buffer
+  func.call @require(%fits32, %size_error) : (i32, buffer)
+  %bounded_count = scalar.assume %count [range(%count, 0, 33554431)] : i64
+  %extent = index.cast %bounded_count : i64 to index
+  %open = buffer.constant utf8("<tool_call>\n<function=") : buffer
+  %tag_end = buffer.constant utf8(">\n") : buffer
+  %parameter_open = buffer.constant utf8("<parameter=") : buffer
+  %parameter_end = buffer.constant utf8("\n</parameter>\n") : buffer
+  %close = buffer.constant utf8("</function>\n</tool_call>") : buffer
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %has_prior = scalar.cmpi ne, %ordinal, %zero64 : i64
+  %separator_size = buffer.length %separator
+  %start_offset = scf.select %has_prior, %separator_size, %origin : offset
+  // The compact document bounds all keys and values, including decoded strings.
+  // Add the exact framing once per call and once per member.
+  %open_size = buffer.length %open
+  %end_size = buffer.length %tag_end
+  %close_size = buffer.length %close
+  %parameter_open_size = buffer.length %parameter_open
+  %parameter_end_size = buffer.length %parameter_end
+  %parameter_tags = index.add %parameter_open_size, %parameter_end_size : offset
+  %member_size = index.add %parameter_tags, %end_size : offset
+  %member_framing = index.scale %extent, %member_size : index, offset -> offset
+  %call_tags = index.add %open_size, %close_size : offset
+  %call_size = index.add %call_tags, %end_size : offset
+  %framing = index.add %member_framing, %call_size : offset
+  %with_separator = index.add %framing, %start_offset : offset
+  %with_name = index.add %with_separator, %name_bytes : offset
+  %capacity = index.add %with_name, %argument_bytes : offset
+  %output = buffer.alloca<private> align(1) %capacity : buffer
+  %fields = buffer.view %members[%origin] : buffer -> view<[%extent]x5xi64>
+  %key_length_diagnostic = buffer.constant utf8("tool argument key must be 1 to 128 bytes") : buffer
+  %key_character_diagnostic = buffer.constant utf8("tool argument key must contain only ASCII letters, digits, '_', '-', or '.'") : buffer
+  buffer.copy %separator[%origin], %output[%origin], %start_offset
+  %after_prefix = func.call @append(%output, %start_offset, %open) : (buffer, offset, buffer) -> (offset)
+  %after_name = func.call @append(%output, %after_prefix, %name) : (buffer, offset, buffer) -> (offset)
+  %start = func.call @append(%output, %after_name, %tag_end) : (buffer, offset, buffer) -> (offset)
+  %after_parameters = scf.for %i = [%c0 to %extent step %c1](%position = %start : offset) -> (offset) {
+    // json.members produces nonnegative ranges within the input document.
+    %key_begin_value = view.load %fields[%i, 0] : view<[%extent]x5xi64> -> i64
+    %key_begin = scalar.assume %key_begin_value [range(%key_begin_value, 0, 9223372036854775807)] : i64
+    %key_length_value = view.load %fields[%i, 1] : view<[%extent]x5xi64> -> i64
+    %key_length = scalar.assume %key_length_value [range(%key_length_value, 0, 9223372036854775807)] : i64
+    %value_begin_value = view.load %fields[%i, 2] : view<[%extent]x5xi64> -> i64
+    %value_begin = scalar.assume %value_begin_value [range(%value_begin_value, 0, 9223372036854775807)] : i64
+    %value_length_value = view.load %fields[%i, 3] : view<[%extent]x5xi64> -> i64
+    %value_length = scalar.assume %value_length_value [range(%value_length_value, 0, 9223372036854775807)] : i64
+    %value_type = view.load %fields[%i, 4] : view<[%extent]x5xi64> -> i64
+    %after_open = func.call @append(%output, %position, %parameter_open) : (buffer, offset, buffer) -> (offset)
+    %after_key = scf.if %literal_names -> (offset) {
+      func.call @tool_identifier(%arguments, %key_begin, %key_length, %key_length_diagnostic, %key_character_diagnostic) : (buffer, i64, i64, buffer, buffer)
+      %key_offset = index.cast %key_begin : i64 to offset
+      %key_bytes = index.cast %key_length : i64 to offset
+      buffer.copy %arguments[%key_offset], %output[%after_open], %key_bytes
+      %next = index.add %after_open, %key_bytes : offset
+      scf.yield %next : offset
+    } else {
+      %next = func.call @append_string(%arguments, %key_begin, %key_length, %output, %after_open) : (buffer, i64, i64, buffer, offset) -> (offset)
+      scf.yield %next : offset
+    }
+    %value_position = func.call @append(%output, %after_key, %tag_end) : (buffer, offset, buffer) -> (offset)
+    %is_string = scalar.cmpi eq, %value_type, %zero64 : i64
+    %after_value = scf.if %is_string -> (offset) {
+      %next = func.call @append_string(%arguments, %value_begin, %value_length, %output, %value_position) : (buffer, i64, i64, buffer, offset) -> (offset)
+      scf.yield %next : offset
+    } else {
+      %value_offset = index.cast %value_begin : i64 to offset
+      %value_bytes = index.cast %value_length : i64 to offset
+      buffer.copy %arguments[%value_offset], %output[%value_position], %value_bytes
+      %next = index.add %value_position, %value_bytes : offset
+      scf.yield %next : offset
+    }
+    %next = func.call @append(%output, %after_value, %parameter_end) : (buffer, offset, buffer) -> (offset)
+    scf.yield %next : offset
+  }
+  %end = func.call @append(%output, %after_parameters, %close) : (buffer, offset, buffer) -> (offset)
+  %length = index.cast %end : offset to i64
+  func.return %output, %length : buffer, i64
+}

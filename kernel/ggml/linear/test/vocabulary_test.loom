@@ -1,0 +1,185 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @test.vocabulary.format : index
+
+template.decl @ggml.q8_1_planar.vocabulary(%format: index, %width: index, %vocabulary: index, %chunks: index, %chunk_rows: index, %stripe: index, %tile: index, %spans: index, %tokens: index, %pitch: index, %input_rows: vector<[%tile]xindex>, %first_span: index, %chunk: index, %input: buffer, %weights: buffer, %partials: view<[%spans]x[%chunks]x2xi32>, %logits: view<[%spans]x[%pitch]xf32>)
+
+// Two input tokens feed five destination spans. Span 1 is inactive and spans
+// 0 and 4 both select token 1. The second group ends partway through its tile.
+kernel.def @project() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %items = index.constant 64 : index
+  kernel.launch.config workgroups(%c2, %c2, %c1) workgroup_size(%items, %c1, %c1) : index
+} launch(%input: buffer, %weights: buffer, %winners: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %tokens = index.constant 2 : index
+  %chunks = index.constant 2 : index
+  %tile = index.constant 4 : index
+  %spans = index.constant 5 : index
+  %format = config.get @test.vocabulary.format : index
+  %stripe = index.constant 32 : index
+  %chunk_rows = index.constant 64 : index
+  %vocab = index.constant 67 : index
+  %pitch = index.constant 70 : index
+  %width = index.constant 1056 : index
+  %origin = index.constant 4 : offset
+  %partials = buffer.view %winners[%origin] : buffer -> view<[%spans]x[%chunks]x2xi32>
+  %logits = buffer.view %output[%origin] : buffer -> view<[%spans]x[%pitch]xf32>
+  %rows0 = vector.splat %c0 : vector<[%tile]xindex>
+  %rows1 = vector.insert %c1 into %rows0[0] : index, vector<[%tile]xindex>
+  %rows = vector.insert %tokens into %rows1[1] : index, vector<[%tile]xindex>
+  %group = kernel.workgroup.id<x> : index
+  %first = index.mul %group, %tile : index
+  %chunk = kernel.workgroup.id<y> : index
+  template.apply<@ggml.q8_1_planar.vocabulary>(%format, %width, %vocab, %chunks, %chunk_rows, %stripe, %tile, %spans, %tokens, %pitch, %rows, %first, %chunk, %input, %weights, %partials, %logits) : (index, index, index, index, index, index, index, index, index, index, vector<[%tile]xindex>, index, index, buffer, buffer, view<[%spans]x[%chunks]x2xi32>, view<[%spans]x[%pitch]xf32>)
+  kernel.return
+}
+
+// Each input group contains sixteen 3s followed by sixteen -1s, negated
+// for the second token. Q8_0 stores unit weights. The Q4_0 code pairs
+// (0, 2) and (-2, -4) both give a dot of -32 with the first token.
+// A negative scale makes the scores agree across formats. IDs 3 and 35
+// tie across stripes. The last three Q8_0 scores exercise a valid -inf.
+func.def @prepare(%input: buffer, %weights: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %lanes = index.constant 32 : index
+  %groups = index.constant 33 : index
+  %chunk = index.constant 64 : index
+  %vocab = index.constant 67 : index
+  %origin = index.constant 0 : offset
+  %metadata_origin = index.constant 2112 : offset
+  %format = config.get @test.vocabulary.format : index
+  %q4_type = index.constant 2 : index
+  %q4 = index.cmp eq, %format, %q4_type : index
+  %q4_bytes = index.constant 18 : offset
+  %q8_bytes = index.constant 34 : offset
+  %record_bytes = scf.select %q4, %q4_bytes, %q8_bytes : offset
+  %codes = buffer.view %input[%origin] : buffer -> view<2x33x32xi8>
+  %metadata = buffer.view %input[%metadata_origin] : buffer -> view<2x33x2xf32>
+  %low_codes = vector.splati 3 : vector<16xi8>
+  %high_codes = vector.splati -1 : vector<16xi8>
+  %positive = vector.concat<0> %low_codes, %high_codes : vector<16xi8>, vector<16xi8> -> vector<32xi8>
+  %zero_codes = vector.splati 0 : vector<32xi8>
+  %negative = vector.subi %zero_codes, %positive : vector<32xi8>
+  %unit = scalar.constant 1.0 : f32
+  %sum_pos = scalar.constant 32.0 : f32
+  %sum_neg = scalar.constant -32.0 : f32
+  scf.for %block = [%c0 to %groups step %c1] {
+    vector.store %positive, %codes[0, %block, 0] : vector<32xi8>, view<2x33x32xi8>
+    vector.store %negative, %codes[1, %block, 0] : vector<32xi8>, view<2x33x32xi8>
+    view.store %unit, %metadata[0, %block, 0] : f32, view<2x33x2xf32>
+    view.store %unit, %metadata[1, %block, 0] : f32, view<2x33x2xf32>
+    view.store %sum_pos, %metadata[0, %block, 1] : f32, view<2x33x2xf32>
+    view.store %sum_neg, %metadata[1, %block, 1] : f32, view<2x33x2xf32>
+  }
+  %low = scalar.constant 2.0 : f16
+  %high = scalar.constant 4.0 : f16
+  %infinity = scalar.constant inf : f16
+  %tail_finite = scalar.constant 8.0 : f16
+  %tail_scale = scf.select %q4, %tail_finite, %infinity : f16
+  scf.for %id = [%c0 to %vocab step %c1] {
+    %lane = index.rem %id, %lanes : index
+    %peak = index.cmp eq, %lane, %c3 : index
+    %finite = scf.select %peak, %high, %low : f16
+    %tail = index.cmp uge, %id, %chunk : index
+    %magnitude = scf.select %tail, %tail_scale, %finite : f16
+    %inverse = scalar.negf %magnitude : f16
+    %scale = scf.select %q4, %inverse, %magnitude : f16
+    %base = index.mul %id, %groups : index
+    scf.for %g = [%c0 to %groups step %c1] {
+      %ordinal = index.add %base, %g : index
+      %address = index.scale %ordinal, %record_bytes : index, offset -> offset
+      %field = buffer.view %weights[%address] : buffer -> view<1xf16>
+      view.store %scale, %field[0] : f16, view<1xf16>
+      scf.if %q4 {
+        %peak_codes = vector.splati -88 : vector<16xi8>
+        %other_codes = vector.splati 70 : vector<16xi8>
+        %nibbles = scf.select %peak, %peak_codes, %other_codes : vector<16xi8>
+        %record = buffer.view %weights[%address] : buffer -> view<18xi8>
+        vector.store %nibbles, %record[2] : vector<16xi8>, view<18xi8>
+      }
+    }
+  }
+  func.return
+}
+
+func.def @reference(%input: buffer, %weights: buffer, %winners: buffer, %output: buffer) {
+  %origin = index.constant 4 : offset
+  %destination = buffer.view %output[%origin] : buffer -> view<5x70xf32>
+  %pairs = buffer.view %winners[%origin] : buffer -> view<5x2x2xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %spans = index.constant 5 : index
+  %stripe = index.constant 32 : index
+  %chunk = index.constant 64 : index
+  %vocab = index.constant 67 : index
+  %pitch = index.constant 70 : index
+  %low = scalar.constant 2112.0 : f32
+  %high = scalar.constant 4224.0 : f32
+  %inf = scalar.constant inf : f32
+  %q4_type = index.constant 2 : index
+  %format = config.get @test.vocabulary.format : index
+  %q4 = index.cmp eq, %format, %q4_type : index
+  %tail_finite = scalar.constant 8448.0 : f32
+  %tail_magnitude = scf.select %q4, %tail_finite, %inf : f32
+  %tail_inverse = scalar.negf %tail_magnitude : f32
+  %neg_low = scalar.constant -2112.0 : f32
+  %padding = scalar.constant -3.0000000000000001e+38 : f32
+  %first_low = scalar.constant 0 : i32
+  %first_high = scalar.constant 3 : i32
+  %first_tail = scalar.constant 64 : i32
+  scf.for %s = [%c0 to %spans step %c1] {
+    %active = index.cmp ne, %s, %c1 : index
+    scf.if %active {
+      %first = index.cmp eq, %s, %c0 : index
+      %last = index.cmp eq, %s, %c4 : index
+      %neg = scalar.ori %first, %last : i1
+      %tail_score = scf.select %neg, %tail_inverse, %tail_magnitude : f32
+      scf.for %v = [%c0 to %pitch step %c1] {
+        %r = index.rem %v, %stripe : index
+        %peak = index.cmp eq, %r, %c3 : index
+        %magnitude = scf.select %peak, %high, %low : f32
+        %inverse = scalar.negf %magnitude : f32
+        %finite = scf.select %neg, %inverse, %magnitude : f32
+        %tail = index.cmp uge, %v, %chunk : index
+        %raw = scf.select %tail, %tail_score, %finite : f32
+        %in_vocab = index.cmp ult, %v, %vocab : index
+        %value = scf.select %in_vocab, %raw, %padding : f32
+        view.store %value, %destination[%s, %v] : f32, view<5x70xf32>
+      }
+      %best = scf.select %neg, %neg_low, %high : f32
+      %id = scf.select %neg, %first_low, %first_high : i32
+      %bits = scalar.bitcast %best : f32 to i32
+      %tail_bits = scalar.bitcast %tail_score : f32 to i32
+      view.store %bits, %pairs[%s, 0, 0] : i32, view<5x2x2xi32>
+      view.store %id, %pairs[%s, 0, 1] : i32, view<5x2x2xi32>
+      view.store %tail_bits, %pairs[%s, 1, 0] : i32, view<5x2x2xi32>
+      view.store %first_tail, %pairs[%s, 1, 1] : i32, view<5x2x2xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @vocabulary_projection {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(1) : tensor<2640xi8>
+    %weights = check.generate.fill value(1) : tensor<75174xi8>
+    %winners = check.generate.fill value(-17) : tensor<22xi32>
+    %logits = check.generate.fill value(17.5) : tensor<352xf32>
+    check.generate<@prepare>(%input, %weights) : (tensor<2640xi8>, tensor<75174xi8>) -> ()
+    check.compare<@project, @reference>(%input, %weights, %winners, %logits) : (tensor<2640xi8>, tensor<75174xi8>, tensor<22xi32>, tensor<352xf32>) -> () {
+      check.expect.bitwise actual(%winners) expected(%winners) : tensor<22xi32>
+      check.expect.bitwise actual(%logits) expected(%logits) : tensor<352xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@vocabulary_projection> @vocabulary_projection_scores

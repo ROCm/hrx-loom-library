@@ -1,0 +1,124 @@
+config.decl @inkling.attention.history.compact : i1
+
+// Physical page zero is empty. Only the last complete logical page of each
+// span maps to page one, whose final position has a winning key in channel 97.
+func.def pure @page_words() -> (index) {
+  %compact = config.get @inkling.attention.history.compact : i1
+  %dense = index.constant 294912 : index
+  %packed = index.constant 164864 : index
+  %words = scf.select %compact, %packed, %dense : index
+  func.return %words : index
+}
+
+// At position 15 in each head, key channel 97 wins. Its value in every
+// channel is 1, 2, or 4, exactly representable in either history format.
+func.def @fill_attention_page(%cache: buffer) {
+  %origin = index.constant 0 : offset
+  %compact = config.get @inkling.attention.history.compact : i1
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %heads = index.constant 8 : index
+  %width = index.constant 128 : index
+  %dense_stride = index.constant 4096 : index
+  %compact_stride = index.constant 4128 : index
+  %compact_halves = index.constant 2064 : index
+  %scale_offset = index.constant 2063 : index
+  %key_offset = index.constant 1777 : index
+  %value_offset = index.constant 2063 : index
+  %page_width = index.constant 16 : index
+  %stride = scf.select %compact, %compact_stride, %dense_stride : index
+  %key_i8 = scalar.constant 64 : i8
+  %key_bf = scalar.constant 64.0 : bf16
+  %scale = scalar.constant 1.0 : f16
+  %powers = index.constant 3 : index
+  %encoded = vector.constanti [96, 104, 112] : vector<3xi8>
+  %values = vector.constantf [1.0, 2.0, 4.0] : vector<3xbf16>
+  %words = func.call pure @page_words() : () -> (index)
+  %word_bytes = index.constant 2 : index
+  %start = index.mul %words, %word_bytes : index
+  %page_base = index.cast %start : index to offset
+  %bytes = buffer.view %cache[%page_base] : buffer -> view<65536xi8>
+  %half = buffer.view %cache[%page_base] : buffer -> view<32768xf16>
+  %dense = buffer.view %cache[%page_base] : buffer -> view<32768xbf16>
+  scf.for %head = [%begin to %heads step %step] {
+    %base = index.mul %head, %stride : index
+    %key = index.add %base, %key_offset : index
+    scf.if %compact {
+      %s = index.madd %head, %compact_halves, %scale_offset : index
+      view.store %scale, %half[%s] : f16, view<32768xf16>
+      view.store %key_i8, %bytes[%key] : i8, view<65536xi8>
+    } else {
+      view.store %key_bf, %dense[%key] : bf16, view<32768xbf16>
+    }
+    scf.for %column = [%begin to %width step %step] {
+      %logical = index.add %head, %column : index
+      %power = index.rem %logical, %powers : index
+      %local = index.madd %column, %page_width, %value_offset : index
+      %address = index.add %base, %local : index
+      scf.if %compact {
+        %code = vector.extract %encoded[%power] : vector<3xi8> -> i8
+        view.store %code, %bytes[%address] : i8, view<65536xi8>
+      } else {
+        %value = vector.extract %values[%power] : vector<3xbf16> -> bf16
+        view.store %value, %dense[%address] : bf16, view<32768xbf16>
+      }
+    }
+  }
+  func.return
+}
+
+// The three heads sharing a K/V head choose the zero-valued sink, their
+// own staged row, and the largest key respectively. The gate is one half.
+func.def @expected_attention_heads(%epoch: buffer, %origins: buffer, %coords: buffer, %projection: buffer, %queries: buffer, %aux: buffer, %staged: buffer, %cache: buffer, %relative: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %stage = buffer.view %staged[%origin] : buffer -> view<8x2048xbf16>
+  %out = buffer.view %output[%origin] : buffer -> view<9x3072xbf16>
+  %coordinates = buffer.view %coords[%origin] : buffer -> view<8x4xi32>
+  %count = view.load %header[0] : view<3xi32> -> i32
+  %active = index.cast %count : i32 to index
+  %rows = index.assume %active [ge(%active, 0), le(%active, 8)] : index
+  %past_key = index.constant 15 : index
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %hidden = index.constant 3072 : index
+  %width = index.constant 128 : index
+  %group = index.constant 3 : index
+  %value_origin = index.constant 1024 : index
+  %values = vector.constantf [1.0, 2.0, 4.0] : vector<3xbf16>
+  %sink = scalar.constant 0.0 : bf16
+  %gate = scalar.constant 0.5 : f32
+  scf.for %row = [%begin to %rows step %step] {
+    %absolute = view.load %coordinates[%row, 1] : view<8x4xi32> -> i32
+    %first_word = view.load %coordinates[%row, 2] : view<8x4xi32> -> i32
+    %position = index.cast %absolute : i32 to index
+    %first_row = index.cast %first_word : i32 to index
+    %base = index.assume %first_row [ge(%first_row, 0), lt(%first_row, 8)] : index
+    %local = index.sub %row, %base : index
+    %start = index.sub %position, %local : index
+    %history = index.cmp ugt, %start, %past_key : index
+    scf.for %channel = [%begin to %hidden step %step] {
+      %head = index.div %channel, %width : index
+      %column = index.rem %channel, %width : index
+      %kv = index.div %head, %group : index
+      %role = index.rem %head, %group : index
+      %from_sink = index.cmp eq, %role, %begin : index
+      %self = index.cmp eq, %role, %step : index
+      %kv_column = index.madd %kv, %width, %column : index
+      %v = index.add %kv_column, %value_origin : index
+      %current = view.load %stage[%row, %v] : view<8x2048xbf16> -> bf16
+      %first = view.load %stage[%base, %v] : view<8x2048xbf16> -> bf16
+      %logical = index.add %kv, %column : index
+      %power = index.rem %logical, %group : index
+      %old = vector.extract %values[%power] : vector<3xbf16> -> bf16
+      %key = scf.select %history, %old, %first : bf16
+      %attended = scf.select %self, %current, %key : bf16
+      %selected = scf.select %from_sink, %sink, %attended : bf16
+      %value = scalar.extf %selected : bf16 to f32
+      %gated = scalar.mulf %value, %gate : f32
+      %bf = scalar.fptrunc %gated : f32 to bf16
+      view.store %bf, %out[%row, %channel] : bf16, view<9x3072xbf16>
+    }
+  }
+  func.return
+}

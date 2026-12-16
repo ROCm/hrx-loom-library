@@ -23,47 +23,76 @@ template.def<@ggml.qk.unsigned_q8_1_dot> device @ggml_qk_unsigned_q8_1_dot(%quan
   template.return %contribution : f32
 }
 
+// Four signed dot4 operations accumulate one 16-code packet. Keeping the
+// accumulator in its packed representation lets a 32-code affine group
+// continue the same chain and lets Q6_K start its two scales independently.
+func.def pure inline @accumulate_i8_dot16(%weights: vector<16xi8>, %activations: vector<16xi8>, %initial: vector<1xi32>) -> (vector<1xi32>) {
+  %c0 = index.constant 0 : index
+  %dot_width = index.constant 4 : index
+  %packet_width = index.constant 16 : index
+  %dot = scf.for %first = [%c0 to %packet_width step %dot_width](%sum = %initial : vector<1xi32>) -> (vector<1xi32>) unroll {
+    %weight = vector.slice %weights[%first] : vector<16xi8> -> vector<4xi8>
+    %input = vector.slice %activations[%first] : vector<16xi8> -> vector<4xi8>
+    %next = vector.dot4i<s8s8> %weight, %input, %sum : vector<4xi8>, vector<4xi8>, vector<1xi32>
+    scf.yield %next : vector<1xi32>
+  }
+  func.return %dot : vector<1xi32>
+}
+
+// Dot of two complete signed GGML code groups. Scaling and zero-point correction
+// belong to the enclosing contraction and can have different rounding order.
+func.def public pure inline @ggml_dot_i8x32(%weight_codes: vector<32xi8>, %q8_codes: vector<32xi8>) -> (i32) {
+  %zero_dot = vector.splati 0 : vector<1xi32>
+  %weight_low = vector.slice %weight_codes[0] : vector<32xi8> -> vector<16xi8>
+  %weight_high = vector.slice %weight_codes[16] : vector<32xi8> -> vector<16xi8>
+  %input_low = vector.slice %q8_codes[0] : vector<32xi8> -> vector<16xi8>
+  %input_high = vector.slice %q8_codes[16] : vector<32xi8> -> vector<16xi8>
+  %low = func.call pure @accumulate_i8_dot16(%weight_low, %input_low, %zero_dot) : (vector<16xi8>, vector<16xi8>, vector<1xi32>) -> (vector<1xi32>)
+  %high = func.call pure @accumulate_i8_dot16(%weight_high, %input_high, %low) : (vector<16xi8>, vector<16xi8>, vector<1xi32>) -> (vector<1xi32>)
+  %integer_dot = vector.extract %high[0] : vector<1xi32> -> i32
+  func.return %integer_dot : i32
+}
+
+// Q4_0 and Q8_0 readers expose signed codes and one scale per 32 weights.
+// Forming the product of scales first lets both formats share the same dot.
+func.def public pure inline @ggml_scaled_i8x32_dot(%weights: vector<32xi8>, %weight_scale: f32, %codes: vector<32xi8>, %activation_scale: f32) -> (f32) {
+  %integer_dot = func.call pure @ggml_dot_i8x32(%weights, %codes) : (vector<32xi8>, vector<32xi8>) -> (i32)
+  %floating_dot = scalar.sitofp %integer_dot : i32 to f32
+  %combined_scale = scalar.mulf %weight_scale, %activation_scale : f32
+  %value = scalar.mulf %combined_scale, %floating_dot : f32
+  func.return %value : f32
+}
+
 // Complete 32-value affine-weight contraction against planar Q8_1. Weight
 // values are (code * scale - minimum); Q8_1 stores signed codes, its scale,
-// and the exact unscaled integer-code sum. A zero minimum also expresses
-// symmetric signed formats such as Q8_0 without changing representations.
-// The operation grouping follows the GGML GPU kernels: finish the integer dot,
-// apply the weight affine transform, and then apply the activation scale.
+// and the exact unscaled integer-code sum. Apply the weight affine transform
+// to the completed integer dot, then apply the activation scale. Consumers
+// that multiply the two scales first can use the integer contraction directly.
 template.decl @ggml.qk.affine_q8_1_planar_dot(%weight_codes: vector<32xi8>, %weight_scale: f32, %weight_minimum: f32, %q8_codes: vector<32xi8>, %q8_scale: f32, %q8_code_sum: f32) -> (f32)
 
 template.def<@ggml.qk.affine_q8_1_planar_dot> device @ggml_qk_affine_q8_1_planar_dot(%weight_codes: vector<32xi8>, %weight_scale: f32, %weight_minimum: f32, %q8_codes: vector<32xi8>, %q8_scale: f32, %q8_code_sum: f32) -> (f32) {
-  %zero_dot = vector.splati 0 : vector<1xi32>
-  %weight0 = vector.slice %weight_codes[0] : vector<32xi8> -> vector<4xi8>
-  %q8_0 = vector.slice %q8_codes[0] : vector<32xi8> -> vector<4xi8>
-  %dot0 = vector.dot4i<s8s8> %weight0, %q8_0, %zero_dot : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight1 = vector.slice %weight_codes[4] : vector<32xi8> -> vector<4xi8>
-  %q8_1 = vector.slice %q8_codes[4] : vector<32xi8> -> vector<4xi8>
-  %dot1 = vector.dot4i<s8s8> %weight1, %q8_1, %dot0 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight2 = vector.slice %weight_codes[8] : vector<32xi8> -> vector<4xi8>
-  %q8_2 = vector.slice %q8_codes[8] : vector<32xi8> -> vector<4xi8>
-  %dot2 = vector.dot4i<s8s8> %weight2, %q8_2, %dot1 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight3 = vector.slice %weight_codes[12] : vector<32xi8> -> vector<4xi8>
-  %q8_3 = vector.slice %q8_codes[12] : vector<32xi8> -> vector<4xi8>
-  %dot3 = vector.dot4i<s8s8> %weight3, %q8_3, %dot2 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight4 = vector.slice %weight_codes[16] : vector<32xi8> -> vector<4xi8>
-  %q8_4 = vector.slice %q8_codes[16] : vector<32xi8> -> vector<4xi8>
-  %dot4 = vector.dot4i<s8s8> %weight4, %q8_4, %dot3 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight5 = vector.slice %weight_codes[20] : vector<32xi8> -> vector<4xi8>
-  %q8_5 = vector.slice %q8_codes[20] : vector<32xi8> -> vector<4xi8>
-  %dot5 = vector.dot4i<s8s8> %weight5, %q8_5, %dot4 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight6 = vector.slice %weight_codes[24] : vector<32xi8> -> vector<4xi8>
-  %q8_6 = vector.slice %q8_codes[24] : vector<32xi8> -> vector<4xi8>
-  %dot6 = vector.dot4i<s8s8> %weight6, %q8_6, %dot5 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight7 = vector.slice %weight_codes[28] : vector<32xi8> -> vector<4xi8>
-  %q8_7 = vector.slice %q8_codes[28] : vector<32xi8> -> vector<4xi8>
-  %dot7 = vector.dot4i<s8s8> %weight7, %q8_7, %dot6 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %integer_dot = vector.extract %dot7[0] : vector<1xi32> -> i32
+  %integer_dot = func.call pure @ggml_dot_i8x32(%weight_codes, %q8_codes) : (vector<32xi8>, vector<32xi8>) -> (i32)
   %floating_dot = scalar.sitofp %integer_dot : i32 to f32
   %scaled_dot = scalar.mulf %floating_dot, %weight_scale : f32
   %minimum_correction = scalar.mulf %q8_code_sum, %weight_minimum : f32
   %centered = scalar.subf %scaled_dot, %minimum_correction : f32
   %contribution = scalar.mulf %centered, %q8_scale : f32
   template.return %contribution : f32
+}
+
+// Q6_K assigns an independent scale to each 16-code half. Both exact
+// integer dots are useful before a caller chooses its F32 rounding order.
+func.def public pure inline @ggml_q6_k_q8_1_half_dots(%weight_codes: vector<32xi8>, %q8_codes: vector<32xi8>) -> (i32, i32) {
+  %zero_dot = vector.splati 0 : vector<1xi32>
+  %weight_low = vector.slice %weight_codes[0] : vector<32xi8> -> vector<16xi8>
+  %weight_high = vector.slice %weight_codes[16] : vector<32xi8> -> vector<16xi8>
+  %input_low = vector.slice %q8_codes[0] : vector<32xi8> -> vector<16xi8>
+  %input_high = vector.slice %q8_codes[16] : vector<32xi8> -> vector<16xi8>
+  %low = func.call pure @accumulate_i8_dot16(%weight_low, %input_low, %zero_dot) : (vector<16xi8>, vector<16xi8>, vector<1xi32>) -> (vector<1xi32>)
+  %high = func.call pure @accumulate_i8_dot16(%weight_high, %input_high, %zero_dot) : (vector<16xi8>, vector<16xi8>, vector<1xi32>) -> (vector<1xi32>)
+  %low_sum = vector.extract %low[0] : vector<1xi32> -> i32
+  %high_sum = vector.extract %high[0] : vector<1xi32> -> i32
+  func.return %low_sum, %high_sum : i32, i32
 }
 
 // Complete 32-value Q6_K contraction against planar Q8_1. Q6_K assigns one
@@ -76,33 +105,7 @@ template.def<@ggml.qk.affine_q8_1_planar_dot> device @ggml_qk_affine_q8_1_planar
 template.decl @ggml.qk.q6_k_q8_1_planar_dot(%weight_codes: vector<32xi8>, %weight_scales: vector<2xi8>, %weight_factor: f32, %q8_codes: vector<32xi8>, %q8_scale: f32) -> (f32)
 
 template.def<@ggml.qk.q6_k_q8_1_planar_dot> device @ggml_qk_q6_k_q8_1_planar_dot(%weight_codes: vector<32xi8>, %weight_scales: vector<2xi8>, %weight_factor: f32, %q8_codes: vector<32xi8>, %q8_scale: f32) -> (f32) {
-  %zero_dot = vector.splati 0 : vector<1xi32>
-  %weight0 = vector.slice %weight_codes[0] : vector<32xi8> -> vector<4xi8>
-  %q8_0 = vector.slice %q8_codes[0] : vector<32xi8> -> vector<4xi8>
-  %dot0 = vector.dot4i<s8s8> %weight0, %q8_0, %zero_dot : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight1 = vector.slice %weight_codes[4] : vector<32xi8> -> vector<4xi8>
-  %q8_1 = vector.slice %q8_codes[4] : vector<32xi8> -> vector<4xi8>
-  %dot1 = vector.dot4i<s8s8> %weight1, %q8_1, %dot0 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight2 = vector.slice %weight_codes[8] : vector<32xi8> -> vector<4xi8>
-  %q8_2 = vector.slice %q8_codes[8] : vector<32xi8> -> vector<4xi8>
-  %dot2 = vector.dot4i<s8s8> %weight2, %q8_2, %dot1 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight3 = vector.slice %weight_codes[12] : vector<32xi8> -> vector<4xi8>
-  %q8_3 = vector.slice %q8_codes[12] : vector<32xi8> -> vector<4xi8>
-  %dot3 = vector.dot4i<s8s8> %weight3, %q8_3, %dot2 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight4 = vector.slice %weight_codes[16] : vector<32xi8> -> vector<4xi8>
-  %q8_4 = vector.slice %q8_codes[16] : vector<32xi8> -> vector<4xi8>
-  %dot4 = vector.dot4i<s8s8> %weight4, %q8_4, %zero_dot : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight5 = vector.slice %weight_codes[20] : vector<32xi8> -> vector<4xi8>
-  %q8_5 = vector.slice %q8_codes[20] : vector<32xi8> -> vector<4xi8>
-  %dot5 = vector.dot4i<s8s8> %weight5, %q8_5, %dot4 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight6 = vector.slice %weight_codes[24] : vector<32xi8> -> vector<4xi8>
-  %q8_6 = vector.slice %q8_codes[24] : vector<32xi8> -> vector<4xi8>
-  %dot6 = vector.dot4i<s8s8> %weight6, %q8_6, %dot5 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %weight7 = vector.slice %weight_codes[28] : vector<32xi8> -> vector<4xi8>
-  %q8_7 = vector.slice %q8_codes[28] : vector<32xi8> -> vector<4xi8>
-  %dot7 = vector.dot4i<s8s8> %weight7, %q8_7, %dot6 : vector<4xi8>, vector<4xi8>, vector<1xi32>
-  %half_dot0 = vector.extract %dot3[0] : vector<1xi32> -> i32
-  %half_dot1 = vector.extract %dot7[0] : vector<1xi32> -> i32
+  %half_dot0, %half_dot1 = func.call pure @ggml_q6_k_q8_1_half_dots(%weight_codes, %q8_codes) : (vector<32xi8>, vector<32xi8>) -> (i32, i32)
   %scale0_i8 = vector.extract %weight_scales[0] : vector<2xi8> -> i8
   %scale1_i8 = vector.extract %weight_scales[1] : vector<2xi8> -> i8
   %scale0 = scalar.sitofp %scale0_i8 : i8 to f32

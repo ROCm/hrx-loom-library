@@ -1,0 +1,151 @@
+// Check a complete tile at a nonzero origin. Two nonzero activations select
+// different code groups in successive K256 records. Row-dependent activation
+// amplitudes and channel-dependent scales expose transposed fragments.
+config.decl @full_tile_test.q6 : i1
+
+config.decl @full_tile_test.columns : %value: index where [range(%value, 64, 128), multiple_of(%value, 64)]
+
+func.decl @ggml_linear_q5_k_f16_full_tile(%rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %input: buffer, %weight: buffer, %output: buffer)
+
+func.decl @ggml_linear_q6_k_f16_full_tile(%rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.def @project_tile() {
+  %unit = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %channels_per_pair = index.constant 16 : index
+  %columns = config.get @full_tile_test.columns : index
+  %pairs = index.div %columns, %channels_per_pair : index
+  %waves = index.mul %pairs, %c2 : index
+  %wave = target.subgroup.size : index
+  %workers = index.mul %waves, %wave : index
+  kernel.launch.config workgroups(%unit, %unit, %unit) workgroup_size(%workers, %unit, %unit) : index
+} launch(%input: buffer, %weight: buffer, %output_arg: buffer) {
+  %output = buffer.assume.alignment %output_arg {minimum_alignment = 16} : buffer
+  %rows = index.constant 160 : index
+  %inputs = index.constant 512 : index
+  %outputs = index.constant 192 : index
+  %first = index.constant 16 : index
+  %signed = config.get @full_tile_test.q6 : i1
+  scf.if %signed {
+    func.call @ggml_linear_q6_k_f16_full_tile(%rows, %inputs, %outputs, %first, %first, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+  } else {
+    func.call @ggml_linear_q5_k_f16_full_tile(%rows, %inputs, %outputs, %first, %first, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+  }
+  kernel.return
+}
+
+func.def inline @cyclic_factor(%ordinal: index, %period: index) -> (f32) {
+  %c1 = index.constant 1 : index
+  %phase = index.rem %ordinal, %period : index
+  %value = index.add %phase, %c1 : index
+  %integer = index.cast %value : index to i32
+  %factor = scalar.uitofp %integer : i32 to f32
+  func.return %factor : f32
+}
+
+func.def @initialize_packed_records(%phase: index, %input: buffer, %weight: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %rows = index.constant 160 : index
+  %outputs = index.constant 192 : index
+  %second_activation = scalar.constant -1.0 : f32
+  %minimum = scalar.constant 1.0 : f16
+  %signed = config.get @full_tile_test.q6 : i1
+  %source = buffer.view %input[%origin] : buffer -> view<160x512xf32>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %shifted_row = index.add %row, %phase : index
+    %activation = func.call @cyclic_factor(%shifted_row, %c5) : (index, index) -> (f32)
+    view.store %activation, %source[%row, 0] : f32, view<160x512xf32>
+    view.store %second_activation, %source[%row, 288] : f32, view<160x512xf32>
+  }
+  scf.for %channel = [%c0 to %outputs step %c1] {
+    %shifted_channel = index.add %channel, %phase : index
+    %factor = func.call @cyclic_factor(%shifted_channel, %c4) : (index, index) -> (f32)
+    %twice = scalar.addf %factor, %factor : f32
+    %first = scalar.fptrunc %factor : f32 to f16
+    %second = scalar.fptrunc %twice : f32 to f16
+    scf.if %signed {
+      %q6 = buffer.view %weight[%origin] : buffer -> view<192x2x105xf16>
+      view.store %first, %q6[%channel, 0, 104] : f16, view<192x2x105xf16>
+      view.store %second, %q6[%channel, 1, 104] : f16, view<192x2x105xf16>
+    } else {
+      %q5 = buffer.view %weight[%origin] : buffer -> view<192x2x88xf16>
+      view.store %first, %q5[%channel, 0, 0] : f16, view<192x2x88xf16>
+      view.store %second, %q5[%channel, 1, 0] : f16, view<192x2x88xf16>
+      view.store %minimum, %q5[%channel, 0, 1] : f16, view<192x2x88xf16>
+      view.store %minimum, %q5[%channel, 1, 1] : f16, view<192x2x88xf16>
+    }
+  }
+  func.return
+}
+
+// In records filled with 0x11, the chosen Q5 codes are 17 and 1, with
+// group scale and minimum both 17. The Q6 codes center to -15 and -31,
+// with signed group scale 17. The second record has twice the first scale.
+func.def @reference(%input: buffer, %weight: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %first = index.constant 16 : index
+  %row_end = index.constant 144 : index
+  %c1 = index.constant 1 : index
+  %columns = config.get @full_tile_test.columns : index
+  %column_end = index.add %first, %columns : index
+  %signed = config.get @full_tile_test.q6 : i1
+  %q6_first = scalar.constant -255.0 : f32
+  %q6_second = scalar.constant -1054.0 : f32
+  %q5_first = scalar.constant 289.0 : f32
+  %q5_second = scalar.constant 34.0 : f32
+  %q5_minimum = scalar.constant 17.0 : f32
+  %c0 = scalar.constant 0.0 : f32
+  %scale0 = scf.select %signed, %q6_first, %q5_first : f32
+  %scale1 = scf.select %signed, %q6_second, %q5_second : f32
+  %minimum = scf.select %signed, %c0, %q5_minimum : f32
+  %source = buffer.view %input[%origin] : buffer -> view<160x512xf32>
+  %result = buffer.view %output[%origin] : buffer -> view<160x192xf32>
+  scf.for %row = [%first to %row_end step %c1] {
+    %a = view.load %source[%row, 0] : view<160x512xf32> -> f32
+    scf.for %column = [%first to %column_end step %c1] {
+      %record_factor = scf.if %signed -> (f16) {
+        %q6 = buffer.view %weight[%origin] : buffer -> view<192x2x105xf16>
+        %value = view.load %q6[%column, 0, 104] : view<192x2x105xf16> -> f16
+        scf.yield %value : f16
+      } else {
+        %q5 = buffer.view %weight[%origin] : buffer -> view<192x2x88xf16>
+        %value = view.load %q5[%column, 0, 0] : view<192x2x88xf16> -> f16
+        scf.yield %value : f16
+      }
+      %f = scalar.extf %record_factor : f16 to f32
+      %product0 = scalar.mulf %f, %scale0 : f32
+      %weight0 = scalar.subf %product0, %minimum : f32
+      %product1 = scalar.mulf %f, %scale1 : f32
+      %weight1 = scalar.subf %product1, %minimum : f32
+      %positive = scalar.mulf %a, %weight0 : f32
+      %expected = scalar.subf %positive, %weight1 : f32
+      view.store %expected, %result[%row, %column] : f32, view<160x192xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @inset_tile {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.fill value(0.0) : tensor<160x512xf32>
+    %weights = check.generate.fill value(17) : tensor<80640xi8>
+    %output = check.generate.fill value(8192.0) : tensor<160x192xf32>
+    check.generate<@initialize_packed_records>(%trial, %input, %weights) : (index, tensor<160x512xf32>, tensor<80640xi8>) -> ()
+    %prefix = check.tensor.view %output offset(0) : tensor<160x192xf32> -> tensor<3072xf32>
+    %suffix = check.tensor.view %output offset(110592) : tensor<160x192xf32> -> tensor<3072xf32>
+    check.compare<@project_tile, @reference>(%input, %weights, %output) : (tensor<160x512xf32>, tensor<80640xi8>, tensor<160x192xf32>) -> () {
+      check.expect.bitwise actual(%input) expected(%input) : tensor<160x512xf32>
+      check.expect.bitwise actual(%weights) expected(%weights) : tensor<80640xi8>
+      check.expect.approximate actual(%output) expected(%output) atol(0.00050000000000000001) rtol(9.9999999999999995e-07) nan(different) : tensor<160x192xf32>, tensor<160x192xf32>
+      check.expect.bitwise actual(%prefix) expected(%prefix) : tensor<3072xf32>
+      check.expect.bitwise actual(%suffix) expected(%suffix) : tensor<3072xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@inset_tile> @inset_tile_benchmark

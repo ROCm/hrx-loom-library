@@ -20,45 +20,9 @@ func.decl @ggml_q6_k_load_codes4(%weight: buffer, %row_origin: offset, %block: i
 
 func.decl @ggml_q6_k_load_scale_pair(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>)
 
-// Each butterfly step halves the live row bank and assigns its halves to
-// opposite lane sets. After the last step, each lane pair owns one row sum.
-template.decl @ggml.q6k.panel.reduce_rows(%rows: index, %distance: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
+template.decl @tensor.sum_rows_f32.lanes32(%rows: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32)
 
-template.def<@ggml.q6k.panel.reduce_rows> @reduce_rows(%rows: index, %distance: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32) where [range(%rows, 2, 16)] {
-  %c0 = index.constant 0 : index
-  %c1 = index.constant 1 : index
-  %c2 = index.constant 2 : index
-  %half = index.div %rows, %c2 : index
-  %divided = index.div %lane, %distance : index
-  %side = index.rem %divided, %c2 : index
-  %high = index.cmp ne, %side, %c0 : index
-  %shift = index.cast %distance : index to i32
-  %width = scalar.constant 32 : i32
-  %initial = vector.splatf 0.0 : vector<[%half]xf32>
-  %reduced = scf.for %row = [%c0 to %half step %c1](%bank = %initial : vector<[%half]xf32>) -> (vector<[%half]xf32>) unroll {
-    %upper = index.add %row, %half : index
-    %low_value = vector.extract %values[%row] : vector<[%rows]xf32> -> f32
-    %high_value = vector.extract %values[%upper] : vector<[%rows]xf32> -> f32
-    %own = scf.select %high, %high_value, %low_value : f32
-    %other = scf.select %high, %low_value, %high_value : f32
-    %partner, %valid = kernel.subgroup.shuffle<xor> %other, %shift, %width : f32, i32, i32
-    %sum = scalar.addf %own, %partner : f32
-    %next = vector.insert %sum into %bank[%row] : f32, vector<[%half]xf32>
-    scf.yield %next : vector<[%half]xf32>
-  }
-  %next_distance = index.div %distance, %c2 : index
-  %result = template.apply<@ggml.q6k.panel.reduce_rows>(%half, %next_distance, %lane, %reduced) : (index, index, index, vector<[%half]xf32>) -> (f32)
-  template.return %result : f32
-}
-
-template.def<@ggml.q6k.panel.reduce_rows> @reduce_last(%rows: index, %distance: index, %lane: index, %values: vector<[%rows]xf32>) -> (f32) where [eq(%rows, 1), eq(%distance, 1)] {
-  %c1 = scalar.constant 1 : i32
-  %width = scalar.constant 32 : i32
-  %value = vector.extract %values[0] : vector<[%rows]xf32> -> f32
-  %partner, %valid = kernel.subgroup.shuffle<xor> %value, %c1, %width : f32, i32, i32
-  %result = scalar.addf %value, %partner : f32
-  template.return %result : f32
-}
+func.decl @tensor_sum_f32_lanes32(%value: f32) -> (f32)
 
 func.def public inline @ggml_linear_q6k_f32_panel_tile(%add_residual: i1, %rows0: index, %row_origin0: index, %channel_tile: index, %inputs0: index, %outputs0: index, %input: buffer, %weight: buffer, %output: buffer) {
   %rows = index.assume %rows0 [range(%rows0, 0, 32)] : index
@@ -192,7 +156,7 @@ func.def public inline @ggml_linear_q6k_f32_panel_tile(%add_residual: i1, %rows0
       %next = vector.insert %value into %bank[%row_slot] : f32, vector<16xf32>
       scf.yield %next : vector<16xf32>
     }
-    %value = template.apply<@ggml.q6k.panel.reduce_rows>(%rows_per_tile, %rows_per_tile, %lane, %row_values) : (index, index, index, vector<16xf32>) -> (f32)
+    %value = template.apply<@tensor.sum_rows_f32.lanes32>(%rows_per_tile, %lane, %row_values) : (index, index, vector<16xf32>) -> (f32)
     %channel = index.add %channel_origin, %channel_slot : index
     %valid_channel = index.cmp ult, %channel, %outputs : index
     %write = scalar.andi %writes, %valid_channel : i1
@@ -393,7 +357,6 @@ template.def<@ggml.q6k.f32.small_panel.tile> @contract(%rows: index, %channel_ti
     scf.yield %next_partial : vector<[%slots]xf32>
   }
   %leader = index.cmp eq, %lane, %c0 : index
-  %shuffle_width = scalar.constant 32 : i32
   scf.for %channel_slot = [%c0 to %channels step %c1] unroll {
     %channel = index.add %channel_origin, %channel_slot : index
     %valid_channel = index.cmp ult, %channel, %outputs : index
@@ -401,21 +364,7 @@ template.def<@ggml.q6k.f32.small_panel.tile> @contract(%rows: index, %channel_ti
     scf.for %row = [%c0 to %rows step %c1] unroll {
       %slot = index.madd %channel_slot, %rows, %row : index
       %value = vector.extract %final[%slot] : vector<[%slots]xf32> -> f32
-      %s16 = scalar.constant 16 : i32
-      %s8 = scalar.constant 8 : i32
-      %s4 = scalar.constant 4 : i32
-      %s2 = scalar.constant 2 : i32
-      %s1 = scalar.constant 1 : i32
-      %p16, %v16 = kernel.subgroup.shuffle<xor> %value, %s16, %shuffle_width : f32, i32, i32
-      %a16 = scalar.addf %value, %p16 : f32
-      %p8, %v8 = kernel.subgroup.shuffle<xor> %a16, %s8, %shuffle_width : f32, i32, i32
-      %a8 = scalar.addf %a16, %p8 : f32
-      %p4, %v4 = kernel.subgroup.shuffle<xor> %a8, %s4, %shuffle_width : f32, i32, i32
-      %a4 = scalar.addf %a8, %p4 : f32
-      %p2, %v2 = kernel.subgroup.shuffle<xor> %a4, %s2, %shuffle_width : f32, i32, i32
-      %a2 = scalar.addf %a4, %p2 : f32
-      %p1, %v1 = kernel.subgroup.shuffle<xor> %a2, %s1, %shuffle_width : f32, i32, i32
-      %sum = scalar.addf %a2, %p1 : f32
+      %sum = func.call @tensor_sum_f32_lanes32(%value) : (f32) -> (f32)
       scf.if %write {
         view.store %sum, %results[%row, %channel] : f32, view<[%rows]x[%outputs]xf32>
       }

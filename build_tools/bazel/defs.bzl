@@ -34,9 +34,11 @@ def _label_package(label, current_package):
         return label_text[2:].split(":", 1)[0]
     return current_package
 
-def _validate_motif_dependencies(package, deps):
+def _validate_motif_dependencies(package, deps, composition = False):
     for dep in deps:
         dep_package = _label_package(dep, package)
+        if dep_package != None and _is_package_or_subpackage(dep_package, "target") and not composition:
+            fail("//%s must receive concrete target bindings from its composition, got %s" % (package, dep))
         if dep_package != None and any([
             _is_package_or_subpackage(dep_package, layer)
             for layer in ["kernel", "program", "model"]
@@ -62,11 +64,11 @@ def _validate_kernel_dependencies(package, deps):
                     "move reusable code into motif/ and compose launch surfaces above kernel/"
                 ) % (package, dep),
             )
-        if not _is_package_or_subpackage(dep_package, "motif"):
+        if not (_is_package_or_subpackage(dep_package, "motif") or _is_package_or_subpackage(dep_package, "target")):
             fail(
                 (
-                    "//%s is a kernel package and can depend only on motif/ " +
-                    "libraries, got %s"
+                    "//%s is a kernel package and can depend only on motif/ libraries " +
+                    "and target/ bindings, got %s"
                 ) % (package, dep),
             )
 
@@ -205,8 +207,15 @@ def loom_cxx_library(
         tags = [],
         visibility = None,
         target_compatible_with = []):
-    """Declares C++ program providers and their exported header interfaces."""
-    layer = _program_layer(deps)
+    """Declares C++ motif and program providers and their exported headers."""
+    package = native.package_name()
+    if _is_package_or_subpackage(package, "motif") and "test" not in package.split("/"):
+        layer = "motif"
+        _validate_motif_dependencies(package, deps)
+        if srcs:
+            _declare_benchmark_admission(name, tags)
+    else:
+        layer = _program_layer(deps)
     _loom_cxx_library(
         name = name,
         srcs = srcs,
@@ -287,6 +296,15 @@ def loom_motif_library(
         _declare_benchmark_admission(name, tags)
         _declare_source_policy_test(name, "motif", srcs, tags)
 
+def loom_target_bindings(name, srcs, visibility = None):
+    """Packages concrete family identities for final source and bytecode links."""
+    if not _is_package_or_subpackage(native.package_name(), "target"):
+        fail("loom_target_bindings belongs below target/")
+    if not all([str(src).endswith(".loom") for src in srcs]):
+        fail("target bindings require .loom source files")
+    _loom_library(name = name, srcs = srcs, visibility = visibility)
+    _declare_source_policy_test(name, "target", srcs, [])
+
 def loom_kernel_library(
         name,
         srcs,
@@ -338,7 +356,7 @@ def _declare_test(
         if "manual" not in tags or "stress" not in tags:
             fail("%s: stress tests require tags = [\"manual\", \"stress\"]" % name)
     if _is_package_or_subpackage(package, "motif"):
-        _validate_motif_dependencies(package, deps)
+        _validate_motif_dependencies(package, deps, composition = True)
     if _is_package_or_subpackage(package, "program"):
         _validate_program_dependencies(package, deps)
     _validate_execution_profiles(name, execution_profiles)
@@ -357,13 +375,10 @@ def _declare_test(
         visibility = visibility,
         **source_options
     )
-    _declare_benchmark_module(
-        name,
-        ":" + name + "_module",
-        tags,
-    )
+    module = source_options.get("module") or ":" + name + "_module"
+    _declare_benchmark_module(name, module, tags)
     if source_rule == _loom_cxx_test or not srcs:
-        _declare_module_policy_test(name, "test", ":" + name + "_module", tags, data = data)
+        _declare_module_policy_test(name, "test", module, tags, data = data)
     else:
         _declare_source_policy_test(name, "test", srcs, tags, data = data)
 

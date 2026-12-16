@@ -1,0 +1,113 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Publish a recurrent head directly as four GGML planar Q8_1 blocks. The
+// caller supplies 16, 32, 48, or 64 trained heads of 128 channels, and 0..8192
+// token rows. Raw activations and gate logits are row-major [rows, heads, 128].
+// The 128 trained weights are shared across heads. A zero third word in a
+// four-I32 token record clears both codes and metadata for that row.
+// The disjoint output occupies rows * heads * 160 bytes. The planar format
+// places all signed codes before the (F16-rounded scale, signed sum) pairs.
+//
+// Sixteen adjacent lanes normalize one head. Every four lanes already own
+// the 32 values for a quantization block. Shorter subgroups give each lane
+// a complete head and publish its four blocks without any lane exchange.
+
+template.decl pure @normalization.weighted_rms_silu_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>, %logits: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+
+func.decl @ggml_q8_1_planar_publish_packet8_cluster4(%rows: index, %row: index, %blocks: index, %block: index, %lane_in_block: index, %values: vector<8xf32>, %output: buffer)
+
+func.decl @ggml_q8_1_planar_publish_block32(%rows: index, %row: index, %blocks: index, %block: index, %values: vector<32xf32>, %output: buffer)
+
+func.def pure inline @gdn_q8_lanes_per_head(%wave: index) -> (index) {
+  %cluster = index.constant 16 : index
+  %unit = index.constant 1 : index
+  %fits = index.cmp uge, %wave, %cluster : index
+  %lanes = scf.select %fits, %cluster, %unit : index
+  func.return %lanes : index
+}
+
+kernel.def export("qwen35_gdn_gate_q8_1") @qwen35_gdn_gate_q8_1(%heads: index, %rows: index) {
+  %unit = index.constant 1 : index
+  %wave = target.subgroup.size : index
+  %lanes_per_head = func.call pure @gdn_q8_lanes_per_head(%wave) : (index) -> (index)
+  %heads_per_group = index.div %wave, %lanes_per_head : index
+  %columns = index.div %heads, %heads_per_group : index
+  // Short batches give every row its own group. Longer batches share the
+  // same grid and reuse the trained weights across successive rows.
+  %row_groups = index.constant 64 : index
+  %groups = index.min %rows, %row_groups : index
+  kernel.launch.config workgroups(%columns, %groups, %unit) workgroup_size(%wave, %unit, %unit) : index
+} launch(%head_count: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %output: buffer) {
+  %heads = index.assume %head_count [range(%head_count, 16, 64), multiple_of(%head_count, 16)] : index
+  %rows = index.assume %row_count [range(%row_count, 1, 8192)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %empty_flag = scalar.constant 0 : i32
+  %empty_sum = scalar.constant 0.0 : f32
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %inverse_width = scalar.constant 0.0078125 : f32
+  %lanes_per_block = index.constant 4 : index
+  %blocks_per_head = index.constant 4 : index
+  %records = buffer.view %info[%origin] : buffer -> view<[%rows]x4xi32>
+  %values = buffer.view %raw[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %weights = buffer.view %weight[%origin] : buffer -> view<128xf32>
+  %logits = buffer.view %gate[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %column = kernel.workgroup.id<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %wave = target.subgroup.size : index
+  %lanes_per_head = func.call pure @gdn_q8_lanes_per_head(%wave) : (index) -> (index)
+  %heads_per_group = index.div %wave, %lanes_per_head : index
+  %head_width = index.constant 128 : index
+  %unit = index.constant 1 : index
+  %block_width = index.constant 32 : index
+  %packet = index.div %head_width, %lanes_per_head : index
+  %cooperative = index.cmp ne, %lanes_per_head, %unit : index
+  %inactive_channels = vector.splatf 0.0 : vector<[%packet]xf32>
+  %local_head = index.div %lane, %lanes_per_head : index
+  %head0 = index.madd %column, %heads_per_group, %local_head : index
+  %head = index.assume %head0 [ge(%head0, 0), lt(%head0, %heads)] : index
+  %packet_in_head = index.rem %lane, %lanes_per_head : index
+  %channel = index.mul %packet_in_head, %packet : index
+  %gamma = vector.load %weights[%channel] : view<128xf32> -> vector<[%packet]xf32>
+  %first_block = index.mul %head, %blocks_per_head : index
+  %blocks = index.mul %heads, %blocks_per_head : index
+  %lane_in_block = index.rem %lane, %lanes_per_block : index
+  %first = kernel.workgroup.id<y> : index
+  %stride = kernel.workgroup.count<y> : index
+  scf.for %cursor = [%first to %rows step %stride] {
+    %row = index.assume %cursor [ge(%cursor, 0), lt(%cursor, %rows)] : index
+    %flag = view.load %records[%row, 2] : view<[%rows]x4xi32> -> i32
+    %live = scalar.cmpi ne, %flag, %empty_flag : i32
+    %gated = scf.if %live -> (vector<[%packet]xf32>) {
+      %x = vector.load %values[%row, %head, %channel] : view<[%rows]x[%heads]x128xf32> -> vector<[%packet]xf32>
+      %z = vector.load %logits[%row, %head, %channel] : view<[%rows]x[%heads]x128xf32> -> vector<[%packet]xf32>
+      %squares = vector.mulf %x, %x : vector<[%packet]xf32>
+      %partial = vector.reduce<addf> %squares, %empty_sum : vector<[%packet]xf32>, f32
+      %sum = scf.if %cooperative -> (f32) {
+        %total = kernel.subgroup.reduce<addf> %partial {cluster_size = 16} : f32
+        scf.yield %total : f32
+      } else {
+        scf.yield %partial : f32
+      }
+      %weighted = template.apply<@normalization.weighted_rms_silu_f32>(%packet, %inverse_width, %sum, %epsilon, %x, %gamma, %z) pure : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+      scf.yield %weighted : vector<[%packet]xf32>
+    } else {
+      scf.yield %inactive_channels : vector<[%packet]xf32>
+    }
+    scf.if %cooperative {
+      %block_in_head = index.div %packet_in_head, %lanes_per_block : index
+      %block = index.add %first_block, %block_in_head : index
+      %channels = vector.slice %gated[0] : vector<[%packet]xf32> -> vector<8xf32>
+      func.call @ggml_q8_1_planar_publish_packet8_cluster4(%rows, %row, %blocks, %block, %lane_in_block, %channels, %output) : (index, index, index, index, index, vector<8xf32>, buffer)
+    } else {
+      scf.for %i = [%c0 to %blocks_per_head step %unit] unroll {
+        %start = index.mul %i, %block_width : index
+        %channels = vector.slice %gated[%start] : vector<[%packet]xf32> -> vector<32xf32>
+        %block = index.add %first_block, %i : index
+        func.call @ggml_q8_1_planar_publish_block32(%rows, %row, %blocks, %block, %channels, %output) : (index, index, index, index, vector<32xf32>, buffer)
+      }
+    }
+  }
+  kernel.return
+}

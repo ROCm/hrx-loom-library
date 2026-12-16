@@ -128,7 +128,13 @@ locates the newest sixteen occurrences, and backward comparison selects the
 longest suffix, breaking ties toward the newest occurrence. A match of at least
 eight tokens supplies the complete remaining proposal tail only when those
 IDs are already committed. The target still verifies every proposed token.
-Sampled requests retain neural drafting.
+Sampled requests give the lookup an empty search range and retain neural
+drafting.
+
+The scan stores one bit per token position. A 32-lane subgroup writes one
+32-bit word per ballot. On a 64-lane subgroup the two halves write adjacent
+words. Each workgroup scans only as far as committed history and publishes
+one summary, so the selector can skip empty regions.
 
 The accepted-ID plane shares the draft KV page map and registered retention
 geometry, so forks, page reuse, and restoration move it with the cache. Pending
@@ -184,11 +190,10 @@ continuation programs to the same immutable parameters for each enabled input
 layout. A packet containing image or video placeholders selects the mixed-input
 handles. Text-only variants prepare the ordinary layout.
 
-The projector reads original BF16 matrices and F32 affine parameters from the
-separate `vision` scope. `vision_projector.loom` owns the complete resize,
-27-layer encoder, and 2560-wide merger command. Its static dispatch leaves
-specialize shared vision motifs with checkpoint dimensions and BF16 precision.
-The dense Qwen model uses those same algorithms with its own F16 policy.
+The image checkpoint supplies BF16 matrices, F32 patch weights, and a
+2,560-channel output. The shared image command binds those tensors in the
+`vision` scope, runs the 27 transformer blocks, and projects the merged
+patches into language features. [Checkpoint](vision_checkpoint.loom), [image command](../../../../program/text/qwen3_8/vision_projector.loom)
 
 Each image or temporal pair keeps all heads' keys and values resident through
 its own attention segment. Compatible groups stack rows across linear and
@@ -204,6 +209,24 @@ upload completion, feature retention, and release; projector weight residency
 does not own any retained conversation's lifetime.
 
 ## Panel reuse within an epoch
+
+The sparse index projects 2,560 BF16 inputs to 128 key features or 512
+query features. For short packets each subgroup computes one dot product.
+The command budgets dot workgroups from the GPU's execution-unit count and
+the number of output features. A 512-feature query uses four times as many
+groups per token as a 128-feature key, so it can switch to the matrix path
+sooner. A full tile of 128 tokens always uses the matrix kernel, which shares
+each K64 panel across 128 tokens and 128 features. The dense Q8 and sparse BF16
+matrix paths use the same wave32 layout as Inkling. Each lane supplies 16
+operand elements on RDNA3 and eight on RDNA4. Both paths accumulate in F32
+and use the layout's row mapping when publishing BF16 results.
+
+Below 128 live tokens, the GDN QKV projection reads the prepared Q8 scale and
+code planes directly. Up to four tokens share a dot product's weight reads.
+Larger cohorts use the same BF16 contraction as Inkling, reusing each block
+of 32 weights across 32 tokens and each input across 64 output channels.
+Each wave accumulates in F32 and publishes BF16 directly to the output view.
+A final one-to-three-token tail uses dots in the same dispatch.
 
 Large GDN projection cohorts use 128-token by 256-channel workgroups. Eight
 waves share a K64 input panel; each lane retains two prepared K32 weight

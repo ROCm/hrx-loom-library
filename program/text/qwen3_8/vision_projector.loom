@@ -1,0 +1,144 @@
+// One projection command per processed image geometry. A command owns its
+// residual banks and reuses one activation allocation for RGB, attention,
+// FFN, and the merger. Compatible images and temporal pairs share the linear
+// weight reads. The selected attention schedule keeps each pair independent.
+
+config.decl @qwen38.vision.group_count : %value: index where [range(%value, 1, 16384)]
+
+func.decl pure @qwen38_vision_checkpoint() -> (i1, i1, index)
+
+func.decl pure @qwen38_vision_rows() -> (index)
+
+func.decl pure @qwen38_vision_workspace(%rows: index, %feature_columns: index) -> (offset, offset, offset, offset, offset) where [range(%rows, 4, 65536), multiple_of(%rows, 4)]
+
+kernel.decl @qwen38_vision_resize() launch(%input: buffer, %output: buffer)
+
+kernel.decl @qwen38_vision_patch_embedding() launch(%source: buffer, %weight0: buffer, %weight1: buffer, %bias: buffer, %output: buffer)
+
+kernel.decl @qwen38_vision_position_layernorm_statistics() launch(%position_table: buffer, %residual: buffer, %statistics: buffer)
+
+kernel.decl @qwen38_vision_statistics() launch(%residual: buffer, %statistics: buffer)
+
+kernel.decl @qwen38_vision_attention_output() launch(%context: buffer, %weight: buffer, %bias: buffer, %residual: buffer, %output: buffer)
+
+kernel.decl @qwen38_vision_ffn_up() launch(%residual: buffer, %statistics: buffer, %layernorm_weight: buffer, %layernorm_bias: buffer, %up_weight: buffer, %up_bias: buffer, %activation: buffer)
+
+kernel.decl @qwen38_vision_ffn_down() launch(%activation: buffer, %down_weight: buffer, %down_bias: buffer, %residual: buffer)
+
+kernel.decl @qwen38_vision_merger_up() launch(%input: buffer, %weight: buffer, %bias: buffer, %activation: buffer)
+
+kernel.decl @qwen38_vision_merger_down() launch(%activation: buffer, %weight: buffer, %bias: buffer, %output: buffer)
+
+template.decl @qwen38.vision.postnorm(%parameters: buffer, %rows: index, %residual: view<[%rows]x1152xf32>, %statistics: buffer, %output: buffer)
+
+template.decl @qwen38.vision.command.attention(%layer: index, %rows: index, %groups: index, %pair_rows: index, %parameters: buffer, %input: view<[%rows]x1152xf32>, %statistics: buffer, %activation: buffer)
+
+template.decl @qwen38.vision.command.block(%layer: index, %rows: index, %groups: index, %pair_rows: index, %parameters: buffer, %input: view<[%rows]x1152xf32>, %output: view<[%rows]x1152xf32>, %statistics: buffer, %activation: buffer)
+
+// Block zero consumes the statistics from position embedding. Other blocks
+// receive freshly reduced statistics for the preceding residual.
+template.def<@qwen38.vision.command.block> @qwen38_vision_block(%layer: index, %rows: index, %groups: index, %pair_rows: index, %parameters: buffer, %input: view<[%rows]x1152xf32>, %output: view<[%rows]x1152xf32>, %statistics: buffer, %activation: buffer) {
+  %origin = index.constant 0 : offset
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  template.apply<@qwen38.vision.command.attention>(%layer, %rows, %groups, %pair_rows, %parameters, %input, %statistics, %activation) : (index, index, index, index, buffer, view<[%rows]x1152xf32>, buffer, buffer)
+  scf.if %bf16 {
+    %context = buffer.view %activation[%origin] : buffer -> view<[%rows]x1152xbf16>
+    %attention_weight = command.parameter %parameters, "v.blk.{}.attn_out.weight"[%layer] : view<1152x1152xbf16>
+    %attention_bias = command.parameter %parameters, "v.blk.{}.attn_out.bias"[%layer] : view<1152xf32>
+    kernel.launch @qwen38_vision_attention_output(%context, %attention_weight, %attention_bias, %input, %output) : (view<[%rows]x1152xbf16>, view<1152x1152xbf16>, view<1152xf32>, view<[%rows]x1152xf32>, view<[%rows]x1152xf32>)
+  } else {
+    %context = buffer.view %activation[%origin] : buffer -> view<[%rows]x1152xf16>
+    %attention_weight = command.parameter %parameters, "v.blk.{}.attn_out.weight"[%layer] : view<1152x1152xf16>
+    %attention_bias = command.parameter %parameters, "v.blk.{}.attn_out.bias"[%layer] : view<1152xf32>
+    kernel.launch @qwen38_vision_attention_output(%context, %attention_weight, %attention_bias, %input, %output) : (view<[%rows]x1152xf16>, view<1152x1152xf16>, view<1152xf32>, view<[%rows]x1152xf32>, view<[%rows]x1152xf32>)
+  }
+  kernel.launch @qwen38_vision_statistics(%output, %statistics) : (view<[%rows]x1152xf32>, buffer)
+  %ln2_weight = command.parameter %parameters, "v.blk.{}.ln2.weight"[%layer] : view<1152xf32>
+  %ln2_bias = command.parameter %parameters, "v.blk.{}.ln2.bias"[%layer] : view<1152xf32>
+  scf.if %bf16 {
+    %up_weight = command.parameter %parameters, "v.blk.{}.ffn_up.weight"[%layer] : view<4304x1152xbf16>
+    %up_bias = command.parameter %parameters, "v.blk.{}.ffn_up.bias"[%layer] : view<4304xf32>
+    %down_weight = command.parameter %parameters, "v.blk.{}.ffn_down.weight"[%layer] : view<1152x4304xbf16>
+    %down_bias = command.parameter %parameters, "v.blk.{}.ffn_down.bias"[%layer] : view<1152xf32>
+    kernel.launch @qwen38_vision_ffn_up(%output, %statistics, %ln2_weight, %ln2_bias, %up_weight, %up_bias, %activation) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<4304x1152xbf16>, view<4304xf32>, buffer)
+    kernel.launch @qwen38_vision_ffn_down(%activation, %down_weight, %down_bias, %output) : (buffer, view<1152x4304xbf16>, view<1152xf32>, view<[%rows]x1152xf32>)
+  } else {
+    %up_weight = command.parameter %parameters, "v.blk.{}.ffn_up.weight"[%layer] : view<4304x1152xf16>
+    %up_bias = command.parameter %parameters, "v.blk.{}.ffn_up.bias"[%layer] : view<4304xf32>
+    %down_weight = command.parameter %parameters, "v.blk.{}.ffn_down.weight"[%layer] : view<1152x4304xf16>
+    %down_bias = command.parameter %parameters, "v.blk.{}.ffn_down.bias"[%layer] : view<1152xf32>
+    kernel.launch @qwen38_vision_ffn_up(%output, %statistics, %ln2_weight, %ln2_bias, %up_weight, %up_bias, %activation) : (view<[%rows]x1152xf32>, buffer, view<1152xf32>, view<1152xf32>, view<4304x1152xf16>, view<4304xf32>, buffer)
+    kernel.launch @qwen38_vision_ffn_down(%activation, %down_weight, %down_bias, %output) : (buffer, view<1152x4304xf16>, view<1152xf32>, view<[%rows]x1152xf32>)
+  }
+  template.return
+}
+
+command.def public @qwen38_vision_projector() launch(%parameters: buffer, %input: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c27 = index.constant 27 : index
+  %groups = config.get @qwen38.vision.group_count : index
+  %rows = func.call pure @qwen38_vision_rows() : () -> (index)
+  %pair_rows = index.div %rows, %groups : index
+  %merged_rows = index.div %rows, %c4 : index
+  %bf16, %patch_f32, %feature_columns = func.call pure @qwen38_vision_checkpoint() : () -> (i1, i1, index)
+  %residual_bytes, %secondary_bytes, %statistics_bytes, %activation_bytes, %workspace_bytes = func.call pure @qwen38_vision_workspace(%rows, %feature_columns) : (index, index) -> (offset, offset, offset, offset, offset)
+  %state = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %borrow_output = index.cmp eq, %secondary_bytes, %origin : offset
+  %second = scf.if %borrow_output -> (buffer) {
+    scf.yield %output : buffer
+  } else {
+    %private = buffer.alloca<global> align(256) %secondary_bytes : buffer
+    scf.yield %private : buffer
+  }
+  %statistics = buffer.alloca<global> align(256) %statistics_bytes : buffer
+  %activation = buffer.alloca<global> align(256) %activation_bytes : buffer
+  %state_view = buffer.view %state[%origin] : buffer -> view<[%rows]x1152xf32>
+  %output_view = buffer.view %second[%origin] : buffer -> view<[%rows]x1152xf32>
+  %result_view = buffer.view %output[%origin] : buffer -> view<[%merged_rows]x[%feature_columns]xf32>
+
+  kernel.launch @qwen38_vision_resize(%input, %activation) : (buffer, buffer)
+  scf.if %patch_f32 {
+    %patch_weight0 = command.parameter %parameters, "v.patch_embd.weight" : view<1152x768xf32>
+    %patch_weight1 = command.parameter %parameters, "v.patch_embd.weight.1" : view<1152x768xf32>
+    %patch_bias = command.parameter %parameters, "v.patch_embd.bias" : view<1152xf32>
+    kernel.launch @qwen38_vision_patch_embedding(%activation, %patch_weight0, %patch_weight1, %patch_bias, %state) : (buffer, view<1152x768xf32>, view<1152x768xf32>, view<1152xf32>, buffer)
+  } else {
+    %patch_weight0 = command.parameter %parameters, "v.patch_embd.weight" : view<1152x768xf16>
+    %patch_weight1 = command.parameter %parameters, "v.patch_embd.weight.1" : view<1152x768xf16>
+    %patch_bias = command.parameter %parameters, "v.patch_embd.bias" : view<1152xf32>
+    kernel.launch @qwen38_vision_patch_embedding(%activation, %patch_weight0, %patch_weight1, %patch_bias, %state) : (buffer, view<1152x768xf16>, view<1152x768xf16>, view<1152xf32>, buffer)
+  }
+  %position = command.parameter %parameters, "v.position_embd.weight" : view<2304x1152xf32>
+  kernel.launch @qwen38_vision_position_layernorm_statistics(%position, %state, %statistics) : (view<2304x1152xf32>, buffer, buffer)
+
+  %layer0 = index.constant 0 : index
+  template.apply<@qwen38.vision.command.block>(%layer0, %rows, %groups, %pair_rows, %parameters, %state_view, %output_view, %statistics, %activation) : (index, index, index, index, buffer, view<[%rows]x1152xf32>, view<[%rows]x1152xf32>, buffer, buffer)
+  scf.for %odd_layer = [%c1 to %c27 step %c2] unroll {
+    kernel.launch @qwen38_vision_statistics(%output_view, %statistics) : (view<[%rows]x1152xf32>, buffer)
+    template.apply<@qwen38.vision.command.block>(%odd_layer, %rows, %groups, %pair_rows, %parameters, %output_view, %state_view, %statistics, %activation) : (index, index, index, index, buffer, view<[%rows]x1152xf32>, view<[%rows]x1152xf32>, buffer, buffer)
+    %even_layer = index.add %odd_layer, %c1 : index
+    kernel.launch @qwen38_vision_statistics(%state, %statistics) : (buffer, buffer)
+    template.apply<@qwen38.vision.command.block>(%even_layer, %rows, %groups, %pair_rows, %parameters, %state_view, %output_view, %statistics, %activation) : (index, index, index, index, buffer, view<[%rows]x1152xf32>, view<[%rows]x1152xf32>, buffer, buffer)
+  }
+
+  template.apply<@qwen38.vision.postnorm>(%parameters, %rows, %output_view, %statistics, %state) : (buffer, index, view<[%rows]x1152xf32>, buffer, buffer)
+  scf.if %bf16 {
+    %merger_up_weight = command.parameter %parameters, "mm.0.weight" : view<4608x4608xbf16>
+    %merger_up_bias = command.parameter %parameters, "mm.0.bias" : view<4608xf32>
+    %merger_down_weight = command.parameter %parameters, "mm.2.weight" : view<[%feature_columns]x4608xbf16>
+    %merger_down_bias = command.parameter %parameters, "mm.2.bias" : view<[%feature_columns]xf32>
+    kernel.launch @qwen38_vision_merger_up(%state, %merger_up_weight, %merger_up_bias, %activation) : (buffer, view<4608x4608xbf16>, view<4608xf32>, buffer)
+    kernel.launch @qwen38_vision_merger_down(%activation, %merger_down_weight, %merger_down_bias, %result_view) : (buffer, view<[%feature_columns]x4608xbf16>, view<[%feature_columns]xf32>, view<[%merged_rows]x[%feature_columns]xf32>)
+  } else {
+    %merger_up_weight = command.parameter %parameters, "mm.0.weight" : view<4608x4608xf16>
+    %merger_up_bias = command.parameter %parameters, "mm.0.bias" : view<4608xf32>
+    %merger_down_weight = command.parameter %parameters, "mm.2.weight" : view<[%feature_columns]x4608xf16>
+    %merger_down_bias = command.parameter %parameters, "mm.2.bias" : view<[%feature_columns]xf32>
+    kernel.launch @qwen38_vision_merger_up(%state, %merger_up_weight, %merger_up_bias, %activation) : (buffer, view<4608x4608xf16>, view<4608xf32>, buffer)
+    kernel.launch @qwen38_vision_merger_down(%activation, %merger_down_weight, %merger_down_bias, %result_view) : (buffer, view<[%feature_columns]x4608xf16>, view<[%feature_columns]xf32>, view<[%merged_rows]x[%feature_columns]xf32>)
+  }
+  command.return
+}

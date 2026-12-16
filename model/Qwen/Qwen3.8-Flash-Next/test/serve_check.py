@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import context_check
 import vision_check
-from loom_serve_testing.chat import request
+from loom_serve_testing.chat import request, request_body
 from loom_serve_testing.http_harness import control, running_server, wait_status
 from loom_serve_testing.model_staging import stage_model
 
@@ -70,6 +70,121 @@ def same_output(actual, expected):
             actual,
             expected,
         )
+
+
+def check_coding_defaults(address, model):
+    capabilities = next(
+        item
+        for item in control(address, "GET", "/v1/models", 200)["data"]
+        if item["id"] == model
+    )
+    assert capabilities["context_length"] == 131072, capabilities
+    assert capabilities["limits"]["default_output_tokens"] == 32768, capabilities
+    assert capabilities["default_reasoning_level"] == "xhigh", capabilities
+    assert set(capabilities["supported_reasoning_levels"]) == {
+        "none",
+        "low",
+        "medium",
+        "xhigh",
+    }, capabilities
+
+    body = {
+        "model": model,
+        "messages": messages("What is the sum of 13 and 29?"),
+        "max_tokens": 12,
+        "seed": 47,
+    }
+    counts = {}
+    for effort in (None, "xhigh", "none"):
+        fields = {} if effort is None else {"reasoning_effort": effort}
+        counts[effort] = control(
+            address,
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            200,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({**body, **fields}),
+        )["input_tokens"]
+    assert counts[None] == counts["xhigh"] > counts["none"], counts
+    stream = {**body, "stream": True, "stream_options": {"include_usage": True}}
+    default = request_body(address, stream)
+    explicit = request_body(address, {**stream, "reasoning_effort": "xhigh"})
+    same_output(default, explicit)
+    assert (
+        default["reasoning_content"]
+        and default["usage"]["prompt_tokens"] == counts[None]
+    ), default
+    return {
+        "xhigh_prompt_tokens": counts[None],
+        "instruct_prompt_tokens": counts["none"],
+    }
+
+
+def check_tool_history(address, model):
+    """Compare token counts for two serializations of the same tool history."""
+
+    def measure(arguments, expected=200):
+        calls = [
+            {
+                "id": str(i),
+                "type": "function",
+                "function": {"name": "read", "arguments": value},
+            }
+            for i, value in enumerate(arguments)
+        ]
+        history = [
+            {"role": "user", "content": "Read both records."},
+            {"role": "assistant", "content": "", "tool_calls": calls},
+        ]
+        history.extend(
+            {"role": "tool", "tool_call_id": row["id"], "content": "done"}
+            for row in calls
+        )
+        return control(
+            address,
+            "POST",
+            "/v1/chat/completions/input_tokens",
+            expected,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"model": model, "messages": history}),
+        )
+
+    args = {"path": "a\nb", "fields": {"ids": [1, 2]}}
+    compact = json.dumps(args, separators=(",", ":"))
+    one = measure([compact])["input_tokens"]
+    two = measure([compact, "{}"])["input_tokens"]
+    assert two > one
+    assert measure([json.dumps(args, indent=2), "{}"])["input_tokens"] == two
+    error = measure([r'{"pa\u0074h":1}'], 400)
+    assert "literal ASCII identifiers" in error["error"]["message"], error
+
+
+def run_adapter(address, model):
+    """Exercise the coding preset, published weights, and retained adapter state."""
+    defaults = check_coding_defaults(address, model)
+    identity = "adapter-" + uuid.uuid4().hex
+    root = messages("What is 13 plus 29? Answer with only the number.")
+    first = request(address, identity, root, 12, model=model)
+    assert first["text"] == "42" and first["finish_reason"] == "stop", first
+    copy = "Copy exactly this identifier: cobalt_lantern_47"
+    witness = request(address, identity + "-witness", messages(copy), 12, model=model)
+    # Greedy llama.cpp with the published pair starts with a Markdown heading.
+    # The same base shards alone return the bare identifier.
+    assert witness["text"] == "# **cobalt_lantern_47**\n\n", witness
+    assert witness["usage"]["completion_tokens"] == 12, witness
+    path = "/v1/checkpoints/" + identity
+    headers = {"X-Loom-Model": model}
+    receipt = control(address, "POST", path, 201, session=identity, headers=headers)
+    try:
+        assert receipt["position"] > 0, receipt
+        history = append(root, first, copy)
+        fork = request(address, identity + "-fork", history, 12, model=model, checkpoint=identity)
+        fresh = request(address, identity + "-fresh", history, 12, model=model)
+        same_output(fork, fresh)
+        assert cached(fork) == receipt["position"] and cached(fresh) == 0, (fork, fresh)
+        return {"defaults": defaults, "witness": witness["text"], "checkpoint_position": receipt["position"], "fork": fork["text"]}
+    finally:
+        control(address, "DELETE", path, 200, headers=headers)
 
 
 def run(address, model, reference):
@@ -130,6 +245,7 @@ def run(address, model, reference):
                 return state
 
     wait_status(address, model=model, phase="idle", active_requests=0)
+    check_tool_history(address, model)
     cases = [
         ("arithmetic", "What is 2+2? Reply with only the number.", "4"),
         ("instruction", "Reply with exactly the word COBALT.", "COBALT"),
@@ -332,6 +448,11 @@ def main():
         action="store_true",
         help="check image/video answers, retained forks, component eviction, and cold replay",
     )
+    scenarios.add_argument(
+        "--adapter",
+        action="store_true",
+        help="check the published adapter output and checkpoint fork against fresh replay",
+    )
     args = parser.parse_args()
     if args.assets is None:
         parser.error(
@@ -347,7 +468,7 @@ def main():
     card = args.model.absolute()
     model = json.loads(card.read_text())["model"]["id"]
     reference = None
-    if not args.native_context and not args.vision:
+    if not (args.native_context or args.vision or args.adapter):
         reference = json.loads(args.reference.read_text())
         assert reference["model"] == model, (reference["model"], model)
     result = None
@@ -395,6 +516,8 @@ def main():
                             result["cold_replay"] = vision_check.replay(
                                 address, model, result
                             )
+                    elif args.adapter:
+                        result = run_adapter(address, model)
                     elif scenario:
                         result = scenario.run(address, model)
                     else:

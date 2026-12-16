@@ -1,0 +1,149 @@
+// One recorded command sees zero through four live tokens. The token rows
+// contain a zero embedding, a constant positive embedding, and an embedding
+// whose two alternating block scales give a mean square of 5/32. The
+// analytic reference also checks that inactive output rows retain their fill.
+
+func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
+
+kernel.decl @inkling_token_embedding(%rows: index) launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer)
+
+command.def @embed_epoch() launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  kernel.launch @inkling_token_embedding[%rows](%live, %tokens, %table, %gamma, %hidden) : [index](buffer, buffer, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @embedding_inputs(%trial: index, %live: buffer, %table: buffer) {
+  %origin = index.constant 0 : offset
+  %count = buffer.view %live[%origin] : buffer -> view<1xi32>
+  %word = index.cast %trial : index to i32
+  view.store %word, %count[0] : i32, view<1xi32>
+  %scales = buffer.view %table[%origin] : buffer -> view<3x72x17xf16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %blocks = index.constant 72 : index
+  %a = scalar.constant 0.125 : f16
+  %b = scalar.constant 0.25 : f16
+  %c = scalar.constant -0.25 : f16
+  %z = scalar.constant 0.0 : f16
+  scf.for %block = [%c0 to %blocks step %c1] {
+    %parity = index.rem %block, %c2 : index
+    %even = index.cmp eq, %parity, %c0 : index
+    %scale = scf.select %even, %a, %b : f16
+    view.store %scale, %scales[0, %block, 0] : f16, view<3x72x17xf16>
+    view.store %c, %scales[1, %block, 0] : f16, view<3x72x17xf16>
+    view.store %z, %scales[2, %block, 0] : f16, view<3x72x17xf16>
+  }
+  func.return
+}
+
+func.def @embedding_reference(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %live[%origin] : buffer -> view<1xi32>
+  %count_word = view.load %header[0] : view<1xi32> -> i32
+  %n = index.cast %count_word : i32 to index
+  %count = index.assume %n [range(%n, 0, 4)] : index
+  %ids = buffer.view %tokens[%origin] : buffer -> view<4xi32>
+  %gain = buffer.view %gamma[%origin] : buffer -> view<2304xf32>
+  %output = buffer.view %hidden[%origin] : buffer -> view<4x2304xbf16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %block_width = index.constant 32 : index
+  %width = index.constant 2304 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %c1_i32 = scalar.constant 1 : i32
+  // Closed-form normalized values include the model epsilon of 1e-6.
+  %first = scalar.constant -0.63245350817768498 : f32
+  %second = scalar.constant -1.26490701635537 : f32
+  %positive = scalar.constant 0.99999800000600003 : f32
+  %empty = scalar.constant 0.0 : f32
+  scf.for %row = [%c0 to %count step %c1] {
+    %id = view.load %ids[%row] : view<4xi32> -> i32
+    %striped = scalar.cmpi eq, %id, %c0_i32 : i32
+    %constant = scalar.cmpi eq, %id, %c1_i32 : i32
+    %unstriped = scf.select %constant, %positive, %empty : f32
+    scf.for %i = [%c0 to %width step %c1] {
+      %block = index.div %i, %block_width : index
+      %parity = index.rem %block, %c2 : index
+      %even = index.cmp eq, %parity, %c0 : index
+      %stripe = scf.select %even, %first, %second : f32
+      %value = scf.select %striped, %stripe, %unstriped : f32
+      %g = view.load %gain[%i] : view<2304xf32> -> f32
+      %weighted = scalar.mulf %value, %g : f32
+      %result = scalar.fptrunc %weighted : f32 to bf16
+      view.store %result, %output[%row, %i] : bf16, view<4x2304xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @normalized_token_rows {
+  check.trial[5](%trial: index, %entropy: check.entropy) {
+    %live = check.generate.fill value(-1) : tensor<1xi32>
+    %tokens = check.generate.iota offset(2) step(-1) period(3) : tensor<4xi32>
+    %table = check.generate.fill value(-2) : tensor<3x72x34xi8>
+    %gamma = check.generate.iota offset(-1.0) step(0.125) period(19) : tensor<2304xf32>
+    %hidden = check.generate.fill value(-99.0) : tensor<4x2304xbf16>
+    check.generate<@embedding_inputs>(%trial, %live, %table) : (index, tensor<1xi32>, tensor<3x72x34xi8>) -> ()
+    check.compare<@embed_epoch, @embedding_reference>(%live, %tokens, %table, %gamma, %hidden) : (tensor<1xi32>, tensor<4xi32>, tensor<3x72x34xi8>, tensor<2304xf32>, tensor<4x2304xbf16>) -> () {
+      check.expect.approximate actual(%hidden) expected(%hidden) atol(0.0) rtol(0.0) nan(same) : tensor<4x2304xbf16>, tensor<4x2304xbf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@normalized_token_rows> @normalized_token_rows_benchmark
+
+kernel.decl @inkling_lora_embedding(%rows: index) launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer)
+
+command.def @adapted_epoch() launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %hidden: buffer) {
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %strength = scalar.constant 1.0 : f32
+  kernel.launch @inkling_lora_embedding[%rows](%live, %tokens, %table, %gamma, %a, %b, %strength, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  command.return
+}
+
+// Token 2 starts at zero. Its alternating direction normalizes to (+1,-1).
+// Token 1 starts at +0.5 and gains (+0.5,-0.5). Its result alternates
+// between sqrt(2) and zero. Adding the correction after RMS changes both.
+func.def @adapted_reference(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %hidden: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %ids = buffer.view %tokens[%origin] : buffer -> view<[%rows]xi32>
+  %output = buffer.view %hidden[%origin] : buffer -> view<[%rows]x2304xbf16>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %width = index.constant 2304 : index
+  %id2 = scalar.constant 2 : i32
+  %signed_pair = vector.constantf [1.0, -1.0] : vector<2xbf16>
+  %shifted_pair = vector.constantf [1.4140625, 0.0] : vector<2xbf16>
+  scf.for %row = [%begin to %rows step %step] {
+    %id = view.load %ids[%row] : view<[%rows]xi32> -> i32
+    %use_signed = scalar.cmpi eq, %id, %id2 : i32
+    %pair = scf.select %use_signed, %signed_pair, %shifted_pair : vector<2xbf16>
+    scf.for %channel = [%begin to %width step %c2] {
+      vector.store %pair, %output[%row, %channel] : vector<2xbf16>, view<[%rows]x2304xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @adapted_token_rows {
+  check.trial[5](%trial: index, %entropy: check.entropy) {
+    %live = check.generate.fill value(-1) : tensor<1xi32>
+    %tokens = check.generate.iota offset(2) step(-1) period(2) : tensor<4xi32>
+    %table = check.generate.fill value(-2) : tensor<3x72x34xi8>
+    %gamma = check.generate.fill value(1.0) : tensor<2304xf32>
+    %a = check.generate.iota offset(0.0) step(0.5) period(3) : tensor<3xf32>
+    %b = check.generate.iota offset(1.0) step(-2.0) period(2) : tensor<2304xf32>
+    %hidden = check.generate.fill value(-99.0) : tensor<4x2304xbf16>
+    check.generate<@embedding_inputs>(%trial, %live, %table) : (index, tensor<1xi32>, tensor<3x72x34xi8>) -> ()
+    check.compare<@adapted_epoch, @adapted_reference>(%live, %tokens, %table, %gamma, %a, %b, %hidden) : (tensor<1xi32>, tensor<4xi32>, tensor<3x72x34xi8>, tensor<2304xf32>, tensor<3xf32>, tensor<2304xf32>, tensor<4x2304xbf16>) -> () {
+      check.expect.bitwise actual(%hidden) expected(%hidden) : tensor<4x2304xbf16>
+    }
+  }
+  check.return
+}

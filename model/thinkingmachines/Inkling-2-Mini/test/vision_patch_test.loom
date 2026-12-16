@@ -1,0 +1,247 @@
+// A clockwise EXIF rotation maps a 10 x 2 RGBA plane to 2 x 10.
+// Test the actual patch buffer, including its class row and image padding.
+kernel.decl @inkling_vision_patch_pixels(%rows: i32, %units: i32) launch(%batch: buffer, %normalized: buffer)
+
+kernel.decl @inkling_vision_pack(%pairs: i32, %units: i32) launch(%shape: buffer, %packet: buffer, %query: buffer, %key: buffer, %value: buffer, %packed: buffer)
+
+kernel.decl @inkling_vision_merge(%values: i32, %units: i32) launch(%count: buffer, %hidden: buffer, %packet: buffer, %output: buffer)
+
+// The finite pack starts with an i64 (offset, length) pair. The native image
+// header and plane descriptor start 16 and 48 bytes into the pack.
+func.def @write_still(%packet: buffer, %header: vector<8xi32>, %plane: vector<8xi32>, %channels: i32) {
+  %origin = index.constant 0 : offset
+  %range = buffer.view %packet[%origin] : buffer -> view<2xi64>
+  %start = scalar.constant 16 : i64
+  %length_word = vector.extract %header[7] : vector<8xi32> -> i32
+  %length = scalar.extui %length_word : i32 to i64
+  view.store %start, %range[0] : i64, view<2xi64>
+  view.store %length, %range[1] : i64, view<2xi64>
+  %words = buffer.view %packet[%origin] : buffer -> view<24xi32>
+  vector.store %header, %words[4] : vector<8xi32>, view<24xi32>
+  vector.store %plane, %words[12] : vector<8xi32>, view<24xi32>
+  view.store %channels, %words[20] : i32, view<24xi32>
+  func.return
+}
+
+func.def @write_image(%packet: buffer) {
+  %header = vector.constanti [2, 1, 1, 80, 0, 32, 80, 160] : vector<8xi32>
+  %plane = vector.constanti [1, 10, 2, 2, 10, 6, 80, 80] : vector<8xi32>
+  %channels = scalar.constant 4 : i32
+  func.call @write_still(%packet, %header, %plane, %channels) : (buffer, vector<8xi32>, vector<8xi32>, i32)
+  // Top-left encoded pixel is opaque red. All others are transparent.
+  %origin = index.constant 0 : offset
+  %words = buffer.view %packet[%origin] : buffer -> view<44xi32>
+  %red = scalar.constant -16776961 : i32
+  view.store %red, %words[24] : i32, view<44xi32>
+  func.return
+}
+
+func.def @expected_patches(%packet: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %out = buffer.view %output[%origin] : buffer -> view<5x3x20x20xf16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c5 = index.constant 5 : index
+  %c8 = index.constant 8 : index
+  %c10 = index.constant 10 : index
+  %c20 = index.constant 20 : index
+  %class = scalar.constant 0.0 : f16
+  // Float16 roundings of (pixel - 127.5) / 127.5 for gray 204, gray 153,
+  // red 255, black 0, and the processor's pre-normalization padding of -1.
+  %light = scalar.constant 0.59999999999999998 : f16
+  %dark = scalar.constant 0.20000000000000001 : f16
+  %white = scalar.constant 1.0 : f16
+  %black = scalar.constant -1.0 : f16
+  %pad = scalar.constant -1.0078431372549019 : f16
+  scf.for %r = [%c0 to %c5 step %c1] {
+    %is_class = index.cmp eq, %r, %c0 : index
+    %first_patch = index.cmp eq, %r, %c1 : index
+    scf.for %c = [%c0 to %c3 step %c1] {
+      %red_channel = index.cmp eq, %c, %c0 : index
+      %red = scf.select %red_channel, %white, %black : f16
+      scf.for %y = [%c0 to %c20 step %c1] {
+        %in_y = index.cmp slt, %y, %c10 : index
+        %top = index.cmp eq, %y, %c0 : index
+        %first_square = index.cmp slt, %y, %c8 : index
+        %gray = scf.select %first_square, %light, %dark : f16
+        scf.for %x = [%c0 to %c20 step %c1] {
+          %right = index.cmp eq, %x, %c1 : index
+          %in_x = index.cmp slt, %x, %c2 : index
+          %corner = scalar.andi %right, %top : i1
+          %color = scf.select %corner, %red, %gray : f16
+          %inside = scalar.andi %in_x, %in_y : i1
+          %in_image = scalar.andi %inside, %first_patch : i1
+          %sample = scf.select %in_image, %color, %pad : f16
+          %value = scf.select %is_class, %class, %sample : f16
+          view.store %value, %out[%r, %c, %y, %x] : f16, view<5x3x20x20xf16>
+        }
+      }
+    }
+  }
+  func.return
+}
+
+command.def @write_patches() launch(%packet: buffer, %output: buffer) {
+  %rows = scalar.constant 5 : i32
+  %units = scalar.constant 1 : i32
+  kernel.launch @inkling_vision_patch_pixels[%rows, %units](%packet, %output) : [i32, i32](buffer, buffer)
+  command.return
+}
+
+check.scenario public @oriented_transparent_patch {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %packet = check.generate.fill value(0) : tensor<44xi32>
+    check.generate<@write_image>(%packet) : (tensor<44xi32>) -> ()
+    %output = check.generate.fill value(-8.0) : tensor<6000xf16>
+    check.compare<@write_patches, @expected_patches>(%packet, %output) : (tensor<44xi32>, tensor<6000xf16>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<6000xf16>
+    }
+  }
+  check.return
+}
+
+// The 100x61 RGB image pads to six columns and four rows of 20x20 patches.
+// Hidden row 0 is the class feature. The other 24 rows have distinct channels.
+func.def @write_rectangle(%packet: buffer) {
+  %header = vector.constanti [2, 1, 6, 80, 0, 32, 80, 18384] : vector<8xi32>
+  %plane = vector.constanti [1, 100, 61, 100, 61, 1, 80, 18300] : vector<8xi32>
+  %channels = scalar.constant 3 : i32
+  func.call @write_still(%packet, %header, %plane, %channels) : (buffer, vector<8xi32>, vector<8xi32>, i32)
+  func.return
+}
+
+command.def @merge_rectangle() launch(%packet: buffer, %hidden: buffer, %output: buffer) {
+  %values = scalar.constant 24576 : i32
+  %units = scalar.constant 1 : i32
+  %count_offset = index.constant 24 : offset
+  %count = buffer.view %packet[%count_offset] : buffer -> view<1xi32>
+  kernel.launch @inkling_vision_merge[%values, %units](%count, %hidden, %packet, %output) : [i32, i32](view<1xi32>, buffer, buffer, buffer)
+  command.return
+}
+
+func.def @expected_rectangle(%packet: buffer, %hidden: buffer, %output: buffer) {
+  %source_rows = vector.constanti [1, 2, 7, 8, 3, 4, 9, 10, 5, 6, 11, 12, 13, 14, 19, 20, 15, 16, 21, 22, 17, 18, 23, 24] : vector<24xi32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c24 = index.constant 24 : index
+  %row_bytes = index.constant 4096 : offset
+  scf.for %patch = [%c0 to %c24 step %c1] {
+    %source_word = vector.extract %source_rows[%patch] : vector<24xi32> -> i32
+    %row = index.cast %source_word : i32 to index
+    %source = index.scale %row, %row_bytes : index, offset -> offset
+    %destination = index.scale %patch, %row_bytes : index, offset -> offset
+    buffer.copy %hidden[%source], %output[%destination], %row_bytes
+  }
+  func.return
+}
+
+check.scenario public @rectangular_patch_merge {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %packet = check.generate.fill value(0) : tensor<4600xi32>
+    check.generate<@write_rectangle>(%packet) : (tensor<4600xi32>) -> ()
+    %hidden = check.generate.iota offset(0.0) step(1.0) : tensor<25x1024xf32>
+    %output = check.generate.fill value(-1.0) : tensor<6x4096xf32>
+    check.compare<@merge_rectangle, @expected_rectangle>(%packet, %hidden, %output) : (tensor<4600xi32>, tensor<25x1024xf32>, tensor<6x4096xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<6x4096xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@rectangular_patch_merge> @merge_spatial_features
+
+// A basis vector in Q and its perpendicular in K reveal each column of the
+// rotation independently. These four pairs cross a patch row, a tile, the
+// horizontal/vertical split, and the second frequency of the vertical axis.
+func.def @place_pack_pairs(%buffer: buffer, %pair: vector<2xf32>) {
+  %origin = index.constant 0 : offset
+  %values = buffer.view %buffer[%origin] : buffer -> view<25x16x64xf32>
+  vector.store %pair, %values[0, 0, 0] : vector<2xf32>, view<25x16x64xf32>
+  vector.store %pair, %values[2, 7, 0] : vector<2xf32>, view<25x16x64xf32>
+  vector.store %pair, %values[2, 7, 32] : vector<2xf32>, view<25x16x64xf32>
+  vector.store %pair, %values[19, 15, 34] : vector<2xf32>, view<25x16x64xf32>
+  func.return
+}
+
+func.def @pack_basis(%query: buffer, %key: buffer, %value: buffer) {
+  %q = vector.constantf [1.0, 0.0] : vector<2xf32>
+  %k = vector.constantf [0.0, 1.0] : vector<2xf32>
+  %v = vector.constantf [3.0, -4.0] : vector<2xf32>
+  func.call @place_pack_pairs(%query, %q) : (buffer, vector<2xf32>)
+  func.call @place_pack_pairs(%key, %k) : (buffer, vector<2xf32>)
+  func.call @place_pack_pairs(%value, %v) : (buffer, vector<2xf32>)
+  func.return
+}
+
+func.def @expected_pack_pair(%packed: buffer, %head: index, %tile: index, %row: index, %channel: index, %cosine: f16, %sine: f16) {
+  %origin = index.constant 0 : offset
+  %key_offset = index.constant 65536 : offset
+  %value_offset = index.constant 131072 : offset
+  %q = buffer.view %packed[%origin] : buffer -> view<16x2x16x64xf16>
+  %k = buffer.view %packed[%key_offset] : buffer -> view<16x2x16x64xf16>
+  %v = buffer.view %packed[%value_offset] : buffer -> view<16x2x64x16xf16>
+  %minus_sine = scalar.negf %sine : f16
+  %query = vector.from_elements %cosine, %sine : vector<2xf16>
+  %key = vector.from_elements %minus_sine, %cosine : vector<2xf16>
+  vector.store %query, %q[%head, %tile, %row, %channel] : vector<2xf16>, view<16x2x16x64xf16>
+  vector.store %key, %k[%head, %tile, %row, %channel] : vector<2xf16>, view<16x2x16x64xf16>
+  %c1 = index.constant 1 : index
+  %next = index.add %channel, %c1 : index
+  %value_left = scalar.constant 3.0 : f16
+  %value_right = scalar.constant -4.0 : f16
+  view.store %value_left, %v[%head, %tile, %channel, %row] : f16, view<16x2x64x16xf16>
+  view.store %value_right, %v[%head, %tile, %next, %row] : f16, view<16x2x64x16xf16>
+  func.return
+}
+
+func.def @expected_pack(%shape: buffer, %packet: buffer, %query: buffer, %key: buffer, %value: buffer, %packed: buffer) {
+  %origin = index.constant 0 : offset
+  %bytes = index.constant 196608 : offset
+  %clear = scalar.constant 0 : i32
+  buffer.fill %clear, %packed[%origin], %bytes : i32
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c7 = index.constant 7 : index
+  %c15 = index.constant 15 : index
+  %c32 = index.constant 32 : index
+  %c34 = index.constant 34 : index
+  // The class token has phase zero. At patch row 2 the phases are 2 and 1.
+  // Row 19 uses vertical position 4 and the next frequency, 10000^(-1/16).
+  // Each constant is the corresponding sine or cosine rounded once to F16.
+  %cos0 = scalar.constant 1.0 : f16
+  %sin0 = scalar.constant 0.0 : f16
+  func.call @expected_pack_pair(%packed, %c0, %c0, %c0, %c0, %cos0, %sin0) : (buffer, index, index, index, index, f16, f16)
+  %cos1 = scalar.constant -0.416259765625 : f16
+  %sin1 = scalar.constant 0.9091796875 : f16
+  func.call @expected_pack_pair(%packed, %c7, %c0, %c2, %c0, %cos1, %sin1) : (buffer, index, index, index, index, f16, f16)
+  %cos2 = scalar.constant 0.54052734375 : f16
+  %sin2 = scalar.constant 0.84130859375 : f16
+  func.call @expected_pack_pair(%packed, %c7, %c0, %c2, %c32, %cos2, %sin2) : (buffer, index, index, index, index, f16, f16)
+  %cos3 = scalar.constant -0.62744140625 : f16
+  %sin3 = scalar.constant 0.7783203125 : f16
+  func.call @expected_pack_pair(%packed, %c15, %c1, %c3, %c34, %cos3, %sin3) : (buffer, index, index, index, index, f16, f16)
+  func.return
+}
+
+check.scenario public @rectangular_rotary_packing {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %pairs = check.literal value(16384) : i32
+    %units = check.literal value(1) : i32
+    %shape = check.generate.fill value(6) : tensor<1xi32>
+    %packet = check.generate.fill value(0) : tensor<4600xi32>
+    check.generate<@write_rectangle>(%packet) : (tensor<4600xi32>) -> ()
+    %query = check.generate.fill value(0.0) : tensor<25x16x64xf32>
+    %key = check.generate.fill value(0.0) : tensor<25x16x64xf32>
+    %value = check.generate.fill value(0.0) : tensor<25x16x64xf32>
+    check.generate<@pack_basis>(%query, %key, %value) : (tensor<25x16x64xf32>, tensor<25x16x64xf32>, tensor<25x16x64xf32>) -> ()
+    %packed = check.generate.fill value(-99.0) : tensor<98304xf16>
+    check.compare<@inkling_vision_pack, @expected_pack>[%pairs, %units](%shape, %packet, %query, %key, %value, %packed) : [i32, i32](tensor<1xi32>, tensor<4600xi32>, tensor<25x16x64xf32>, tensor<25x16x64xf32>, tensor<25x16x64xf32>, tensor<98304xf16>) -> () {
+      check.expect.approximate actual(%packed) expected(%packed) atol(0.0) rtol(0.0) nan(different) : tensor<98304xf16>, tensor<98304xf16>
+    }
+  }
+  check.return
+}

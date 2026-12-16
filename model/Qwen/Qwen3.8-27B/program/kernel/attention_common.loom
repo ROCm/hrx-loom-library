@@ -1,33 +1,38 @@
-// Model-specific rotary transform for normalized 256-channel Q/K heads. Text
-// uses identical temporal, height, and width coordinates, reducing
-// interleaved M-RoPE to a 64-channel NEOX rotation. Pairs are separated by 32
-// channels; the remaining 192 channels pass through.
+template.decl pure @normalization.weighted_rms_f32(%packet: index, %inverse_width: f32, %sum: f32, %epsilon: f32, %values: vector<[%packet]xf32>, %weights: vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
 
-template.decl @qwen38.attention.rope_text_value(%position: i32, %lane0: index, %normalized_head: buffer) -> (f32)
+// Normalize one projected Q/K channel of a 256-channel head. The workgroup
+// owns the whole head. Only the first 64 channels rotate, with partners 32
+// channels apart. The caller supplies the position for this lane's rotary
+// axis, independently of the causal cache position.
+template.decl @qwen38.attention.normalize_rotary(%position: i32, %lane0: index, %raw: f32, %weights: view<256xf32>, %epsilon: f32) -> (f32)
 
-// Shared Qwen3.8-27B text-attention helpers.
-// Rotates one value from a normalized 256-wide Q/K head. Text positions use
-// identical temporal, height, and width coordinates, reducing the model's
-// interleaved MRoPE to a 64-wide NEOX rotation. The first 64 values use pairs
-// separated by 32; the remaining 192 values pass through.
-template.def<@qwen38.attention.rope_text_value> device @qwen38_attention_rope_text_value(%position: i32, %lane0: index, %normalized_head: buffer) -> (f32) {
+template.def<@qwen38.attention.normalize_rotary> device @qwen38_attention_normalize_rotary(%position: i32, %lane0: index, %raw: f32, %weights: view<256xf32>, %epsilon: f32) -> (f32) {
   %lane = index.assume %lane0 [range(%lane0, 0, 255)] : index
-  %c0_offset = index.constant 0 : offset
-  %head_view = buffer.view %normalized_head[%c0_offset] : buffer -> view<256xf32>
-  %value = view.load %head_view[%lane] : view<256xf32> -> f32
+  %square = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %raw, %raw : f32
+  %sum = kernel.workgroup.reduce<addf> %square : f32
+  %weight = view.load %weights[%lane] : view<256xf32> -> f32
+  %packet = index.constant 1 : index
+  %inverse_width = scalar.constant 0.00390625 : f32
+  %values = vector.splat %raw : vector<[%packet]xf32>
+  %scales = vector.splat %weight : vector<[%packet]xf32>
+  %normalized = template.apply<@normalization.weighted_rms_f32>(%packet, %inverse_width, %sum, %epsilon, %values, %scales) : (index, f32, f32, f32, vector<[%packet]xf32>, vector<[%packet]xf32>) -> (vector<[%packet]xf32>)
+  %channel = vector.extract %normalized[0] : vector<[%packet]xf32> -> f32
+  %origin = index.constant 0 : offset
   %c32 = index.constant 32 : index
   %c64 = index.constant 64 : index
   %rotates = index.cmp ult, %lane, %c64 : index
+  %bytes = index.constant 256 : offset
+  %exchange = buffer.alloca<workgroup> align(16) %bytes : buffer
+  %partners = buffer.view %exchange[%origin] : buffer -> view<64xf32>
+  scf.if %rotates {
+    view.store %channel, %partners[%lane] : f32, view<64xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   %result = scf.if %rotates -> (f32) {
     %is_low_half = index.cmp ult, %lane, %c32 : index
-    %pair, %partner = scf.if %is_low_half -> (index, index) {
-      %high_lane = index.add %lane, %c32 : index
-      scf.yield %lane, %high_lane : index, index
-    } else {
-      %low_lane = index.sub %lane, %c32 : index
-      scf.yield %low_lane, %low_lane : index, index
-    }
-    %partner_value = view.load %head_view[%partner] : view<256xf32> -> f32
+    %pair = index.rem %lane, %c32 : index
+    %partner = index.xori %lane, %c32 : index
+    %partner_value = view.load %partners[%partner] : view<64xf32> -> f32
     %pair_i32 = index.cast %pair : index to i32
     %pair_f32 = scalar.uitofp %pair_i32 : i32 to f32
     %position_f32 = scalar.sitofp %position : i32 to f32
@@ -37,7 +42,7 @@ template.def<@qwen38.attention.rope_text_value> device @qwen38_attention_rope_te
     %angle = scalar.mulf %position_f32, %frequency : f32
     %sine = scalar.sinf<afn> %angle : f32
     %cosine = scalar.cosf<afn> %angle : f32
-    %own_cosine = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %value, %cosine : f32
+    %own_cosine = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %channel, %cosine : f32
     %partner_sine = scalar.mulf<reassoc|nnan|ninf|nsz|contract> %partner_value, %sine : f32
     %rotated = scf.if %is_low_half -> (f32) {
       %low = scalar.subf<reassoc|nnan|ninf|nsz> %own_cosine, %partner_sine : f32
@@ -48,7 +53,7 @@ template.def<@qwen38.attention.rope_text_value> device @qwen38_attention_rope_te
     }
     scf.yield %rotated : f32
   } else {
-    scf.yield %value : f32
+    scf.yield %channel : f32
   }
   template.return %result : f32
 }

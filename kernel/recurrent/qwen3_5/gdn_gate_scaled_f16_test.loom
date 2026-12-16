@@ -1,0 +1,203 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @qwen35_gdn_gate_scaled_f16(%requested_rows: index) launch(%heads: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer)
+
+kernel.decl @qwen35_gdn_gate_scaled_f16_zero_padded(%requested_rows: index) launch(%heads: index, %row_count: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer)
+
+func.def @head_count(%configuration: index) -> (index) {
+  %step = index.constant 16 : index
+  %heads = index.madd %configuration, %step, %step : index
+  func.return %heads : index
+}
+
+// Row 0 is inactive and contains NaNs. In row 1 the last channel of the
+// last head is the sole value above the packing threshold. Row 2 is live
+// with zero gate logits. Row 3 retains its signed, channel-varying inputs.
+func.def @prepare(%head_count: index, %raw: buffer, %gate: buffer) {
+  %heads = index.assume %head_count [range(%head_count, 16, 64)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %empty_row = index.constant 2 : index
+  %width = index.constant 128 : index
+  %float_bytes = index.constant 4 : offset
+  %origin = index.constant 0 : offset
+  %unit = scalar.constant 1.0 : f32
+  %spike = scalar.constant 50000.0 : f32
+  %fill_bits = scalar.constant 0 : i32
+  %last = index.sub %heads, %c1 : index
+  %x = buffer.view %raw[%origin] : buffer -> view<4x[%heads]x128xf32>
+  %z = buffer.view %gate[%origin] : buffer -> view<4x[%heads]x128xf32>
+  scf.for %channel = [%c0 to %width step %c1] {
+    view.store %unit, %x[1, %last, %channel] : f32, view<4x[%heads]x128xf32>
+  }
+  view.store %spike, %z[1, %last, 127] : f32, view<4x[%heads]x128xf32>
+  %columns = index.mul %heads, %width : index
+  %row_bytes = index.scale %columns, %float_bytes : index, offset -> offset
+  %poison = scalar.constant nan : f32
+  %poison_bits = scalar.bitcast %poison : f32 to i32
+  buffer.fill %poison_bits, %raw[%origin], %row_bytes : i32
+  %start = index.scale %empty_row, %row_bytes : index, offset -> offset
+  buffer.fill %fill_bits, %gate[%start], %row_bytes : i32
+  func.return
+}
+
+// Evaluate RMS and SiLU in F64 and round the scaled result through F32 to
+// the projection's F16 storage. The outlier's gated magnitude lies between
+// 32768 and 65536, so its entire row scales by 1/4. The other live rows
+// need no shift.
+func.def @reference_rows(%padded: i1, %heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %unused = scalar.constant 0 : i32
+  %empty = scalar.constant 0.0 : f32
+  %unit = scalar.constant 1.0 : f32
+  %inactive_scale = scf.select %padded, %unit, %empty : f32
+  %zero_half = scalar.constant 0.0 : f16
+  %quarter = scalar.constant 0.25 : f32
+  %outlier_inverse = scalar.constant 4.0 : f32
+  %initial = scalar.constant 0.0 : f64
+  %unit64 = scalar.constant 1.0 : f64
+  %width64 = scalar.constant 128.0 : f64
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f64
+  %flags = buffer.view %info[%origin] : buffer -> view<[%rows]x4xi32>
+  %x = buffer.view %raw[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %z = buffer.view %gate[%origin] : buffer -> view<[%rows]x[%heads]x128xf32>
+  %gamma = buffer.view %weight[%origin] : buffer -> view<128xf32>
+  %pairs = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  %packed = buffer.view %out[%origin] : buffer -> view<[%rows]x[%heads]x128xf16>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %flag = view.load %flags[%row, 2] : view<[%rows]x4xi32> -> i32
+    %live = scalar.cmpi ne, %flag, %unused : i32
+    scf.if %live {
+      %spiked = index.cmp eq, %row, %c1 : index
+      %scale = scf.select %spiked, %quarter, %unit : f32
+      %inverse = scf.select %spiked, %outlier_inverse, %unit : f32
+      view.store %scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+      view.store %inverse, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      %scale64 = scalar.extf %scale : f32 to f64
+      scf.for %head = [%c0 to %heads step %c1] {
+        %sum = scf.for %i = [%c0 to %width step %c1](%squares = %initial : f64) -> (f64) {
+          %v = view.load %x[%row, %head, %i] : view<[%rows]x[%heads]x128xf32> -> f32
+          %v64 = scalar.extf %v : f32 to f64
+          %next = scalar.fmaf %v64, %v64, %squares : f64
+          scf.yield %next : f64
+        }
+        %mean = scalar.divf %sum, %width64 : f64
+        %biased = scalar.addf %mean, %epsilon : f64
+        %rms = scalar.sqrtf %biased : f64
+        scf.for %i = [%c0 to %width step %c1] {
+          %v = view.load %x[%row, %head, %i] : view<[%rows]x[%heads]x128xf32> -> f32
+          %w = view.load %gamma[%i] : view<128xf32> -> f32
+          %g = view.load %z[%row, %head, %i] : view<[%rows]x[%heads]x128xf32> -> f32
+          %v64 = scalar.extf %v : f32 to f64
+          %w64 = scalar.extf %w : f32 to f64
+          %g64 = scalar.extf %g : f32 to f64
+          %normalized = scalar.divf %v64, %rms : f64
+          %weighted = scalar.mulf %normalized, %w64 : f64
+          %negative = scalar.negf %g64 : f64
+          %exp = scalar.expf %negative : f64
+          %denominator = scalar.addf %unit64, %exp : f64
+          %silu = scalar.divf %g64, %denominator : f64
+          %gated = scalar.mulf %weighted, %silu : f64
+          %scaled = scalar.mulf %gated, %scale64 : f64
+          %f32_result = scalar.fptrunc %scaled : f64 to f32
+          %half = scalar.fptrunc %f32_result : f32 to f16
+          view.store %half, %packed[%row, %head, %i] : f16, view<[%rows]x[%heads]x128xf16>
+        }
+      }
+    } else {
+      view.store %inactive_scale, %pairs[%row, 0] : f32, view<[%rows]x2xf32>
+      view.store %inactive_scale, %pairs[%row, 1] : f32, view<[%rows]x2xf32>
+      scf.if %padded {
+        scf.for %head = [%c0 to %heads step %c1] {
+          scf.for %channel = [%c0 to %width step %c1] {
+            view.store %zero_half, %packed[%row, %head, %channel] : f16, view<[%rows]x[%heads]x128xf16>
+          }
+        }
+      }
+    }
+  }
+  func.return
+}
+
+func.def @reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %padded = scalar.constant false : i1
+  func.call @reference_rows(%padded, %heads, %rows, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def @zero_padded_reference(%heads: index, %rows: index, %info: buffer, %raw: buffer, %weight: buffer, %gate: buffer, %scales: buffer, %out: buffer) {
+  %padded = scalar.constant true : i1
+  func.call @reference_rows(%padded, %heads, %rows, %info, %raw, %weight, %gate, %scales, %out) : (i1, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+check.scenario public @gated_projection_rows configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+  %rows = check.literal value(4) : index
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %heads = check.generate<@head_count>(%configuration) : (index) -> (index)
+    %info = check.generate.iota offset(-2) step(1) : tensor<4x4xi32>
+    %raw = check.generate.iota offset(-2.0) step(0.015625) period(193) : tensor<4x[%heads]x128xf32>
+    %weight = check.generate.iota offset(-1.0) step(0.015625) : tensor<128xf32>
+    %gate = check.generate.iota offset(-7.5) step(0.125) period(139) : tensor<4x[%heads]x128xf32>
+    check.generate<@prepare>(%heads, %raw, %gate) : (index, tensor<4x[%heads]x128xf32>, tensor<4x[%heads]x128xf32>) -> ()
+    %scales = check.generate.fill value(-13.0) : tensor<4x2xf32>
+    %packed = check.generate.fill value(-511.0) : tensor<4x[%heads]x128xf16>
+    %inactive = check.tensor.view %packed offset(0) : tensor<4x[%heads]x128xf16> -> tensor<[%heads]x128xf16>
+    check.compare<@qwen35_gdn_gate_scaled_f16, @reference>[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4x4xi32>, tensor<4x[%heads]x128xf32>, tensor<128xf32>, tensor<4x[%heads]x128xf32>, tensor<4x2xf32>, tensor<4x[%heads]x128xf16>) -> () {
+      check.expect.bitwise actual(%scales) expected(%scales) : tensor<4x2xf32>
+      check.expect.bitwise actual(%inactive) expected(%inactive) : tensor<[%heads]x128xf16>
+      check.expect.approximate actual(%packed) expected(%packed) atol(5.9604644775390625e-08) rtol(0.0009765625) nan(different) : tensor<4x[%heads]x128xf16>, tensor<4x[%heads]x128xf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@gated_projection_rows> @gated_scaled_f16
+
+// Slots 0 and 3 are padding on both sides of a live, scaled row and a live zero row.
+check.scenario public @zero_padded_verifier_rows configure[4](%configuration: index, %configuration_entropy: check.entropy) {
+  %rows = check.literal value(4) : index
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %heads = check.generate<@head_count>(%configuration) : (index) -> (index)
+    %info = check.generate.iota offset(-2) step(1) period(12) : tensor<4x4xi32>
+    %raw = check.generate.iota offset(-2.0) step(0.015625) period(193) : tensor<4x[%heads]x128xf32>
+    %weight = check.generate.iota offset(-1.0) step(0.015625) : tensor<128xf32>
+    %gate = check.generate.iota offset(-7.5) step(0.125) period(139) : tensor<4x[%heads]x128xf32>
+    check.generate<@prepare>(%heads, %raw, %gate) : (index, tensor<4x[%heads]x128xf32>, tensor<4x[%heads]x128xf32>) -> ()
+    %scales = check.generate.fill value(-13.0) : tensor<4x2xf32>
+    %packed = check.generate.fill value(-511.0) : tensor<4x[%heads]x128xf16>
+    %inactive = check.tensor.view %packed offset(0) : tensor<4x[%heads]x128xf16> -> tensor<[%heads]x128xf16>
+    check.compare<@qwen35_gdn_gate_scaled_f16_zero_padded, @zero_padded_reference>[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4x4xi32>, tensor<4x[%heads]x128xf32>, tensor<128xf32>, tensor<4x[%heads]x128xf32>, tensor<4x2xf32>, tensor<4x[%heads]x128xf16>) -> () {
+      check.expect.bitwise actual(%scales) expected(%scales) : tensor<4x2xf32>
+      check.expect.bitwise actual(%inactive) expected(%inactive) : tensor<[%heads]x128xf16>
+      check.expect.approximate actual(%packed) expected(%packed) atol(5.9604644775390625e-08) rtol(0.0009765625) nan(different) : tensor<4x[%heads]x128xf16>, tensor<4x[%heads]x128xf16>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@zero_padded_verifier_rows> @zero_padded_scaled_f16
+
+// Backing storage contains a live row. A zero-length request must leave both
+// outputs at their initial values, including the scale pair.
+check.case public @empty_batch {
+  %rows = check.literal value(0) : index
+  %heads = check.literal value(16) : index
+  %info = check.generate.fill value(1) : tensor<4xi32>
+  %raw = check.generate.fill value(1.0) : tensor<16x128xf32>
+  %weight = check.generate.fill value(1.0) : tensor<128xf32>
+  %gate = check.generate.fill value(1.0) : tensor<16x128xf32>
+  %scales = check.generate.fill value(-13.0) : tensor<2xf32>
+  %packed = check.generate.fill value(-511.0) : tensor<16x128xf16>
+  kernel.launch @qwen35_gdn_gate_scaled_f16[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4xi32>, tensor<16x128xf32>, tensor<128xf32>, tensor<16x128xf32>, tensor<2xf32>, tensor<16x128xf16>)
+  kernel.launch @qwen35_gdn_gate_scaled_f16_zero_padded[%rows](%heads, %rows, %info, %raw, %weight, %gate, %scales, %packed) : [index](index, index, tensor<4xi32>, tensor<16x128xf32>, tensor<128xf32>, tensor<16x128xf32>, tensor<2xf32>, tensor<16x128xf16>)
+  %initial_scales = check.generate.fill value(-13.0) : tensor<2xf32>
+  %initial_packed = check.generate.fill value(-511.0) : tensor<16x128xf16>
+  check.expect.bitwise actual(%scales) expected(%initial_scales) : tensor<2xf32>
+  check.expect.bitwise actual(%packed) expected(%initial_packed) : tensor<16x128xf16>
+  check.return
+}

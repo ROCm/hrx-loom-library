@@ -1,0 +1,129 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Q4_K and Q5_K share their 16-byte scale/minimum header and low-nibble
+// planes. Q5_K inserts a 32-byte high-bit plane between them. A lane picks
+// one aligned group of 16; its original K index also selects the coefficient.
+
+func.decl @ggml_q4_k_scaled_metadata(%header: vector<4xi32>, %group: index) -> (f32, f32)
+
+func.decl @ggml_q4_k_unpack_codes16(%packed: vector<4xi32>, %nibble: index) -> (vector<16xi8>)
+
+func.decl @ggml_q5_k_unpack_codes16(%packed: vector<4xi32>, %high: vector<4xi32>, %group: index) -> (vector<16xi8>)
+
+func.decl @scaled_f16_affine_packet(%contract: i1, %codes: vector<16xf16>, %scales: vector<16xf16>, %bias: vector<16xf16>) -> (vector<16xf16>)
+
+template.decl @ggml.scaled_f16.weight_layout(%format: index) -> (index, offset, index)
+
+template.decl @ggml.scaled_f16.prefetch16(%format: index, %words: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<[%words]xi32>, i8, f16)
+
+template.decl @ggml.scaled_f16.decode16(%format: index, %contract_weights: i1, %words: index, %column: index, %packet: vector<[%words]xi32>, %scale_code: i8, %factor: f16) -> (vector<16xf16>)
+
+func.def inline @prefetch_affine_low(%weight: buffer, %row_origin: offset, %column: index, %record_bytes: offset, %payload_offset: offset) -> (vector<4xi32>, vector<4xi32>, offset, index) {
+  %block_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %packet_size = index.constant 16 : index
+  %pair = index.constant 2 : index
+  %plane_words = index.constant 8 : index
+  %packet_words = index.constant 4 : index
+  %block = index.div %column, %block_size : index
+  %within = index.rem %column, %block_size : index
+  %group = index.div %within, %group_size : index
+  %position = index.rem %within, %group_size : index
+  %half = index.div %position, %packet_size : index
+  %record_delta = index.scale %block, %record_bytes : index, offset -> offset
+  %record = index.add %row_origin, %record_delta : offset
+  %header_view = buffer.view %weight[%record] : buffer -> view<4xi32>
+  %header = vector.load %header_view[0] : view<4xi32> -> vector<4xi32>
+  %page = index.div %group, %pair : index
+  %half_word = index.mul %half, %packet_words : index
+  %word = index.madd %page, %plane_words, %half_word : index
+  %payload = index.add %record, %payload_offset : offset
+  %low_view = buffer.view %weight[%payload] : buffer -> view<32xi32>
+  %low = vector.load %low_view[%word] : view<32xi32> -> vector<4xi32>
+  func.return %header, %low, %record, %half : vector<4xi32>, vector<4xi32>, offset, index
+}
+
+func.def inline @decode_affine_codes(%contract: i1, %group: index, %header: vector<4xi32>, %unsigned_codes: vector<16xi8>) -> (vector<16xf16>) {
+  %scale, %minimum = func.call @ggml_q4_k_scaled_metadata(%header, %group) : (vector<4xi32>, index) -> (f32, f32)
+  %codes = vector.uitofp %unsigned_codes : vector<16xi8> to vector<16xf16>
+  %factor = scalar.fptrunc %scale : f32 to f16
+  %negative = scalar.negf %minimum : f32
+  %offset = scalar.fptrunc %negative : f32 to f16
+  %scales = vector.splat %factor : vector<16xf16>
+  %bias = vector.splat %offset : vector<16xf16>
+  %weights = func.call @scaled_f16_affine_packet(%contract, %codes, %scales, %bias) : (i1, vector<16xf16>, vector<16xf16>, vector<16xf16>) -> (vector<16xf16>)
+  func.return %weights : vector<16xf16>
+}
+
+template.def<@ggml.scaled_f16.weight_layout> device @q4_k_packet_layout(%format: index) -> (index, offset, index) where [eq(%format, 12)] {
+  %record_elements = index.constant 256 : index
+  %record_bytes = index.constant 144 : offset
+  %words = index.constant 8 : index
+  template.return %record_elements, %record_bytes, %words : index, offset, index
+}
+
+template.def<@ggml.scaled_f16.prefetch16> device @q4_k_prefetch_words16(%format: index, %words: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<[%words]xi32>, i8, f16) where [eq(%format, 12), eq(%words, 8)] {
+  %record_bytes = index.constant 144 : offset
+  %payload_offset = index.constant 16 : offset
+  %header, %low, %record, %half = func.call @prefetch_affine_low(%weight, %row_origin, %column, %record_bytes, %payload_offset) : (buffer, offset, index, offset, offset) -> (vector<4xi32>, vector<4xi32>, offset, index)
+  %first = vector.concat<0> %header, %low : vector<4xi32>, vector<4xi32> -> vector<8xi32>
+  %packet = vector.refine %first : vector<8xi32> -> vector<[%words]xi32>
+  %unit = scalar.constant 1 : i8
+  %factor = scalar.constant 1.0 : f16
+  template.return %packet, %unit, %factor : vector<[%words]xi32>, i8, f16
+}
+
+template.def<@ggml.scaled_f16.decode16> device @q4_k_decode_words16(%format: index, %contract_weights: i1, %words: index, %column: index, %packet: vector<[%words]xi32>, %scale_code: i8, %factor: f16) -> (vector<16xf16>) where [eq(%format, 12), eq(%words, 8)] {
+  %raw = vector.refine %packet : vector<[%words]xi32> -> vector<8xi32>
+  %header = vector.slice %raw[0] : vector<8xi32> -> vector<4xi32>
+  %low = vector.slice %raw[4] : vector<8xi32> -> vector<4xi32>
+  %record_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %within = index.rem %column, %record_size : index
+  %group = index.div %within, %group_size : index
+  %c2 = index.constant 2 : index
+  %nibble = index.rem %group, %c2 : index
+  %codes = func.call @ggml_q4_k_unpack_codes16(%low, %nibble) : (vector<4xi32>, index) -> (vector<16xi8>)
+  %weights = func.call @decode_affine_codes(%contract_weights, %group, %header, %codes) : (i1, index, vector<4xi32>, vector<16xi8>) -> (vector<16xf16>)
+  template.return %weights : vector<16xf16>
+}
+
+template.def<@ggml.scaled_f16.weight_layout> device @q5_k_packet_layout(%format: index) -> (index, offset, index) where [eq(%format, 13)] {
+  %record_elements = index.constant 256 : index
+  %record_bytes = index.constant 176 : offset
+  %words = index.constant 12 : index
+  template.return %record_elements, %record_bytes, %words : index, offset, index
+}
+
+template.def<@ggml.scaled_f16.prefetch16> device @q5_k_prefetch_words16(%format: index, %words: index, %weight: buffer, %row_origin: offset, %column: index) -> (vector<[%words]xi32>, i8, f16) where [eq(%format, 13), eq(%words, 12)] {
+  %record_bytes = index.constant 176 : offset
+  %payload_offset = index.constant 48 : offset
+  %header, %low, %record, %half = func.call @prefetch_affine_low(%weight, %row_origin, %column, %record_bytes, %payload_offset) : (buffer, offset, index, offset, offset) -> (vector<4xi32>, vector<4xi32>, offset, index)
+  %first = vector.concat<0> %header, %low : vector<4xi32>, vector<4xi32> -> vector<8xi32>
+  %packet_bytes = index.constant 16 : offset
+  %start = index.add %record, %packet_bytes : offset
+  %half_bytes = index.scale %half, %packet_bytes : index, offset -> offset
+  %address = index.add %start, %half_bytes : offset
+  %high_view = buffer.view %weight[%address] : buffer -> view<4xi32>
+  %high = vector.load %high_view[0] : view<4xi32> -> vector<4xi32>
+  %all = vector.concat<0> %first, %high : vector<8xi32>, vector<4xi32> -> vector<12xi32>
+  %packet = vector.refine %all : vector<12xi32> -> vector<[%words]xi32>
+  %unit = scalar.constant 1 : i8
+  %factor = scalar.constant 1.0 : f16
+  template.return %packet, %unit, %factor : vector<[%words]xi32>, i8, f16
+}
+
+template.def<@ggml.scaled_f16.decode16> device @q5_k_decode_words16(%format: index, %contract_weights: i1, %words: index, %column: index, %packet: vector<[%words]xi32>, %scale_code: i8, %factor: f16) -> (vector<16xf16>) where [eq(%format, 13), eq(%words, 12)] {
+  %raw = vector.refine %packet : vector<[%words]xi32> -> vector<12xi32>
+  %header = vector.slice %raw[0] : vector<12xi32> -> vector<4xi32>
+  %low = vector.slice %raw[4] : vector<12xi32> -> vector<4xi32>
+  %record_size = index.constant 256 : index
+  %group_size = index.constant 32 : index
+  %within = index.rem %column, %record_size : index
+  %group = index.div %within, %group_size : index
+  %high = vector.slice %raw[8] : vector<12xi32> -> vector<4xi32>
+  %codes = func.call @ggml_q5_k_unpack_codes16(%low, %high, %group) : (vector<4xi32>, vector<4xi32>, index) -> (vector<16xi8>)
+  %weights = func.call @decode_affine_codes(%contract_weights, %group, %header, %codes) : (i1, index, vector<4xi32>, vector<16xi8>) -> (vector<16xf16>)
+  template.return %weights : vector<16xf16>
+}

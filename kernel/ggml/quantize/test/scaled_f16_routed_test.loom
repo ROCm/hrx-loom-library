@@ -1,0 +1,127 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+kernel.decl @ggml_quantize_scaled_f16_f32_routed(%tiles: index, %tile_rows: index, %width: index) launch(%tiles_arg: index, %tile_rows_arg: index, %width_arg: index, %input: buffer, %scales: buffer, %output: buffer, %directory: buffer)
+
+func.def @geometry(%configuration: index) -> (index, index, index, index, index) {
+  %counts = vector.constanti [0, 1, 4, 5, 97, 4, 4] : vector<7xi32>
+  %heights = vector.constanti [3, 1, 3, 64, 2, 1041, 9] : vector<7xi32>
+  %widths = vector.constanti [4, 12, 12, 512, 12, 4, 2304] : vector<7xi32>
+  %count = vector.extract %counts[%configuration] : vector<7xi32> -> i32
+  %height = vector.extract %heights[%configuration] : vector<7xi32> -> i32
+  %columns = vector.extract %widths[%configuration] : vector<7xi32> -> i32
+  %tiles = index.cast %count : i32 to index
+  %tile_rows = index.cast %height : i32 to index
+  %width = index.cast %columns : i32 to index
+  %c1 = index.constant 1 : index
+  %directory_rows = index.add %tiles, %c1 : index
+  %storage_rows = index.madd %tiles, %tile_rows, %c1 : index
+  func.return %tiles, %tile_rows, %width, %directory_rows, %storage_rows : index, index, index, index, index
+}
+
+// Occupied, absent, empty, and partial tiles alternate. Padding contains the
+// same nonzero peaks as the live prefix. The extra row guards each buffer.
+func.def @prepare_expert_rows(%tiles: index, %tile_rows: index, %width_arg: index, %input: buffer, %directory: buffer) {
+  %width = index.assume %width_arg [range(%width_arg, 4, 65536)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %rows = index.mul %tiles, %tile_rows : index
+  %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%width]xf32>
+  %dir = buffer.view %directory[%origin] : buffer -> view<[%tiles]x2xi32>
+  %ids = vector.constanti [11, -1, 0, 97] : vector<4xi32>
+  %full = index.cast %tile_rows : index to i32
+  %none = scalar.constant 0 : i32
+  %single = scalar.constant 1 : i32
+  %counts = vector.from_elements %full, %none, %none, %single : vector<4xi32>
+  scf.for %t = [%c0 to %tiles step %c1] {
+    %kind = index.rem %t, %c4 : index
+    %id = vector.extract %ids[%kind] : vector<4xi32> -> i32
+    %count = vector.extract %counts[%kind] : vector<4xi32> -> i32
+    view.store %id, %dir[%t, 0] : i32, view<[%tiles]x2xi32>
+    view.store %count, %dir[%t, 1] : i32, view<[%tiles]x2xi32>
+  }
+  %last = index.sub %width, %c1 : index
+  %high = scalar.constant -65536.0 : f32
+  %low = scalar.constant 8.0 : f32
+  scf.for %row = [%c0 to %rows step %c1] {
+    %remainder = index.rem %row, %c2 : index
+    %even = index.cmp eq, %remainder, %c0 : index
+    %peak = scf.select %even, %high, %low : f32
+    view.store %peak, %source[%row, %last] : f32, view<[%rows]x[%width]xf32>
+  }
+  func.return
+}
+
+func.def @reference(%tiles: index, %tile_rows_arg: index, %width_arg: index, %input: buffer, %scales: buffer, %output: buffer, %directory: buffer) {
+  %tile_rows = index.assume %tile_rows_arg [range(%tile_rows_arg, 1, 2097152)] : index
+  %width = index.assume %width_arg [range(%width_arg, 4, 65536), multiple_of(%width_arg, 4)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %rows = index.mul %tiles, %tile_rows : index
+  %packets = index.div %width, %c4 : index
+  %last = index.sub %packets, %c1 : index
+  %dir = buffer.view %directory[%origin] : buffer -> view<[%tiles]x2xi32>
+  %pairs = buffer.view %scales[%origin] : buffer -> view<[%rows]x2xf32>
+  %packed = buffer.view %output[%origin] : buffer -> view<[%rows]x[%packets]x4xi16>
+  %even_values = vector.splati 12288 : vector<4xi16>
+  %odd_values = vector.splati 15360 : vector<4xi16>
+  %empty_values = vector.splati 0 : vector<4xi16>
+  %even_peak = scalar.constant -4096 : i16
+  %odd_peak = scalar.constant 18432 : i16
+  %empty_peak = scalar.constant 0 : i16
+  %scaled = vector.constantf [0.125, 8.0] : vector<2xf32>
+  %unit = vector.splatf 1.0 : vector<2xf32>
+  %first_expert_id = scalar.constant 0 : i32
+  scf.for %row = [%c0 to %rows step %c1] {
+    %ordinal = index.div %row, %tile_rows : index
+    %tile = index.assume %ordinal [range(%ordinal, 0, 2097151), lt(%ordinal, %tiles)] : index
+    %id = view.load %dir[%tile, 0] : view<[%tiles]x2xi32> -> i32
+    %used = scalar.cmpi sge, %id, %first_expert_id : i32
+    scf.if %used {
+      %local = index.rem %row, %tile_rows : index
+      %count_word = view.load %dir[%tile, 1] : view<[%tiles]x2xi32> -> i32
+      %count = index.cast %count_word : i32 to index
+      %live = index.cmp ult, %local, %count : index
+      %parity = index.rem %row, %c2 : index
+      %even = index.cmp eq, %parity, %c0 : index
+      %row_data = scf.select %even, %even_values, %odd_values : vector<4xi16>
+      %row_peak = scf.select %even, %even_peak, %odd_peak : i16
+      %pattern = scf.select %live, %row_data, %empty_values : vector<4xi16>
+      %peak = scf.select %live, %row_peak, %empty_peak : i16
+      %use_scale = scalar.andi %even, %live : i1
+      %factors = scf.select %use_scale, %scaled, %unit : vector<2xf32>
+      scf.for %packet = [%c0 to %packets step %c1] {
+        vector.store %pattern, %packed[%row, %packet, 0] : vector<4xi16>, view<[%rows]x[%packets]x4xi16>
+      }
+      view.store %peak, %packed[%row, %last, 3] : i16, view<[%rows]x[%packets]x4xi16>
+      vector.store %factors, %pairs[%row, 0] : vector<2xf32>, view<[%rows]x2xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @pack_expert_rows configure[7](%configuration: index, %configuration_entropy: check.entropy) {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %tiles, %tile_rows, %width, %entries, %rows = check.generate<@geometry>(%configuration) : (index) -> (index, index, index, index, index)
+    %input = check.generate.fill value(1.0) : tensor<[%rows]x[%width]xf32>
+    %directory = check.generate.fill value(-99) : tensor<[%entries]x2xi32>
+    check.generate<@prepare_expert_rows>(%tiles, %tile_rows, %width, %input, %directory) : (index, index, index, tensor<[%rows]x[%width]xf32>, tensor<[%entries]x2xi32>) -> ()
+    %scales = check.generate.fill value(-13.0) : tensor<[%rows]x2xf32>
+    %output = check.generate.fill value(-199) : tensor<[%rows]x[%width]xi16>
+    check.compare<@ggml_quantize_scaled_f16_f32_routed, @reference>[%tiles, %tile_rows, %width](%tiles, %tile_rows, %width, %input, %scales, %output, %directory) : [index, index, index](index, index, index, tensor<[%rows]x[%width]xf32>, tensor<[%rows]x2xf32>, tensor<[%rows]x[%width]xi16>, tensor<[%entries]x2xi32>) -> () {
+      check.expect.bitwise actual(%scales) expected(%scales) : tensor<[%rows]x2xf32>
+      check.expect.bitwise actual(%output) expected(%output) : tensor<[%rows]x[%width]xi16>
+      check.expect.bitwise actual(%directory) expected(%directory) : tensor<[%entries]x2xi32>
+      check.expect.bitwise actual(%input) expected(%input) : tensor<[%rows]x[%width]xf32>
+    }
+  }
+  check.return
+}
+
+check.benchmark<@pack_expert_rows> @price_expert_rows

@@ -6,6 +6,14 @@ kernel.decl @gdn_fused_boundary(%active_spans: index) launch(%epoch: buffer, %ro
 
 kernel.decl @gdn_convolve(%active_spans: index) launch(%row_capacity: index, %epoch: buffer, %rows: buffer, %history_origin: offset, %qkv: buffer, %weight: buffer, %arena: buffer, %output: buffer, %norm: buffer)
 
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+func.def pure @packed_live_rows(%requested: index) -> (index) {
+  %capacity = config.get @flash_next.token_count : index
+  %rows = index.min %requested, %capacity : index
+  func.return %rows : index
+}
+
 func.def pure @packed_span_count(%tokens: index) -> (index) {
   %c0 = index.constant 0 : index
   %c18 = index.constant 18 : index
@@ -14,9 +22,9 @@ func.def pure @packed_span_count(%tokens: index) -> (index) {
   func.return %count : index
 }
 
-// Eighteen spans share sixteen workers. The first five have lengths 125, 1,
-// 2, 3, and 109. After twelve singletons, the final sixteen-token verifier
-// begins at row 252 and places twelve captures in the next 256-row tile.
+// Eighteen spans share sixteen workers. The first four lengths are 125, 1,
+// 2, and 3. The fifth absorbs the remaining rows after twelve singletons and
+// a final sixteen-token verifier. At 268 live rows the verifier crosses 256.
 // Rows zero and four start fresh, row two reads its advancing writer, and
 // rows one and three share an anchor.
 kernel.def @packed_sessions() {
@@ -33,7 +41,7 @@ kernel.def @packed_sessions() {
   %c4 = index.constant 4 : index
   %last_span = index.constant 17 : index
   %c8 = index.constant 8 : index
-  %fifth_length = index.constant 109 : index
+  %other_tokens = index.constant 159 : index
   %c16 = index.constant 16 : index
   %c125 = index.constant 125 : index
   %row_bytes = index.constant 20480 : offset
@@ -60,6 +68,7 @@ kernel.def @packed_sessions() {
     %length0 = scf.select %first, %c125, %c1 : index
     %length1 = scf.select %third, %c2, %length0 : index
     %length2 = scf.select %fourth, %c3, %length1 : index
+    %fifth_length = index.sub %count, %other_tokens : index
     %length3 = scf.select %fifth, %fifth_length, %length2 : index
     %length = scf.select %last, %c16, %length3 : index
     %fresh = scalar.ori %first, %fifth : i1
@@ -92,11 +101,12 @@ kernel.def @packed_sessions() {
 }
 
 // Let base = channel % 23 - 11 and j = K % 32. A code is base + j - 15;
-// its scale is (block % 5 + channel % 3 + 1)/1024. Input values are
-// activation * (j + 1)/32, where activation = (token % 9 - 4)/16.
-// Summing one block gives 16 * (33 * base + 187) before input scaling;
-// summing 80 block scales gives the exact projection below. All products
-// and F32 partial sums are exact dyadic values before BF16 publication.
+// its scale is (block % 5 + channel % 3 + 1)/1024. The row activation
+// (token % 9 - 4)/16 multiplies a K ramp of (j + 1)/32, whose first
+// coefficient is 1.5/32. Before scaling, one block sums to
+// 16 * (33 * base + 187) + (base - 15)/2. The first coefficient keeps
+// these sums away from BF16 rounding midpoints, where the last bits of
+// a native matrix dot can otherwise change the published history.
 // This closed-form oracle varies K without sharing matrix fragments,
 // preparation layout, or a contraction loop with the implementation.
 kernel.def @projection_fixture() {
@@ -165,19 +175,25 @@ kernel.def @projection_fixture() {
   %code_slope = scalar.constant 33.0 : f32
   %code_offset = scalar.constant 187.0 : f32
   %code_product = scalar.mulf %code_value, %code_slope : f32
-  %code_sum = scalar.addf %code_product, %code_offset : f32
+  %ramp_sum = scalar.addf %code_product, %code_offset : f32
+  %first_code = scalar.sitofp %code_start : i32 to f32
+  %input_fraction = scalar.constant 0.03125 : f32
+  %code_sum = scalar.fmaf %first_code, %input_fraction, %ramp_sum : f32
   %input_k = index.rem %channel, %c32 : index
   %input_numerator = index.add %input_k, %c1 : index
   %input_word = index.cast %input_numerator : index to i32
   %input_value = scalar.uitofp %input_word : i32 to f32
-  %input_fraction = scalar.constant 0.03125 : f32
-  %input_factor = scalar.mulf %input_value, %input_fraction : f32
+  %ramp_factor = scalar.mulf %input_value, %input_fraction : f32
+  %first_factor = scalar.constant 0.046875 : f32
+  %first_in_block = index.cmp eq, %input_k, %c0 : index
+  %input_factor = scf.select %first_in_block, %first_factor, %ramp_factor : f32
   %input_bias = scalar.constant 4.0 : f32
   %input_scale = scalar.constant 0.0625 : f32
   %c0_f32 = scalar.constant 0.0 : f32
   %nan_bits = scalar.constant 32705 : i16
   %nan = scalar.bitcast %nan_bits : i16 to bf16
-  %speculative_begin = index.constant 252 : index
+  %verification = index.constant 16 : index
+  %speculative_begin = index.sub %count, %verification : index
   %capture_padding = index.constant 1 : index
   scf.for %token = [%c0 to %capacity step %c1] {
     %remainder = index.rem %token, %c9 : index
@@ -212,13 +228,14 @@ kernel.def @projection_fixture() {
 // The ordinary convolution consumes analytical raw projections. The candidate
 // must produce the same published values and history while writing only the
 // speculative capture slots. Full-buffer comparisons retain inactive canaries.
-// Both schedules use the same retained 4096-row backing: the 384-capacity
-// schedule must also preserve every row beyond its compiled extent.
+// The BF16, staged F16, and paired F16 projections share a 4096-row backing.
+// Each smaller schedule must preserve every row beyond its compiled extent.
 check.case public @packed_projection_convolution {
-  check.requires<hal.amdgpu.target> {target = "gfx11-generic"}
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic"]}
   %capacity = check.literal value(4096) : index
   %capture_capacity = check.literal value(4098) : index
-  %count = check.param.choice values([0, 268]) name("active") : index
+  %requested = check.param.choice values([0, 268]) name("requested") : index
+  %count = func.call pure @packed_live_rows(%requested) : (index) -> (index)
   %active_spans = func.call pure @packed_span_count(%count) : (index) -> (index)
   %seed = check.literal value(711261) : i64
   %epoch = check.generate.fill value(0) : tensor<10762xi32>

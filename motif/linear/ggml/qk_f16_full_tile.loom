@@ -1,0 +1,244 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Multiply 128 complete rows of F32 activations by canonical GGML weights.
+// A pair of subgroups computes 16 output columns. A one-dimensional
+// workgroup contains an even number of complete subgroups. Its column count
+// is 16 times the number of pairs. Inputs, weights, and output are disjoint.
+// K counts whole 256-value records. Each origin starts a complete tile.
+
+func.decl @ggml_q4_k_load_scale_minimum(%weight: buffer, %block_origin: offset, %group: index) -> (f32, f32)
+
+func.decl @ggml_q5_k_load_codes4(%weight: buffer, %block_origin: offset, %group: index, %packet: index) -> (vector<4xi8>)
+
+func.decl @ggml_q6_k_load_codes4(%weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index) -> (vector<4xf32>)
+
+func.decl @ggml_q6_k_load_scale_pair(%weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>)
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+// Q5 stores an affine scale and minimum per 32 codes. Q6 stores one signed
+// scale for each half of the group. Fetch the two coefficients once before
+// staging the eight K32 panels of the packed record.
+func.def inline @load_coefficients(%signed_scales: i1, %weight: buffer, %row_origin: offset, %block: index, %group: index) -> (vector<2xf32>) {
+  %pair = scf.if %signed_scales -> (vector<2xf32>) {
+    %scales = func.call @ggml_q6_k_load_scale_pair(%weight, %row_origin, %block, %group) : (buffer, offset, index, index) -> (vector<2xf32>)
+    scf.yield %scales : vector<2xf32>
+  } else {
+    %record_bytes = index.constant 176 : offset
+    %advance = index.scale %block, %record_bytes : index, offset -> offset
+    %origin = index.add %row_origin, %advance : offset
+    %scale, %minimum = func.call @ggml_q4_k_load_scale_minimum(%weight, %origin, %group) : (buffer, offset, index) -> (f32, f32)
+    %affine = vector.from_elements %scale, %minimum : vector<2xf32>
+    scf.yield %affine : vector<2xf32>
+  }
+  func.return %pair : vector<2xf32>
+}
+
+func.def inline @load_packet(%signed_scales: i1, %weight: buffer, %row_origin: offset, %block: index, %group: index, %packet: index, %columns: index, %coefficients: view<[%columns]x8x2xf32>, %row: index) -> (vector<4xf16>) {
+  %values = scf.if %signed_scales -> (vector<4xf32>) {
+    %c4 = index.constant 4 : index
+    %half = index.div %packet, %c4 : index
+    %factor = view.load %coefficients[%row, %group, %half] : view<[%columns]x8x2xf32> -> f32
+    %scale = vector.splat %factor : vector<4xf32>
+    %codes = func.call @ggml_q6_k_load_codes4(%weight, %row_origin, %block, %group, %packet) : (buffer, offset, index, index, index) -> (vector<4xf32>)
+    %scaled = vector.mulf %codes, %scale : vector<4xf32>
+    scf.yield %scaled : vector<4xf32>
+  } else {
+    %record_bytes = index.constant 176 : offset
+    %advance = index.scale %block, %record_bytes : index, offset -> offset
+    %origin = index.add %row_origin, %advance : offset
+    %pair = vector.load %coefficients[%row, %group, 0] : view<[%columns]x8x2xf32> -> vector<2xf32>
+    %factor = vector.extract %pair[0] : vector<2xf32> -> f32
+    %minimum = vector.extract %pair[1] : vector<2xf32> -> f32
+    %scale = vector.splat %factor : vector<4xf32>
+    %bias = vector.splat %minimum : vector<4xf32>
+    %bytes = func.call @ggml_q5_k_load_codes4(%weight, %origin, %group, %packet) : (buffer, offset, index, index) -> (vector<4xi8>)
+    %codes = vector.uitofp %bytes : vector<4xi8> to vector<4xf32>
+    %scaled = vector.mulf %codes, %scale : vector<4xf32>
+    %decoded = vector.subf %scaled, %bias : vector<4xf32>
+    scf.yield %decoded : vector<4xf32>
+  }
+  %rounded = vector.fptrunc %values : vector<4xf32> to vector<4xf16>
+  func.return %rounded : vector<4xf16>
+}
+
+// One coefficient pair per output channel and K32 group lives through all
+// eight panels of a K256 record. The caller publishes it before consumption.
+func.def inline @stage_coefficients(%signed_scales: i1, %record_bytes: index, %columns: index, %inputs: index, %first_column: index, %block: index, %weight: buffer, %coefficient_stage: buffer) {
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %workers = kernel.workgroup.size<x> : index
+  %worker_value = kernel.workitem.id<x> : index
+  %worker = index.assume %worker_value [ge(%worker_value, 0), lt(%worker_value, %workers)] : index
+  %tasks = index.mul %columns, %c8 : index
+  %blocks = index.div %inputs, %c256 : index
+  %record_size = index.cast %record_bytes : index to offset
+  %row_bytes = index.scale %blocks, %record_size : index, offset -> offset
+  %coefficients = buffer.view %coefficient_stage[%origin] : buffer -> view<[%columns]x8x2xf32>
+  scf.for %task = [%worker to %tasks step %workers] unroll {
+    %local_row, %group = index.divrem %task, %c8 : index
+    %row = index.assume %local_row [ge(%local_row, 0), lt(%local_row, %columns)] : index
+    %channel = index.add %first_column, %row : index
+    %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
+    %pair = func.call @load_coefficients(%signed_scales, %weight, %row_origin, %block, %group) : (i1, buffer, offset, index, index) -> (vector<2xf32>)
+    vector.store %pair, %coefficients[%row, %group, 0] : vector<2xf32>, view<[%columns]x8x2xf32>
+  }
+  func.return
+}
+
+// Reconstruct each weight packet once for the 128 activation rows. Round
+// activations once for the whole output tile. Both F16 panels have pitch 40.
+func.def inline @stage_operands(%signed_scales: i1, %record_bytes: index, %columns: index, %rows: index, %inputs: index, %first_row: index, %first_column: index, %block: index, %group: index, %input: buffer, %weight: buffer, %coefficient_stage: buffer, %weight_stage: buffer, %activation_stage: buffer) {
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c32 = index.constant 32 : index
+  %c1024 = index.constant 1024 : index
+  %workers = kernel.workgroup.size<x> : index
+  %worker_value = kernel.workitem.id<x> : index
+  %worker = index.assume %worker_value [ge(%worker_value, 0), lt(%worker_value, %workers)] : index
+  %tasks = index.mul %columns, %c8 : index
+  %blocks = index.div %inputs, %c256 : index
+  %record_size = index.cast %record_bytes : index to offset
+  %row_bytes = index.scale %blocks, %record_size : index, offset -> offset
+  %coefficients = buffer.view %coefficient_stage[%origin] : buffer -> view<[%columns]x8x2xf32>
+  %weights = buffer.view %weight_stage[%origin] : buffer -> view<[%columns]x40xf16>
+  %activations = buffer.view %activation_stage[%origin] : buffer -> view<128x40xf16>
+  %source = buffer.view %input[%origin] : buffer -> view<[%rows]x[%inputs]xf32>
+  %block_depth = index.mul %block, %c256 : index
+  %depth = index.madd %group, %c32, %block_depth : index
+  %last_packet = index.sub %inputs, %c3 : index
+  scf.for %task = [%worker to %tasks step %workers] unroll {
+    %local_row, %packet = index.divrem %task, %c8 : index
+    %row = index.assume %local_row [ge(%local_row, 0), lt(%local_row, %columns)] : index
+    %channel = index.add %first_column, %row : index
+    %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
+    %column = index.mul %packet, %c4 : index
+    %values = func.call @load_packet(%signed_scales, %weight, %row_origin, %block, %group, %packet, %columns, %coefficients, %row) : (i1, buffer, offset, index, index, index, index, view<[%columns]x8x2xf32>, index) -> (vector<4xf16>)
+    vector.store %values, %weights[%row, %column] : vector<4xf16>, view<[%columns]x40xf16>
+  }
+  scf.for %task = [%worker to %c1024 step %workers] unroll {
+    %local_row, %packet = index.divrem %task, %c8 : index
+    %row = index.assume %local_row [range(%local_row, 0, 127)] : index
+    %column = index.mul %packet, %c4 : index
+    %source_row0 = index.add %first_row, %row : index
+    %source_row = index.assume %source_row0 [ge(%source_row0, 0), lt(%source_row0, %rows)] : index
+    %source_column0 = index.add %depth, %column : index
+    %source_column = index.assume %source_column0 [ge(%source_column0, 0), lt(%source_column0, %last_packet)] : index
+    %loaded = vector.load %source[%source_row, %source_column] : view<[%rows]x[%inputs]xf32> -> vector<4xf32>
+    %rounded = vector.fptrunc %loaded : vector<4xf32> to vector<4xf16>
+    vector.store %rounded, %activations[%row, %column] : vector<4xf16>, view<128x40xf16>
+  }
+  func.return
+}
+
+// Each wave retains four opaque accumulators across K.
+func.def inline @contract_strip(%signed_scales: i1, %record_bytes: index, %columns: index, %rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %row_offset: index, %column_offset: index, %input: buffer, %weight: buffer, %output: buffer, %coefficient_stage: buffer, %weight_stage: buffer, %activation_stage: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c256 = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %c15 = index.constant 15 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c40 = index.constant 40 : index
+  %blocks = index.div %inputs, %c256 : index
+  %wave = target.subgroup.size : index
+  %acc_elements = index.div %c256, %wave : index
+  %elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %rhs_layout = encoding.layout.strided [1, %c40] : encoding<layout>
+  %rhs_view = buffer.view %weight_stage[%origin] : buffer -> view<32x[%columns]xf16, %rhs_layout>
+  %lhs_layout = encoding.layout.strided [%c40, 1] : encoding<layout>
+  %lhs_view = buffer.view %activation_stage[%origin] : buffer -> view<128x32xf16, %lhs_layout>
+  %destination = buffer.view %output[%origin] : buffer -> view<[%rows]x[%outputs]xf32>
+  %empty = vector.splatf 0.0 : vector<[%acc_elements]xf32>
+  %initial = vector.fragment<init> %empty shape [%c16, %c16] : vector<[%acc_elements]xf32>
+  %result0, %result1, %result2, %result3 = scf.for %block = [%c0 to %blocks step %c1](%block_acc0 = %initial : vector<[%acc_elements]xf32>, %block_acc1 = %initial : vector<[%acc_elements]xf32>, %block_acc2 = %initial : vector<[%acc_elements]xf32>, %block_acc3 = %initial : vector<[%acc_elements]xf32>) -> (vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>) {
+    func.call @stage_coefficients(%signed_scales, %record_bytes, %columns, %inputs, %first_column, %block, %weight, %coefficient_stage) : (i1, index, index, index, index, index, buffer, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %block_result0, %block_result1, %block_result2, %block_result3 = scf.for %group = [%c0 to %c8 step %c1](%group_acc0 = %block_acc0 : vector<[%acc_elements]xf32>, %group_acc1 = %block_acc1 : vector<[%acc_elements]xf32>, %group_acc2 = %block_acc2 : vector<[%acc_elements]xf32>, %group_acc3 = %block_acc3 : vector<[%acc_elements]xf32>) -> (vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>) {
+      func.call @stage_operands(%signed_scales, %record_bytes, %columns, %rows, %inputs, %first_row, %first_column, %block, %group, %input, %weight, %coefficient_stage, %weight_stage, %activation_stage) : (i1, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %next0, %next1, %next2, %next3 = scf.for %half = [%c0 to %c32 step %c16](%half_acc0 = %group_acc0 : vector<[%acc_elements]xf32>, %half_acc1 = %group_acc1 : vector<[%acc_elements]xf32>, %half_acc2 = %group_acc2 : vector<[%acc_elements]xf32>, %half_acc3 = %group_acc3 : vector<[%acc_elements]xf32>) -> (vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>) unroll {
+        %row1 = index.add %row_offset, %c16 : index
+        %row2 = index.add %row1, %c16 : index
+        %row3 = index.add %row2, %c16 : index
+        %left0 = vector.fragment.load<lhs> %lhs_view[%row_offset, %half] shape [%c16, %c16] : view<128x32xf16, %lhs_layout> -> vector<[%elements]xf16>
+        %left1 = vector.fragment.load<lhs> %lhs_view[%row1, %half] shape [%c16, %c16] : view<128x32xf16, %lhs_layout> -> vector<[%elements]xf16>
+        %left2 = vector.fragment.load<lhs> %lhs_view[%row2, %half] shape [%c16, %c16] : view<128x32xf16, %lhs_layout> -> vector<[%elements]xf16>
+        %left3 = vector.fragment.load<lhs> %lhs_view[%row3, %half] shape [%c16, %c16] : view<128x32xf16, %lhs_layout> -> vector<[%elements]xf16>
+        %right0 = vector.fragment.load<rhs> %rhs_view[%half, %column_offset] shape [%c16, %c16] : view<32x[%columns]xf16, %rhs_layout> -> vector<[%elements]xf16>
+        %sum0 = vector.mma %left0, %right0, %half_acc0 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<[%acc_elements]xf32>
+        %sum1 = vector.mma %left1, %right0, %half_acc1 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<[%acc_elements]xf32>
+        %sum2 = vector.mma %left2, %right0, %half_acc2 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<[%acc_elements]xf32>
+        %sum3 = vector.mma %left3, %right0, %half_acc3 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<[%acc_elements]xf32>
+        scf.yield %sum0, %sum1, %sum2, %sum3 : vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>
+      }
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %next0, %next1, %next2, %next3 : vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>
+    }
+    scf.yield %block_result0, %block_result1, %block_result2, %block_result3 : vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>, vector<[%acc_elements]xf32>
+  }
+  %row_limit = index.sub %rows, %c15 : index
+  %row_origin0 = index.add %first_row, %row_offset : index
+  %row0 = index.assume %row_origin0 [ge(%row_origin0, 0), lt(%row_origin0, %row_limit)] : index
+  %row_origin1 = index.add %row_origin0, %c16 : index
+  %row1 = index.assume %row_origin1 [ge(%row_origin1, 0), lt(%row_origin1, %row_limit)] : index
+  %row_origin2 = index.add %row_origin1, %c16 : index
+  %row2 = index.assume %row_origin2 [ge(%row_origin2, 0), lt(%row_origin2, %row_limit)] : index
+  %row_origin3 = index.add %row_origin2, %c16 : index
+  %row3 = index.assume %row_origin3 [ge(%row_origin3, 0), lt(%row_origin3, %row_limit)] : index
+  %column_limit = index.sub %outputs, %c15 : index
+  %column_origin0 = index.add %first_column, %column_offset : index
+  %column0 = index.assume %column_origin0 [ge(%column_origin0, 0), lt(%column_origin0, %column_limit)] : index
+  vector.fragment.store<result> %result0, %destination[%row0, %column0] shape [%c16, %c16] : vector<[%acc_elements]xf32>, view<[%rows]x[%outputs]xf32>
+  vector.fragment.store<result> %result1, %destination[%row1, %column0] shape [%c16, %c16] : vector<[%acc_elements]xf32>, view<[%rows]x[%outputs]xf32>
+  vector.fragment.store<result> %result2, %destination[%row2, %column0] shape [%c16, %c16] : vector<[%acc_elements]xf32>, view<[%rows]x[%outputs]xf32>
+  vector.fragment.store<result> %result3, %destination[%row3, %column0] shape [%c16, %c16] : vector<[%acc_elements]xf32>, view<[%rows]x[%outputs]xf32>
+  func.return
+}
+
+func.def inline @project(%signed_scales: i1, %record_bytes: index, %rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %c2 = index.constant 2 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %wave = target.subgroup.size : index
+  %workers = kernel.workgroup.size<x> : index
+  %waves = index.div %workers, %wave : index
+  %column_groups = index.div %waves, %c2 : index
+  %columns = index.mul %column_groups, %c16 : index
+  %subgroup = kernel.subgroup.id : index
+  %wave_row, %wave_column = index.divrem %subgroup, %column_groups : index
+  %row_offset = index.mul %wave_row, %c64 : index
+  %column_offset = index.mul %wave_column, %c16 : index
+  %input, %weight, %output = buffer.assume.noalias %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer
+  %weight_row_stage = index.constant 80 : offset
+  %coefficient_row_stage = index.constant 64 : offset
+  %activation_bytes = index.constant 10240 : offset
+  %weight_bytes = index.scale %columns, %weight_row_stage : index, offset -> offset
+  %coefficient_bytes = index.scale %columns, %coefficient_row_stage : index, offset -> offset
+  %weight_stage = buffer.alloca<workgroup> align(16) %weight_bytes : buffer
+  %activation_stage = buffer.alloca<workgroup> align(16) %activation_bytes : buffer
+  %coefficient_stage = buffer.alloca<workgroup> align(16) %coefficient_bytes : buffer
+  func.call @contract_strip(%signed_scales, %record_bytes, %columns, %rows, %inputs, %outputs, %first_row, %first_column, %row_offset, %column_offset, %input, %weight, %output, %coefficient_stage, %weight_stage, %activation_stage) : (i1, index, index, index, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer, buffer)
+  func.return
+}
+
+func.def public inline @ggml_linear_q5_k_f16_full_tile(%rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %signed_scales = scalar.constant false : i1
+  %record_bytes = index.constant 176 : index
+  func.call @project(%signed_scales, %record_bytes, %rows, %inputs, %outputs, %first_row, %first_column, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
+  func.return
+}
+
+func.def public inline @ggml_linear_q6_k_f16_full_tile(%rows: index, %inputs: index, %outputs: index, %first_row: index, %first_column: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %signed_scales = scalar.constant true : i1
+  %record_bytes = index.constant 210 : index
+  func.call @project(%signed_scales, %record_bytes, %rows, %inputs, %outputs, %first_row, %first_column, %input, %weight, %output) : (i1, index, index, index, index, index, index, buffer, buffer, buffer)
+  func.return
+}

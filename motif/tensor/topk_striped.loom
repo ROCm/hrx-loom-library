@@ -1,0 +1,101 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @selection.argmax_f32.workgroup(%score: f32, %id: i32) -> (f32, i32)
+
+// An increasing stripe gives the first local maximum the lowest source ID.
+// Every round has at least one finite candidate.
+func.def inline @selection_take_from_stripe_f32(%workgroup: i1, %width: index, %available: vector<[%width]xf32>, %ids: vector<[%width]xi32>) -> (f32, i32, vector<[%width]xf32>) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %negative = scalar.constant -inf : f32
+  %padding = scalar.constant 2147483647 : i32
+  %initial = vector.extract %available[%c0] : vector<[%width]xf32> -> f32
+  %first_id = vector.extract %ids[%c0] : vector<[%width]xi32> -> i32
+  %local, %local_id = scf.for %slot = [%c1 to %width step %c1](%best = %initial : f32, %id = %first_id : i32) -> (f32, i32) unroll {
+    %value = vector.extract %available[%slot] : vector<[%width]xf32> -> f32
+    %source = vector.extract %ids[%slot] : vector<[%width]xi32> -> i32
+    %wins = scalar.cmpf ogt, %value, %best : f32
+    %next = scf.select %wins, %value, %best : f32
+    %which = scf.select %wins, %source, %id : i32
+    scf.yield %next, %which : f32, i32
+  }
+  %maximum, %winner = scf.if %workgroup -> (f32, i32) {
+    %v, %id = template.apply<@selection.argmax_f32.workgroup>(%local, %local_id) : (f32, i32) -> (f32, i32)
+    scf.yield %v, %id : f32, i32
+  } else {
+    %v = kernel.subgroup.reduce<maxnumf> %local : f32
+    %matches = scalar.cmpf oeq, %local, %v : f32
+    %eligible = scf.select %matches, %local_id, %padding : i32
+    %id = kernel.subgroup.reduce<minui> %eligible : i32
+    scf.yield %v, %id : f32, i32
+  }
+  %selected = vector.splat %winner : vector<[%width]xi32>
+  %exhausted = vector.cmpi eq, %selected, %ids : vector<[%width]xi32> -> vector<[%width]xi1>
+  %removed = vector.splat %negative : vector<[%width]xf32>
+  %remaining = vector.select %exhausted, %removed, %available : vector<[%width]xf32>
+  func.return %maximum, %winner, %remaining : f32, i32, vector<[%width]xf32>
+}
+
+// Each of the first count lanes retains one ordered pair. The third result
+// broadcasts the sum in selection order, which probability routers use to
+// renormalize their chosen weights.
+func.def inline @selection_rank_f32(%workgroup: i1, %width: index, %count: index, %lane: index, %lanes: index, %scores: vector<[%width]xf32>) -> (f32, i32, f32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %invalid = scalar.constant 2147483647 : i32
+  %source = vector.iota %lane step %lanes : vector<[%width]xindex>
+  %ids = vector.index_cast %source : vector<[%width]xindex> to vector<[%width]xi32>
+  %discarded, %mass, %value, %id = scf.for %rank = [%c0 to %count step %c1](%available = %scores : vector<[%width]xf32>, %total = %c0_f32 : f32, %score = %c0_f32 : f32, %owned = %invalid : i32) -> (vector<[%width]xf32>, f32, f32, i32) {
+    %v, %i, %rest = func.call @selection_take_from_stripe_f32(%workgroup, %width, %available, %ids) : (i1, index, vector<[%width]xf32>, vector<[%width]xi32>) -> (f32, i32, vector<[%width]xf32>)
+    %publishes = index.cmp eq, %lane, %rank : index
+    %kept = scf.select %publishes, %v, %score : f32
+    %which = scf.select %publishes, %i, %owned : i32
+    %next = scalar.addf %total, %v : f32
+    scf.yield %rest, %next, %kept, %which : vector<[%width]xf32>, f32, f32, i32
+  }
+  func.return %value, %id, %mass : f32, i32, f32
+}
+
+// One 1D workgroup owns a row striped across its lanes, with source IDs
+// lane + slot * workgroup_size. Its width and count are positive, count fits
+// in the workgroup, and at least count scores are finite. Lane r receives the
+// r-th pair for r < count. Lower IDs win ties.
+func.def public inline @selection_topk_striped_f32_workgroup(%width: index, %count: index, %scores: vector<[%width]xf32>) -> (f32, i32) {
+  %group = scalar.constant true : i1
+  %lane = kernel.workitem.id<x> : index
+  %lanes = kernel.workgroup.size<x> : index
+  %score, %id, %mass = func.call @selection_rank_f32(%group, %width, %count, %lane, %lanes, %scores) : (i1, index, index, index, index, vector<[%width]xf32>) -> (f32, i32, f32)
+  func.return %score, %id : f32, i32
+}
+
+// The input row is striped across one complete subgroup. The first count
+// lanes receive the highest rounded softmax probabilities and their IDs, with
+// weights renormalized in descending rank order. All input slots hold finite
+// logits. Width and count are positive and count fits in the subgroup.
+func.def public inline @selection_softmax_topk_striped_f32_subgroup(%width: index, %count: index, %values: vector<[%width]xf32>) -> (f32, i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c0_f32 = scalar.constant 0.0 : f32
+  %negative = scalar.constant -inf : f32
+  %subgroup = scalar.constant false : i1
+  %lane = kernel.subgroup.lane.id : index
+  %local = vector.reduce<maxnumf> %values, %negative : vector<[%width]xf32>, f32
+  %peak = kernel.subgroup.reduce<maxnumf> %local : f32
+  %peaks = vector.splat %peak : vector<[%width]xf32>
+  %shifted = vector.subf %values, %peaks : vector<[%width]xf32>
+  %terms = vector.expf<afn> %shifted : vector<[%width]xf32>
+  %local_sum = scf.for %slot = [%c0 to %width step %c1](%prior = %c0_f32 : f32) -> (f32) unroll {
+    %term = vector.extract %terms[%slot] : vector<[%width]xf32> -> f32
+    %next = scalar.addf %prior, %term : f32
+    scf.yield %next : f32
+  }
+  %den = kernel.subgroup.reduce<addf> %local_sum : f32
+  %density = vector.splat %den : vector<[%width]xf32>
+  %probabilities = vector.divf %terms, %density : vector<[%width]xf32>
+  %lanes = target.subgroup.size : index
+  %value, %id, %mass = func.call @selection_rank_f32(%subgroup, %width, %count, %lane, %lanes, %probabilities) : (i1, index, index, index, index, vector<[%width]xf32>) -> (f32, i32, f32)
+  %normalized = scalar.divf %value, %mass : f32
+  func.return %normalized, %id : f32, i32
+}

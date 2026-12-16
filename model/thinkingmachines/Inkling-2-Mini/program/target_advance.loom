@@ -1,0 +1,95 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @inkling.vocabulary.weight(%weights: buffer) -> (buffer, i1)
+
+config.decl @inkling.tokens : %value: index where [range(%value, 1, 1048576)]
+
+config.decl @inkling.spans : %value: index where [range(%value, 1, 1048576)]
+
+func.decl pure @inkling_target_score_geometry(%tokens: index, %spans: index) -> (index, index)
+
+func.decl pure @inkling_use_expert_matrix(%live: index, %scored: index) -> (i1)
+
+func.decl pure @inkling_history_plan_bytes() -> (offset)
+
+kernel.decl @inkling_unpack(%spans: i32, %units: i32) launch(%epoch: buffer, %coordinates: buffer, %selections: buffer)
+
+kernel.decl @inkling_history_sharing(%spans: i32, %longest: i32) launch(%epoch: buffer, %origins: buffer, %plan: buffer)
+
+command.decl @inkling_embed(%rows: index, %adapted: i1, %strength: f32) launch(%embedding: buffer, %normalization: buffer, %adapter: buffer, %live: buffer, %tokens: buffer, %hidden: buffer)
+
+command.decl @inkling_target_layers(%live: index, %longest: i32, %spans: i32, %units: i32, %matrix: i1, %adapted: i1, %strength: f32) launch(%weights: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %sharing: buffer, %embedding: buffer, %rolling: buffer, %visit5: buffer, %visit23: buffer, %visit41: buffer, %final: buffer)
+
+command.decl @inkling_target_scores(%rows: index, %sampled: i32, %bf16: i1) launch(%epoch: buffer, %selections: buffer, %hidden: buffer, %weight: buffer, %predictions: buffer)
+
+command.decl @inkling_capture_draft_history(%rows: index, %units: i32) launch(%draft: buffer, %epoch: buffer, %coordinates: buffer, %origins: buffer, %history: buffer, %visit5: buffer, %visit23: buffer, %visit41: buffer, %final: buffer)
+
+kernel.decl @text_epoch_feedback(%spans: i32, %units: i32) launch(%epoch: buffer, %tokens: buffer, %predictions: buffer, %feedback: buffer)
+
+// The host supplies spans and cache locations. The live header determines
+// which input tokens to advance and which require a next-token decision.
+command.def public @inkling_target_advance(%capture: i1, %adapted: i1, %strength: f32) launch(%weights: buffer, %draft: buffer, %workspace: buffer, %epoch: buffer, %origins: buffer, %history: buffer, %tokens: buffer, %feedback: buffer) {
+  %origin = index.constant 0 : offset
+  %packet = buffer.view %epoch[%origin] : buffer -> view<10xi32>
+  %token_count = view.load %packet[0] : view<10xi32> -> i32
+  %longest = view.load %packet[1] : view<10xi32> -> i32
+  %span_count = view.load %packet[2] : view<10xi32> -> i32
+  %score_count = view.load %packet[3] : view<10xi32> -> i32
+  %sampled = view.load %packet[8] : view<10xi32> -> i32
+  %token_index = index.cast %token_count : i32 to index
+  %live = index.assume %token_index [ge(%token_index, 0)] : index
+  %score_index = index.cast %score_count : i32 to index
+  %scored = index.assume %score_index [ge(%score_index, 0)] : index
+  %compute_units = target.execution.unit.count : index
+  %units = index.cast %compute_units : index to i32
+  %matrix = func.call pure @inkling_use_expert_matrix(%live, %scored) : (index, index) -> (i1)
+
+  %capacity = config.get @inkling.tokens : index
+  %spans = config.get @inkling.spans : index
+  %score_capacity, %window = func.call pure @inkling_target_score_geometry(%capacity, %spans) : (index, index) -> (index, index)
+  %coordinate_stride = index.constant 16 : offset
+  %selection_stride = index.constant 8 : offset
+  %id_stride = index.constant 4 : offset
+  %hidden_stride = index.constant 4608 : offset
+  %coordinate_bytes = index.scale %capacity, %coordinate_stride : index, offset -> offset
+  %selection_bytes = index.scale %score_capacity, %selection_stride : index, offset -> offset
+  %id_bytes = index.scale %score_capacity, %id_stride : index, offset -> offset
+  %hidden_bytes = index.scale %capacity, %hidden_stride : index, offset -> offset
+  %plan_bytes = func.call pure @inkling_history_plan_bytes() : () -> (offset)
+  %coordinates = buffer.alloca<global> align(256) %coordinate_bytes : buffer
+  %selections = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %sharing = buffer.alloca<global> align(256) %plan_bytes : buffer
+  kernel.launch @inkling_unpack[%span_count, %units](%epoch, %coordinates, %selections) : [i32, i32](buffer, buffer, buffer)
+  kernel.launch @inkling_history_sharing[%span_count, %longest](%epoch, %origins, %sharing) : [i32, i32](buffer, buffer, buffer)
+
+  %embedding = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  command.launch @inkling_embed[%live, %adapted, %strength](%weights, %weights, %weights, %epoch, %tokens, %embedding) : [index, i1, f32](buffer, buffer, buffer, buffer, buffer, buffer)
+
+  // Visits 5, 23, and 41 all write the even side of the residual pair.
+  // Only the drafter needs those rows to outlive the following visit.
+  %rolling = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %visit5, %visit23, %visit41 = scf.if %capture -> (buffer, buffer, buffer) {
+    %first = buffer.alloca<global> align(256) %hidden_bytes : buffer
+    %middle = buffer.alloca<global> align(256) %hidden_bytes : buffer
+    %last = buffer.alloca<global> align(256) %hidden_bytes : buffer
+    scf.yield %first, %middle, %last : buffer, buffer, buffer
+  } else {
+    scf.yield %rolling, %rolling, %rolling : buffer, buffer, buffer
+  }
+  %final = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  command.launch @inkling_target_layers[%live, %longest, %span_count, %units, %matrix, %adapted, %strength](%weights, %epoch, %coordinates, %origins, %history, %sharing, %embedding, %rolling, %visit5, %visit23, %visit41, %final) : [index, i32, i32, i32, i1, i1, f32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %vocabulary, %bf16 = template.apply<@inkling.vocabulary.weight>(%weights) : (buffer) -> (buffer, i1)
+  %predictions = scf.if %capture -> (buffer) {
+    %ids = buffer.alloca<global> align(256) %id_bytes : buffer
+    scf.yield %ids : buffer
+  } else {
+    scf.yield %workspace : buffer
+  }
+  command.launch @inkling_target_scores[%scored, %sampled, %bf16](%epoch, %selections, %final, %vocabulary, %predictions) : [index, i32, i1](buffer, buffer, buffer, buffer, buffer)
+  scf.if %capture {
+    command.launch @inkling_capture_draft_history[%live, %units](%draft, %epoch, %coordinates, %origins, %history, %visit5, %visit23, %visit41, %final) : [index, i32](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  }
+  kernel.launch @text_epoch_feedback[%span_count, %units](%epoch, %tokens, %predictions, %feedback) : [i32, i32](buffer, buffer, buffer, buffer)
+  command.return
+}

@@ -1,0 +1,141 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @convolution.causal_silu4.channel_workers(%tokens: index, %channels: index) -> (index)
+
+template.decl @convolution.causal_silu4_f32(%tokens: index, %channels: index, %token: index, %position: index, %fresh: i1, %input: view<[%tokens]x[%channels]xf32>, %history: view<3x[%channels]xf32>, %weights: view<[%channels]x4xf32>, %output: view<[%tokens]x[%channels]xf32>)
+
+kernel.def @filter(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %channels = index.constant 4096 : index
+  %groups = func.call pure @convolution.causal_silu4.channel_workers(%tokens, %channels) : (index, index) -> (index)
+  kernel.launch.config workgroups(%tokens, %groups, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%count: index, %starts: buffer, %input: buffer, %history: buffer, %weights: buffer, %output: buffer) {
+  %tokens = index.assume %count [range(%count, 8, 65)] : index
+  %origin = index.constant 0 : offset
+  %channels = index.constant 4096 : index
+  %group = kernel.workgroup.id<x> : index
+  %token = index.assume %group [lt(%group, %tokens)] : index
+  %spans = buffer.view %starts[%origin] : buffer -> view<[%tokens]xi32>
+  %start = view.load %spans[%token] : view<[%tokens]xi32> -> i32
+  %c0_i32 = scalar.constant 0 : i32
+  %fresh = scalar.cmpi eq, %start, %c0_i32 : i32
+  %first = index.cast %start : i32 to index
+  %relative = index.sub %token, %first : index
+  %position = index.assume %relative [range(%relative, 0, 64)] : index
+  %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x4096xf32>
+  %h = buffer.view %history[%origin] : buffer -> view<3x4096xf32>
+  %w = buffer.view %weights[%origin] : buffer -> view<4096x4xf32>
+  %y = buffer.view %output[%origin] : buffer -> view<[%tokens]x4096xf32>
+  template.apply<@convolution.causal_silu4_f32>(%tokens, %channels, %token, %position, %fresh, %x, %h, %w, %y) : (index, index, index, index, i1, view<[%tokens]x4096xf32>, view<3x4096xf32>, view<4096x4xf32>, view<[%tokens]x4096xf32>)
+  kernel.return
+}
+
+// Exercise both sides of the lane and strip boundaries. Other channels
+// have zero weights and must overwrite the output sentinel with zero.
+func.def pure inline @sample_channel(%ordinal: index) -> (index) {
+  %channels = vector.constanti [0, 255, 256, 2047, 2048, 4095] : vector<6xi32>
+  %value = vector.extract %channels[%ordinal] : vector<6xi32> -> i32
+  %channel = index.cast %value : i32 to index
+  func.return %channel : index
+}
+
+func.def @set_spans_and_weights(%starts: buffer, %weights: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %samples = index.constant 6 : index
+  %prefix_bytes = index.constant 16 : offset
+  %clear = scalar.constant 0 : i32
+  buffer.fill %clear, %starts[%origin], %prefix_bytes : i32
+  %taps = vector.constantf [0.5, -0.25, 0.125, 0.375] : vector<4xf32>
+  %w = buffer.view %weights[%origin] : buffer -> view<4096x4xf32>
+  scf.for %sample = [%c0 to %samples step %c1] {
+    %channel = func.call pure @sample_channel(%sample) : (index) -> (index)
+    vector.store %taps, %w[%channel, 0] : vector<4xf32>, view<4096x4xf32>
+  }
+  func.return
+}
+
+// Advance an independent three-sample delay line for each span and channel.
+// The second span starts from saved history even though input rows precede it.
+func.def @reference(%count: index, %starts: buffer, %input: buffer, %history: buffer, %weights: buffer, %output: buffer) {
+  %tokens = index.assume %count [range(%count, 8, 65)] : index
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %samples = index.constant 6 : index
+  %clear = scalar.constant 0 : i32
+  %row_bytes = index.constant 16384 : offset
+  %bytes = index.scale %tokens, %row_bytes : index, offset -> offset
+  buffer.fill %clear, %output[%origin], %bytes : i32
+  %silence = scalar.constant 0.0 : f32
+  %x = buffer.view %input[%origin] : buffer -> view<[%tokens]x4096xf32>
+  %h = buffer.view %history[%origin] : buffer -> view<3x4096xf32>
+  %w = buffer.view %weights[%origin] : buffer -> view<4096x4xf32>
+  %y = buffer.view %output[%origin] : buffer -> view<[%tokens]x4096xf32>
+  scf.for %sample = [%c0 to %samples step %c1] {
+    %channel = func.call pure @sample_channel(%sample) : (index) -> (index)
+    %a = view.load %w[%channel, 0] : view<4096x4xf32> -> f32
+    %b = view.load %w[%channel, 1] : view<4096x4xf32> -> f32
+    %c = view.load %w[%channel, 2] : view<4096x4xf32> -> f32
+    %d = view.load %w[%channel, 3] : view<4096x4xf32> -> f32
+    scf.for %span = [%c0 to %c2 step %c1] {
+      %first = index.mul %span, %c4 : index
+      %fresh = index.cmp eq, %span, %c0 : index
+      %end = scf.select %fresh, %c4, %tokens : index
+      %oldest, %middle, %latest = scf.if %fresh -> (f32, f32, f32) {
+        scf.yield %silence, %silence, %silence : f32, f32, f32
+      } else {
+        %p = view.load %h[0, %channel] : view<3x4096xf32> -> f32
+        %q = view.load %h[1, %channel] : view<3x4096xf32> -> f32
+        %r = view.load %h[2, %channel] : view<3x4096xf32> -> f32
+        scf.yield %p, %q, %r : f32, f32, f32
+      }
+      %last0, %last1, %last2 = scf.for %step = [%first to %end step %c1](%p = %oldest : f32, %q = %middle : f32, %r = %latest : f32) -> (f32, f32, f32) {
+        %row = index.assume %step [lt(%step, %tokens)] : index
+        %s = view.load %x[%row, %channel] : view<[%tokens]x4096xf32> -> f32
+        %ap = scalar.mulf %a, %p : f32
+        %bq = scalar.mulf %b, %q : f32
+        %cr = scalar.mulf %c, %r : f32
+        %ds = scalar.mulf %d, %s : f32
+        %ab = scalar.addf %ap, %bq : f32
+        %cd = scalar.addf %cr, %ds : f32
+        %sum = scalar.addf %ab, %cd : f32
+        %value = scalar.siluf %sum : f32
+        view.store %value, %y[%row, %channel] : f32, view<[%tokens]x4096xf32>
+        scf.yield %q, %r, %s : f32, f32, f32
+      }
+    }
+  }
+  func.return
+}
+
+func.def @packet_size(%trial: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %short = index.constant 8 : index
+  %long = index.constant 65 : index
+  %first = index.cmp eq, %trial, %c0 : index
+  %tokens = scf.select %first, %short, %long : index
+  func.return %tokens : index
+}
+
+check.scenario public @fresh_and_resumed {
+  check.trial[2](%trial: index, %entropy: check.entropy) {
+    %tokens = check.generate<@packet_size>(%trial) : (index) -> (index)
+    %starts = check.generate.fill value(4) : tensor<[%tokens]xi32>
+    %x = check.generate.iota offset(-0.5) step(0.03125) period(31) : tensor<[%tokens]x4096xf32>
+    %h = check.generate.iota offset(0.25) step(0.015625) period(17) : tensor<3x4096xf32>
+    %w = check.generate.fill value(0.0) : tensor<4096x4xf32>
+    check.generate<@set_spans_and_weights>(%starts, %w) : (tensor<[%tokens]xi32>, tensor<4096x4xf32>) -> ()
+    %y = check.generate.fill value(-99.0) : tensor<[%tokens]x4096xf32>
+    check.compare<@filter, @reference>[%tokens](%tokens, %starts, %x, %h, %w, %y) : [index](index, tensor<[%tokens]xi32>, tensor<[%tokens]x4096xf32>, tensor<3x4096xf32>, tensor<4096x4xf32>, tensor<[%tokens]x4096xf32>) -> () {
+      check.expect.approximate actual(%y) expected(%y) atol(1.9999999999999999e-06) rtol(1.9999999999999999e-06) nan(different) : tensor<[%tokens]x4096xf32>, tensor<[%tokens]x4096xf32>
+      check.expect.bitwise actual(%h) expected(%h) : tensor<3x4096xf32>
+    }
+  }
+  check.return
+}

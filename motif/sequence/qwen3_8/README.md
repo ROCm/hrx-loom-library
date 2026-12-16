@@ -12,6 +12,12 @@ of resident count. Accessors preserve those distinctions across ordinary and
 media inputs, page mappings, forks, and compacted continuations; field layouts
 and bounds live beside their declarations.
 
+`qwen38_epoch_token_extent(epoch, capacity)` reads the upper bound on packed
+token indices from the three-word header. For example, keeping slots 0–2
+and 5–6 of a seven-token epoch leaves an extent of seven. Together the two
+spans cover five tokens. Each descriptor supplies its own start and length.
+The same reader handles full, partially filled, and empty allocations.
+
 Span workers divide a caller-supplied budget across heads, rows, and descriptors.
 Each worker keeps its descriptor while processing multiple rows, then advances
 to its next span. The sampled token extent bounds admission; descriptor counts

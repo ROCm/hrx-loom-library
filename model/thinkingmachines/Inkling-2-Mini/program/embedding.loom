@@ -1,0 +1,189 @@
+// The target and the DSpark anchor share a normalized token embedding. One
+// workgroup gathers a vocabulary row, retains it across the RMS reduction, and
+// publishes the weighted BF16 result. Projected image rows are already in
+// hidden space. Draft anchors always come from the vocabulary.
+
+config.decl @inkling.input.images : i1
+
+// The publisher pairs a BF16 table with BF16 gains. The GGUF pairs
+// Q8_0 rows with F32 gains. Both normalize in F32 and write BF16.
+config.decl @inkling.weights.publisher : i1
+
+template.decl @ggml.q8_0.decode_row_packet(%width: index, %input: buffer, %row_origin: offset, %packet: index) -> (vector<[%width]xf32>)
+
+template.decl @normalization.biased_mean_square_f32(%partial_width: index, %width: index, %squares: vector<[%partial_width]xf32>, %epsilon: f32) -> (f32)
+
+func.decl readonly @inkling_live_rows(%live: buffer) -> (index)
+
+func.decl pure @text.epoch.feature_offset(%word: i32) -> (i1, offset)
+
+template.decl @inkling.embedding.rows(%adapted: i1, %live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer)
+
+// Both entry points specialize the same token gather and normalization. The
+// adapted row adds its token-specific direction before contributing to RMS.
+template.def<@inkling.embedding.rows> device @inkling_embedding_rows(%adapted: i1, %live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer) {
+  %origin = index.constant 0 : offset
+  %rows = func.call readonly @inkling_live_rows(%live) : (buffer) -> (index)
+  %ids = buffer.view %tokens[%origin] : buffer -> view<[%rows]xi32>
+  %first = kernel.workgroup.id<x> : index
+  %stride = kernel.workgroup.count<x> : index
+  %lane = kernel.workitem.id<x> : index
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %packets = index.constant 9 : index
+  %threads = index.constant 64 : index
+  %hidden_stride = index.constant 4608 : offset
+  %publisher = config.get @inkling.weights.publisher : i1
+  %q8_stride = index.constant 2448 : offset
+  %table_stride = scf.select %publisher, %hidden_stride, %q8_stride : offset
+  %width = index.constant 2304 : index
+  %epsilon = scalar.constant 9.9999999999999995e-07 : f32
+  %sum_init = vector.splatf 0.0 : vector<4xf32>
+  %c0_f32 = scalar.constant 0.0 : f32
+  %empty = vector.splatf 0.0 : vector<9x4xf32>
+  %images = config.get @inkling.input.images : i1
+  scf.for %row = [%first to %rows step %stride] {
+    %token = view.load %ids[%row] : view<[%rows]xi32> -> i32
+    %dest = index.scale %row, %hidden_stride : index, offset -> offset
+    %output = buffer.view %hidden[%dest] : buffer -> view<2304xbf16>
+    // Vocabulary IDs are nonnegative. A projected word restores an absolute
+    // byte offset in the same packet after the span is compacted.
+    %tagged, %bytes = func.call pure @text.epoch.feature_offset(%token) : (i32) -> (i1, offset)
+    %image = scalar.andi %images, %tagged : i1
+    scf.if %image {
+      %features = buffer.view %tokens[%bytes] : buffer -> view<2304xf32>
+      scf.for %packet = [%begin to %packets step %step] unroll {
+        %ordinal = index.madd %packet, %threads, %lane : index
+        %column = index.mul %ordinal, %c4 : index
+        %value = vector.load %features[%column] : view<2304xf32> -> vector<4xf32>
+        %reduced = vector.fptrunc %value : vector<4xf32> to vector<4xbf16>
+        vector.store %reduced, %output[%column] : vector<4xbf16>, view<2304xbf16>
+      }
+    } else {
+      %index = index.cast %token : i32 to index
+      %id = index.assume %index [range(%index, 0, 200057)] : index
+      %source = index.scale %id, %table_stride : index, offset -> offset
+      %gain = scf.if %adapted -> (f32) {
+        %scalar_bytes = index.constant 4 : offset
+        %coefficient_origin = index.scale %id, %scalar_bytes : index, offset -> offset
+        %coefficient_view = buffer.view %a[%coefficient_origin] : buffer -> view<1xf32>
+        %coefficient = view.load %coefficient_view[0] : view<1xf32> -> f32
+        %scaled = scalar.mulf %coefficient, %strength : f32
+        scf.yield %scaled : f32
+      } else {
+        scf.yield %c0_f32 : f32
+      }
+      %values, %squares = scf.for %packet = [%begin to %packets step %step](%bank = %empty : vector<9x4xf32>, %sum = %sum_init : vector<4xf32>) -> (vector<9x4xf32>, vector<4xf32>) unroll {
+        %ordinal = index.madd %packet, %threads, %lane : index
+        %channel = index.mul %ordinal, %c4 : index
+        %base = scf.if %publisher -> (vector<4xf32>) {
+          %source_row = buffer.view %table[%source] : buffer -> view<2304xbf16>
+          %stored = vector.load %source_row[%channel] : view<2304xbf16> -> vector<4xbf16>
+          %expanded = vector.extf %stored : vector<4xbf16> to vector<4xf32>
+          scf.yield %expanded : vector<4xf32>
+        } else {
+          %decoded = template.apply<@ggml.q8_0.decode_row_packet>(%c4, %table, %source, %ordinal) : (index, buffer, offset, index) -> (vector<[%c4]xf32>)
+          %expanded = vector.slice %decoded[0] : vector<[%c4]xf32> -> vector<4xf32>
+          scf.yield %expanded : vector<4xf32>
+        }
+        %value = scf.if %adapted -> (vector<4xf32>) {
+          %direction = buffer.view %b[%origin] : buffer -> view<2304xf32>
+          %delta = vector.load %direction[%channel] : view<2304xf32> -> vector<4xf32>
+          %gains = vector.splat %gain : vector<4xf32>
+          %result = vector.fmaf %gains, %delta, %base : vector<4xf32>
+          scf.yield %result : vector<4xf32>
+        } else {
+          scf.yield %base : vector<4xf32>
+        }
+        %next = vector.insert %value into %bank[%packet] : vector<4xf32>, vector<9x4xf32>
+        %square = vector.mulf %value, %value : vector<4xf32>
+        %accumulated = vector.addf %sum, %square : vector<4xf32>
+        scf.yield %next, %accumulated : vector<9x4xf32>, vector<4xf32>
+      }
+      %biased = template.apply<@normalization.biased_mean_square_f32>(%c4, %width, %squares, %epsilon) : (index, index, vector<4xf32>, f32) -> (f32)
+      %inv_rms = scalar.rsqrtf<afn> %biased : f32
+      %norm = vector.splat %inv_rms : vector<4xf32>
+      scf.for %packet = [%begin to %packets step %step] unroll {
+        %ordinal = index.madd %packet, %threads, %lane : index
+        %start = index.mul %ordinal, %c4 : index
+        %g = scf.if %publisher -> (vector<4xf32>) {
+          %gains = buffer.view %gamma[%origin] : buffer -> view<2304xbf16>
+          %stored = vector.load %gains[%start] : view<2304xbf16> -> vector<4xbf16>
+          %expanded = vector.extf %stored : vector<4xbf16> to vector<4xf32>
+          scf.yield %expanded : vector<4xf32>
+        } else {
+          %gains = buffer.view %gamma[%origin] : buffer -> view<2304xf32>
+          %stored = vector.load %gains[%start] : view<2304xf32> -> vector<4xf32>
+          scf.yield %stored : vector<4xf32>
+        }
+        %value = vector.extract %values[%packet] : vector<9x4xf32> -> vector<4xf32>
+        %normalized = vector.mulf %value, %norm : vector<4xf32>
+        %weighted = vector.mulf %normalized, %g : vector<4xf32>
+        %result = vector.fptrunc %weighted : vector<4xf32> to vector<4xbf16>
+        vector.store %result, %output[%start] : vector<4xbf16>, view<2304xbf16>
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def @inkling_token_embedding(%rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %resident = index.mul %units, %c4 : index
+  %workers = index.min %rows, %resident : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %hidden: buffer) {
+  %plain = scalar.constant false : i1
+  %unused = buffer.null : buffer
+  %c0_f32 = scalar.constant 0.0 : f32
+  template.apply<@inkling.embedding.rows>(%plain, %live, %tokens, %table, %gamma, %unused, %unused, %c0_f32, %hidden) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  kernel.return
+}
+
+kernel.def @inkling_lora_embedding(%rows: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %c4 = index.constant 4 : index
+  %units = target.execution.unit.count : index
+  %resident = index.mul %units, %c4 : index
+  %workers = index.min %rows, %resident : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%live: buffer, %tokens: buffer, %table: buffer, %gamma: buffer, %a: buffer, %b: buffer, %strength: f32, %hidden: buffer) {
+  %adapted = scalar.constant true : i1
+  template.apply<@inkling.embedding.rows>(%adapted, %live, %tokens, %table, %gamma, %a, %b, %strength, %hidden) : (i1, buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  kernel.return
+}
+
+// Target tokens and draft anchors bind the same named parameters. The
+// caller supplies the owning allocations because a proposal can borrow each
+// placement separately from the resident target.
+command.def public @inkling_embed(%rows: index, %adapted: i1, %strength: f32) launch(%embedding: buffer, %normalization: buffer, %adapter: buffer, %live: buffer, %tokens: buffer, %hidden: buffer) {
+  %publisher = config.get @inkling.weights.publisher : i1
+  %table, %gamma = scf.if %publisher -> (buffer, buffer) {
+    %table_view = command.parameter %embedding, "model.llm.embed.weight" : view<201024x2304xbf16>
+    %gain_view = command.parameter %normalization, "model.llm.embed_norm.weight" : view<2304xbf16>
+    %matrix = command.parameter.base %table_view : view<201024x2304xbf16> -> buffer
+    %gain = command.parameter.base %gain_view : view<2304xbf16> -> buffer
+    scf.yield %matrix, %gain : buffer, buffer
+  } else {
+    %table_view = command.parameter %embedding, "token_embd.weight" : view<201024x2448xi8>
+    %gain_view = command.parameter %normalization, "token_embd_norm.weight" : view<2304xf32>
+    %matrix = command.parameter.base %table_view : view<201024x2448xi8> -> buffer
+    %gain = command.parameter.base %gain_view : view<2304xf32> -> buffer
+    scf.yield %matrix, %gain : buffer, buffer
+  }
+  scf.if %adapted {
+    %a_view = command.parameter %adapter, "token_embd.weight.lora_a" : view<201024x1xf32>
+    %b_view = command.parameter %adapter, "token_embd.weight.lora_b" : view<2304x1xf32>
+    %a = command.parameter.base %a_view : view<201024x1xf32> -> buffer
+    %b = command.parameter.base %b_view : view<2304x1xf32> -> buffer
+    kernel.launch @inkling_lora_embedding[%rows](%live, %tokens, %table, %gamma, %a, %b, %strength, %hidden) : [index](buffer, buffer, buffer, buffer, buffer, buffer, f32, buffer)
+  } else {
+    kernel.launch @inkling_token_embedding[%rows](%live, %tokens, %table, %gamma, %hidden) : [index](buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}

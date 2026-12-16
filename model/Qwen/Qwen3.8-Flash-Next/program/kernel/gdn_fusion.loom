@@ -8,6 +8,8 @@ config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 21
 
 config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
 
+func.decl pure @ggml.q8_0.block_offsets(%split_scales: i1, %blocks: index, %row_bytes: offset, %matrix_origin: offset, %row: index, %block: index) -> (offset, offset)
+
 func.decl @flash_next_span_publishes(%verification: index, %epoch: buffer, %span: index) -> (i1)
 
 func.decl @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
@@ -24,9 +26,9 @@ template.decl @ggml.q8_0_bf16.contract(%capacity: index, %inputs: index, %output
 
 template.decl @ggml.q8_0_f16.contract_k64(%capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x8xf32>)
 
-// A matrix tile rounds its raw projections once into LDS. Only session/tile
-// boundaries leave LDS; the independent boundary pass owns history mutation.
-amdgpu.target<gfx11-generic> @gdn_fused_wave32 {subgroup_size = 32}
+func.decl @flash_next_row_team32() -> (index, index)
+
+template.decl pure @tensor.matrix.wmma16.wave32.layout() -> (index, index, index)
 
 func.def inline @gdn_fused_activate(%history0: vector<4xf32>, %history1: vector<4xf32>, %history2: vector<4xf32>, %current: vector<4xf32>, %taps: vector<4x4xf32>) -> (vector<4xbf16>) {
   %weight0 = vector.extract %taps[0] : vector<4x4xf32> -> vector<4xf32>
@@ -43,15 +45,14 @@ func.def inline @gdn_fused_activate(%history0: vector<4xf32>, %history1: vector<
 }
 
 // The normalization uses the same rounded BF16 values consumed by recurrence.
-// One complete wave owns all 128 channels of a head for this token.
-func.def inline @gdn_fused_publish(%capacity: index, %token_value: index, %head: index, %packed: vector<4xbf16>, %output: buffer, %norm: buffer) {
+// One 32-lane team owns all 128 channels of a head for this token.
+func.def inline @gdn_fused_publish(%capacity: index, %token_value: index, %head: index, %lane: index, %packed: vector<4xbf16>, %output: buffer, %norm: buffer) {
   %token = index.assume %token_value [ge(%token_value, 0), lt(%token_value, %capacity)] : index
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c4 = index.constant 4 : index
   %width = index.constant 128 : index
   %qk_heads = index.constant 32 : index
-  %lane = kernel.subgroup.lane.id : index
   %local_channel = index.mul %lane, %c4 : index
   %channel = index.madd %head, %width, %local_channel : index
   %values = buffer.view %output[%origin] : buffer -> view<[%capacity]x10240xbf16>
@@ -62,7 +63,7 @@ func.def inline @gdn_fused_publish(%capacity: index, %token_value: index, %head:
     %squares = vector.mulf %published, %published : vector<4xf32>
     %initial = scalar.constant 0.0 : f32
     %partial = vector.reduce<addf> %squares, %initial : vector<4xf32>, f32
-    %sum = kernel.subgroup.reduce<addf> %partial : f32
+    %sum = kernel.subgroup.reduce<addf> %partial {cluster_size = 32} : f32
     %leader = index.cmp eq, %lane, %c0 : index
     scf.if %leader {
       %epsilon = scalar.constant 9.9999999999999995e-07 : f32
@@ -183,11 +184,31 @@ func.def inline @gdn_fused_convolve_head(%capacity: index, %span_capacity: index
         %history2 = vector.extf %stored2 : vector<4xbf16> to vector<4xf32>
         %current = vector.extf %stored3 : vector<4xbf16> to vector<4xf32>
         %packed = func.call @gdn_fused_activate(%history0, %history1, %history2, %current, %taps) : (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4x4xf32>) -> (vector<4xbf16>)
-        func.call @gdn_fused_publish(%capacity, %token, %head, %packed, %output, %norm) : (index, index, index, vector<4xbf16>, buffer, buffer)
+        func.call @gdn_fused_publish(%capacity, %token, %head, %lane, %packed, %output, %norm) : (index, index, index, index, vector<4xbf16>, buffer, buffer)
       }
     }
   }
   func.return
+}
+
+// The two half-waves own adjacent output-column tiles. Each keeps its K
+// portion of the local column and exchanges the portion needed by its peer.
+// With replicated K, the two slices coincide. With split K, each lane moves
+// just eight of the sixteen decoded coefficients.
+func.def inline @gdn_weight_pair(%elements: index, %first: i1, %own: vector<16xf16>) -> (vector<[%elements]xf16>, vector<[%elements]xf16>) {
+  %k16 = index.constant 16 : index
+  %upper = index.sub %k16, %elements : index
+  %low = vector.slice %own[0] : vector<16xf16> -> vector<[%elements]xf16>
+  %high = vector.slice %own[%upper] : vector<16xf16> -> vector<[%elements]xf16>
+  %mask = vector.splat %first : vector<[%elements]xi1>
+  %keep = vector.select %mask, %low, %high : vector<[%elements]xf16>
+  %send = vector.select %mask, %high, %low : vector<[%elements]xf16>
+  %exchange = scalar.constant 16 : i32
+  %width = scalar.constant 32 : i32
+  %peer, %unused = kernel.subgroup.shuffle<xor> %send, %exchange, %width : vector<[%elements]xf16>, i32, i32
+  %left = vector.select %mask, %keep, %peer : vector<[%elements]xf16>
+  %right = vector.select %mask, %peer, %keep : vector<[%elements]xf16>
+  func.return %left, %right : vector<[%elements]xf16>, vector<[%elements]xf16>
 }
 
 // Contract 128 tokens with 256 channels. Eight waves share each input K64
@@ -199,29 +220,20 @@ func.def inline @gdn_register_contract(%capacity: index, %first: index, %end: in
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %c2 = index.constant 2 : index
-  %c4 = index.constant 4 : index
   %c8 = index.constant 8 : index
   %c16 = index.constant 16 : index
   %c32 = index.constant 32 : index
   %c40 = index.constant 40 : index
-  %c64 = index.constant 64 : index
   %c80 = index.constant 80 : index
-  %c128 = index.constant 128 : index
-  %c256 = index.constant 256 : index
   %workitem = kernel.workitem.id<x> : index
   %lane = kernel.subgroup.lane.id : index
   %half_lane = index.div %lane, %c16 : index
-  %exchange = scalar.constant 16 : i32
-  %width = scalar.constant 32 : i32
+  %elements, %unused_stride, %unused_half = template.apply<@tensor.matrix.wmma16.wave32.layout>() pure : () -> (index, index, index)
+  %first_half = index.cmp eq, %half_lane, %c0 : index
   %channel = index.add %channel_base, %workitem : index
-  %channel_group = index.div %channel, %c4 : index
-  %within_group = index.rem %channel, %c4 : index
-  %group_bytes = index.constant 10880 : offset
-  %code_plane_bytes = index.constant 640 : offset
-  %code_row_bytes = index.constant 32 : offset
-  %scale_bytes = index.constant 2 : offset
-  %group_origin = index.scale %channel_group, %group_bytes : index, offset -> offset
-  %code_plane = index.add %group_origin, %code_plane_bytes : offset
+  %prepared = scalar.constant true : i1
+  %record_bytes = index.constant 34 : offset
+  %row_bytes = index.scale %c80, %record_bytes : index, offset -> offset
   %input_token = index.div %workitem, %c2 : index
   %input_block = index.rem %workitem, %c2 : index
   %input_k = index.mul %input_block, %c32 : index
@@ -246,11 +258,7 @@ func.def inline @gdn_register_contract(%capacity: index, %first: index, %end: in
     %scale_initial = vector.splatf 0.0 : vector<2xf16>
     %weight_codes, %weight_scales = scf.for %within = [%c0 to %c2 step %c1](%code_packets = %code_initial : vector<2x32xi8>, %scale_packets = %scale_initial : vector<2xf16>) -> (vector<2x32xi8>, vector<2xf16>) unroll schedule(linear) {
       %block = index.add %first_block, %within : index
-      %block_row = index.madd %block, %c4, %within_group : index
-      %scale_delta = index.scale %block_row, %scale_bytes : index, offset -> offset
-      %scale_origin = index.add %group_origin, %scale_delta : offset
-      %code_delta = index.scale %block_row, %code_row_bytes : index, offset -> offset
-      %code_origin = index.add %code_plane, %code_delta : offset
+      %scale_origin, %code_origin = func.call pure @ggml.q8_0.block_offsets(%prepared, %c80, %row_bytes, %origin, %channel, %block) : (i1, index, offset, offset, index, index) -> (offset, offset)
       %codes_view = buffer.view %weight[%code_origin] : buffer -> view<32xi8>
       %codes = vector.load %codes_view[%c0] : view<32xi8> -> vector<32xi8>
       %scale_view = buffer.view %weight[%scale_origin] : buffer -> view<1xf16>
@@ -275,37 +283,30 @@ func.def inline @gdn_register_contract(%capacity: index, %first: index, %end: in
       %half_codes = vector.sitofp %codes : vector<32xi8> to vector<32xf16>
       %scales = vector.splat %scale : vector<32xf16>
       %own = vector.mulf %half_codes, %scales : vector<32xf16>
-      // Replicate each half-wave's sixteen channels for the wave32 MMA
-      // operand layout without staging the prepared weights through LDS.
-      %peer, %unused = kernel.subgroup.shuffle<xor> %own, %exchange, %width : vector<32xf16>, i32, i32
-      %first_half = index.cmp eq, %half_lane, %c0 : index
-      %choose_first = vector.splat %first_half : vector<32xi1>
-      %weights0 = vector.select %choose_first, %own, %peer : vector<32xf16>
-      %weights1 = vector.select %choose_first, %peer, %own : vector<32xf16>
-      %raw00 = vector.slice %weights0[0] : vector<32xf16> -> vector<16xf16>
-      %raw01 = vector.slice %weights0[16] : vector<32xf16> -> vector<16xf16>
-      %raw10 = vector.slice %weights1[0] : vector<32xf16> -> vector<16xf16>
-      %raw11 = vector.slice %weights1[16] : vector<32xf16> -> vector<16xf16>
-      %rhs00 = vector.fragment<rhs> %raw00 shape [%c16, %c16] : vector<16xf16>
-      %rhs01 = vector.fragment<rhs> %raw01 shape [%c16, %c16] : vector<16xf16>
-      %rhs10 = vector.fragment<rhs> %raw10 shape [%c16, %c16] : vector<16xf16>
-      %rhs11 = vector.fragment<rhs> %raw11 shape [%c16, %c16] : vector<16xf16>
+      %first_values = vector.slice %own[0] : vector<32xf16> -> vector<16xf16>
+      %second_values = vector.slice %own[16] : vector<32xf16> -> vector<16xf16>
+      %raw00, %raw10 = func.call @gdn_weight_pair(%elements, %first_half, %first_values) : (index, i1, vector<16xf16>) -> (vector<[%elements]xf16>, vector<[%elements]xf16>)
+      %raw01, %raw11 = func.call @gdn_weight_pair(%elements, %first_half, %second_values) : (index, i1, vector<16xf16>) -> (vector<[%elements]xf16>, vector<[%elements]xf16>)
+      %rhs00 = vector.fragment<rhs> %raw00 shape [%c16, %c16] : vector<[%elements]xf16>
+      %rhs01 = vector.fragment<rhs> %raw01 shape [%c16, %c16] : vector<[%elements]xf16>
+      %rhs10 = vector.fragment<rhs> %raw10 shape [%c16, %c16] : vector<[%elements]xf16>
+      %rhs11 = vector.fragment<rhs> %raw11 shape [%c16, %c16] : vector<[%elements]xf16>
       %first_k = index.mul %within, %c32 : index
       %second_k = index.add %first_k, %c16 : index
       %next = scf.for %row_fragment = [%c0 to %c8 step %c1](%partial = %stage_accumulators : vector<16x8xf32>) -> (vector<16x8xf32>) unroll schedule(linear) {
         %fragment_row = index.mul %row_fragment, %c16 : index
-        %lhs0 = vector.fragment.load<lhs> %stage_view[%fragment_row, %first_k] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
-        %lhs1 = vector.fragment.load<lhs> %stage_view[%fragment_row, %second_k] shape [%c16, %c16] : view<128x72xf16> -> vector<16xf16>
+        %lhs0 = vector.fragment.load<lhs> %stage_view[%fragment_row, %first_k] shape [%c16, %c16] : view<128x72xf16> -> vector<[%elements]xf16>
+        %lhs1 = vector.fragment.load<lhs> %stage_view[%fragment_row, %second_k] shape [%c16, %c16] : view<128x72xf16> -> vector<[%elements]xf16>
         %ordinal0 = index.mul %row_fragment, %c2 : index
         %ordinal1 = index.add %ordinal0, %c1 : index
         %values0 = vector.extract %partial[%ordinal0] : vector<16x8xf32> -> vector<8xf32>
         %values1 = vector.extract %partial[%ordinal1] : vector<16x8xf32> -> vector<8xf32>
         %accumulator0 = vector.fragment<init> %values0 shape [%c16, %c16] : vector<8xf32>
         %accumulator1 = vector.fragment<init> %values1 shape [%c16, %c16] : vector<8xf32>
-        %half0 = vector.mma %lhs0, %rhs00, %accumulator0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %sum0 = vector.mma %lhs1, %rhs01, %half0 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %half1 = vector.mma %lhs0, %rhs10, %accumulator1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
-        %sum1 = vector.mma %lhs1, %rhs11, %half1 : vector<16xf16>, vector<16xf16>, vector<8xf32>
+        %half0 = vector.mma %lhs0, %rhs00, %accumulator0 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+        %sum0 = vector.mma %lhs1, %rhs01, %half0 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+        %half1 = vector.mma %lhs0, %rhs10, %accumulator1 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
+        %sum1 = vector.mma %lhs1, %rhs11, %half1 : vector<[%elements]xf16>, vector<[%elements]xf16>, vector<8xf32>
         %updated0 = vector.insert %sum0 into %partial[%ordinal0] : vector<8xf32>, vector<16x8xf32>
         %updated1 = vector.insert %sum1 into %updated0[%ordinal1] : vector<8xf32>, vector<16x8xf32>
         scf.yield %updated1 : vector<16x8xf32>
@@ -318,7 +319,9 @@ func.def inline @gdn_register_contract(%capacity: index, %first: index, %end: in
   func.return %result : vector<16x8xf32>
 }
 
-kernel.def target(@gdn_fused_wave32) @gdn_fused_projection(%active_rows: index) {
+// A matrix tile rounds its raw projections once into LDS. Only session/tile
+// boundaries leave LDS; the independent boundary pass owns history mutation.
+kernel.def @gdn_fused_projection(%active_rows: index) {
   %capacity = config.get @flash_next.token_count : index
   %rounding = index.constant 127 : index
   %tile = index.constant 128 : index
@@ -448,7 +451,7 @@ kernel.def target(@gdn_fused_wave32) @gdn_fused_projection(%active_rows: index) 
 
 // A channel group strides across live spans. Each span consumes every boundary
 // before publishing its history, including when its reader and writer alias.
-kernel.def target(@gdn_fused_wave32) @gdn_fused_boundary(%active_spans: index) {
+kernel.def @gdn_fused_boundary(%active_spans: index) {
   %groups = index.constant 20 : index
   %spans = func.call pure @flash_next_span_workers(%active_spans) : (index) -> (index)
   %threads = index.constant 128 : index
@@ -473,9 +476,8 @@ kernel.def target(@gdn_fused_wave32) @gdn_fused_boundary(%active_spans: index) {
     %rounding = index.constant 127 : index
     %tile = index.constant 128 : index
     %group = kernel.workgroup.id<x> : index
-    %wave = kernel.subgroup.id : index
-    %lane = kernel.subgroup.lane.id : index
-    %head = index.madd %group, %c4, %wave : index
+    %team, %lane = func.call @flash_next_row_team32() : () -> (index, index)
+    %head = index.madd %group, %c4, %team : index
     %local_channel = index.mul %lane, %c4 : index
     %channel = index.madd %head, %tile, %local_channel : index
     %history = buffer.view %arena[%reader] : buffer -> view<3x10240xbf16>
@@ -518,7 +520,7 @@ kernel.def target(@gdn_fused_wave32) @gdn_fused_boundary(%active_spans: index) {
         %current = vector.extf %stored : vector<4xbf16> to vector<4xf32>
         %packed = func.call @gdn_fused_activate(%prior0, %prior1, %prior2, %current, %taps) : (vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4xf32>, vector<4x4xf32>) -> (vector<4xbf16>)
         %token = index.add %segment_begin, %row : index
-        func.call @gdn_fused_publish(%capacity, %token, %head, %packed, %output, %norm) : (index, index, index, vector<4xbf16>, buffer, buffer)
+        func.call @gdn_fused_publish(%capacity, %token, %head, %lane, %packed, %output, %norm) : (index, index, index, index, vector<4xbf16>, buffer, buffer)
         scf.yield %prior1, %prior2, %current : vector<4xf32>, vector<4xf32>, vector<4xf32>
       }
       %next0, %next1, %next2 = scf.if %short -> (vector<4xf32>, vector<4xf32>, vector<4xf32>) {
