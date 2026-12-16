@@ -166,6 +166,32 @@ func.def @declare_target_stage(%resident: buffer, %placed: buffer, %end: index, 
   func.return %stage : i32
 }
 
+// The direct prefix, direct suffix, and verifier must perform the same
+// reductions for a given packet. A text installation below one matrix
+// tile needs only the short recording. Mixed image packets use one general
+// recording for both handles.
+func.def @declare_short_target(%general: i32, %resident: buffer, %placed: buffer, %end: index, %tokens: i64, %spans: i64, %context: i64, %pool: i64, %model_source: i32, %roots: i32, %verification: i64, %packet_capacity: i64, %mixed: i64) -> (i32) {
+  %zero = scalar.constant 0 : i64
+  %text = scalar.cmpi eq, %mixed, %zero : i64
+  %short = scf.if %text -> (i32) {
+    %tile = scalar.constant 16 : i64
+    %all_short = scalar.cmpi ult, %tokens, %tile : i64
+    %dot = scf.if %all_short -> (i32) {
+      scf.yield %general : i32
+    } else {
+      %stage = func.call @declare_target_stage(%resident, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %roots, %verification, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
+      scf.yield %stage : i32
+    }
+    %key = buffer.constant utf8("flash_next.dot_packet") : buffer
+    %one = scalar.constant 1 : i64
+    func.call @config_i64(%dot, %key, %one) : (i32, buffer, i64)
+    scf.yield %dot : i32
+  } else {
+    scf.yield %general : i32
+  }
+  func.return %short : i32
+}
+
 // Target and draft cache planes form fixed prefixes. Private state follows
 // those planes, so adding residents preserves every existing payload address.
 // Fresh kernels synthesize empty state; these arenas need no initial fill.
@@ -403,13 +429,32 @@ func.def public @qwen38.storage(%tokens: i64, %feedback_capacity: i64, %context:
 
 // The 32-byte embedding state is followed by six immutable handles per input
 // layout: target, proposal, catch-up, verifier, continuation, and short target.
-func.def @phase_handles_origin(%state: buffer, %mixed: i1) -> (offset) {
-  %packet_capacity, %provider = func.call @qwen38.control_context(%state) : (buffer) -> (i64, offset)
+func.def pure inline @phase_handles_origin(%provider: offset, %mixed: i1) -> (offset) {
   %ordinary = index.constant 32 : offset
   %features = index.constant 56 : offset
   %row = scf.select %mixed, %features, %ordinary : offset
   %origin = index.add %provider, %row : offset
   func.return %origin : offset
+}
+
+// Follow the suffix already selected at submission. The two handles may
+// alias when the installation admits only one packet shape.
+func.def public readonly @flash_next_direct_prefix(%state: buffer, %provider_origin: offset, %mixed: i1, %suffix: i32) -> (i32) {
+  %provider = buffer.view %state[%provider_origin] : buffer -> view<8xi32>
+  %prefix = scf.if %mixed -> (i32) {
+    %image_prefix = view.load %provider[3] : view<8xi32> -> i32
+    scf.yield %image_prefix : i32
+  } else {
+    %origin = func.call pure @phase_handles_origin(%provider_origin, %mixed) : (offset, i1) -> (offset)
+    %stages = buffer.view %state[%origin] : buffer -> view<6xi32>
+    %short_suffix = view.load %stages[5] : view<6xi32> -> i32
+    %short = scalar.cmpi eq, %suffix, %short_suffix : i32
+    %dot = view.load %provider[7] : view<8xi32> -> i32
+    %general = view.load %provider[1] : view<8xi32> -> i32
+    %text_prefix = scf.select %short, %dot, %general : i32
+    scf.yield %text_prefix : i32
+  }
+  func.return %prefix : i32
 }
 
 // Speculative installations use one target recording for known and proposed
@@ -424,7 +469,8 @@ template.def<@qwen38.epoch.feedback_bank> @flash_next_feedback_bank(%state: buff
 template.decl @qwen38.epoch.stages(%state: buffer, %mixed: i1, %token_count: i32, %span_count: i32) -> (i32, i32, i32, i32, i32)
 
 template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mixed: i1, %token_count: i32, %span_count: i32) -> (i32, i32, i32, i32, i32) {
-  %origin = func.call @phase_handles_origin(%state, %mixed) : (buffer, i1) -> (offset)
+  %control_capacity, %provider = func.call @qwen38.control_context(%state) : (buffer) -> (i64, offset)
+  %origin = func.call pure @phase_handles_origin(%provider, %mixed) : (offset, i1) -> (offset)
   %stages = buffer.view %state[%origin] : buffer -> view<6xi32>
   %general = view.load %stages[0] : view<6xi32> -> i32
   %short = view.load %stages[5] : view<6xi32> -> i32
@@ -442,7 +488,8 @@ template.def<@qwen38.epoch.stages> @flash_next_phase_stages(%state: buffer, %mix
 // Each stage consumes the live prefix of its packet. Preparation keeps the
 // command or direct kernel handle for the lifetime of this layout.
 func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64, %spans: i64, %context: i64, %pool: i64, %model_source: i32, %draft_source: i32, %enabled: i1, %depth: i64, %proposal_capacity: i64, %packet_capacity: i64) {
-  %origin = func.call @phase_handles_origin(%state, %mixed_layout) : (buffer, i1) -> (offset)
+  %control_capacity, %provider = func.call @qwen38.control_context(%state) : (buffer) -> (i64, offset)
+  %origin = func.call pure @phase_handles_origin(%provider, %mixed_layout) : (offset, i1) -> (offset)
   %stages = buffer.view %state[%origin] : buffer -> view<6xi32>
   %mixed = scalar.extui %mixed_layout : i1 to i64
   %c0_i32 = scalar.constant 0 : i32
@@ -489,14 +536,7 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
       %pool_key = buffer.constant utf8("qwen38.attention.pool_capacity") : buffer
       func.call @config_i64(%draft, %pool_key, %pool) : (i32, buffer, i64)
       func.call @config_i64(%catchup, %pool_key, %pool) : (i32, buffer, i64)
-      %dot = scf.if %mixed_layout -> (i32) {
-        scf.yield %verify : i32
-      } else {
-        %stage = func.call @declare_target_stage(%verify_root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %two_roots, %verification, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
-        %key = buffer.constant utf8("flash_next.dot_packet") : buffer
-        func.call @config_i64(%stage, %key, %anchor) : (i32, buffer, i64)
-        scf.yield %stage : i32
-      }
+      %dot = func.call @declare_short_target(%verify, %verify_root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %two_roots, %verification, %packet_capacity, %mixed) : (i32, buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
       scf.yield %draft, %catchup, %dot : i32, i32, i32
     } else {
       %proposal_root = global.load @proposal_root : buffer
@@ -534,24 +574,7 @@ func.def @declare_packed_stages(%state: buffer, %mixed_layout: i1, %tokens: i64,
     %end, %group_count = func.call pure @qwen_sparse.layers() : () -> (index, index)
     %target = func.call @declare_target_stage(%root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %one_root, %c0_i64, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
     view.store %target, %stages[0] : i32, view<6xi32>
-    // Ordinary text below a matrix tile uses the dot-product suffix. Both
-    // recordings address the same buffers; the live input bound selects one.
-    %short = scf.if %mixed_layout -> (i32) {
-      scf.yield %target : i32
-    } else {
-      %tile = scalar.constant 16 : i64
-      %all_short = scalar.cmpi ult, %tokens, %tile : i64
-      %dot = scf.if %all_short -> (i32) {
-        scf.yield %target : i32
-      } else {
-        %stage = func.call @declare_target_stage(%root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %one_root, %c0_i64, %packet_capacity, %mixed) : (buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
-        scf.yield %stage : i32
-      }
-      %key = buffer.constant utf8("flash_next.dot_packet") : buffer
-      %c1_i64 = scalar.constant 1 : i64
-      func.call @config_i64(%dot, %key, %c1_i64) : (i32, buffer, i64)
-      scf.yield %dot : i32
-    }
+    %short = func.call @declare_short_target(%target, %root, %placed, %end, %tokens, %spans, %context, %pool, %model_source, %one_root, %c0_i64, %packet_capacity, %mixed) : (i32, buffer, buffer, index, i64, i64, i64, i64, i32, i32, i64, i64, i64) -> (i32)
     view.store %short, %stages[5] : i32, view<6xi32>
   }
   func.return
