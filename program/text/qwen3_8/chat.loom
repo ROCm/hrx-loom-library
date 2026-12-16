@@ -1,9 +1,11 @@
-// Qwen3.8 text policy shared by dense and Flash model compositions.
+// Shared Qwen request framing, sampling, and history.
 // The caller supplies validated chat records and binds the real JSON, tokenizer,
 // input-validation, and tool host modules. This program owns model framing,
-// sampling defaults, reasoning/tool output boundaries, and reusable history.
+// sampling defaults, and reusable history. The model binds its control tokens.
 // Returned buffers have VM ownership; request-local scalar state is opaque to
 // the caller. Model identity is supplied by a separate composition provider.
+
+func.decl pure @qwen4_framing() -> (i1)
 
 func.decl import("json") @compact(%text: buffer) -> (buffer)
 
@@ -25,7 +27,7 @@ func.decl @qwen38_chat_is_query(%text: buffer, %length: i64) -> (i1)
 
 global.rodata.def @input_user_prefix = bytes("3c7c696d5f73746172747c3e757365720a")
 
-global.rodata.def @input_user_suffix = bytes("3c7c696d5f656e647c3e0a3c7c696d5f73746172747c3e617373697374616e740a3c7468696e6b3e0a0a3c2f7468696e6b3e0a0a")
+global.rodata.decl @input_user_suffix
 
 global.rodata.def @input_open_boundary = bytes("3c7c696d5f656e647c3e0a")
 
@@ -296,6 +298,9 @@ func.def @tool_append(%output: buffer, %position: offset, %text: buffer) -> (off
 // Both client history and generated calls use this canonical spelling. JSON
 // syntax and unescaping are utilities; model framing and tag policy live here.
 func.def public @text_render_tool_v2(%name: buffer, %raw_arguments: buffer, %ordinal: i64) -> (buffer, i64) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   // Clients may reserialize decoded arguments. Insignificant nested spacing
   // must not change the history key; original generated IDs stay in the row.
   %arguments = func.call @compact(%raw_arguments) : (buffer) -> (buffer)
@@ -340,7 +345,8 @@ func.def public @text_render_tool_v2(%name: buffer, %raw_arguments: buffer, %ord
   %close = global.load @tool_close : buffer
   %key_length_error = global.load @tool_argument_key_length_error : buffer
   %key_character_error = global.load @tool_argument_key_character_error : buffer
-  %has_prior = scalar.cmpi ne, %ordinal, %zero64 : i64
+  %subsequent = scalar.cmpi ne, %ordinal, %zero64 : i64
+  %has_prior = scalar.andi %subsequent, %v38 : i1
   %start_offset = scf.if %has_prior -> (offset) {
     %newline = global.load @input_terminated_boundary : buffer
     %after = func.call @tool_append(%output, %origin, %newline) : (buffer, offset, buffer) -> (offset)
@@ -392,110 +398,10 @@ func.def public @text_render_tool_v2(%name: buffer, %raw_arguments: buffer, %ord
   func.return %output, %length : buffer, i64
 }
 
-// Generated text is published only up to a complete tool marker or a matching
-// trailing fragment. Final output releases a fragment that never became a tag.
-global.rodata.def @text_tool_marker = bytes("3c746f6f6c5f63616c6c3e")
-
 global.rodata.def @text_tool_separator = bytes("0a0a")
 
-func.def @text_until(%response: buffer, %marker: buffer, %previous: i64, %phase: i32) -> (i64) {
-  %c0 = index.constant 0 : offset
-  %c1 = index.constant 1 : offset
-  %zero32 = scalar.constant 0 : i32
-  %false = scalar.constant false : i1
-  %length = buffer.length %response
-  %marker_length = buffer.length %marker
-  // The owner supplies the last extent returned for this growing response.
-  %previous_value = scalar.assume %previous [range(%previous, 0, 9223372036854775807)] : i64
-  %start = index.cast %previous_value : i64 to offset
-  %streaming = scalar.cmpi eq, %phase, %zero32 : i32
-  %end = scf.while(%position = %start : offset) -> (offset) {
-    %has_bytes = index.cmp ult, %position, %length : offset
-    %advance = scf.if %has_bytes -> (i1) {
-      %remaining = index.sub %length, %position : offset
-      %short = index.cmp ult, %remaining, %marker_length : offset
-      %count = scf.select %short, %remaining, %marker_length : offset
-      %comparison = buffer.compare %response[%position], %marker[%c0], %count
-      %mismatch = scalar.cmpi ne, %comparison, %zero32 : i32
-      %complete_marker = index.cmp uge, %remaining, %marker_length : offset
-      %withhold = scalar.ori %streaming, %complete_marker : i1
-      %release_fragment = scalar.cmpi eq, %withhold, %false : i1
-      %advance = scalar.ori %mismatch, %release_fragment : i1
-      scf.yield %advance : i1
-    } else {
-      scf.yield %false : i1
-    }
-    scf.condition %advance, %position : i1, offset
-  } do(%position: offset) {
-    %next = index.add %position, %c1 : offset
-    scf.yield %next : offset
-  }
-  %result = index.cast %end : offset to i64
-  func.return %result : i64
-}
-
-global.rodata.def @text_think_end = bytes("3c2f7468696e6b3e")
-
-// State 1 is an open reasoning block; state 2 consumes its trailing whitespace.
-// Content state 0 reserves the complete tool suffix for structured parsing.
-func.def public @text_output_next_v2(%response: buffer, %previous: i64, %state: i64, %phase: i32) -> (i64, i64, i64, i64) {
-  %c0_i64 = scalar.constant 0 : i64
-  %c1_i64 = scalar.constant 1 : i64
-  %c2_i64 = scalar.constant 2 : i64
-  %origin = index.constant 0 : offset
-  %step = index.constant 1 : offset
-  %thinking = scalar.cmpi eq, %state, %c1_i64 : i64
-  %spacing = scalar.cmpi eq, %state, %c2_i64 : i64
-  %kind, %begin, %end, %next = scf.if %spacing -> (i64, i64, i64, i64) {
-    %start_value = scalar.assume %previous [range(%previous, 0, 9223372036854775807)] : i64
-    %start = index.cast %start_value : i64 to offset
-    %length = buffer.length %response
-    %false = scalar.constant false : i1
-    %stop = scf.while(%position = %start : offset) -> (offset) {
-      %available = index.cmp ult, %position, %length : offset
-      %space = scf.if %available -> (i1) {
-        %value = func.call @text_is_space(%response, %position) : (buffer, offset) -> (i1)
-        scf.yield %value : i1
-      } else {
-        scf.yield %false : i1
-      }
-      scf.condition %space, %position : i1, offset
-    } do(%position: offset) {
-      %following = index.add %position, %step : offset
-      scf.yield %following : offset
-    }
-    %start_text = index.cast %stop : offset to i64
-    %marker = global.load @text_tool_marker : buffer
-    %end = func.call @text_until(%response, %marker, %start_text, %phase) : (buffer, buffer, i64, i32) -> (i64)
-    %has_text = scalar.cmpi ne, %end, %start_text : i64
-    %next = scf.select %has_text, %c0_i64, %state : i64
-    scf.yield %c1_i64, %start_text, %end, %next : i64, i64, i64, i64
-  } else {
-    %think_marker = global.load @text_think_end : buffer
-    %tool_marker = global.load @text_tool_marker : buffer
-    %marker = scf.select %thinking, %think_marker, %tool_marker : buffer
-    %stop = func.call @text_until(%response, %marker, %previous, %phase) : (buffer, buffer, i64, i32) -> (i64)
-    %at_marker = scalar.cmpi eq, %stop, %previous : i64
-    %length_offset = buffer.length %response
-    %length = index.cast %length_offset : offset to i64
-    %remaining = scalar.subi %length, %stop : i64
-    %marker_length_offset = buffer.length %marker
-    %marker_length = index.cast %marker_length_offset : offset to i64
-    %complete = scalar.cmpi uge, %remaining, %marker_length : i64
-    %thinking_marker = scalar.andi %thinking, %at_marker : i1
-    %consume = scalar.andi %thinking_marker, %complete : i1
-    %after = scalar.addi %stop, %marker_length : i64
-    %end = scf.select %consume, %after, %stop : i64
-    %next = scf.select %consume, %c2_i64, %state : i64
-    %channel = scf.select %thinking, %c2_i64, %c1_i64 : i64
-    %kind = scf.select %consume, %c0_i64, %channel : i64
-    scf.yield %kind, %previous, %end, %next : i64, i64, i64, i64
-  }
-  func.return %kind, %begin, %end, %next : i64, i64, i64, i64
-}
-
 // Canonical history trims ASCII framing whitespace, not Unicode content.
-func.def @text_is_space(%text: buffer, %position: offset) -> (i1) {
+func.def public @text_is_space(%text: buffer, %position: offset) -> (i1) {
   %byte = buffer.load.i8.u %text[%position]
   %space = scalar.constant 32 : i32
   %tab = scalar.constant 9 : i32
@@ -511,42 +417,18 @@ func.def @text_is_space(%text: buffer, %position: offset) -> (i1) {
 // Arguments have owned VM backing: a source result can retain them or allocate
 // its own buffer without borrowing request, decoder or invocation storage.
 func.def @complete_answer(%prompt: buffer, %content: buffer, %tools: buffer) -> (buffer) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   %c0 = index.constant 0 : offset
-  %c1 = index.constant 1 : offset
-  %false = scalar.constant false : i1
   %content_length = buffer.length %content
-  %begin = scf.while(%position = %c0 : offset) -> (offset) {
-    %has_bytes = index.cmp ult, %position, %content_length : offset
-    %advance = scf.if %has_bytes -> (i1) {
-      %space = func.call @text_is_space(%content, %position) : (buffer, offset) -> (i1)
-      scf.yield %space : i1
-    } else {
-      scf.yield %false : i1
-    }
-    scf.condition %advance, %position : i1, offset
-  } do(%position: offset) {
-    %next = index.add %position, %c1 : offset
-    scf.yield %next : offset
-  }
-  %end = scf.while(%position = %content_length : offset) -> (offset) {
-    %has_bytes = index.cmp ugt, %position, %begin : offset
-    %retreat = scf.if %has_bytes -> (i1) {
-      %last = index.sub %position, %c1 : offset
-      %space = func.call @text_is_space(%content, %last) : (buffer, offset) -> (i1)
-      scf.yield %space : i1
-    } else {
-      scf.yield %false : i1
-    }
-    scf.condition %retreat, %position : i1, offset
-  } do(%position: offset) {
-    %next = index.sub %position, %c1 : offset
-    scf.yield %next : offset
-  }
+  %begin, %end = func.call @chat_trim_bounds(%content, %content_length) : (buffer, offset) -> (offset, offset)
   %trimmed_length = index.sub %end, %begin : offset
   %tools_length = buffer.length %tools
   %has_content = index.cmp ne, %trimmed_length, %c0 : offset
   %has_tools = index.cmp ne, %tools_length, %c0 : offset
-  %separate = scalar.andi %has_content, %has_tools : i1
+  %both_parts = scalar.andi %has_content, %has_tools : i1
+  %separate = scalar.andi %both_parts, %v38 : i1
   %separator = global.load @text_tool_separator : buffer
   %empty = global.load @input_empty_boundary : buffer
   %between = scf.select %separate, %separator, %empty : buffer
@@ -608,7 +490,7 @@ func.def public @text_complete_text_v2(%prompt: buffer, %response: buffer, %cont
 }
 
 // Text policy is shared by every session; request-local state is a value.
-global.rodata.def @chat_reasoning_prefix = bytes("3c7c696d5f73746172747c3e73797374656d0a526561736f6e696e67206566666f72742069732073657420746f2078686967682e20506c65617365207468696e6b206361726566756c6c79207468726f75676820746865207461736b2c2076616c6964617465206b657920617373756d7074696f6e732c20636f6e736964657220706c61757369626c6520616c7465726e6174697665732c20616e64207072696f726974697a6520636f72726563746e6573732c20636f6e73697374656e63792c20616e6420636c617269747920696e207468652066696e616c20616e737765722e")
+global.rodata.decl @chat_reasoning_prefix
 
 global.rodata.def @chat_system = bytes("73797374656d")
 
@@ -622,25 +504,25 @@ global.rodata.def @chat_tool = bytes("746f6f6c")
 
 global.rodata.def @chat_system_prefix = bytes("3c7c696d5f73746172747c3e73797374656d0a")
 
-global.rodata.def @chat_assistant_prefix = bytes("3c7c696d5f73746172747c3e617373697374616e740a3c7468696e6b3e0a")
+global.rodata.decl @chat_assistant_prefix
 
-global.rodata.def @chat_think_close = bytes("0a3c2f7468696e6b3e0a0a")
+global.rodata.decl @chat_think_close
 
-global.rodata.def @chat_generation = bytes("3c7c696d5f73746172747c3e617373697374616e740a3c7468696e6b3e0a0a3c2f7468696e6b3e0a0a")
+global.rodata.decl @chat_generation
 
-global.rodata.def @chat_tool_user = bytes("3c7c696d5f73746172747c3e75736572")
+global.rodata.decl @chat_tool_user
 
-global.rodata.def @chat_tool_prefix = bytes("0a3c746f6f6c5f726573706f6e73653e0a")
+global.rodata.decl @chat_tool_prefix
 
-global.rodata.def @chat_tool_suffix = bytes("0a3c2f746f6f6c5f726573706f6e73653e")
+global.rodata.decl @chat_tool_suffix
 
-global.rodata.def @chat_tools_prefix = bytes("3c7c696d5f73746172747c3e73797374656d0a2320546f6f6c730a0a596f7520686176652061636365737320746f2074686520666f6c6c6f77696e672066756e6374696f6e733a0a0a3c746f6f6c733e")
+global.rodata.decl @chat_tools_prefix
 
-global.rodata.def @chat_tools_suffix = bytes("0a3c2f746f6f6c733e0a0a496620796f752063686f6f736520746f2063616c6c20612066756e6374696f6e204f4e4c59207265706c7920696e2074686520666f6c6c6f77696e6720666f726d61742077697468204e4f207375666669783a0a0a3c746f6f6c5f63616c6c3e0a3c66756e6374696f6e3d6578616d706c655f66756e6374696f6e5f6e616d653e0a3c706172616d657465723d6578616d706c655f706172616d657465725f313e0a76616c75655f310a3c2f706172616d657465723e0a3c706172616d657465723d6578616d706c655f706172616d657465725f323e0a54686973206973207468652076616c756520666f7220746865207365636f6e6420706172616d657465720a746861742063616e207370616e0a6d756c7469706c65206c696e65730a3c2f706172616d657465723e0a3c2f66756e6374696f6e3e0a3c2f746f6f6c5f63616c6c3e0a0a3c494d504f5254414e543e0a52656d696e6465723a0a2d2046756e6374696f6e2063616c6c73204d55535420666f6c6c6f77207468652073706563696669656420666f726d61743a20616e20696e6e6572203c66756e6374696f6e3d2e2e2e3e3c2f66756e6374696f6e3e20626c6f636b206d757374206265206e65737465642077697468696e203c746f6f6c5f63616c6c3e3c2f746f6f6c5f63616c6c3e20584d4c20746167730a2d20526571756972656420706172616d6574657273204d555354206265207370656369666965640a2d20596f75206d61792070726f76696465206f7074696f6e616c20726561736f6e696e6720666f7220796f75722066756e6374696f6e2063616c6c20696e206e61747572616c206c616e6775616765204245464f5245207468652066756e6374696f6e2063616c6c2c20627574204e4f542061667465720a2d204966207468657265206973206e6f2066756e6374696f6e2063616c6c20617661696c61626c652c20616e7377657220746865207175657374696f6e206c696b65206e6f726d616c207769746820796f75722063757272656e74206b6e6f776c6564676520616e6420646f206e6f742074656c6c2074686520757365722061626f75742066756e6374696f6e2063616c6c730a3c2f494d504f5254414e543e")
+global.rodata.decl @chat_tools_suffix
 
 global.rodata.def @chat_thinking_key = bytes("656e61626c655f7468696e6b696e67")
 
-global.rodata.def @chat_reasoning_low_prefix = bytes("3c7c696d5f73746172747c3e73797374656d0a526561736f6e696e67206566666f72742069732073657420746f206c6f772e204b65657020796f7572207468696e6b696e6720627269656620616e6420666f63757365642c206d6f76696e67206469726563746c7920746f2074686520636f6e636c7573696f6e20776974686f757420756e6e656365737361727920656c61626f726174696f6e2e")
+global.rodata.decl @chat_reasoning_low_prefix
 
 global.rodata.def @chat_effort_key = bytes("726561736f6e696e675f6566666f7274")
 
@@ -652,7 +534,7 @@ global.rodata.def @chat_messages_key = bytes("6d65737361676573")
 
 global.rodata.def @chat_control_conflict = bytes("746f702d6c6576656c20616e6420636861745f74656d706c6174655f6b776172677320726561736f6e696e6720636f6e74726f6c73206d757374206167726565")
 
-global.rodata.def @chat_plain_assistant_prefix = bytes("3c7c696d5f73746172747c3e617373697374616e740a")
+global.rodata.decl @chat_plain_assistant_prefix
 
 global.rodata.def @chat_effort_minimal = bytes("6d696e696d616c")
 
@@ -666,7 +548,7 @@ global.rodata.def @chat_effort_xhigh = bytes("7868696768")
 
 global.rodata.def @chat_effort_max = bytes("6d6178")
 
-global.rodata.def @chat_effort_error = bytes("5177656e20726561736f6e696e675f6566666f7274206d757374206265206e6f6e652c206d696e696d616c2c206c6f772c206d656469756d2c20686967682c2078686967682c206f72206d617820616e64206167726565207769746820656e61626c655f7468696e6b696e67")
+global.rodata.decl @chat_effort_error
 
 global.rodata.def @chat_options_key = bytes("6d6f64656c5f6f7074696f6e73")
 
@@ -676,17 +558,6 @@ global.rodata.def @chat_invalid = bytes("756e737570706f7274656420726f6c652c20726
 
 global.rodata.def @chat_end_invalid = bytes("63686174206d75737420636f6e7461696e2061207573657220717565727920616e6420656e6420776974682075736572206f7220746f6f6c20696e707574")
 
-func.decl import("tools") @parse_xml(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer)
-
-// Advertise trained policies, not the additional accepted effort aliases.
-func.def public @text_chat_reasoning_v2() -> (i32, i32, i32) {
-  %enabled = scalar.constant 1 : i32
-  // Protocol bits: none=0, low=2, medium=3, xhigh=5.
-  %efforts = scalar.constant 45 : i32
-  %default = scalar.constant 0 : i32
-  func.return %enabled, %efforts, %default : i32, i32, i32
-}
-
 func.def public @text_chat_image_limits_v2() -> (i64, i64, i64, i64, i64) {
   // Match the checkpoint processor's frame ceiling without resampling clients.
   %maximum_count = scalar.constant 768 : i64
@@ -695,11 +566,6 @@ func.def public @text_chat_image_limits_v2() -> (i64, i64, i64, i64, i64) {
   %height = scalar.constant 4096 : i64
   %pixels = scalar.constant 16777216 : i64
   func.return %maximum_count, %compressed_bytes, %width, %height, %pixels : i64, i64, i64, i64, i64
-}
-
-func.def public @text_parse_tools_v2(%schemas: buffer, %response: buffer, %truncated: i64) -> (buffer) {
-  %calls = func.call @parse_xml(%schemas, %response, %truncated) : (buffer, buffer, i64) -> (buffer)
-  func.return %calls : buffer
 }
 
 func.def @chat_equal(%a: buffer, %b: buffer) -> (i1) {
@@ -1094,6 +960,9 @@ func.def @chat_image_budget(%options: buffer, %default: i64) -> (i64) {
 // Zero is absent; none=1, low=2, medium=3 and xhigh=4. Minimal aliases low;
 // high and max alias xhigh rather than inventing untrained instructions.
 func.def @chat_effort(%value: buffer) -> (i64) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   %none_name = global.load @tool_choice_none : buffer
   %minimal_name = global.load @chat_effort_minimal : buffer
   %low_name = global.load @chat_effort_low : buffer
@@ -1101,7 +970,11 @@ func.def @chat_effort(%value: buffer) -> (i64) {
   %high_name = global.load @chat_effort_high : buffer
   %xhigh_name = global.load @chat_effort_xhigh : buffer
   %max_name = global.load @chat_effort_max : buffer
-  %none = func.call @chat_equal(%value, %none_name) : (buffer, buffer) -> (i1)
+  %none_alias = func.call @chat_equal(%value, %none_name) : (buffer, buffer) -> (i1)
+  %off_name = buffer.constant utf8("off") : buffer
+  %off = func.call @chat_equal(%value, %off_name) : (buffer, buffer) -> (i1)
+  %native_off = scalar.andi %v4, %off : i1
+  %none = scalar.ori %none_alias, %native_off : i1
   %minimal = func.call @chat_equal(%value, %minimal_name) : (buffer, buffer) -> (i1)
   %low = func.call @chat_equal(%value, %low_name) : (buffer, buffer) -> (i1)
   %medium = func.call @chat_equal(%value, %medium_name) : (buffer, buffer) -> (i1)
@@ -1109,10 +982,14 @@ func.def @chat_effort(%value: buffer) -> (i64) {
   %xhigh = func.call @chat_equal(%value, %xhigh_name) : (buffer, buffer) -> (i1)
   %max = func.call @chat_equal(%value, %max_name) : (buffer, buffer) -> (i1)
   %low_policy = scalar.ori %minimal, %low : i1
-  %high_alias = scalar.ori %high, %max : i1
+  // In ascending order the two upper policies are medium/xhigh for
+  // Qwen3.8 and high/xhigh for Qwen4.
+  %middle = scf.select %v4, %high, %medium : i1
+  %highest = scalar.andi %high, %v38 : i1
+  %high_alias = scalar.ori %highest, %max : i1
   %high_policy = scalar.ori %high_alias, %xhigh : i1
   %lower = scalar.ori %none, %low_policy : i1
-  %upper = scalar.ori %medium, %high_policy : i1
+  %upper = scalar.ori %middle, %high_policy : i1
   %valid = scalar.ori %lower, %upper : i1
   %valid32 = scalar.extui %valid : i1 to i32
   %error = global.load @chat_effort_error : buffer
@@ -1122,7 +999,7 @@ func.def @chat_effort(%value: buffer) -> (i64) {
   %c3 = scalar.constant 3 : i64
   %c4 = scalar.constant 4 : i64
   %a = scf.select %low_policy, %c2, %c1 : i64
-  %b = scf.select %medium, %c3, %a : i64
+  %b = scf.select %middle, %c3, %a : i64
   %result = scf.select %high_policy, %c4, %b : i64
   func.return %result : i64
 }
@@ -1221,6 +1098,9 @@ func.def @chat_template_controls(%request: buffer, %begin: i64, %length: i64, %t
 }
 
 func.def public @text_chat_begin_v2(%request: buffer, %tools: buffer) -> (buffer, i64) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %origin = index.constant 0 : offset
@@ -1273,7 +1153,9 @@ func.def public @text_chat_begin_v2(%request: buffer, %tools: buffer) -> (buffer
   }
   %has_thinking = scalar.cmpi ne, %thinking_option, %zero64 : i64
   %has_effort = scalar.cmpi ne, %effort_option, %zero64 : i64
-  %enabled = scalar.cmpi eq, %thinking_option, %two64 : i64
+  %opt_in = scalar.cmpi eq, %thinking_option, %two64 : i64
+  %opt_out = scalar.cmpi ne, %thinking_option, %one64 : i64
+  %enabled = scf.select %v4, %opt_out, %opt_in : i1
   %effort_enabled = scalar.cmpi ugt, %effort_option, %one64 : i64
   %both = scalar.andi %has_thinking, %has_effort : i1
   %same = scalar.cmpi eq, %enabled, %effort_enabled : i1
@@ -1283,10 +1165,12 @@ func.def public @text_chat_begin_v2(%request: buffer, %tools: buffer) -> (buffer
   %effort_error = global.load @chat_effort_error : buffer
   func.call @require(%consistent32, %effort_error) : (i32, buffer)
   %thinking = scf.select %has_effort, %effort_enabled, %enabled : i1
-  %effort = scf.select %has_effort, %effort_option, %four64 : i64
+  %default_effort = scf.select %v4, %three64, %four64 : i64
+  %effort = scf.select %has_effort, %effort_option, %default_effort : i64
   %medium = scalar.cmpi eq, %effort, %three64 : i64
   %has_instruction = scalar.cmpi eq, %medium, %false : i1
-  %reasoning_instruction = scalar.andi %thinking, %has_instruction : i1
+  %conditional = scalar.andi %thinking, %has_instruction : i1
+  %reasoning_instruction = scalar.ori %v4, %conditional : i1
   %tool_fields, %tool_type, %tool_count = func.call @members(%tools) : (buffer) -> (buffer, i32, i64)
   %has_tools = scalar.cmpi ne, %tool_count, %zero64 : i64
   %result = scf.if %has_tools -> (buffer) {
@@ -1324,7 +1208,11 @@ func.def public @text_chat_begin_v2(%request: buffer, %tools: buffer) -> (buffer
     %low = scalar.cmpi eq, %effort, %two64 : i64
     %low_prefix = global.load @chat_reasoning_low_prefix : buffer
     %high_prefix = global.load @chat_reasoning_prefix : buffer
-    %prefix = scf.select %low, %low_prefix, %high_prefix : buffer
+    %default = buffer.constant bytes("3c7c696d5f73746172747c3e73797374656d0a526561736f6e696e67206566666f72742069732073657420746f20686967682e") : buffer
+    %disabled = buffer.constant bytes("3c7c696d5f73746172747c3e73797374656d0a526561736f6e696e67206566666f72742069732073657420746f206f66662e") : buffer
+    %max_prefix = scf.select %medium, %default, %high_prefix : buffer
+    %active_prefix = scf.select %low, %low_prefix, %max_prefix : buffer
+    %prefix = scf.select %thinking, %active_prefix, %disabled : buffer
     %tool_text = scf.if %has_tools -> (buffer) {
       %system_prefix = global.load @chat_system_prefix : buffer
       %skip = buffer.length %system_prefix
@@ -1338,12 +1226,15 @@ func.def public @text_chat_begin_v2(%request: buffer, %tools: buffer) -> (buffer
     } else {
       scf.yield %empty : buffer
     }
-    %value = func.call @chat_join(%prefix, %tool_text, %empty, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
+    %close = global.load @input_open_boundary : buffer
+    %end_system = scf.select %v4, %close, %empty : buffer
+    %value = func.call @chat_join(%prefix, %tool_text, %end_system, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
     scf.yield %value : buffer
   } else {
     scf.yield %result : buffer
   }
-  %open_system = scalar.ori %has_tools, %reasoning_instruction : i1
+  %instruction = scalar.ori %has_tools, %reasoning_instruction : i1
+  %open_system = scalar.andi %v38, %instruction : i1
   %system_bit = scf.select %open_system, %four64, %zero64 : i64
   %c16_i64 = scalar.constant 16 : i64
   %thinking_bit = scf.select %thinking, %c16_i64, %zero64 : i64
@@ -1388,6 +1279,9 @@ func.def @chat_shift_markers(%plan: buffer, %image_count64: i64, %trim_begin: of
 // 20..63 hold the first assistant ordinal retaining thinking (zero keeps all).
 // This is source-private state. Native code carries it without interpreting it.
 func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buffer, %parts: buffer, %frames: buffer, %reasoning: buffer, %calls: buffer, %state: i64, %ordinal: i64, %fields: i64, %part_count: i64) -> (buffer, i64, buffer, i64) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   %zero64 = scalar.constant 0 : i64
   %one64 = scalar.constant 1 : i64
   %two64 = scalar.constant 2 : i64
@@ -1413,7 +1307,8 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
   %tool = func.call @chat_equal(%role, %tool_role) : (buffer, buffer) -> (i1)
   %first = scalar.cmpi eq, %ordinal, %zero64 : i64
   %prior_role = scalar.andi %state, %three64 : i64
-  %prior_tool = scalar.cmpi eq, %prior_role, %three64 : i64
+  %last_tool = scalar.cmpi eq, %prior_role, %three64 : i64
+  %prior_tool = scalar.andi %v38, %last_tool : i1
   %system_bit = scalar.andi %state, %four64 : i64
   %has_system_prefix = scalar.cmpi ne, %system_bit, %zero64 : i64
   %assistant_fields = scalar.andi %fields, %three64 : i64
@@ -1425,7 +1320,8 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
   %valid_assistant_fields = scalar.ori %assistant, %not_assistant_fields : i1
   %valid_tool_fields = scalar.cmpi eq, %tool, %has_tool_id : i1
   %not_system = scalar.cmpi eq, %system, %false : i1
-  %valid_system = scalar.ori %not_system, %first : i1
+  %system_position = scalar.ori %first, %v4 : i1
+  %valid_system = scalar.ori %not_system, %system_position : i1
   %role_a = scalar.ori %system, %user : i1
   %role_b = scalar.ori %assistant, %tool : i1
   %known_role = scalar.ori %role_a, %role_b : i1
@@ -1435,6 +1331,7 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
   %valid32 = scalar.extui %valid : i1 to i32
   %error = global.load @chat_invalid : buffer
   func.call @require(%valid32, %error) : (i32, buffer)
+  %trim = scalar.ori %v38, %assistant : i1
   %has_parts = scalar.cmpi ne, %part_count, %zero64 : i64
   %text, %plan, %image_count, %trim_begin = scf.if %has_parts -> (buffer, buffer, i64, offset) {
     %budget_shift = scalar.constant 5 : i64
@@ -1443,14 +1340,21 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
     %budget = scalar.andi %shifted, %budget_mask : i64
     %maximum_tokens = scalar.trunci %budget : i64 to i32
     %ordered, %used, %markers, %images = func.call @qwen38_chat_media_content(%content, %parts, %frames, %part_count, %user, %maximum_tokens) : (buffer, buffer, buffer, i64, i1, i32) -> (buffer, offset, buffer, i64)
-    %begin, %end = func.call @chat_trim_bounds(%ordered, %used) : (buffer, offset) -> (offset, offset)
+    %first_byte, %last_byte = func.call @chat_trim_bounds(%ordered, %used) : (buffer, offset) -> (offset, offset)
+    %begin = scf.select %trim, %first_byte, %c0 : offset
+    %end = scf.select %trim, %last_byte, %used : offset
     %length = index.sub %end, %begin : offset
     %trimmed = buffer.alloca<private> align(1) %length : buffer
     buffer.copy %ordered[%begin], %trimmed[%c0], %length
     scf.yield %trimmed, %markers, %images, %begin : buffer, buffer, i64, offset
   } else {
-    %trimmed = func.call @chat_trim(%content) : (buffer) -> (buffer)
-    scf.yield %trimmed, %empty, %zero64, %c0 : buffer, buffer, i64, offset
+    %value = scf.if %trim -> (buffer) {
+      %trimmed = func.call @chat_trim(%content) : (buffer) -> (buffer)
+      scf.yield %trimmed : buffer
+    } else {
+      scf.yield %content : buffer
+    }
+    scf.yield %value, %empty, %zero64, %c0 : buffer, buffer, i64, offset
   }
   %text_length = buffer.length %text
   %nonempty = index.cmp ne, %text_length, %c0 : offset
@@ -1477,7 +1381,8 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
       %prefix = global.load @chat_plain_assistant_prefix : buffer
       scf.yield %prefix, %empty, %empty : buffer, buffer, buffer
     }
-    %separate = scalar.andi %nonempty, %has_calls : i1
+    %both_parts = scalar.andi %nonempty, %has_calls : i1
+    %separate = scalar.andi %both_parts, %v38 : i1
     %between = scf.select %separate, %separator, %empty : buffer
     %rendered = func.call @chat_join(%prefix, %thought, %think_close, %text, %between, %calls, %close, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
     scf.yield %rendered : buffer
@@ -1488,7 +1393,8 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
         %result = func.call @chat_join(%between, %text, %close, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
         scf.yield %result : buffer
       } else {
-        %result = scf.if %nonempty -> (buffer) {
+        %emit = scalar.ori %nonempty, %v4 : i1
+        %result = scf.if %emit -> (buffer) {
           %prefix = global.load @chat_system_prefix : buffer
           %value = func.call @chat_join(%prefix, %text, %close, %empty, %empty, %empty, %empty, %empty) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> (buffer)
           scf.yield %value : buffer
@@ -1539,6 +1445,9 @@ func.def public @text_chat_message_v2(%raw: buffer, %role: buffer, %content: buf
 }
 
 func.def public @text_chat_end_v2(%state: i64) -> (buffer, i64) {
+  %v4 = func.call pure @qwen4_framing() : () -> (i1)
+  %off_value = scalar.constant false : i1
+  %v38 = scalar.cmpi eq, %v4, %off_value : i1
   %c0 = scalar.constant 0 : i64
   %c2 = scalar.constant 2 : i64
   %c3 = scalar.constant 3 : i64
@@ -1554,7 +1463,8 @@ func.def public @text_chat_end_v2(%state: i64) -> (buffer, i64) {
   %tool = scalar.cmpi eq, %role, %c3 : i64
   %close = global.load @input_open_boundary : buffer
   %empty = global.load @input_empty_boundary : buffer
-  %prefix = scf.select %tool, %close, %empty : buffer
+  %open_tool = scalar.andi %v38, %tool : i1
+  %prefix = scf.select %open_tool, %close, %empty : buffer
   %c16 = scalar.constant 16 : i64
   %thinking_bit = scalar.andi %state, %c16 : i64
   %thinking = scalar.cmpi ne, %thinking_bit, %c0 : i64
