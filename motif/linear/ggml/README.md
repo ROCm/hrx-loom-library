@@ -188,3 +188,10 @@ The independent [Q8 matrix suite](../../../kernel/ggml/linear/test/) owns tile,
 wave, staging, stream, layout, tail, and numerical coverage. Model suites retain
 only their distinct launch policy, preparation, and fused state/publication
 contracts, reusing its scalar-byte oracle.
+
+Routed prompt projections consume the same expert-major records for gate/up
+and down. On RDNA3 eight subgroups share one K64 activation window, retain
+each packed weight bank across its subpanels, and accumulate in F32. The
+paired path fuses SiLU and the up product before scattering to route order.
+The caller selects record height, original weight encoding, and the precision
+of the published activation.

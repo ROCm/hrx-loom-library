@@ -1,0 +1,324 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Routed experts in three immutable banks (gate, up, down). The
+// directory and the three destination banks survive between cohorts. Each
+// layer retains its own most recently used experts. Excess demand borrows
+// the same overflow space across all layers, including during prefill.
+//
+// Zero the directories once. Serialize users of the shared banks through
+// their final contraction. Route, fill, and consume are ordered dispatches.
+// The consumer commits the directory only after the fill finishes. A
+// canceled fill leaves that layer cold on its next use.
+//
+// Route with one 1D workgroup of one lane per expert, up to 512 experts.
+// Retain zero through keys slots per layer. max_routes bounds the number
+// of distinct experts in any cohort. The combined bank must fit in
+// 2^22 slots. Each projection has its own packed stride, including all
+// encoding metadata. Bank bases and strides are 16-byte aligned.
+// Fill with 1D workgroups of 256 lanes. No atomics on host memory are needed.
+
+func.decl @expert_routes_count(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %ids: buffer, %grouped: i1, %ranks: buffer, %counters: view<[%expert_count]xi32>)
+
+func.decl @expert_routes_publish(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %record_rows: index, %ids: buffer, %ranks: buffer, %tasks: buffer, %population_word: i32, %expert_word: i32)
+
+// Return the directory stride, all directory bytes, and the number of
+// physical slots. Each bank needs slots times its own packed stride.
+func.def public pure inline @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index) {
+  %c0 = index.constant 0 : index
+  %active = index.min %keys, %max_routes : index
+  %capacity = index.max %retained, %active : index
+  %extra = index.sub %capacity, %retained : index
+  %enabled = index.cmp ne, %layers, %c0 : index
+  %overflow = scf.select %enabled, %extra, %c0 : index
+  %slots = index.madd %layers, %retained, %overflow : index
+  // Two header words, a permutation word and a fill word per expert.
+  %granule = index.constant 32 : index
+  %alignment = index.constant 256 : offset
+  %rounded = index.add %keys, %granule : index
+  %blocks = index.div %rounded, %granule : index
+  %stride = index.scale %blocks, %alignment : index, offset -> offset
+  %directories = index.scale %layers, %stride : index, offset -> offset
+  func.return %stride, %directories, %slots : offset, offset, index
+}
+
+// Replace the demand histogram in place with the physical slot of each
+// demanded key. A permutation word packs a 10-bit logical expert, a 10-bit
+// layer-local slot, and a present bit. Fill records pack the expert and a
+// 22-bit bank ordinal. Payload contents and scale types never enter planning.
+func.def inline @expert_cache_plan(%keys: index, %layer: index, %layers: index, %retained_arg: index, %state: buffer, %counts: view<[%keys]xi32>) {
+  %rank = kernel.workitem.id<x> : index
+  %rank_word = index.cast %rank : index to i32
+  %c0_offset = index.constant 0 : offset
+  %records_origin = index.constant 8 : offset
+  %word_bytes = index.constant 4 : offset
+  %size = index.scale %keys, %word_bytes : index, offset -> offset
+  %fills_origin = index.add %records_origin, %size : offset
+  %header = buffer.view %state[%c0_offset] : buffer -> view<2xi32>
+  %entries = buffer.view %state[%records_origin] : buffer -> view<[%keys]xi32>
+  %fills = buffer.view %state[%fills_origin] : buffer -> view<[%keys]xi32>
+  %retained = index.assume %retained_arg [range(%retained_arg, 0, %keys)] : index
+  %capacity = index.cast %retained : index to i32
+
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %shift = scalar.constant 10 : i32
+  %mask = scalar.constant 1023 : i32
+  %tag = scalar.constant 1048576 : i32
+  %high = scalar.constant 20 : i32
+  %no = scalar.constant false : i1
+  %ready_word = view.load %header[0] : view<2xi32> -> i32
+  %ready = scalar.cmpi ne, %ready_word, %c0 : i32
+  %key, %prior, %valid = scf.if %ready -> (i32, i32, i1) {
+    %entry = view.load %entries[%rank] : view<[%keys]xi32> -> i32
+    %mapped = scalar.andi %entry, %mask : i32
+    %upper = scalar.shrui %entry, %shift : i32
+    %slot = scalar.andi %upper, %mask : i32
+    %present = scalar.cmpi uge, %entry, %tag : i32
+    scf.yield %mapped, %slot, %present : i32, i32, i1
+  } else {
+    scf.yield %rank_word, %rank_word, %no : i32, i32, i1
+  }
+  %entry_index = index.cast %key : i32 to index
+  %id = index.assume %entry_index [ge(%entry_index, 0), lt(%entry_index, %keys)] : index
+  %uses = view.load %counts[%id] : view<[%keys]xi32> -> i32
+  %active = scalar.cmpi ne, %uses, %c0 : i32
+  %inside = scalar.cmpi ult, %rank_word, %capacity : i32
+  %within = scf.select %inside, %c1, %c0 : i32
+  %miss_bit = scf.select %valid, %c0, %tag : i32
+  %inside_bit = scalar.shli %within, %shift : i32
+  %bits = scalar.ori %miss_bit, %inside_bit : i32
+  %bits1 = scalar.ori %bits, %c1 : i32
+  %delta = scf.select %active, %bits1, %c0 : i32
+  // Scan three counts in one word, from low bits to high: demand, demand
+  // already inside the prefix, and misses. With one vote per expert these
+  // ten-bit counts never carry. Stable partition preserves recency within
+  // the active and inactive sets.
+  %prefix = kernel.workgroup.scan<addi> %delta {direction = forward, mode = exclusive} : i32
+  %summary = kernel.workgroup.reduce<addi> %delta : i32
+  %wanted = scalar.andi %summary, %mask : i32
+  %tmp = scalar.shrui %summary, %shift : i32
+  %pinned = scalar.andi %tmp, %mask : i32
+  %miss_count = scalar.shrui %summary, %high : i32
+  %before = scalar.andi %prefix, %mask : i32
+  %unused = scalar.subi %rank_word, %before : i32
+  %deferred = scalar.addi %wanted, %unused : i32
+  %ordered = scf.select %active, %before, %deferred : i32
+  %index_value = index.cast %ordered : i32 to index
+  %next = index.assume %index_value [ge(%index_value, 0), lt(%index_value, %keys)] : index
+  %outside = scalar.cmpi uge, %ordered, %capacity : i32
+  %evicted = scalar.andi %inside, %outside : i1
+  %released_store = buffer.alloca<workgroup> align(16) %size : buffer
+  %released = buffer.view %released_store[%c0_offset] : buffer -> view<[%keys]xi32>
+  scf.if %evicted {
+    // Each departing slot has exactly one new owner. Arrivals occupy
+    // [pinned, min(wanted, capacity)) in the partitioned permutation.
+    %start = scalar.maxui %wanted, %capacity : i32
+    %ordinal = scalar.subi %ordered, %start : i32
+    %arriving = scalar.addi %pinned, %ordinal : i32
+    %arriving_index = index.cast %arriving : i32 to index
+    %owner = index.assume %arriving_index [ge(%arriving_index, 0), lt(%arriving_index, %keys)] : index
+    view.store %prior, %released[%owner] : i32, view<[%keys]xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  // All old entries and the ready word must be read before writing the
+  // permuted directory, possibly from different invocations.
+  kernel.barrier<global> scope(workgroup) ordering(acq_rel)
+  %unchanged = scalar.ori %inside, %outside : i1
+  %selected = scf.if %unchanged -> (i32) {
+    %target = scf.select %outside, %ordered, %prior : i32
+    scf.yield %target : i32
+  } else {
+    %acquired = view.load %released[%next] : view<[%keys]xi32> -> i32
+    scf.yield %acquired : i32
+  }
+  %value = scalar.shli %selected, %shift : i32
+  %pair = scalar.ori %value, %key : i32
+  // The outside slot already includes one retained prefix.
+  %c1_index = index.constant 1 : index
+  %last_layer = index.sub %layers, %c1_index : index
+  %bank = scf.select %outside, %last_layer, %layer : index
+  %base = index.mul %bank, %retained : index
+  %bias = index.cast %base : index to i32
+  %physical = scalar.addi %bias, %selected : i32
+  %write = scalar.cmpi uge, %delta, %tag : i32
+  scf.if %write {
+    %fill_word = scalar.shrui %prefix, %high : i32
+    %fill_index = index.cast %fill_word : i32 to index
+    %fill = index.assume %fill_index [ge(%fill_index, 0), lt(%fill_index, %keys)] : index
+    %slot_bits = scalar.shli %physical, %shift : i32
+    %request = scalar.ori %slot_bits, %key : i32
+    view.store %request, %fills[%fill] : i32, view<[%keys]xi32>
+  }
+  %retaining = scalar.ori %valid, %active : i1
+  %flag = scf.select %retaining, %tag, %c0 : i32
+  %installed = scf.select %outside, %c0, %flag : i32
+  %record = scalar.ori %pair, %installed : i32
+  view.store %record, %entries[%next] : i32, view<[%keys]xi32>
+  view.store %physical, %counts[%id] : i32, view<[%keys]xi32>
+  %leader = scalar.cmpi eq, %rank_word, %c0 : i32
+  scf.if %leader {
+    // Empty cohorts may suppress the consumer entirely.
+    %complete = scalar.cmpi eq, %miss_count, %c0 : i32
+    %committed = scf.select %complete, %c1, %c0 : i32
+    view.store %committed, %header[0] : i32, view<2xi32>
+    view.store %miss_count, %header[1] : i32, view<2xi32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  func.return
+}
+
+// With grouping, publish records and preserve logical IDs. Without grouping,
+// translate IDs in place and leave ranks/tasks untouched. The route ordinal
+// (token and rank) is unchanged in both cases.
+func.def public inline @expert_cache_routes(%capacity: index, %tokens: index, %routes_per_token: index, %keys: index, %record_rows: index, %layer: index, %layers: index, %retained: index, %state: buffer, %ids: buffer, %grouped: i1, %ranks: buffer, %tasks: buffer) {
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %size = index.scale %keys, %word : index, offset -> offset
+  %scratch = buffer.alloca<workgroup> align(16) %size : buffer
+  %counts = buffer.view %scratch[%origin] : buffer -> view<[%keys]xi32>
+  func.call @expert_routes_count(%capacity, %tokens, %routes_per_token, %keys, %ids, %grouped, %ranks, %counts) : (index, index, index, index, buffer, i1, buffer, view<[%keys]xi32>)
+  %thread = kernel.workitem.id<x> : index
+  %population = view.load %counts[%thread] : view<[%keys]xi32> -> i32
+  func.call @expert_cache_plan(%keys, %layer, %layers, %retained, %state, %counts) : (index, index, index, index, buffer, view<[%keys]xi32>)
+  scf.if %grouped {
+    %physical = view.load %counts[%thread] : view<[%keys]xi32> -> i32
+    func.call @expert_routes_publish(%capacity, %tokens, %routes_per_token, %keys, %record_rows, %ids, %ranks, %tasks, %population, %physical) : (index, index, index, index, index, buffer, buffer, buffer, i32, i32)
+  } else {
+    %total = index.mul %capacity, %routes_per_token : index
+    %live = index.mul %tokens, %routes_per_token : index
+    %selections = buffer.view %ids[%origin] : buffer -> view<[%total]xi32>
+    scf.for %route = [%thread to %live step %keys] {
+      %word_id = view.load %selections[%route] : view<[%total]xi32> -> i32
+      %value = index.cast %word_id : i32 to index
+      %key = index.assume %value [ge(%value, 0), lt(%value, %keys)] : index
+      %slot = view.load %counts[%key] : view<[%keys]xi32> -> i32
+      view.store %slot, %selections[%route] : i32, view<[%total]xi32>
+    }
+  }
+  func.return
+}
+
+// Only one invocation in the consumer publishes the completed refill.
+func.def public inline @expert_cache_commit(%state: buffer) {
+  %tx = kernel.workitem.id<x> : index
+  %ty = kernel.workitem.id<y> : index
+  %tz = kernel.workitem.id<z> : index
+  %txy = index.add %tx, %ty : index
+  %thread = index.add %txy, %tz : index
+  %gx = kernel.workgroup.id<x> : index
+  %gy = kernel.workgroup.id<y> : index
+  %gz = kernel.workgroup.id<z> : index
+  %xy = index.add %gx, %gy : index
+  %group = index.add %xy, %gz : index
+  %c0 = index.constant 0 : index
+  %first_group = index.cmp eq, %group, %c0 : index
+  %first_thread = index.cmp eq, %thread, %c0 : index
+  %leader = scalar.andi %first_thread, %first_group : i1
+  scf.if %leader {
+    %origin = index.constant 0 : offset
+    %ready = buffer.view %state[%origin] : buffer -> view<1xi32>
+    %c1 = scalar.constant 1 : i32
+    view.store %c1, %ready[0] : i32, view<1xi32>
+  }
+  func.return
+}
+
+func.def inline @copy_expert_span(%source: buffer, %destination: buffer, %from: offset, %to: offset, %words: index) {
+  %in = buffer.assume.alignment %source {minimum_alignment = 16} : buffer
+  %out = buffer.assume.alignment %destination {minimum_alignment = 16} : buffer
+  %input = buffer.view %in[%from] : buffer -> view<[%words]xi32>
+  %output = buffer.view %out[%to] : buffer -> view<[%words]xi32>
+  %thread = kernel.workitem.id<x> : index
+  %c4 = index.constant 4 : index
+  %start = index.mul %thread, %c4 : index
+  %step = index.constant 1024 : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %blocks = index.div %words, %step : index
+  scf.for %b = [%c0 to %blocks step %c1] unroll schedule(linear) {
+    %i = index.madd %b, %step, %start : index
+    %v = vector.load %input[%i] : view<[%words]xi32> -> vector<4xi32>
+    vector.store %v, %output[%i] : vector<4xi32>, view<[%words]xi32>
+  }
+  %tail = index.rem %words, %step : index
+  %is_tail = index.cmp ult, %start, %tail : index
+  scf.if %is_tail {
+    %i = index.madd %blocks, %step, %start : index
+    %v = vector.load %input[%i] : view<[%words]xi32> -> vector<4xi32>
+    vector.store %v, %output[%i] : vector<4xi32>, view<[%words]xi32>
+  }
+  func.return
+}
+
+// The longest projection determines the number of jobs. A shorter bank
+// ends at its own last tile, which may contain only quantization scales.
+func.def inline @copy_expert_tile(%source: buffer, %destination: buffer, %key: index, %slot: index, %tile: index, %bytes: offset) {
+  %span = index.cast %bytes : offset to index
+  %width = index.constant 16384 : index
+  %tile_bytes = index.constant 16384 : offset
+  %tiles = index.div %span, %width : index
+  %tail = index.rem %span, %width : index
+  %a = index.scale %key, %bytes : index, offset -> offset
+  %b = index.scale %slot, %bytes : index, offset -> offset
+  %c = index.scale %tile, %tile_bytes : index, offset -> offset
+  %from = index.add %a, %c : offset
+  %to = index.add %b, %c : offset
+  %is_full = index.cmp ult, %tile, %tiles : index
+  scf.if %is_full {
+    %words = index.constant 4096 : index
+    func.call @copy_expert_span(%source, %destination, %from, %to, %words) : (buffer, buffer, offset, offset, index)
+  } else {
+    %last = index.cmp eq, %tile, %tiles : index
+    scf.if %last {
+      %c4 = index.constant 4 : index
+      %words = index.div %tail, %c4 : index
+      func.call @copy_expert_span(%source, %destination, %from, %to, %words) : (buffer, buffer, offset, offset, index)
+    }
+  }
+  func.return
+}
+
+// Stride over missing tiles from one list of (logical key, physical slot)
+// pairs. An all-hit cohort never touches any of the source banks.
+func.def public inline @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer) {
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %state[%origin] : buffer -> view<2xi32>
+  %loaded = view.load %header[1] : view<2xi32> -> i32
+  %value = index.cast %loaded : i32 to index
+  %misses = index.assume %value [range(%value, 0, %keys)] : index
+  %record_origin = index.constant 8 : offset
+  %word_bytes = index.constant 4 : offset
+  %size = index.scale %keys, %word_bytes : index, offset -> offset
+  %fills_origin = index.add %record_origin, %size : offset
+  %entries = buffer.view %state[%fills_origin] : buffer -> view<[%keys]xi32>
+  %g = index.cast %gate_bytes : offset to index
+  %u = index.cast %up_bytes : offset to index
+  %d = index.cast %down_bytes : offset to index
+  %gate_up = index.max %g, %u : index
+  %span = index.max %gate_up, %d : index
+  %bias = index.constant 16383 : index
+  %width = index.constant 16384 : index
+  %rounded = index.add %span, %bias : index
+  %stride = index.div %rounded, %width : index
+  %work = index.mul %misses, %stride : index
+  scf.for %job = [%worker to %work step %workers] {
+    %row = index.div %job, %stride : index
+    %tile = index.rem %job, %stride : index
+    %mask = scalar.constant 1023 : i32
+    %shift = scalar.constant 10 : i32
+    %pair = view.load %entries[%row] : view<[%keys]xi32> -> i32
+    %low = scalar.andi %pair, %mask : i32
+    %upper = scalar.shrui %pair, %shift : i32
+    %key0 = index.cast %low : i32 to index
+    %slot0 = index.cast %upper : i32 to index
+    %key = index.assume %key0 [ge(%key0, 0), lt(%key0, %keys)] : index
+    %slot = index.assume %slot0 [ge(%slot0, 0), lt(%slot0, %slots)] : index
+    func.call @copy_expert_tile(%src_g, %dst_g, %key, %slot, %tile, %gate_bytes) : (buffer, buffer, index, index, index, offset)
+    func.call @copy_expert_tile(%src_u, %dst_u, %key, %slot, %tile, %up_bytes) : (buffer, buffer, index, index, index, offset)
+    func.call @copy_expert_tile(%src_d, %dst_d, %key, %slot, %tile, %down_bytes) : (buffer, buffer, index, index, index, offset)
+  }
+  func.return
+}
