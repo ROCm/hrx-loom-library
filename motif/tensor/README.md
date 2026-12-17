@@ -26,3 +26,5 @@ across their token loop and own loading, output scaling, and publication.
 The [test package](test/) owns independent oracles and bounded workloads.
 [Component authoring](../../docs/component-authoring.md) covers dependencies,
 source/test separation, and the shared verification workflow.
+
+Causal prompt attention processes sixteen queries from one packed span together. Q, gate, output, key, and value can occupy separate matrices or separate columns of the same row. Each model locates its heads and spans. The shared tile owns causal masking, online normalization, and matrix accumulation. A gated model supplies either raw logits or evaluated gate factors. [F16 prompt attention](attention_prefill.loom)
