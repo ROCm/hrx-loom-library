@@ -46,6 +46,44 @@ direct answer. The sampling defaults are greedy. Each active session
 tracks its own speculative prefix and verifies proposals against
 the full target vocabulary. The kernels use 16-bit KV throughout.
 
+### Run from source
+
+Use this path to try a matching pair of library and runtime revisions.
+It builds `loom-serve` from a sibling `hrx-system` checkout and uses
+the local model card. See the [source build prerequisites](../../../docs/development.md#select-a-compiler).
+The fetch command uses `uv` to provide the Hugging Face client.
+
+Run from the library root. This example budgets 30 GiB on one AMD GPU.
+The locked downloads total 34.5 GiB. Allow additional disk space for
+the build and any separate copies in the download cache.
+
+```sh
+HRX=$(cd ../hrx-system && pwd)
+MODEL="$HOME/models/qwen4-xl-dflash2"
+python3 dev.py setup --hrx-source="$HRX"
+
+PYTHONPATH="$HRX/loom/py" uv run --no-project --with 'huggingface_hub>=2.2,<3' \
+  python -m loom.model.fetch_main model/Qwen/Qwen4-35B-A3B/model.json \
+  --preset q4-k-xl-dflash2 --output "$MODEL"
+
+bazelisk run --config=opt --config=amdgpu @loom_sdk//:loom-serve -- \
+  --model="$MODEL/model.json" --device=amdgpu://0 \
+  --memory_bytes=30gib --pool_backing=elastic --listen=127.0.0.1:8080
+```
+
+From another terminal, check that the model can answer a chat request.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen4-35B-A3B","enable_thinking":false,"max_tokens":32,
+       "messages":[{"role":"user","content":"What is 17 * 8 + 6? Reply with only the number."}]}'
+```
+
+The expected answer in `choices[0].message.content` is `142`.
+To switch presets, fetch the chosen preset into its own directory and
+point `--model` there. Use the same server build for every preset.
+
 ### Sampling and tool calls
 
 For thinking turns, [Qwen recommends](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8#best-practices)

@@ -4,7 +4,13 @@ This composition runs [Qwen3.8 Flash-Next](https://huggingface.co/Qwen/Qwen3.8-F
 
 ## Fetch and serve
 
-With the `hrx-loom` SDK and its optional `hf` extra installed, run these commands from the library checkout:
+The shared sparse decoder imports `prepare.host_parameter` even with resident
+experts. Use an `hrx-loom` SDK that exports it, with the `hf` extra installed.
+For a local runtime build, follow the [paired checkout instructions](../Qwen4-35B-A3B/README.md#run-from-source)
+with the Flash-Next card, preset, and a memory budget large enough for the
+resident bank described below.
+
+With the SDK installed, run these commands from the library root.
 
 ```sh
 loom-fetch model/Qwen/Qwen3.8-Flash-Next/model.json \
