@@ -1,0 +1,132 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Accepted-prefix replay for non-page state. Captured transition inputs advance
+// GDN and PLE histories only for accepted speculative spans; already
+// committed spans are absent from the replay packet.
+
+func.decl pure @flash_next_capture_shape() -> (index, i1)
+
+func.decl pure @qwen_sparse.endpoint() -> (offset, offset, offset, offset, offset, offset)
+
+func.decl pure @qwen_sparse.gdn_layout() -> (offset, offset)
+
+func.decl pure @qwen_sparse.layers() -> (index, index)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+kernel.decl @gdn_convolve_commit() launch(%span: buffer, %origins: buffer, %layer_origin: offset, %qkv: buffer, %weight: buffer, %history: buffer, %convolved: buffer, %norm: buffer)
+
+kernel.decl @gdn_recur_commit() launch(%span: buffer, %origins: buffer, %layer_origin: offset, %qkv: buffer, %norm: buffer, %alpha: buffer, %beta: buffer, %a: buffer, %bias: buffer, %state: buffer)
+
+kernel.decl @flash_next_commit_ple_history() launch(%history_origin: offset, %epoch: buffer, %rows: buffer, %input: buffer, %arena: buffer)
+
+kernel.decl @flash_next_ple_publish_history_commit() launch(%history_origin: offset, %epoch: buffer, %rows: buffer, %tokens: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_tail_commit() launch(%tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+kernel.decl @qsa_publish_coordinates_commit() launch(%source_capacity: index, %origin_capacity: index, %coordinate_origin: offset, %inputs: buffer, %origins: buffer, %tail_origin: offset, %epoch: buffer, %rows: buffer, %raw: buffer, %arena: buffer)
+
+func.decl pure @qwen_sparse.capture_layout() -> (offset, offset, offset, offset, offset)
+
+template.decl @qwen_sparse.commit_gdn(%layer: index, %ordinal: index, %parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer)
+
+template.decl pure @qwen_sparse.stack() -> (index, index)
+
+template.decl pure @qsa.dimensions() -> (index, index)
+
+// Replay uses the same convolution and recurrence templates as target
+// traversal. The descriptor selects only the accepted speculative prefix;
+// known spans already published and are absent from this control packet.
+command.def public @qwen_sparse_commit_gdn(%ordinal: index) launch(%conv_weight: buffer, %a: buffer, %bias: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer) {
+  %capacity, %compact = func.call pure @flash_next_capture_shape() : () -> (index, i1)
+  %groups, %heads = template.apply<@qwen_sparse.stack>() pure : () -> (index, index)
+  %transition_stride, %ple, %keys, %ids, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
+  %qk_heads = index.constant 32 : index
+  %qkv_heads = index.add %qk_heads, %heads : index
+  %channels = index.constant 128 : index
+  %qkv_width = index.mul %qkv_heads, %channels : index
+  %word = index.constant 4 : offset
+  %head_bytes = index.constant 256 : offset
+  %qkv_stride = index.scale %qkv_heads, %head_bytes : index, offset -> offset
+  %gate_stride = index.scale %heads, %word : index, offset -> offset
+  %norm_stride = index.constant 128 : offset
+  %layer_bytes = index.scale %capacity, %transition_stride : index, offset -> offset
+  %qkv_bytes = index.scale %capacity, %qkv_stride : index, offset -> offset
+  %gate_bytes = index.scale %capacity, %gate_stride : index, offset -> offset
+  %norm_bytes = index.scale %capacity, %norm_stride : index, offset -> offset
+  %qkv_origin = index.scale %ordinal, %layer_bytes : index, offset -> offset
+  %alpha_origin = index.add %qkv_origin, %qkv_bytes : offset
+  %beta_origin = index.add %alpha_origin, %gate_bytes : offset
+  %qkv = buffer.view %capture[%qkv_origin] : buffer -> view<[%capacity]x[%qkv_width]xbf16>
+  %alpha = buffer.view %capture[%alpha_origin] : buffer -> view<[%capacity]x[%heads]xf32>
+  %beta = buffer.view %capture[%beta_origin] : buffer -> view<[%capacity]x[%heads]xf32>
+  %convolved = buffer.alloca<global> align(256) %qkv_bytes : buffer
+  %inverse_norm = buffer.alloca<global> align(256) %norm_bytes : buffer
+  %history_offset, %state_stride = func.call pure @qwen_sparse.gdn_layout() : () -> (offset, offset)
+  %state_origin = index.scale %ordinal, %state_stride : index, offset -> offset
+  %history_origin = index.add %state_origin, %history_offset : offset
+  command.serial {
+    kernel.launch @gdn_convolve_commit(%replay, %rows, %history_origin, %qkv, %conv_weight, %state, %convolved, %inverse_norm) : (buffer, buffer, offset, view<[%capacity]x[%qkv_width]xbf16>, buffer, buffer, buffer, buffer)
+    kernel.launch @gdn_recur_commit(%replay, %rows, %state_origin, %convolved, %inverse_norm, %alpha, %beta, %a, %bias, %state) : (buffer, buffer, offset, buffer, buffer, view<[%capacity]x[%heads]xf32>, view<[%capacity]x[%heads]xf32>, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+// Layer zero belongs to the independent prefix weight domain when streaming.
+// Resident execution supplies its single domain for both operands.
+command.def public @flash_next_commit_state() launch(%parameters: buffer, %prefix_parameters: buffer, %capture: buffer, %replay: buffer, %rows: buffer, %state: buffer, %inputs: buffer) {
+  %capacity, %compact = func.call pure @flash_next_capture_shape() : () -> (index, i1)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %layer_count, %groups = func.call pure @qwen_sparse.layers() : () -> (index, index)
+  // Each GDN owns disjoint history and state planes. Overlap the
+  // three independent replays in a layer group, then reuse their
+  // convolution scratch. The layer-local recurrence follows its
+  // own convolution and publishes state without another readout.
+  scf.for %group = [%c0 to %groups step %c1] unroll {
+    command.concurrent {
+      scf.for %local = [%c0 to %c3 step %c1] unroll {
+        %layer = index.madd %group, %c4, %local : index
+        %ordinal = index.madd %group, %c3, %local : index
+        %first = index.cmp eq, %layer, %c0 : index
+        scf.if %first {
+          template.apply<@qwen_sparse.commit_gdn>(%layer, %ordinal, %prefix_parameters, %capture, %replay, %rows, %state) : (index, index, buffer, buffer, buffer, buffer, buffer)
+        } else {
+          template.apply<@qwen_sparse.commit_gdn>(%layer, %ordinal, %parameters, %capture, %replay, %rows, %state) : (index, index, buffer, buffer, buffer, buffer, buffer)
+        }
+      }
+    }
+  }
+  %hidden, %heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %ple_width = index.mul %hidden, %c4 : index
+  %transition, %ple_prefix, %qsa_prefix, %id_prefix, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
+  %ple_capture_origin = index.scale %capacity, %ple_prefix : index, offset -> offset
+  %id_capture_origin = index.scale %capacity, %id_prefix : index, offset -> offset
+  %ple = buffer.view %capture[%ple_capture_origin] : buffer -> view<[%capacity]x[%ple_width]xbf16>
+  %ids = buffer.view %capture[%id_capture_origin] : buffer -> view<[%capacity]xi32>
+  %token_history, %conv_history, %tail_base, %tail_stride, %coordinate_origin, %endpoint_bytes = func.call pure @qwen_sparse.endpoint() : () -> (offset, offset, offset, offset, offset, offset)
+  kernel.launch @flash_next_ple_publish_history_commit(%token_history, %replay, %rows, %ids, %state) : (offset, buffer, buffer, view<[%capacity]xi32>, buffer)
+  kernel.launch @flash_next_commit_ple_history(%conv_history, %replay, %rows, %ple, %state) : (offset, buffer, buffer, view<[%capacity]x[%ple_width]xbf16>, buffer)
+  %raw_stride = index.constant 256 : offset
+  %qsa_base = index.scale %capacity, %qsa_prefix : index, offset -> offset
+  %qsa_bytes = index.scale %capacity, %raw_stride : index, offset -> offset
+  %final_ordinal = index.sub %groups, %c1 : index
+  scf.for %ordinal = [%c0 to %groups step %c1] unroll {
+    %raw_relative = index.scale %ordinal, %qsa_bytes : index, offset -> offset
+    %raw_origin = index.add %qsa_base, %raw_relative : offset
+    %raw = buffer.view %capture[%raw_origin] : buffer -> view<[%capacity]x128xbf16>
+    %tail_relative = index.scale %ordinal, %tail_stride : index, offset -> offset
+    %tail_origin = index.add %tail_base, %tail_relative : offset
+    %final = index.cmp eq, %ordinal, %final_ordinal : index
+    scf.if %final {
+      %source_capacity = config.get @flash_next.token_count : index
+      kernel.launch @qsa_publish_coordinates_commit(%source_capacity, %source_capacity, %coordinate_origin, %inputs, %replay, %tail_origin, %replay, %rows, %raw, %state) : (index, index, offset, buffer, buffer, offset, buffer, buffer, view<[%capacity]x128xbf16>, buffer)
+    } else {
+      kernel.launch @qsa_publish_tail_commit(%tail_origin, %replay, %rows, %raw, %state) : (offset, buffer, buffer, view<[%capacity]x128xbf16>, buffer)
+    }
+  }
+  command.return
+}

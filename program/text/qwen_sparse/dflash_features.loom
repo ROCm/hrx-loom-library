@@ -1,0 +1,100 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Features share the target workspace across verify and warm. Preserve the
+// original packed row indices when verification accepts only a span prefix.
+template.decl pure @qwen_sparse.uses_dflash() -> (i1)
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
+template.decl pure @dflash.features() -> (index, index, i1)
+
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @qwen_sparse.feature_origin(%capacity: index) -> (offset)
+
+template.decl @qwen_sparse.decode.tap(%tokens: index, %boundary: index, %epoch: buffer, %workspace: buffer, %streams: buffer, %mixed: buffer)
+
+template.def<@qwen_sparse.decode.tap> @qwen_sparse_draft_tap(%tokens: index, %boundary: index, %epoch: buffer, %workspace: buffer, %streams: buffer, %mixed: buffer) {
+  %dflash = template.apply<@qwen_sparse.uses_dflash>() pure : () -> (i1)
+  %width = config.get @flash_next.verification_width : index
+  %c0 = index.constant 0 : index
+  %verifying = index.cmp ne, %width, %c0 : index
+  %enabled = scalar.andi %dflash, %verifying : i1
+  scf.if %enabled {
+    %first, %step, %mean = template.apply<@dflash.features>() pure : () -> (index, index, i1)
+    %c5 = index.constant 5 : index
+    %end = index.madd %c5, %step, %first : index
+    %begin = index.cmp uge, %boundary, %first : index
+    %before_end = index.cmp ult, %boundary, %end : index
+    %in_range = scalar.andi %begin, %before_end : i1
+    scf.if %in_range {
+      %distance = index.sub %boundary, %first : index
+      %remainder = index.rem %distance, %step : index
+      %selected = index.cmp eq, %remainder, %c0 : index
+      scf.if %selected {
+        %tap = index.div %distance, %step : index
+        %source = scf.select %mean, %streams, %mixed : buffer
+        %capacity = config.get @qwen38.packet_capacity : index
+        %origin = func.call pure @qwen_sparse.feature_origin(%capacity) : (index) -> (offset)
+        kernel.launch @dflash_tap[%tokens](%epoch, %source, %tap, %origin, %workspace) : [index](buffer, buffer, index, offset, buffer)
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def @dflash_tap(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 64 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%tokens, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %source: buffer, %tap_arg: index, %origin: offset, %workspace: buffer) {
+  %tap = index.assume %tap_arg [range(%tap_arg, 0, 4)] : index
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %thread = kernel.workitem.id<x> : index
+  %capacity = config.get @qwen38.packet_capacity : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %origin_offset = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %threads = index.constant 64 : index
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %first, %step, %mean = template.apply<@dflash.features>() pure : () -> (index, index, i1)
+  %packets = index.div %hidden, %c8 : index
+  %destination = buffer.view %workspace[%origin] : buffer -> view<[%live]x5x[%packets]x8xbf16>
+  scf.for %row = [%worker to %live step %workers] {
+    scf.for %packet = [%thread to %packets step %threads] {
+      %value = scf.if %mean -> (vector<8xbf16>) {
+        %streams = buffer.view %source[%origin_offset] : buffer -> view<[%live]x4x[%packets]x8xbf16>
+        %initial = vector.splatf 0.0 : vector<8xf32>
+        %sum = scf.for %stream = [%c0 to %c4 step %c1](%partial = %initial : vector<8xf32>) -> (vector<8xf32>) unroll {
+          %elements = vector.load %streams[%row, %stream, %packet, 0] : view<[%live]x4x[%packets]x8xbf16> -> vector<8xbf16>
+          %wide = vector.extf %elements : vector<8xbf16> to vector<8xf32>
+          %next = vector.addf %partial, %wide : vector<8xf32>
+          scf.yield %next : vector<8xf32>
+        }
+        %quarter = vector.splatf 0.25 : vector<8xf32>
+        %scaled = vector.mulf %sum, %quarter : vector<8xf32>
+        %result = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+        scf.yield %result : vector<8xbf16>
+      } else {
+        %mixed = buffer.view %source[%origin_offset] : buffer -> view<[%live]x[%packets]x8xbf16>
+        %packet_value = vector.load %mixed[%row, %packet, 0] : view<[%live]x[%packets]x8xbf16> -> vector<8xbf16>
+        scf.yield %packet_value : vector<8xbf16>
+      }
+      vector.store %value, %destination[%row, %tap, %packet, 0] : vector<8xbf16>, view<[%live]x5x[%packets]x8xbf16>
+    }
+  }
+  kernel.return
+}

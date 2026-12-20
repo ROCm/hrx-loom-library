@@ -37,3 +37,12 @@ Consumers wait for all fills and publication. A failed cohort retires accepted
 transfers before the next begin, skips publication for incomplete fills, and
 never consumes them. The directory provides neither transfer fences nor an
 independent lifetime for payload storage.
+
+## File-backed rows
+
+[`file_rows.loom`](file_rows.loom) supplies a packed layout, slot mappings,
+and HAL indirect read records for tables of fixed-size rows. File bindings
+name execution-local windows. Consecutive windows can refer to different
+ranges of the same file or to separate files. A single global row ordinal
+keys the directory across all windows. Keep the same table while reusing
+the directory. The consumer owns the row encoding.

@@ -1,0 +1,96 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// A cohort of immutable, equally sized rows. Cache identity is the global
+// row ordinal even when consecutive ranges live in different file windows.
+// The caller keeps the same table across cohorts, zeroes the header and
+// directory once, and joins the HAL read before publishing or consuming.
+
+func.decl @cohort_cache_reserve(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %row_word: i32) -> (index, i1)
+
+func.decl @cohort_cache_publish(%capacity: index, %tags: view<[%capacity]xi64>, %slot: index)
+
+// Append to an existing device allocation. The two header words hold
+// the live request count and generation. Each request may spill one row.
+func.def public pure inline @file_rows_layout(%prefix_bytes: offset, %requests: index, %capacity: index, %row_bytes: offset) -> (offset, offset, offset, offset, offset) {
+  %header_bytes = index.constant 16 : offset
+  %tag_bytes = index.constant 8 : offset
+  %directory_bytes = index.scale %capacity, %tag_bytes : index, offset -> offset
+  %slots = index.add %capacity, %requests : index
+  %payload_bytes = index.scale %slots, %row_bytes : index, offset -> offset
+  %word_bytes = index.constant 4 : offset
+  %mapping_bytes = index.scale %requests, %word_bytes : index, offset -> offset
+  %total, %prefix, %header, %directory, %payload, %mapping = buffer.pack [align(256) %prefix_bytes, align(256) %header_bytes, align(256) %directory_bytes, align(256) %payload_bytes, align(256) %mapping_bytes] : offset
+  func.return %total, %header, %directory, %payload, %mapping : offset, offset, offset, offset, offset
+}
+
+// HAL consumes a live count and one 64-byte indirect file record per row.
+func.def public pure inline @file_rows_request_layout(%requests: index) -> (offset, offset) {
+  %word = index.constant 8 : offset
+  %stride = index.constant 64 : offset
+  %bytes = index.scale %requests, %stride : index, offset -> offset
+  %total, %count, %records = buffer.pack [align(64) %word, align(64) %bytes] : offset
+  func.return %total, %records : offset, offset
+}
+
+// A zero window height uses a single binding. Otherwise window i begins
+// at global row i * window_rows. The last window can be shorter. File and
+// destination offsets fit in 48 bits, binding indices in 16 bits.
+func.def public pure inline @file_row_address(%key: i32, %window_rows: i32, %row_bytes: i64) -> (i64) {
+  %c0 = scalar.constant 0 : i32
+  %single = scalar.cmpi eq, %window_rows, %c0 : i32
+  %binding, %local = scf.if %single -> (i32, i32) {
+    scf.yield %c0, %key : i32, i32
+  } else {
+    %ordinal = scalar.divui %key, %window_rows : i32
+    %relative = scalar.remui %key, %window_rows : i32
+    scf.yield %ordinal, %relative : i32, i32
+  }
+  %file = scalar.extui %binding : i32 to i64
+  %shift = scalar.constant 48 : i64
+  %high = scalar.shli %file, %shift : i64
+  %row = scalar.extui %local : i32 to i64
+  %position = scalar.muli %row, %row_bytes : i64
+  %address = scalar.ori %high, %position : i64
+  func.return %address : i64
+}
+
+// Run once per request. An exhausted set spills into capacity + request.
+// The low 31 bits of the mapping name that slot or a shared resident row.
+// Only its unique fill owner sets the high bit and requests a transfer.
+func.def public inline @file_row_reserve(%capacity: index, %ways: index, %tags: view<[%capacity]xi64>, %generation: i64, %request: index, %key: i32, %window_rows: i32, %row_bytes: i64) -> (i32, i64, i64, i64) {
+  %selected, %read = func.call @cohort_cache_reserve(%capacity, %ways, %tags, %generation, %key) : (index, index, view<[%capacity]xi64>, i64, i32) -> (index, i1)
+  %resident = index.cmp ult, %selected, %capacity : index
+  %spill = index.add %capacity, %request : index
+  %slot = scf.select %resident, %selected, %spill : index
+  %id = index.cast %slot : index to i32
+  %c0 = scalar.constant 0 : i32
+  %fill_bit = scalar.constant -2147483648 : i32
+  %owner = scf.select %read, %fill_bit, %c0 : i32
+  %entry = scalar.ori %id, %owner : i32
+  %file = func.call pure @file_row_address(%key, %window_rows, %row_bytes) : (i32, i32, i64) -> (i64)
+  %slot_wide = index.cast %slot : index to i64
+  %destination = scalar.muli %slot_wide, %row_bytes : i64
+  %c0_i64 = scalar.constant 0 : i64
+  %length = scf.select %read, %row_bytes, %c0_i64 : i64
+  func.return %entry, %file, %destination, %length : i32, i64, i64, i64
+}
+
+func.def public pure inline @file_row_slot(%entry: i32) -> (index) {
+  %mask = scalar.constant 2147483647 : i32
+  %id = scalar.andi %entry, %mask : i32
+  %slot = index.cast %id : i32 to index
+  func.return %slot : index
+}
+
+func.def public inline @file_row_publish(%capacity: index, %tags: view<[%capacity]xi64>, %entry: i32) {
+  %c0 = scalar.constant 0 : i32
+  %owner = scalar.cmpi slt, %entry, %c0 : i32
+  %slot = func.call pure @file_row_slot(%entry) : (i32) -> (index)
+  %resident = index.cmp ult, %slot, %capacity : index
+  %publish = scalar.andi %owner, %resident : i1
+  scf.if %publish {
+    func.call @cohort_cache_publish(%capacity, %tags, %slot) : (index, view<[%capacity]xi64>, index)
+  }
+  func.return
+}

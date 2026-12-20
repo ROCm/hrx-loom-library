@@ -185,7 +185,10 @@ rows and staged inputs across columns; returned fragments can feed fused
 operations before publication.
 
 Raw interleaved records and prepared four-channel scale/code planes share the
-same contraction. A byte origin and physical row stride select a submatrix of
+same contraction. The BF16 path also accepts consecutive panels within a
+row. Each panel stores its F16 scales followed by the corresponding 32-code
+blocks. One block per panel gives the original GGML layout. A byte origin
+and physical row stride select a submatrix of
 a larger weight bank without copying it. Stream-major weight rows can supply
 multiple feature panels to each wave for fused epilogues. These fragments use
 the RDNA wave32 layout; a CDNA/wave64 contraction is a different implementation,

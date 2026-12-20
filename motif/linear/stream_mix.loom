@@ -1,0 +1,310 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+func.decl pure @tensor_matrix_wave32_row(%operand_width: index, %half: index, %element: index) -> (index)
+
+func.decl @ggml_q8_0_load_block(%input: buffer, %scale_origin: offset, %code_origin: offset) -> (vector<32xi8>, f32)
+
+// The 24 KiB operand store is reused by the bounded gate transpose after the
+// last K32 stage. Each logical row consists of four XOR-permuted 16-byte chunks.
+func.def inline @stream_mix_stage_store(%stage: buffer, %row: index, %chunk: index, %values: vector<8xi16>) {
+  %origin = index.constant 0 : offset
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %local = buffer.assume.memory_space<workgroup> %stage : buffer
+  %view = buffer.view %local[%origin] : buffer -> view<384x32xi16>
+  %row_pair = index.shrui %row, %c1 : index
+  %rotation = index.andi %row_pair, %c3 : index
+  %physical = index.xori %chunk, %rotation : index
+  %column = index.mul %physical, %c8 : index
+  vector.store %values, %view[%row, %column] : vector<8xi16>, view<384x32xi16>
+  func.return
+}
+
+// Issue only the K chunks owned by this half-wave. The XOR permutation
+// is shared by all aligned 16-row blocks.
+func.def inline @stream_mix_stage_fragment(%operand_width: index, %stage: buffer, %block_row: index, %lane: index, %first_chunk: index) -> (vector<[%operand_width]xi16>) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %local = buffer.assume.memory_space<workgroup> %stage : buffer
+  %view = buffer.view %local[%origin] : buffer -> view<384x32xi16>
+  %row = index.add %block_row, %lane : index
+  %row_pair = index.shrui %lane, %c1 : index
+  %rotation = index.andi %row_pair, %c3 : index
+  %full_lane = kernel.subgroup.lane.id : index
+  %half = index.div %full_lane, %c16 : index
+  %compact = index.cmp eq, %operand_width, %c8 : index
+  %start = scf.select %compact, %half, %c0 : index
+  %chunk = index.add %first_chunk, %start : index
+  %physical = index.xori %chunk, %rotation : index
+  %column = index.mul %physical, %c8 : index
+  %first = vector.load %view[%row, %column] : view<384x32xi16> -> vector<8xi16>
+  %result = scf.if %compact -> (vector<[%operand_width]xi16>) {
+    %packet = vector.refine %first : vector<8xi16> -> vector<[%operand_width]xi16>
+    scf.yield %packet : vector<[%operand_width]xi16>
+  } else {
+    %other = index.xori %physical, %c1 : index
+    %other_column = index.mul %other, %c8 : index
+    %second = vector.load %view[%row, %other_column] : view<384x32xi16> -> vector<8xi16>
+    %both = vector.concat<0> %first, %second : vector<8xi16>, vector<8xi16> -> vector<16xi16>
+    %packet = vector.refine %both : vector<16xi16> -> vector<[%operand_width]xi16>
+    scf.yield %packet : vector<[%operand_width]xi16>
+  }
+  func.return %result : vector<[%operand_width]xi16>
+}
+
+// Whole-block producers share 256 original weight rows across 128 tokens.
+// Both panel formats feed F32 accumulators, preserving the per-output
+// K32 visitation order while sharing decoded coefficients across the tile.
+func.def inline @stream_mix_wide_contract(%q8: i1, %hidden: index, %rank: index, %capacity: index, %first: index, %end: index, %channel_base: index, %input: buffer, %weight: buffer, %stage: buffer) -> (vector<16x8xf32>) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %origin = index.constant 0 : offset
+  %block_bytes = index.constant 34 : offset
+  %scale_bytes = index.constant 2 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %workitem = kernel.workitem.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %sub_lane = index.rem %lane, %c16 : index
+  %wave_column_group = index.rem %wave, %c4 : index
+  %wave_row_group = index.div %wave, %c4 : index
+  %wave_column = index.mul %wave_column_group, %c64 : index
+  %wave_row = index.mul %wave_row_group, %c64 : index
+  %producer_group = index.div %workitem, %c64 : index
+  %producer_within = index.rem %workitem, %c64 : index
+  %producer_stream = index.div %producer_within, %c16 : index
+  %producer_feature_lane = index.rem %producer_within, %c16 : index
+  %producer_feature = index.madd %producer_group, %c16, %producer_feature_lane : index
+  %feature = index.add %channel_base, %producer_feature : index
+  %weight_row = index.madd %producer_stream, %hidden, %feature : index
+  %channels = index.mul %hidden, %c4 : index
+  %blocks = index.div %rank, %c32 : index
+  %weight_row_bytes = index.scale %blocks, %block_bytes : index, offset -> offset
+  %weight_origin = index.scale %weight_row, %weight_row_bytes : index, offset -> offset
+  %input_local_row = index.div %workitem, %c2 : index
+  %input_half = index.rem %workitem, %c2 : index
+  %input_half_column = index.mul %input_half, %c16 : index
+  %input_first_chunk = index.mul %input_half, %c2 : index
+  %input_row = index.add %first, %input_local_row : index
+  %input_live = index.cmp ult, %input_row, %end : index
+  %safe_input_row = scf.select %input_live, %input_row, %c0 : index
+  %input_view = buffer.view %input[%origin] : buffer -> view<[%capacity]x[%rank]xbf16>
+  %initial = vector.splatf 0.0 : vector<16x8xf32>
+  %tile = scf.for %block = [%c0 to %blocks step %c1](%accumulators = %initial : vector<16x8xf32>) -> (vector<16x8xf32>) pipeline(%c2) {
+    %weight_bits = scf.if %q8 -> (vector<32xi16>) {
+      %block_delta = index.scale %block, %block_bytes : index, offset -> offset
+      %scale_origin = index.add %weight_origin, %block_delta : offset
+      %codes_origin = index.add %scale_origin, %scale_bytes : offset
+      %codes, %scale = func.call @ggml_q8_0_load_block(%weight, %scale_origin, %codes_origin) : (buffer, offset, offset) -> (vector<32xi8>, f32)
+      %half_scale = scalar.fptrunc %scale : f32 to f16
+      %half_codes = vector.sitofp %codes : vector<32xi8> to vector<32xf16>
+      %weight_scales = vector.splat %half_scale : vector<32xf16>
+      %decoded_weights = vector.mulf %half_codes, %weight_scales : vector<32xf16>
+      %bits = vector.bitcast %decoded_weights : vector<32xf16> to vector<32xi16>
+      scf.yield %bits : vector<32xi16>
+    } else {
+      %view = buffer.view %weight[%origin] : buffer -> view<[%channels]x[%rank]xbf16>
+      %column = index.mul %block, %c32 : index
+      %coefficients = vector.load %view[%weight_row, %column] : view<[%channels]x[%rank]xbf16> -> vector<32xbf16>
+      %bits = vector.bitcast %coefficients : vector<32xbf16> to vector<32xi16>
+      scf.yield %bits : vector<32xi16>
+    }
+    %weight_chunks = vector.bitcast %weight_bits : vector<32xi16> to vector<4x8xi16>
+    scf.for %chunk = [%c0 to %c4 step %c1] unroll schedule(linear) {
+      %values = vector.extract %weight_chunks[%chunk] : vector<4x8xi16> -> vector<8xi16>
+      func.call @stream_mix_stage_store(%stage, %workitem, %chunk, %values) : (buffer, index, index, vector<8xi16>)
+    }
+    %input_k = index.madd %block, %c32, %input_half_column : index
+    %loaded = vector.load %input_view[%safe_input_row, %input_k] : view<[%capacity]x[%rank]xbf16> -> vector<16xbf16>
+    %mask = vector.splat %input_live : vector<16xi1>
+    %inactive = vector.splatf 0.0 : vector<16xbf16>
+    %selected = vector.select %mask, %loaded, %inactive : vector<16xbf16>
+    %input_bits = scf.if %q8 -> (vector<16xi16>) {
+      %input_wide = vector.extf %selected : vector<16xbf16> to vector<16xf32>
+      %input_half_values = vector.fptrunc %input_wide : vector<16xf32> to vector<16xf16>
+      %bits = vector.bitcast %input_half_values : vector<16xf16> to vector<16xi16>
+      scf.yield %bits : vector<16xi16>
+    } else {
+      %bits = vector.bitcast %selected : vector<16xbf16> to vector<16xi16>
+      scf.yield %bits : vector<16xi16>
+    }
+    %stage_row = index.add %input_local_row, %c256 : index
+    %input_chunks = vector.bitcast %input_bits : vector<16xi16> to vector<2x8xi16>
+    scf.for %chunk = [%c0 to %c2 step %c1] unroll schedule(linear) {
+      %logical = index.add %input_first_chunk, %chunk : index
+      %values = vector.extract %input_chunks[%chunk] : vector<2x8xi16> -> vector<8xi16>
+      func.call @stream_mix_stage_store(%stage, %stage_row, %logical, %values) : (buffer, index, index, vector<8xi16>)
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    // Finish one K16 plane across all independent outputs before loading
+    // the next. Each dot retains its order, while the two operand planes
+    // no longer need to remain live together across all sixteen fragments.
+    %next_tile = scf.for %half_block = [%c0 to %c2 step %c1](%current_tile = %accumulators : vector<16x8xf32>) -> (vector<16x8xf32>) unroll schedule(linear) {
+      %first_chunk = index.mul %half_block, %c2 : index
+      %half_tile = scf.for %ordinal = [%c0 to %c16 step %c1](%partial = %current_tile : vector<16x8xf32>) -> (vector<16x8xf32>) unroll schedule(linear) {
+        %row_fragment = index.div %ordinal, %c4 : index
+        %column_fragment = index.rem %ordinal, %c4 : index
+        %local_row = index.madd %row_fragment, %c16, %wave_row : index
+        %local_column = index.madd %column_fragment, %c16, %wave_column : index
+        %input_block_row = index.add %local_row, %c256 : index
+        %lhs_bits = func.call @stream_mix_stage_fragment(%operand_width, %stage, %input_block_row, %sub_lane, %first_chunk) : (index, buffer, index, index, index) -> (vector<[%operand_width]xi16>)
+        %rhs_bits = func.call @stream_mix_stage_fragment(%operand_width, %stage, %local_column, %sub_lane, %first_chunk) : (index, buffer, index, index, index) -> (vector<[%operand_width]xi16>)
+        %accumulator = vector.extract %partial[%ordinal] : vector<16x8xf32> -> vector<8xf32>
+        %fragment = vector.fragment<init> %accumulator shape [%c16, %c16] : vector<8xf32>
+        %updated = scf.if %q8 -> (vector<8xf32>) {
+          %lhs_values = vector.bitcast %lhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xf16>
+          %rhs_values = vector.bitcast %rhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xf16>
+          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<[%operand_width]xf16>
+          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<[%operand_width]xf16>
+          %result = vector.mma %lhs, %rhs, %fragment : vector<[%operand_width]xf16>, vector<[%operand_width]xf16>, vector<8xf32>
+          scf.yield %result : vector<8xf32>
+        } else {
+          %lhs_values = vector.bitcast %lhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xbf16>
+          %rhs_values = vector.bitcast %rhs_bits : vector<[%operand_width]xi16> to vector<[%operand_width]xbf16>
+          %lhs = vector.fragment<lhs> %lhs_values shape [%c16, %c16] : vector<[%operand_width]xbf16>
+          %rhs = vector.fragment<rhs> %rhs_values shape [%c16, %c16] : vector<[%operand_width]xbf16>
+          %result = vector.mma %lhs, %rhs, %fragment : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
+          scf.yield %result : vector<8xf32>
+        }
+        %next = vector.insert %updated into %partial[%ordinal] : vector<8xf32>, vector<16x8xf32>
+        scf.yield %next : vector<16x8xf32>
+      }
+      scf.yield %half_tile : vector<16x8xf32>
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next_tile : vector<16x8xf32>
+  }
+  func.return %tile : vector<16x8xf32>
+}
+
+// Mix four normalized BF16 streams with gates from the low-rank input.
+// Weights store [stream, feature, rank] in row-major order. A 256-thread
+// wave32 group owns 64 features in x and strides over 128-row tiles in y.
+// Hidden and rank are multiples of 64 and 32 respectively. Only [0, end)
+// of the capacity rows are live. Output is [token, feature] in BF16.
+//
+// Specialize q8 at the call site. Q8_0 panels use F16 operands and
+// allow a reciprocal approximation. Native BF16 keeps both original
+// operands and uses F32 division for the sigmoid.
+func.def public inline @linear_stream_mix128(%q8: i1, %capacity: index, %end: index, %hidden: index, %rank: index, %normalized_arg: buffer, %input_arg: buffer, %weight_arg: buffer, %output_arg: buffer) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %normalized, %input, %weight, %output = buffer.assume.noalias %normalized_arg, %input_arg, %weight_arg, %output_arg : buffer, buffer, buffer, buffer
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %worker = kernel.workgroup.id<y> : index
+  %workers = kernel.workgroup.count<y> : index
+  %begin = index.mul %worker, %c128 : index
+  %step = index.mul %workers, %c128 : index
+  // Every gate transpose retires its readers before the next matrix panel.
+  scf.for %first = [%begin to %end step %step] {
+    %group = kernel.workgroup.id<x> : index
+    %channel_base = index.mul %group, %c64 : index
+    %stage_bytes = index.constant 24576 : offset
+    %stage = buffer.alloca<workgroup> align(16) %stage_bytes : buffer
+    %tile = func.call @stream_mix_wide_contract(%q8, %hidden, %rank, %capacity, %first, %end, %channel_base, %input, %weight, %stage) : (i1, index, index, index, index, index, index, buffer, buffer, buffer) -> (vector<16x8xf32>)
+    %gates = buffer.view %stage[%origin] : buffer -> view<4x16x65xf32>
+    %normalized_view = buffer.view %normalized[%origin] : buffer -> view<[%capacity]x4x[%hidden]xbf16>
+    %output_view = buffer.view %output[%origin] : buffer -> view<[%capacity]x[%hidden]xbf16>
+    %workitem = kernel.workitem.id<x> : index
+    %wave = kernel.subgroup.id : index
+    %lane = kernel.subgroup.lane.id : index
+    %wave_column_group = index.rem %wave, %c4 : index
+    %wave_row_group = index.div %wave, %c4 : index
+    %lane_column = index.rem %lane, %c16 : index
+    %lane_row = index.div %lane, %c16 : index
+    %gate_feature = index.madd %wave_column_group, %c16, %lane_column : index
+    %local_token = index.div %workitem, %c16 : index
+    %feature_group = index.rem %workitem, %c16 : index
+    %local_feature = index.mul %feature_group, %c4 : index
+    %feature = index.add %channel_base, %local_feature : index
+    %c0_4xf32 = vector.splatf 0.0 : vector<4xf32>
+    %c1_4xf32 = vector.splatf 1.0 : vector<4xf32>
+    %quarter = vector.splatf 0.25 : vector<4xf32>
+    scf.for %row_fragment = [%c0 to %c4 step %c1] unroll schedule(linear) {
+      scf.for %row_group = [%c0 to %c2 step %c1] unroll schedule(linear) {
+        %owns_gates = index.cmp eq, %wave_row_group, %row_group : index
+        scf.if %owns_gates {
+          scf.for %stream = [%c0 to %c4 step %c1] unroll schedule(linear) {
+            %ordinal = index.madd %row_fragment, %c4, %stream : index
+            %dots = vector.extract %tile[%ordinal] : vector<16x8xf32> -> vector<8xf32>
+            scf.for %element = [%c0 to %c8 step %c1] unroll schedule(linear) {
+              %gate_token = func.call pure @tensor_matrix_wave32_row(%operand_width, %lane_row, %element) : (index, index, index) -> (index)
+              %value = vector.extract %dots[%element] : vector<8xf32> -> f32
+              view.store %value, %gates[%stream, %gate_token, %gate_feature] : f32, view<4x16x65xf32>
+            }
+          }
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+        %group_token = index.mul %row_group, %c64 : index
+        %fragment_token = index.madd %row_fragment, %c16, %group_token : index
+        %within = index.add %fragment_token, %local_token : index
+        %token = index.add %first, %within : index
+        %live = index.cmp ult, %token, %end : index
+        scf.if %live {
+          %empty = vector.splatf 0.0 : vector<4x4xf32>
+          %terms = scf.for %stream = [%c0 to %c4 step %c1](%partial = %empty : vector<4x4xf32>) -> (vector<4x4xf32>) unroll schedule(linear) {
+            %dot = vector.load %gates[%stream, %local_token, %local_feature] : view<4x16x65xf32> -> vector<4xf32>
+            %negative = vector.negf %dot : vector<4xf32>
+            %exponential = vector.expf<afn> %negative : vector<4xf32>
+            %denominator = vector.addf %c1_4xf32, %exponential : vector<4xf32>
+            %gate = scf.if %q8 -> (vector<4xf32>) {
+              %value = vector.divf<arcp> %c1_4xf32, %denominator : vector<4xf32>
+              scf.yield %value : vector<4xf32>
+            } else {
+              %value = vector.divf %c1_4xf32, %denominator : vector<4xf32>
+              scf.yield %value : vector<4xf32>
+            }
+            %packed = vector.load %normalized_view[%token, %stream, %feature] : view<[%capacity]x4x[%hidden]xbf16> -> vector<4xbf16>
+            %values = vector.extf %packed : vector<4xbf16> to vector<4xf32>
+            %weighted = vector.mulf %gate, %values : vector<4xf32>
+            %next = vector.insert %weighted into %partial[%stream] : vector<4xf32>, vector<4x4xf32>
+            scf.yield %next : vector<4x4xf32>
+          }
+          // Native packets reduce adjacent streams in pairs. The packed
+          // schedule retains its original left-to-right accumulation.
+          %s0 = vector.extract %terms[0] : vector<4x4xf32> -> vector<4xf32>
+          %s1 = vector.extract %terms[1] : vector<4x4xf32> -> vector<4xf32>
+          %s2 = vector.extract %terms[2] : vector<4x4xf32> -> vector<4xf32>
+          %s3 = vector.extract %terms[3] : vector<4x4xf32> -> vector<4xf32>
+          %first_term = vector.addf %c0_4xf32, %s0 : vector<4xf32>
+          %left = vector.addf %first_term, %s1 : vector<4xf32>
+          %sum = scf.if %q8 -> (vector<4xf32>) {
+            %third = vector.addf %left, %s2 : vector<4xf32>
+            %total = vector.addf %third, %s3 : vector<4xf32>
+            scf.yield %total : vector<4xf32>
+          } else {
+            %right = vector.addf %s2, %s3 : vector<4xf32>
+            %total = vector.addf %left, %right : vector<4xf32>
+            scf.yield %total : vector<4xf32>
+          }
+          %averaged = vector.mulf %sum, %quarter : vector<4xf32>
+          %packed = vector.fptrunc %averaged : vector<4xf32> to vector<4xbf16>
+          vector.store %packed, %output_view[%token, %feature] : vector<4xbf16>, view<[%capacity]x[%hidden]xbf16>
+        }
+        kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      }
+    }
+  }
+  func.return
+}

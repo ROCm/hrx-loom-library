@@ -57,10 +57,9 @@ kernel.def export("qwen38_gdn_conv_verify_spans") @qwen38_gdn_conv_verify_spans(
   kernel.return
 }
 
-// Each capture plane retains the target stage's packed token capacity.
-// Speculative transitions keep their original token offsets when acceptance
-// compacts replay descriptors. Known spans remain untouched and are not replayed.
-// Width selects the work per speculative span; capacity sets plane origins.
+// Prediction slots bound the transition planes independently of prefill.
+// The launch covers the longest proposal. Copy only the live span so
+// a shorter proposal cannot touch its neighbor or the end of a plane.
 kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_capacity: index, %verification_width: index) {
   %spans = index.assume %span_capacity [range(%span_capacity, 0, 2147483647)] : index
   %width = index.assume %verification_width [range(%verification_width, 1, 8)] : index
@@ -79,22 +78,29 @@ kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_ca
     %speculative = func.call @qwen38_span_speculative(%epoch, %span) : (buffer, index) -> (i1)
     scf.if %speculative {
       %control, %begin, %row = func.call @qwen38_span_binding(%epoch, %span) : (buffer, index) -> (offset, index, index)
+      %record = buffer.view %epoch[%control] : buffer -> view<6xi32>
+      %length_word = view.load %record[0] : view<6xi32> -> i32
+      %selection_word = view.load %record[5] : view<6xi32> -> i32
+      %length_value = index.cast %length_word : i32 to index
+      %length = index.assume %length_value [range(%length_value, 1, %width)] : index
+      %first = index.cast %selection_word : i32 to index
       %tile = kernel.workgroup.id<x> : index
       %thread = kernel.workitem.id<x> : index
       %c4 = index.constant 4 : index
       %tiles_per_row = index.constant 10 : index
-      %qkv_tiles = index.mul %width, %tiles_per_row : index
+      %qkv_tiles = index.mul %length, %tiles_per_row : index
       %threads = index.constant 256 : index
       %qkv_row_bytes = index.constant 40960 : offset
       %gate_row_bytes = index.constant 192 : offset
       %qkv_channels = index.constant 10240 : index
       %gate_channels = index.constant 48 : index
-      %qkv_elements = index.mul %width, %qkv_channels : index
-      %gate_elements = index.mul %width, %gate_channels : index
+      %qkv_elements = index.mul %length, %qkv_channels : index
+      %gate_elements = index.mul %length, %gate_channels : index
       %is_qkv = index.cmp ult, %tile, %qkv_tiles : index
       scf.if %is_qkv {
         %source_origin = index.scale %begin, %qkv_row_bytes : index, offset -> offset
-        %target_origin = index.add %layer_origin, %source_origin : offset
+        %destination = index.scale %first, %qkv_row_bytes : index, offset -> offset
+        %target_origin = index.add %layer_origin, %destination : offset
         %input = buffer.view %qkv[%source_origin] : buffer -> view<[%qkv_elements]xf32>
         %output = buffer.view %capture[%target_origin] : buffer -> view<[%qkv_elements]xf32>
         %tile_begin = index.mul %tile, %threads : index
@@ -104,10 +110,13 @@ kernel.def export("qwen38_gdn_capture_spans") @qwen38_gdn_capture_spans(%span_ca
         vector.store %value, %output[%element] : vector<4xf32>, view<[%qkv_elements]xf32>
       } else {
         %packets = index.div %gate_elements, %c4 : index
-        %active_packet = index.cmp ult, %thread, %packets : index
+        %gate_tile = index.cmp eq, %tile, %qkv_tiles : index
+        %in_bounds = index.cmp ult, %thread, %packets : index
+        %active_packet = scalar.andi %gate_tile, %in_bounds : i1
         scf.if %active_packet {
           %source_origin = index.scale %begin, %gate_row_bytes : index, offset -> offset
-          %target_origin = index.add %layer_origin, %source_origin : offset
+          %destination = index.scale %first, %gate_row_bytes : index, offset -> offset
+          %target_origin = index.add %layer_origin, %destination : offset
           %alpha_offset = index.scale %token_capacity, %qkv_row_bytes : index, offset -> offset
           %gate_bytes = index.scale %token_capacity, %gate_row_bytes : index, offset -> offset
           %beta_offset = index.add %alpha_offset, %gate_bytes : offset

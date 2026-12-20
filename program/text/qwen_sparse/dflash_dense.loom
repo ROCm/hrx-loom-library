@@ -1,0 +1,156 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Weight precision of the proposal network alone. Codebooks, norms
+// and convolution bases remain BF16 in either mode.
+config.def @dflash.linear.q8 = false : i1
+
+// The live descriptor prefix can be shorter than a matrix tile. Reuse the
+// last live row for the unused lanes and predicate only publication. Both
+// operands meet at the native BF16 multiply with F32 accumulation.
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+func.decl pure @tensor_matrix_wave32_row(%operand_width: index, %half: index, %element: index) -> (index)
+
+func.decl pure @qwen38_row_workers(%capacity: index, %groups_per_row: index, %units: index) -> (index)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl @linear_bf16_stripe(%weight: buffer, %row: index, %width: index, %column: index) -> (view<256xbf16>, index)
+
+kernel.def @dflash_linear(%active: index, %outputs: index) requires [#target.subgroup.size<32>] {
+  %c1 = index.constant 1 : index
+  %tile = index.constant 16 : index
+  %q8 = config.get @dflash.linear.q8 : i1
+  %single = index.constant 32 : index
+  %cooperative = index.constant 256 : index
+  %threads = scf.select %q8, %cooperative, %single : index
+  %tail = index.constant 15 : index
+  %padded = index.add %active, %tail : index
+  %rows = index.div %padded, %tile : index
+  %columns = index.div %outputs, %tile : index
+  %tiles = index.mul %rows, %columns : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @qwen38_row_workers(%tiles, %c1, %units) : (index, index, index) -> (index)
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %inputs_arg: index, %outputs_arg: index, %packed: i1, %epoch: buffer, %origin: offset, %input: buffer, %weight: buffer, %output: buffer) {
+  %operand_width = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %inputs = index.assume %inputs_arg [range(%inputs_arg, 256, 32768), multiple_of(%inputs_arg, 256)] : index
+  %outputs = index.assume %outputs_arg [range(%outputs_arg, 64, 32768), multiple_of(%outputs_arg, 64)] : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %lane = kernel.subgroup.lane.id : index
+  %c0_offset = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %tile = index.constant 16 : index
+  %lane_column = index.rem %lane, %tile : index
+  %lane_row = index.div %lane, %tile : index
+  %half_step = index.sub %tile, %operand_width : index
+  %half_base = index.mul %half_step, %lane_row : index
+  %tail = index.constant 15 : index
+  %padded = index.add %live, %tail : index
+  %rows = index.div %padded, %tile : index
+  %columns = index.div %outputs, %tile : index
+  %tiles = index.mul %rows, %columns : index
+  %packets = index.div %inputs, %tile : index
+  %destination = buffer.view %output[%c0_offset] : buffer -> view<[%live]x[%outputs]xf32>
+  // Matrix K is divisible by 256. The eight compact contributors
+  // reduce equal contiguous ranges, each with an integral K32 tail.
+  %q8 = config.get @dflash.linear.q8 : i1
+  %waves = scf.select %q8, %c8, %c1 : index
+  %wave = kernel.subgroup.id : index
+  %per_wave = index.div %packets, %waves : index
+  %begin = index.mul %wave, %per_wave : index
+  %bound = index.add %begin, %per_wave : index
+  %limit = index.assume %bound [ge(%bound, 0), le(%bound, %packets)] : index
+  %leader = index.cmp eq, %wave, %c0 : index
+  scf.for %ordinal = [%worker to %tiles step %workers] {
+    %x = index.rem %ordinal, %columns : index
+    %y = index.div %ordinal, %columns : index
+    %first = index.mul %y, %tile : index
+    %output_column = index.madd %x, %tile, %lane_column : index
+    %column = index.assume %output_column [ge(%output_column, 0), lt(%output_column, %outputs)] : index
+    %candidate = index.add %first, %lane_column : index
+    %last = index.sub %live, %c1 : index
+    %clamped = index.min %candidate, %last : index
+    %row = index.assume %clamped [ge(%clamped, 0), lt(%clamped, %live)] : index
+    %initial = vector.splatf 0.0 : vector<8xf32>
+    %unroll = index.constant 4 : index
+    %subset = scf.for %k = [%begin to %limit step %c1](%partial = %initial : vector<8xf32>) -> (vector<8xf32>) unroll(%unroll) {
+      %activation = scf.if %packed -> (vector<[%operand_width]xbf16>) {
+        %source = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x16xbf16>
+        %packet = vector.load %source[%row, %k, %half_base] : view<[%live]x[%packets]x16xbf16> -> vector<[%operand_width]xbf16>
+        scf.yield %packet : vector<[%operand_width]xbf16>
+      } else {
+        %source = buffer.view %input[%origin] : buffer -> view<[%live]x[%packets]x16xf32>
+        %wide = vector.load %source[%row, %k, %half_base] : view<[%live]x[%packets]x16xf32> -> vector<[%operand_width]xf32>
+        %packet = vector.fptrunc %wide : vector<[%operand_width]xf32> to vector<[%operand_width]xbf16>
+        scf.yield %packet : vector<[%operand_width]xbf16>
+      }
+      %coefficients = scf.if %q8 -> (vector<[%operand_width]xbf16>) {
+        %codes = buffer.view %weight[%c0_offset] : buffer -> view<[%columns]x[%packets]x16x16xi8>
+        %slice = vector.load %codes[%x, %k, %lane_column, %half_base] : view<[%columns]x[%packets]x16x16xi8> -> vector<[%operand_width]xi8>
+        %c2 = index.constant 2 : index
+        %groups = index.div %packets, %c2 : index
+        %group = index.div %k, %c2 : index
+        %length = index.cast %inputs : index to offset
+        %code_bytes = index.scale %outputs, %length : index, offset -> offset
+        %scales = buffer.view %weight[%code_bytes] : buffer -> view<[%columns]x[%groups]x16xf16>
+        %scale = view.load %scales[%x, %group, %lane_column] : view<[%columns]x[%groups]x16xf16> -> f16
+        %value = scalar.extf %scale : f16 to f32
+        %factors = vector.splat %value : vector<[%operand_width]xf32>
+        %signed = vector.sitofp %slice : vector<[%operand_width]xi8> to vector<[%operand_width]xf32>
+        %scaled = vector.mulf %signed, %factors : vector<[%operand_width]xf32>
+        %coefficients = vector.fptrunc %scaled : vector<[%operand_width]xf32> to vector<[%operand_width]xbf16>
+        scf.yield %coefficients : vector<[%operand_width]xbf16>
+      } else {
+        %start = index.madd %k, %tile, %half_base : index
+        %stripe, %position = func.call @linear_bf16_stripe(%weight, %column, %inputs, %start) : (buffer, index, index, index) -> (view<256xbf16>, index)
+        %coefficients = vector.load %stripe[%position] : view<256xbf16> -> vector<[%operand_width]xbf16>
+        scf.yield %coefficients : vector<[%operand_width]xbf16>
+      }
+      %lhs = vector.fragment<lhs> %activation shape [%tile, %tile] : vector<[%operand_width]xbf16>
+      %rhs = vector.fragment<rhs> %coefficients shape [%tile, %tile] : vector<[%operand_width]xbf16>
+      %acc = vector.fragment<result> %partial shape [%tile, %tile] : vector<8xf32>
+      %sum = vector.mma %lhs, %rhs, %acc : vector<[%operand_width]xbf16>, vector<[%operand_width]xbf16>, vector<8xf32>
+      scf.yield %sum : vector<8xf32>
+    }
+    %values = scf.if %q8 -> (vector<8xf32>) {
+      %bytes = index.constant 8192 : offset
+      %storage = buffer.alloca<workgroup> align(16) %bytes : buffer
+      %pieces = buffer.view %storage[%c0_offset] : buffer -> view<8x32x8xf32>
+      vector.store %subset, %pieces[%wave, %lane, 0] : vector<8xf32>, view<8x32x8xf32>
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      %total = scf.if %leader -> (vector<8xf32>) {
+        %reduced = scf.for %part = [%c1 to %c8 step %c1](%partial = %subset : vector<8xf32>) -> (vector<8xf32>) unroll {
+          %rest = vector.load %pieces[%part, %lane, 0] : view<8x32x8xf32> -> vector<8xf32>
+          %sum = vector.addf %partial, %rest : vector<8xf32>
+          scf.yield %sum : vector<8xf32>
+        }
+        scf.yield %reduced : vector<8xf32>
+      } else {
+        scf.yield %initial : vector<8xf32>
+      }
+      // Readers finish before the grid stride reuses the shared tile.
+      kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+      scf.yield %total : vector<8xf32>
+    } else {
+      scf.yield %subset : vector<8xf32>
+    }
+    scf.if %leader {
+      scf.for %slot = [%c0 to %c8 step %c1] unroll {
+        %within = func.call pure @tensor_matrix_wave32_row(%operand_width, %lane_row, %slot) : (index, index, index) -> (index)
+        %at = index.add %first, %within : index
+        %valid = index.cmp ult, %at, %live : index
+        scf.if %valid {
+          %element = vector.extract %values[%slot] : vector<8xf32> -> f32
+          view.store %element, %destination[%at, %column] : f32, view<[%live]x[%outputs]xf32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
