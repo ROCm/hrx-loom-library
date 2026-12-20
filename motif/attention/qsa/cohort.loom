@@ -1,0 +1,336 @@
+// One cohort holds up to four queries from the same sequence. Its header
+// contains their first packed index, live count, cache row, and the number
+// of panel descriptors padded to a multiple of four. The maximum union is
+// 4 * (512 complete panels + one causal tail).
+func.def public pure inline @qsa.cohort.bytes() -> (offset) {
+  %stride = index.constant 8224 : offset
+  func.return %stride : offset
+}
+
+func.def public pure inline @qsa.cohort.views(%cohorts: buffer, %group: index) -> (view<4xi32>, view<2052xi32>) {
+  %stride = func.call pure @qsa.cohort.bytes() : () -> (offset)
+  %header_bytes = index.constant 16 : offset
+  %base = index.scale %group, %stride : index, offset -> offset
+  %origin = index.add %base, %header_bytes : offset
+  %header = buffer.view %cohorts[%base] : buffer -> view<4xi32>
+  %records = buffer.view %cohorts[%origin] : buffer -> view<2052xi32>
+  func.return %header, %records : view<4xi32>, view<2052xi32>
+}
+
+// The low 18 bits address every four-token panel of a 1,048,576-token
+// sequence. Logical IDs are independent of cache pages and physical slots.
+func.def public pure inline @qsa.cohort.id(%record: i32) -> (i32) {
+  %mask = scalar.constant 262143 : i32
+  %id = scalar.andi %record, %mask : i32
+  func.return %id : i32
+}
+
+// Each query sees zero to four leading members. Four three-bit lengths
+// occupy bits 18..29. Bits 30..31 hold the last member visible to any
+// query. A real union entry always has at least one nonzero length.
+func.def pure inline @qsa.cohort.record(%id: i32, %count0: i32, %count1: i32, %count2: i32, %count3: i32) -> (i32) {
+  %shift0 = scalar.constant 18 : i32
+  %shift1 = scalar.constant 21 : i32
+  %shift2 = scalar.constant 24 : i32
+  %shift3 = scalar.constant 27 : i32
+  %shift_last = scalar.constant 30 : i32
+  %c1 = scalar.constant 1 : i32
+  %maximum01 = scalar.maxui %count0, %count1 : i32
+  %maximum23 = scalar.maxui %count2, %count3 : i32
+  %count = scalar.maxui %maximum01, %maximum23 : i32
+  %last = scalar.subi %count, %c1 : i32
+  %bits0 = scalar.shli %count0, %shift0 : i32
+  %bits1 = scalar.shli %count1, %shift1 : i32
+  %bits2 = scalar.shli %count2, %shift2 : i32
+  %bits3 = scalar.shli %count3, %shift3 : i32
+  %last_bits = scalar.shli %last, %shift_last : i32
+  %bits01 = scalar.ori %bits0, %bits1 : i32
+  %bits23 = scalar.ori %bits2, %bits3 : i32
+  %counts = scalar.ori %bits01, %bits23 : i32
+  %identity = scalar.ori %id, %last_bits : i32
+  %record = scalar.ori %identity, %counts : i32
+  func.return %record : i32
+}
+
+// A real record always has at least one nonempty prefix in its low
+// 30 bits. The unsigned comparison therefore includes the last live
+// member and excludes the zero padding record for every member.
+func.def public pure inline @qsa.cohort.visible(%record: i32, %member: index) -> (i1) {
+  %shift = scalar.constant 30 : i32
+  %index = index.cast %member : index to i32
+  %minimum = scalar.shli %index, %shift : i32
+  %live = scalar.cmpi ugt, %record, %minimum : i32
+  func.return %live : i1
+}
+
+func.def public pure inline @qsa.cohort.members(%record: i32) -> (vector<4xi1>) {
+  %records = vector.splat %record : vector<4xi32>
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %indices = vector.iota %c0 step %c1 : vector<4xi32>
+  %shifts = vector.splati 30 : vector<4xi32>
+  %minimum = vector.shli %indices, %shifts : vector<4xi32>
+  %live = vector.cmpi ugt, %records, %minimum : vector<4xi32> -> vector<4xi1>
+  func.return %live : vector<4xi1>
+}
+
+// A score lane holds members 0 and 2, or 1 and 3, of each panel.
+func.def public pure inline @qsa.cohort.score_mask(%records: vector<4xi32>, %query: index, %parity: index) -> (vector<8xi1>) {
+  %start = index.constant 18 : index
+  %stride = index.constant 3 : index
+  %base = index.madd %query, %stride, %start : index
+  %word = index.cast %base : index to i32
+  %shifts = vector.splat %word : vector<4xi32>
+  %mask = vector.splati 7 : vector<4xi32>
+  %fields = vector.shrui %records, %shifts : vector<4xi32>
+  %counts = vector.andi %fields, %mask : vector<4xi32>
+  %first = index.cast %parity : index to i32
+  %c2 = scalar.constant 2 : i32
+  %next = scalar.addi %first, %c2 : i32
+  %even_members = vector.splat %first : vector<4xi32>
+  %odd_members = vector.splat %next : vector<4xi32>
+  %even = vector.cmpi ugt, %counts, %even_members : vector<4xi32> -> vector<4xi1>
+  %odd = vector.cmpi ugt, %counts, %odd_members : vector<4xi32> -> vector<4xi1>
+  %live = vector.interleave<0> %even, %odd : vector<4xi1>, vector<4xi1> -> vector<8xi1>
+  func.return %live : vector<8xi1>
+}
+
+func.def inline @qsa.cohort.lower_bound(%lists: view<4x516xi32>, %query: index, %length: index, %key: i32) -> (index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %first, %last = scf.while(%first_before = %c0 : index, %last_before = %length : index) -> (index, index) {
+    %more = index.cmp ult, %first_before, %last_before : index
+    scf.condition %more, %first_before, %last_before : i1, index, index
+  } do(%left: index, %right: index) {
+    %sum_value = index.add %left, %right : index
+    %sum = index.assume %sum_value [range(%sum_value, 0, 1026)] : index
+    %middle_value = index.div %sum, %c2 : index
+    %middle = index.assume %middle_value [range(%middle_value, 0, 512)] : index
+    %record = view.load %lists[%query, %middle] : view<4x516xi32> -> i32
+    %block = func.call pure @qsa.cohort.id(%record) : (i32) -> (i32)
+    %before = scalar.cmpi ult, %block, %key : i32
+    %after_middle = index.add %middle, %c1 : index
+    %next_left = scf.select %before, %after_middle, %left : index
+    %next_right = scf.select %before, %right, %middle : index
+    scf.yield %next_left, %next_right : index, index
+  }
+  func.return %first : index
+}
+
+// The out-of-range sentinel is a local merge cursor value, not a stored block
+// ID. All eighteen bits of a real block ID remain usable.
+func.def inline @qsa.cohort.head(%lists: view<4x516xi32>, %query: index, %cursor: index, %end: index) -> (i32, i32) {
+  %active = index.cmp ult, %cursor, %end : index
+  %key, %members = scf.if %active -> (i32, i32) {
+    %slot = index.assume %cursor [range(%cursor, 0, 512)] : index
+    %record = view.load %lists[%query, %slot] : view<4x516xi32> -> i32
+    %shift = scalar.constant 18 : i32
+    %key = func.call pure @qsa.cohort.id(%record) : (i32) -> (i32)
+    %members = scalar.shrui %record, %shift : i32
+    scf.yield %key, %members : i32, i32
+  } else {
+    %sentinel = scalar.constant 262144 : i32
+    %c0_i32 = scalar.constant 0 : i32
+    scf.yield %sentinel, %c0_i32 : i32, i32
+  }
+  func.return %key, %members : i32, i32
+}
+
+func.def inline @qsa.cohort.walk(%publish: i1, %lists: view<4x516xi32>, %p0: index, %p1: index, %p2: index, %p3: index, %e0: index, %e1: index, %e2: index, %e3: index, %output: view<2052xi32>, %offset: index) -> (index) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c0_i32 = scalar.constant 0 : i32
+  %unused0, %unused1, %unused2, %unused3, %count, %last_key, %last_m0, %last_m1, %last_m2, %last_m3, %last_h0, %last_h1, %last_h2, %last_h3 = scf.while(%before0 = %p0 : index, %before1 = %p1 : index, %before2 = %p2 : index, %before3 = %p3 : index, %count_before = %c0 : index) -> (index, index, index, index, index, i32, i32, i32, i32, i32, i32, i32, i32, i32) {
+    %h0, %m0 = func.call @qsa.cohort.head(%lists, %c0, %before0, %e0) : (view<4x516xi32>, index, index, index) -> (i32, i32)
+    %h1, %m1 = func.call @qsa.cohort.head(%lists, %c1, %before1, %e1) : (view<4x516xi32>, index, index, index) -> (i32, i32)
+    %h2, %m2 = func.call @qsa.cohort.head(%lists, %c2, %before2, %e2) : (view<4x516xi32>, index, index, index) -> (i32, i32)
+    %h3, %m3 = func.call @qsa.cohort.head(%lists, %c3, %before3, %e3) : (view<4x516xi32>, index, index, index) -> (i32, i32)
+    %a = scalar.minui %h0, %h1 : i32
+    %b = scalar.minui %h2, %h3 : i32
+    %key = scalar.minui %a, %b : i32
+    %sentinel = scalar.constant 262144 : i32
+    %more = scalar.cmpi ult, %key, %sentinel : i32
+    scf.condition %more, %before0, %before1, %before2, %before3, %count_before, %key, %m0, %m1, %m2, %m3, %h0, %h1, %h2, %h3 : i1, index, index, index, index, index, i32, i32, i32, i32, i32, i32, i32, i32, i32
+  } do(%cursor0: index, %cursor1: index, %cursor2: index, %cursor3: index, %count_so_far: index, %key: i32, %members0: i32, %members1: i32, %members2: i32, %members3: i32, %head0: i32, %head1: i32, %head2: i32, %head3: i32) {
+    %match0 = scalar.cmpi eq, %head0, %key : i32
+    %match1 = scalar.cmpi eq, %head1, %key : i32
+    %match2 = scalar.cmpi eq, %head2, %key : i32
+    %match3 = scalar.cmpi eq, %head3, %key : i32
+    %step0 = scf.select %match0, %c1, %c0 : index
+    %step1 = scf.select %match1, %c1, %c0 : index
+    %step2 = scf.select %match2, %c1, %c0 : index
+    %step3 = scf.select %match3, %c1, %c0 : index
+    %next0 = index.add %cursor0, %step0 : index
+    %next1 = index.add %cursor1, %step1 : index
+    %next2 = index.add %cursor2, %step2 : index
+    %next3 = index.add %cursor3, %step3 : index
+    scf.if %publish {
+      %selected0 = scf.select %match0, %members0, %c0_i32 : i32
+      %selected1 = scf.select %match1, %members1, %c0_i32 : i32
+      %selected2 = scf.select %match2, %members2, %c0_i32 : i32
+      %selected3 = scf.select %match3, %members3, %c0_i32 : i32
+      %record = func.call pure @qsa.cohort.record(%key, %selected0, %selected1, %selected2, %selected3) : (i32, i32, i32, i32, i32) -> (i32)
+      %slot_value = index.add %offset, %count_so_far : index
+      %slot = index.assume %slot_value [range(%slot_value, 0, 2051)] : index
+      view.store %record, %output[%slot] : i32, view<2052xi32>
+    }
+    %next_count = index.add %count_so_far, %c1 : index
+    scf.yield %next0, %next1, %next2, %next3, %next_count : index, index, index, index, index
+  }
+  func.return %count : index
+}
+
+// The caller resolves the span once and all 128 workitems participate.
+// Each live query supplies a strictly ascending list of completed IDs.
+// Only live descriptors and their padding are written. An empty cohort
+// within the launch bound publishes a zero count.
+//
+// Threads partition the sorted inputs by reference-row quantiles, count their
+// union, scan counts, and publish disjoint intervals. The consumer uses the
+// resolved row and visibility directly, without repeating span lookup or sort.
+func.def public inline @qsa.cohort.merge(%tokens: index, %ids: view<[%tokens]x512xi32>, %begin: index, %query_count: index, %row: index, %position: index, %group: index, %cohorts: buffer) {
+  %thread = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %threads = index.constant 128 : index
+  %budget = index.constant 512 : index
+  %origin = index.constant 0 : offset
+  %header, %output = func.call pure @qsa.cohort.views(%cohorts, %group) : (buffer, index) -> (view<4xi32>, view<2052xi32>)
+  %leader = index.cmp eq, %thread, %c0 : index
+  scf.if %leader {
+    %begin_word = index.cast %begin : index to i32
+    %count_word = index.cast %query_count : index to i32
+    %row_word = index.cast %row : index to i32
+    view.store %begin_word, %header[0] : i32, view<4xi32>
+    view.store %count_word, %header[1] : i32, view<4xi32>
+    view.store %row_word, %header[2] : i32, view<4xi32>
+  }
+  %active = index.cmp ugt, %query_count, %c0 : index
+  scf.if %active {
+    %shared_bytes = index.constant 8272 : offset
+    %count_origin = index.constant 8256 : offset
+    %shared = buffer.alloca<workgroup> align(16) %shared_bytes : buffer
+    %lists = buffer.view %shared[%origin] : buffer -> view<4x516xi32>
+    %lengths = buffer.view %shared[%count_origin] : buffer -> view<4xi32>
+    %c0_i32 = scalar.constant 0 : i32
+    %full_members = scalar.constant 4 : i32
+    %record_shift = scalar.constant 18 : i32
+    scf.for %query = [%c0 to %c4 step %c1] unroll {
+      %live = index.cmp ult, %query, %query_count : index
+      %length = scf.if %live -> (index) {
+        %token_value = index.add %begin, %query : index
+        %token = index.assume %token_value [ge(%token_value, 0), lt(%token_value, %tokens)] : index
+        %query_position = index.add %position, %query : index
+        %visible_value = index.add %query_position, %c1 : index
+        %visible = index.assume %visible_value [range(%visible_value, 1, 1048576)] : index
+        %complete = index.div %visible, %c4 : index
+        %sparse = index.cmp ugt, %complete, %budget : index
+        %chosen_value = scf.select %sparse, %budget, %complete : index
+        %chosen = index.assume %chosen_value [range(%chosen_value, 0, 512)] : index
+        %tail = index.rem %visible, %c4 : index
+        %has_tail = index.cmp ugt, %tail, %c0 : index
+        %tail_slots = scf.select %has_tail, %c1, %c0 : index
+        %length = index.add %chosen, %tail_slots : index
+        scf.for %slot = [%thread to %length step %threads] {
+          %complete_block = index.cmp ult, %slot, %chosen : index
+          %block, %members = scf.if %complete_block -> (i32, i32) {
+            %bounded_slot = index.assume %slot [range(%slot, 0, 511)] : index
+            %id = view.load %ids[%token, %bounded_slot] : view<[%tokens]x512xi32> -> i32
+            scf.yield %id, %full_members : i32, i32
+          } else {
+            %id = index.cast %complete : index to i32
+            %length = index.cast %tail : index to i32
+            scf.yield %id, %length : i32, i32
+          }
+          %bits = scalar.shli %members, %record_shift : i32
+          %record = scalar.ori %block, %bits : i32
+          %destination = index.assume %slot [range(%slot, 0, 512)] : index
+          view.store %record, %lists[%query, %destination] : i32, view<4x516xi32>
+        }
+        scf.yield %length : index
+      } else {
+        scf.yield %c0 : index
+      }
+      scf.if %leader {
+        %word = index.cast %length : index to i32
+        view.store %word, %lengths[%query] : i32, view<4xi32>
+      }
+    }
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    %reference_word = view.load %lengths[0] : view<4xi32> -> i32
+    %reference_value = index.cast %reference_word : i32 to index
+    %reference_length = index.assume %reference_value [range(%reference_value, 1, 513)] : index
+    %lo = scf.if %leader -> (i32) {
+      scf.yield %c0_i32 : i32
+    } else {
+      %product = index.mul %reference_length, %thread : index
+      %quantile_value = index.div %product, %threads : index
+      %quantile = index.assume %quantile_value [range(%quantile_value, 0, 512)] : index
+      %record = view.load %lists[0, %quantile] : view<4x516xi32> -> i32
+      %key = func.call pure @qsa.cohort.id(%record) : (i32) -> (i32)
+      scf.yield %key : i32
+    }
+    %next_thread = index.add %thread, %c1 : index
+    %last_thread = index.cmp eq, %next_thread, %threads : index
+    %hi = scf.if %last_thread -> (i32) {
+      %limit = scalar.constant 262144 : i32
+      scf.yield %limit : i32
+    } else {
+      %product = index.mul %reference_length, %next_thread : index
+      %quantile_value = index.div %product, %threads : index
+      %quantile = index.assume %quantile_value [range(%quantile_value, 0, 512)] : index
+      %record = view.load %lists[0, %quantile] : view<4x516xi32> -> i32
+      %key = func.call pure @qsa.cohort.id(%record) : (i32) -> (i32)
+      scf.yield %key : i32
+    }
+    %l0_word = view.load %lengths[0] : view<4xi32> -> i32
+    %l1_word = view.load %lengths[1] : view<4xi32> -> i32
+    %l2_word = view.load %lengths[2] : view<4xi32> -> i32
+    %l3_word = view.load %lengths[3] : view<4xi32> -> i32
+    %l0 = index.cast %l0_word : i32 to index
+    %l1 = index.cast %l1_word : i32 to index
+    %l2 = index.cast %l2_word : i32 to index
+    %l3 = index.cast %l3_word : i32 to index
+    %p0 = func.call @qsa.cohort.lower_bound(%lists, %c0, %l0, %lo) : (view<4x516xi32>, index, index, i32) -> (index)
+    %p1 = func.call @qsa.cohort.lower_bound(%lists, %c1, %l1, %lo) : (view<4x516xi32>, index, index, i32) -> (index)
+    %p2 = func.call @qsa.cohort.lower_bound(%lists, %c2, %l2, %lo) : (view<4x516xi32>, index, index, i32) -> (index)
+    %p3 = func.call @qsa.cohort.lower_bound(%lists, %c3, %l3, %lo) : (view<4x516xi32>, index, index, i32) -> (index)
+    %e0 = func.call @qsa.cohort.lower_bound(%lists, %c0, %l0, %hi) : (view<4x516xi32>, index, index, i32) -> (index)
+    %e1 = func.call @qsa.cohort.lower_bound(%lists, %c1, %l1, %hi) : (view<4x516xi32>, index, index, i32) -> (index)
+    %e2 = func.call @qsa.cohort.lower_bound(%lists, %c2, %l2, %hi) : (view<4x516xi32>, index, index, i32) -> (index)
+    %e3 = func.call @qsa.cohort.lower_bound(%lists, %c3, %l3, %hi) : (view<4x516xi32>, index, index, i32) -> (index)
+    %no = scalar.constant false : i1
+    %yes = scalar.constant true : i1
+    %local_count = func.call @qsa.cohort.walk(%no, %lists, %p0, %p1, %p2, %p3, %e0, %e1, %e2, %e3, %output, %c0) : (i1, view<4x516xi32>, index, index, index, index, index, index, index, index, view<2052xi32>, index) -> (index)
+    %local_word = index.cast %local_count : index to i32
+    %inclusive = kernel.workgroup.scan<addi> %local_word {direction = forward, mode = inclusive} : i32
+    %offset_word = scalar.subi %inclusive, %local_word : i32
+    %offset = index.cast %offset_word : i32 to index
+    %written = func.call @qsa.cohort.walk(%yes, %lists, %p0, %p1, %p2, %p3, %e0, %e1, %e2, %e3, %output, %offset) : (i1, view<4x516xi32>, index, index, index, index, index, index, index, index, view<2052xi32>, index) -> (index)
+    scf.if %last_thread {
+      %total_value = index.cast %inclusive : i32 to index
+      %total = index.assume %total_value [range(%total_value, 0, 2052)] : index
+      %rounded = index.add %total, %c3 : index
+      %chunks = index.div %rounded, %c4 : index
+      %padded = index.mul %chunks, %c4 : index
+      scf.for %slot_value = [%total to %padded step %c1] {
+        %slot = index.assume %slot_value [range(%slot_value, 0, 2051)] : index
+        view.store %c0_i32, %output[%slot] : i32, view<2052xi32>
+      }
+      %padded_word = index.cast %padded : index to i32
+      view.store %padded_word, %header[3] : i32, view<4xi32>
+    }
+  } else {
+    scf.if %leader {
+      %c0_i32 = scalar.constant 0 : i32
+      view.store %c0_i32, %header[3] : i32, view<4xi32>
+    }
+  }
+  func.return
+}
