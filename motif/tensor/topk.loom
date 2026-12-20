@@ -1,4 +1,4 @@
-// Device partial and merged top-k selection over finite F32 rows. One
+// Device partial and merged top-k selection over finite F32 or BF16 rows. One
 // 256-thread workgroup retains each 4096-element tile once and emits up to 16
 // ordered winners. Disjoint partial lists merge without rereading the full
 // input. Equal values choose the lowest unique nonnegative ID; exhausted
@@ -6,11 +6,11 @@
 
 template.decl @selection.topk_tile_f32(%count: index, %output_row: index, %output_rows: index, %values: vector<16xf32>, %ids: vector<16xi32>, %output_values: buffer, %output_ids: buffer)
 
-template.decl @selection.topk_partial_f32(%rows: index, %row_stride: index, %columns: index, %count: index, %input: buffer, %output_values: buffer, %output_ids: buffer)
+template.decl @selection.topk_partial_f32(%rows: index, %row_stride: index, %columns: index, %count: index, %input_bf16: i1, %input: buffer, %output_values: buffer, %output_ids: buffer)
 
 template.decl @selection.topk_merge_f32(%rows: index, %partitions: index, %count: index, %input_values: buffer, %input_ids: buffer, %output_values: buffer, %output_ids: buffer)
 
-// Each of 256 threads retains sixteen candidates. Select up to sixteen
+// Each workitem retains sixteen candidates. Select up to sixteen
 // winners in descending value order, resolving ties by lowest ID. Invalid
 // candidates have value -inf and ID INT_MAX; valid values are finite and IDs
 // are unique non-negative I32 values. Only the winning lane discards its ID.
@@ -55,7 +55,7 @@ template.def<@selection.topk_tile_f32> device @topk_tile_f32(%count: index, %out
 // Each worker reads a tile once and retires collective scratch before reuse.
 // Empty live-row ranges leave outputs untouched; columns and count are positive,
 // count is at most sixteen, and columns does not exceed row_stride.
-template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index, %row_stride: index, %columns: index, %count: index, %input: buffer, %output_values: buffer, %output_ids: buffer) {
+template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index, %row_stride: index, %columns: index, %count: index, %input_bf16: i1, %input: buffer, %output_values: buffer, %output_ids: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -75,7 +75,6 @@ template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index,
     %partition = index.rem %tile, %partitions : index
     %begin = index.mul %partition, %tile_width : index
     %first = index.add %begin, %thread : index
-    %x = buffer.view %input[%origin] : buffer -> view<[%rows]x[%row_stride]xf32>
     %negative = scalar.constant -inf : f32
     %largest = scalar.constant 2147483647 : i32
     %negative_vector = vector.splatf -inf : vector<16xf32>
@@ -85,7 +84,16 @@ template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index,
       %column = index.add %first, %stride : index
       %live = index.cmp ult, %column, %columns : index
       %value, %id = scf.if %live -> (f32, i32) {
-        %value = view.load %x[%row, %column] : view<[%rows]x[%row_stride]xf32> -> f32
+        %value = scf.if %input_bf16 -> (f32) {
+          %x = buffer.view %input[%origin] : buffer -> view<[%rows]x[%row_stride]xbf16>
+          %raw = view.load %x[%row, %column] : view<[%rows]x[%row_stride]xbf16> -> bf16
+          %score = scalar.extf %raw : bf16 to f32
+          scf.yield %score : f32
+        } else {
+          %x = buffer.view %input[%origin] : buffer -> view<[%rows]x[%row_stride]xf32>
+          %score = view.load %x[%row, %column] : view<[%rows]x[%row_stride]xf32> -> f32
+          scf.yield %score : f32
+        }
         %id = index.cast %column : index to i32
         scf.yield %value, %id : f32, i32
       } else {
@@ -104,7 +112,7 @@ template.def<@selection.topk_partial_f32> device @topk_partial_f32(%rows: index,
   template.return
 }
 
-// Launch one 256-thread workgroup per row. The input consists of disjoint
+// Each 256-thread workgroup strides over rows. The input consists of disjoint
 // partial top-k lists whose total count is at most 4096. Merging their union is
 // sufficient for the global top-k; the full vocabulary is not reread.
 template.def<@selection.topk_merge_f32> device @topk_merge_f32(%rows: index, %partitions: index, %count: index, %input_values: buffer, %input_ids: buffer, %output_values: buffer, %output_ids: buffer) {
@@ -114,8 +122,8 @@ template.def<@selection.topk_merge_f32> device @topk_merge_f32(%rows: index, %pa
   %c16 = index.constant 16 : index
   %threads = index.constant 256 : index
   %columns = index.mul %partitions, %count : index
-  %row0 = kernel.workgroup.id<x> : index
-  %row = index.assume %row0 [ge(%row0, 0), lt(%row0, %rows)] : index
+  %worker = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
   %thread = kernel.workitem.id<x> : index
   %x = buffer.view %input_values[%origin] : buffer -> view<[%rows]x[%columns]xf32>
   %t = buffer.view %input_ids[%origin] : buffer -> view<[%rows]x[%columns]xi32>
@@ -123,21 +131,24 @@ template.def<@selection.topk_merge_f32> device @topk_merge_f32(%rows: index, %pa
   %largest = scalar.constant 2147483647 : i32
   %negative_vector = vector.splatf -inf : vector<16xf32>
   %largest_vector = vector.splati 2147483647 : vector<16xi32>
-  %values, %ids = scf.for %slot = [%c0 to %c16 step %c1](%scores = %negative_vector : vector<16xf32>, %tokens = %largest_vector : vector<16xi32>) -> (vector<16xf32>, vector<16xi32>) unroll {
-    %stride = index.mul %slot, %threads : index
-    %column = index.add %thread, %stride : index
-    %live = index.cmp ult, %column, %columns : index
-    %value, %id = scf.if %live -> (f32, i32) {
-      %value = view.load %x[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
-      %id = view.load %t[%row, %column] : view<[%rows]x[%columns]xi32> -> i32
-      scf.yield %value, %id : f32, i32
-    } else {
-      scf.yield %negative, %largest : f32, i32
+  scf.for %row = [%worker to %rows step %workers] {
+    %values, %ids = scf.for %slot = [%c0 to %c16 step %c1](%scores = %negative_vector : vector<16xf32>, %tokens = %largest_vector : vector<16xi32>) -> (vector<16xf32>, vector<16xi32>) unroll {
+      %stride = index.mul %slot, %threads : index
+      %column = index.add %thread, %stride : index
+      %live = index.cmp ult, %column, %columns : index
+      %value, %id = scf.if %live -> (f32, i32) {
+        %value = view.load %x[%row, %column] : view<[%rows]x[%columns]xf32> -> f32
+        %id = view.load %t[%row, %column] : view<[%rows]x[%columns]xi32> -> i32
+        scf.yield %value, %id : f32, i32
+      } else {
+        scf.yield %negative, %largest : f32, i32
+      }
+      %next_scores = vector.insert %value into %scores[%slot] : f32, vector<16xf32>
+      %next_tokens = vector.insert %id into %tokens[%slot] : i32, vector<16xi32>
+      scf.yield %next_scores, %next_tokens : vector<16xf32>, vector<16xi32>
     }
-    %next_scores = vector.insert %value into %scores[%slot] : f32, vector<16xf32>
-    %next_tokens = vector.insert %id into %tokens[%slot] : i32, vector<16xi32>
-    scf.yield %next_scores, %next_tokens : vector<16xf32>, vector<16xi32>
+    template.apply<@selection.topk_tile_f32>(%count, %row, %rows, %values, %ids, %output_values, %output_ids) : (index, index, index, vector<16xf32>, vector<16xi32>, buffer, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
   }
-  template.apply<@selection.topk_tile_f32>(%count, %row, %rows, %values, %ids, %output_values, %output_ids) : (index, index, index, vector<16xf32>, vector<16xi32>, buffer, buffer)
   template.return
 }
