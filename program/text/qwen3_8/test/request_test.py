@@ -664,27 +664,23 @@ class RequestCheckTest(unittest.TestCase):
         self.assertEqual(actual["tokens"], expected["tokens"])
         self.assertEqual(actual["media_spans"], [])
 
-    def test_ordered_multiple_images_preserve_input_spans(self):
+    def test_only_image_parts_get_ordered_projection_spans(self):
+        marker = "<|vision_start|>" + "<|image_pad|>" * 64 + "<|vision_end|>"
+        # User text on both sides of the first image has the same IDs.
         parts = [
-            {"type": "text", "text": "  Compare first: "},
+            {"type": "text", "text": "  Compare first: " + marker},
             self.image((255, 0, 0)),
-            {"type": "text", "text": " with second: "},
+            {"type": "text", "text": marker + " with second: "},
             self.image((0, 0, 255)),
             {"type": "text", "text": " and explain.  "},
         ]
         request = self.request(messages=[{"role": "user", "content": parts}])
         value = self.success(self.execute(request))
-        marker = "<|vision_start|>" + "<|image_pad|>" * 64 + "<|vision_end|>"
-        expected = "Compare first: " + marker + " with second: " + marker
+        expected = "Compare first: " + marker * 3 + " with second: " + marker
         self.assertIn(expected + " and explain.<|im_end|>", value["prompt"])
-        spans = value["media_spans"]
-        self.assertEqual([span[0] for span in spans], [0, 1])
-        for image, offset, count in spans:
-            self.assertEqual(count, 64)
-            self.assertEqual(value["tokens"][offset : offset + count], [131] * 64)
-            self.assertNotEqual(value["tokens"][offset - 1], 131)
-            self.assertNotEqual(value["tokens"][offset + count], 131)
-        self.assertGreater(spans[1][1], spans[0][1] + 64)
+        pads = [i for i, token in enumerate(value["tokens"]) if token == 131]
+        self.assertEqual(len(pads), 4 * 64)
+        self.assertEqual(value["media_spans"], [[0, pads[64], 64], [1, pads[192], 64]])
 
     def test_images_across_turns_preserve_projection_ordinals(self):
         image = self.image((0, 255, 0))
