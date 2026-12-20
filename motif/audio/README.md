@@ -4,6 +4,13 @@ For encoder input, start with the helpers for mixing interleaved PCM to mono,
 converting sample rates, and sizing the output. Filter choice and codec
 padding belong to the caller. [Input PCM](pcm.loom) · [Reference samples](pcm_test.loom)
 
+## Causal multi-channel convolution
+
+The convolution templates apply a filter bank to a panel of input frames.
+A streaming caller prepares the panel with the previous chunk's history and
+can share it across output channels.
+[Tiled convolution](causal_convolution.loom) · [Launchable kernel](../../kernel/audio/)
+
 ## Streaming PCM16
 
 A decoder can pack each sample at its final store. The same motif checks the
