@@ -1,35 +1,16 @@
 # Pocket model checks
 
-Synthetic tensors exercise causal histories, voice conditioning, streaming
-state, sampling identity, and model-specific numerical composition without
-checkpoints or reference recordings. Reordered cohorts compare with isolated
-rows while complete storage observations retain inactive residents and guards.
-Shared text and tensor motifs own their reusable arithmetic and Unicode checks.
-
-Each test file records independent reference provenance and numerical
-acceptance; scenarios own geometry and directed cases. The
-[development guide](../../../../docs/development.md#build-and-check) covers
-ordinary tests, optional instrumentation, and separate benchmark execution.
+The streaming-state tests dispatch a single live request through the same kernels
+that serve a full batch. The pointwise and projection scenarios compare entire
+padded row banks with scalar references as the active count changes. The
+attention checks compare resident cache contents with separately sliced
+single-request tensors after each membership change.
+[Streaming state](streaming_state_test.loom) · [Pointwise](batch_pointwise_test.loom) · [Projection](batch_projection_test.loom) · [Attention](batch_attention_test.loom)
 
 ## Full learned speech
 
-The explicit `speech_*_test` targets exercise both voice variants in source
-and archive form. Each test starts the real native server with built
-providers and a separately provisioned installation. Sequential requests
-establish each voice's PCM; concurrent requests must reproduce those bytes
-while rows and active cohorts change. Changing the seed must change the output.
-A paragraph longer than one text chunk replays exactly, and a disconnected
-response must retire with an incremented cancellation counter before its row
-can be reused. Invalid voices, empty input, unsupported speed/instructions,
-and excessive input fail with HTTP diagnostics.
-
-The checker verifies service and lifecycle invariants. The numerical
-expressions and upstream text corpus provide independent operation-level
-references. Perceptual model quality requires a separate evaluation corpus.
-
-Full checks retain short PCM responses, the server log, and `result.json` only
-after successful shutdown. They trust provisioned parameters to match the
-authored acquisition lock; the [developer workflow](../README.md) explains
-their cache identity and invocation. No learned-model checkpoint is a test
-input or retained output, and valid asynchronous work has no per-request
-wall-clock deadline.
+The installed-service checker renders the same requests alone and under
+batching. It also exercises voice reuse, cancellation, and playback across
+text chunks. Run it against the source or bytecode package with a provisioned
+checkpoint. The checker records the audio and logs for inspection.
+[Requests and assertions](speech_check.py) · [Package setup and invocation](../README.md)
