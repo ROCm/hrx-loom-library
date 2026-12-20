@@ -64,7 +64,9 @@ byte ranges reserved for each projection. During one prompt encode,
 `input.encode_marked` maps these ranges to whole runs of raw added tokens.
 The policy checks each run against its feature count. Identical pad text
 typed by a user receives no projection. Measurement returns the same spans
-using fixed ID scratch. Generation enforces the window before admission.
+using fixed ID scratch. Generation probes one position beyond the execution
+window to detect overflow before admission. The ID buffer can be shorter
+than the window. Only the returned count identifies the live tokens.
 
 Completion receives the native stop cause. A token-limit stop omits an unfinished
 XML tool call while preserving preceding complete calls, content, and reasoning;
