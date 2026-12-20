@@ -1,0 +1,169 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @qwen4.activations.q8_1 : i1
+
+template.decl @qwen4.integer_input(%enabled: i1, %count: index, %capacity: index, %copies: index, %width: index, %epoch: buffer, %input: buffer) -> (buffer)
+
+kernel.decl @qwen_sparse_embed() launch(%epoch: buffer, %ids: buffer, %weight: buffer, %residual: buffer)
+
+kernel.decl @flash_next_draft_vocabulary() launch(%epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+func.decl pure @qwen4_projection_bytes(%elements: index) -> (index)
+
+func.decl pure @qwen4_token_formats() -> (index, index)
+
+func.decl pure @ggml_row_bytes(%format: index, %width: index) -> (index)
+
+// Only requested output rows need the final mixer and vocabulary dot.
+// All other live rows have already updated the recurrent and KV state.
+kernel.decl @hc_normalize(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %residual_arg: buffer, %gamma_arg: buffer, %normalized_arg: buffer)
+
+kernel.decl @hc_up_mix(%neural_enabled: i1, %row_capacity: index) launch(%capacity_argument: index, %span_arg: buffer, %normalized_arg: buffer, %lowrank_arg: buffer, %weight_arg: buffer, %mixed_arg: buffer)
+
+func.decl pure @flash_next_output_capacity() -> (index)
+
+kernel.decl @hc_down(%active_rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+func.decl readonly @flash_next_selected_count(%epoch: buffer) -> (index)
+
+kernel.decl @flash_next_select_output_rows(%output_count: index) launch(%epoch: buffer, %residual: buffer, %head_epoch: buffer, %selected: buffer)
+
+kernel.decl @flash_next_vocabulary() launch(%expanded: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_sample(%output_count: index) launch(%epoch: buffer, %logits: buffer, %output: buffer)
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+kernel.decl @dflash_embed(%active: index) launch(%capacity: index, %epoch: buffer, %tokens: buffer, %weight: buffer, %output: buffer)
+
+command.def public @qwen4_embedding(%draft: i1, %count: index) launch(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %width = index.constant 2048 : index
+  %vocabulary = index.constant 248320 : index
+  %embd, %head = func.call pure @qwen4_token_formats() : () -> (index, index)
+  %record = func.call pure @ggml_row_bytes(%embd, %width) : (index, index) -> (index)
+  %bf16 = index.constant 4096 : index
+  %stride = scf.select %gguf, %record, %bf16 : index
+  %bytes = index.mul %vocabulary, %stride : index
+  %table = scf.if %gguf -> (view<[%bytes]xi8>) {
+    %weight = command.parameter %parameters, "token_embd.weight" : view<[%bytes]xi8>
+    scf.yield %weight : view<[%bytes]xi8>
+  } else {
+    %weight = command.parameter %parameters, "model.language_model.embed_tokens.weight" : view<[%bytes]xi8>
+    scf.yield %weight : view<[%bytes]xi8>
+  }
+  scf.if %draft {
+    %active = func.call readonly @flash_next_token_count(%epoch, %count) : (buffer, index) -> (index)
+    kernel.launch @dflash_embed[%active](%count, %epoch, %input, %table, %output) : [index](index, buffer, buffer, view<[%bytes]xi8>, buffer)
+  } else {
+    kernel.launch @qwen_sparse_embed(%epoch, %input, %table, %output) : (buffer, buffer, view<[%bytes]xi8>, buffer)
+  }
+  command.return
+}
+
+// The draft projection may be a branch of a concurrent command. Publish
+// the packed rows before launching either reader inside that branch.
+command.def @qwen4_vocabulary(%draft: i1, %expanded: i1) launch(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %width = index.constant 2048 : index
+  %vocabulary = index.constant 248320 : index
+  %embd, %head = func.call pure @qwen4_token_formats() : () -> (index, index)
+  %record = func.call pure @ggml_row_bytes(%head, %width) : (index, index) -> (index)
+  %bf16 = index.constant 4096 : index
+  %stride = scf.select %gguf, %record, %bf16 : index
+  %bytes = index.mul %vocabulary, %stride : index
+  %table = scf.if %gguf -> (view<[%bytes]xi8>) {
+    %weight = command.parameter %parameters, "output.weight" : view<[%bytes]xi8>
+    scf.yield %weight : view<[%bytes]xi8>
+  } else {
+    %weight = command.parameter %parameters, "lm_head.weight" : view<[%bytes]xi8>
+    scf.yield %weight : view<[%bytes]xi8>
+  }
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %c1 = index.constant 1 : index
+  %integer = config.get @qwen4.activations.q8_1 : i1
+  command.serial {
+    %prepared = template.apply<@qwen4.integer_input>(%integer, %rows, %rows, %c1, %width, %epoch, %input) : (i1, index, index, index, index, buffer, buffer) -> (buffer)
+    scf.if %draft {
+      kernel.launch @flash_next_draft_vocabulary(%epoch, %prepared, %table, %output) : (buffer, buffer, view<[%bytes]xi8>, buffer)
+    } else {
+      kernel.launch @flash_next_vocabulary(%expanded, %epoch, %prepared, %table, %output) : (i1, buffer, buffer, view<[%bytes]xi8>, buffer)
+    }
+  }
+  command.return
+}
+
+// The DFlash2 checkpoint borrows both target tables. Sampled target rows and
+// masked proposals share the BF16 logits produced by this projection.
+template.decl @dflash.embedding(%count: index, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.def<@dflash.embedding> @qwen4_draft_embedding(%count: index, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %draft = scalar.constant true : i1
+  command.launch @qwen4_embedding[%draft, %count](%parameters, %epoch, %input, %output) : [i1, index](buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @qwen_sparse.vocabulary(%expanded: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.def<@qwen_sparse.vocabulary> @qwen4_output_projection(%expanded: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %draft = scalar.constant false : i1
+  command.launch @qwen4_vocabulary[%draft, %expanded](%parameters, %epoch, %input, %output) : [i1, i1](buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @dflash.project(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.def<@dflash.project> @qwen4_draft_projection(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %draft = scalar.constant true : i1
+  %expanded = scalar.constant false : i1
+  command.launch @qwen4_vocabulary[%draft, %expanded](%parameters, %epoch, %input, %output) : [i1, i1](buffer, buffer, buffer, buffer)
+  template.return
+}
+
+template.decl @qwen_sparse.decode.output(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer)
+
+template.def<@qwen_sparse.decode.output> @qwen4_decode_output(%parameters: buffer, %epoch: buffer, %residual: buffer, %outputs: buffer) {
+  %rows = func.call pure @flash_next_output_capacity() : () -> (index)
+  %residual_stride = index.constant 16384 : offset
+  %logit_stride = index.constant 496640 : offset
+  %residual_bytes = index.scale %rows, %residual_stride : index, offset -> offset
+  %logit_bytes = index.scale %rows, %logit_stride : index, offset -> offset
+  %header_bytes = index.constant 12 : offset
+  %selected = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %head_epoch = buffer.alloca<global> align(16) %header_bytes : buffer
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  %count = func.call readonly @flash_next_selected_count(%epoch) : (buffer) -> (index)
+  kernel.launch @flash_next_select_output_rows[%count](%epoch, %residual, %head_epoch, %selected) : [index](buffer, buffer, buffer, buffer)
+  %hidden_stride = index.constant 4096 : offset
+  %hidden_bytes = index.scale %rows, %hidden_stride : index, offset -> offset
+  %hidden = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %rank_stride = index.constant 512 : offset
+  %rank_bytes = index.scale %rows, %rank_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %residual_bytes : buffer
+  %lowrank = buffer.alloca<global> align(256) %rank_bytes : buffer
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %plane_elements = index.constant 2097152 : index
+  %plane_bytes = func.call pure @qwen4_projection_bytes(%plane_elements) : (index) -> (index)
+  %gamma, %down, %up = scf.if %gguf -> (view<4x2048xf32>, view<[%plane_bytes]xi8>, view<[%plane_bytes]xi8>) {
+    %gamma = command.parameter %parameters, "output_hc_norm.weight" : view<4x2048xf32>
+    %down = command.parameter %parameters, "output_hc_down.weight" : view<[%plane_bytes]xi8>
+    %up = command.parameter %parameters, "output_hc_up.weight" : view<[%plane_bytes]xi8>
+    scf.yield %gamma, %down, %up : view<4x2048xf32>, view<[%plane_bytes]xi8>, view<[%plane_bytes]xi8>
+  } else {
+    %gamma = command.parameter %parameters, "gamma/model.language_model.hyper_connection_mixer.hc_norm.weight" : view<4x2048xf32>
+    %down = command.parameter %parameters, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" : view<[%plane_bytes]xi8>
+    %up = command.parameter %parameters, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" : view<[%plane_bytes]xi8>
+    scf.yield %gamma, %down, %up : view<4x2048xf32>, view<[%plane_bytes]xi8>, view<[%plane_bytes]xi8>
+  }
+  %enabled = scalar.constant true : i1
+  kernel.launch @hc_normalize[%enabled, %count](%rows, %head_epoch, %selected, %gamma, %normalized) : [i1, index](index, buffer, buffer, view<4x2048xf32>, buffer)
+  kernel.launch @hc_down[%count](%rows, %head_epoch, %normalized, %down, %lowrank) : [index](index, buffer, buffer, view<[%plane_bytes]xi8>, buffer)
+  kernel.launch @hc_up_mix[%enabled, %count](%rows, %head_epoch, %normalized, %lowrank, %up, %hidden) : [i1, index](index, buffer, buffer, buffer, view<[%plane_bytes]xi8>, buffer)
+  %expanded = scalar.constant false : i1
+  template.apply<@qwen_sparse.vocabulary>(%expanded, %parameters, %head_epoch, %hidden, %logits) : (i1, buffer, buffer, buffer, buffer)
+  kernel.launch @flash_next_sample[%count](%epoch, %logits, %outputs) : [index](buffer, buffer, buffer)
+  template.return
+}

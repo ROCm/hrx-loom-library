@@ -6,6 +6,9 @@ This composition runs [Qwen3.8 Flash-Next](https://huggingface.co/Qwen/Qwen3.8-F
 
 The shared sparse decoder imports `prepare.host_parameter` even with resident
 experts. Use an `hrx-loom` SDK that exports it, with the `hf` extra installed.
+For a local runtime build, follow the [paired checkout instructions](../Qwen4-35B-A3B/README.md#run-from-source)
+with the Flash-Next card, preset, and a memory budget large enough for the
+resident bank described below.
 
 With the SDK installed, run these commands from the library root.
 

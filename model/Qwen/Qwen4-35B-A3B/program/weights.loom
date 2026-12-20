@@ -1,0 +1,194 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Parameter names in command programs select one-time transformations.
+// The model scope owns dense matrices and block-scaled experts. The ple
+// scope binds the original BF16 n-gram shards as file windows.
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl import("prepare") @stage(%name: buffer, %tag: i64) -> (i32)
+
+func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i64)
+
+func.decl import("weights") @parameter(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64) -> (buffer, i64)
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl @parameter.key_prefix(%key: buffer, %name: buffer) -> (offset)
+
+func.decl @parameter.prepare_bf16_panels(%key: buffer) -> (i64)
+
+// The device stage receives [count, transform] followed by the original
+// tensor. Count measures BF16 coefficients or complete 512-input Q8_0
+// panels. Check the bounds used by the two device stages before narrowing.
+func.def @prepare_tensor(%key: buffer, %prefix: offset, %kind: i32) -> (i64) {
+  %source = scalar.constant 0 : i32
+  %origin64 = scalar.constant 0 : i64
+  %c2 = scalar.constant 2 : i64
+  %total = buffer.length %key
+  %size = index.cast %total : offset to i64
+  %skip = index.cast %prefix : offset to i64
+  %length = scalar.subi %size, %skip : i64
+  %metadata, %bytes = func.call @parameter(%source, %key, %skip, %length) : (i32, buffer, i64, i64) -> (buffer, i64)
+  %panels = scalar.constant 3 : i32
+  %q8 = scalar.cmpi eq, %kind, %panels : i32
+  %panel_bytes = scalar.constant 544 : i64
+  %unit = scf.select %q8, %panel_bytes, %c2 : i64
+  %count = scalar.divui %bytes, %unit : i64
+  %used = scalar.muli %count, %unit : i64
+  %whole = scalar.cmpi eq, %used, %bytes : i64
+  %nonempty = scalar.cmpi ne, %count, %origin64 : i64
+  %max_coefficients = scalar.constant 524288 : i64
+  // The largest dense tensor is the 12288 x 2048 recurrent QKV/gate.
+  %max_panels = scalar.constant 49152 : i64
+  %limit = scf.select %q8, %max_panels, %max_coefficients : i64
+  %bounded = scalar.cmpi ule, %count, %limit : i64
+  %fits = scalar.andi %bounded, %nonempty : i1
+  %valid = scalar.andi %whole, %fits : i1
+  %condition = scalar.extui %valid : i1 to i32
+  %error = buffer.constant utf8("Tensor size does not fit the Qwen4 weight preparation recipe") : buffer
+  func.call @require(%condition, %error) : (i32, buffer)
+  %elements = scalar.trunci %count : i64 to i32
+  %c0 = index.constant 0 : offset
+  %capacity = index.constant 8 : offset
+  %header = buffer.alloca<private> align(4) %capacity : buffer
+  %shape = buffer.view %header[%c0] : buffer -> view<2xi32>
+  view.store %elements, %shape[0] : i32, view<2xi32>
+  view.store %kind, %shape[1] : i32, view<2xi32>
+  %start = func.call @input_buffer(%header, %c2) : (buffer, i64) -> (i64)
+  %location = func.call @input(%source, %key, %skip, %length, %origin64, %bytes, %c2) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  %widen = buffer.constant utf8("qwen4_widen") : buffer
+  %prepare = buffer.constant utf8("qwen4_prepare_q8") : buffer
+  %root = scf.select %q8, %prepare, %widen : buffer
+  %stage = func.call @stage(%root, %origin64) : (buffer, i64) -> (i32)
+  %expanded = scalar.muli %bytes, %c2 : i64
+  %out = scf.select %q8, %bytes, %expanded : i64
+  func.return %out : i64
+}
+
+// Expert ordinals have at most three decimal digits.
+func.def @append_ordinal(%key: buffer, %begin: offset, %ordinal: index) -> (offset) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %step = index.constant 1 : offset
+  %radix = index.constant 10 : index
+  %place = index.constant 100 : index
+  %c3 = index.constant 3 : index
+  %base = scalar.constant 48 : i32
+  %out, %last = scf.for %digit = [%c0 to %c3 step %c1](%cursor = %begin : offset, %divisor = %place : index) -> (offset, index) {
+    %large = index.cmp uge, %ordinal, %divisor : index
+    %final = index.cmp eq, %divisor, %c1 : index
+    %keep = scalar.ori %large, %final : i1
+    %next = scf.if %keep -> (offset) {
+      %number = index.div %ordinal, %divisor : index
+      %value = index.rem %number, %radix : index
+      %integer = index.cast %value : index to i32
+      %ascii = scalar.addi %base, %integer : i32
+      buffer.store.i8 %ascii, %key[%cursor]
+      %next = index.add %cursor, %step : offset
+      scf.yield %next : offset
+    } else {
+      scf.yield %cursor : offset
+    }
+    %small = index.div %divisor, %radix : index
+    scf.yield %next, %small : offset, index
+  }
+  func.return %out : offset
+}
+
+// Concatenate [512 x 2048 FP8 bytes, 64 F32 scales] per expert in
+// checkpoint order. Down projections have the transposed block grid.
+func.def @bank(%prefix: buffer, %skip: offset, %suffix: buffer) -> (i64) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %experts = index.constant 256 : index
+  %start = index.constant 0 : offset
+  %tail = buffer.constant utf8("_scale_inv") : buffer
+  %size = buffer.length %prefix
+  %leading = index.sub %size, %skip : offset
+  %trailing = buffer.length %suffix
+  %tail_size = buffer.length %tail
+  %ordinals = index.constant 3 : offset
+  %name_bytes = index.add %leading, %ordinals : offset
+  %data_bytes = index.add %name_bytes, %trailing : offset
+  %capacity = index.add %data_bytes, %tail_size : offset
+  %storage = buffer.alloca<private> align(1) %capacity : buffer
+  buffer.copy %prefix[%skip], %storage[%start], %leading
+  %origin64 = scalar.constant 0 : i64
+  %matrix = scalar.constant 1048576 : i64
+  %scales = scalar.constant 256 : i64
+  %end = scf.for %i = [%c0 to %experts step %c1](%prior = %origin64 : i64) -> (i64) {
+    %here = func.call @append_ordinal(%storage, %leading, %i) : (buffer, offset, index) -> (offset)
+    buffer.copy %suffix[%start], %storage[%here], %trailing
+    %length = index.add %here, %trailing : offset
+    %weight_input = scalar.constant 0 : i32
+    %key_bytes = index.cast %length : offset to i64
+    %align = scalar.constant 2 : i64
+    %at = func.call @input(%weight_input, %storage, %origin64, %key_bytes, %origin64, %matrix, %align) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+    buffer.copy %tail[%start], %storage[%length], %tail_size
+    %scale_length = index.add %length, %tail_size : offset
+    %scale_key_bytes = index.cast %scale_length : offset to i64
+    %scale_start = func.call @input(%weight_input, %storage, %origin64, %scale_key_bytes, %origin64, %scales, %align) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+    %scale_end = scalar.addi %scale_start, %scales : i64
+    scf.yield %scale_end : i64
+  }
+  func.return %end : i64
+}
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %origin = index.constant 0 : offset
+  %widen_key = buffer.constant utf8("widen/") : buffer
+  %widen = func.call @parameter.key_prefix(%key, %widen_key) : (buffer, buffer) -> (offset)
+  %gamma_key = buffer.constant utf8("gamma/") : buffer
+  %gamma = func.call @parameter.key_prefix(%key, %gamma_key) : (buffer, buffer) -> (offset)
+  %decay_key = buffer.constant utf8("decay/") : buffer
+  %decay = func.call @parameter.key_prefix(%key, %decay_key) : (buffer, buffer) -> (offset)
+  %panel_key = buffer.constant utf8("q8_panels/") : buffer
+  %panel = func.call @parameter.key_prefix(%key, %panel_key) : (buffer, buffer) -> (offset)
+  %q8 = index.cmp ne, %panel, %origin : offset
+  %biased = index.cmp ne, %gamma, %origin : offset
+  %negative_exp = index.cmp ne, %decay, %origin : offset
+  // Prefixes are disjoint. At most one stem offset is nonzero.
+  %folded = index.add %gamma, %decay : offset
+  %coefficients = index.add %widen, %folded : offset
+  %skip = index.add %coefficients, %panel : offset
+  %transform = index.cmp ne, %skip, %origin : offset
+  %length = scf.if %transform -> (i64) {
+    %plain = scalar.constant 0 : i32
+    %norm = scalar.constant 1 : i32
+    %log = scalar.constant 2 : i32
+    %positive = scf.select %biased, %norm, %plain : i32
+    %coefficient = scf.select %negative_exp, %log, %positive : i32
+    %panels = scalar.constant 3 : i32
+    %kind = scf.select %q8, %panels, %coefficient : i32
+    %size = func.call @prepare_tensor(%key, %skip, %kind) : (buffer, offset, i32) -> (i64)
+    scf.yield %size : i64
+  } else {
+    %gate_key = buffer.constant utf8("gate/") : buffer
+    %gate = func.call @parameter.key_prefix(%key, %gate_key) : (buffer, buffer) -> (offset)
+    %up_key = buffer.constant utf8("up/") : buffer
+    %up = func.call @parameter.key_prefix(%key, %up_key) : (buffer, buffer) -> (offset)
+    %down_key = buffer.constant utf8("down/") : buffer
+    %down = func.call @parameter.key_prefix(%key, %down_key) : (buffer, buffer) -> (offset)
+    %left = index.add %gate, %up : offset
+    %skip = index.add %left, %down : offset
+    %gather = index.cmp ne, %skip, %origin : offset
+    %size = scf.if %gather -> (i64) {
+      %is_gate = index.cmp ne, %gate, %origin : offset
+      %is_up = index.cmp ne, %up, %origin : offset
+      %gate_name = buffer.constant utf8(".gate_proj.weight") : buffer
+      %up_name = buffer.constant utf8(".up_proj.weight") : buffer
+      %down_name = buffer.constant utf8(".down_proj.weight") : buffer
+      %projection = scf.select %is_up, %up_name, %down_name : buffer
+      %expert = scf.select %is_gate, %gate_name, %projection : buffer
+      %extent = func.call @bank(%key, %skip, %expert) : (buffer, offset, buffer) -> (i64)
+      scf.yield %extent : i64
+    } else {
+      %direct = func.call @parameter.prepare_bf16_panels(%key) : (buffer) -> (i64)
+      scf.yield %direct : i64
+    }
+    scf.yield %size : i64
+  }
+  func.return %length : i64
+}

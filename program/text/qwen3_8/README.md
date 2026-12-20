@@ -162,8 +162,8 @@ wait for a device or infer ownership from buffer contents.
 
 The shared epoch gets its target, proposal, catch-up, verification, and
 continuation command IDs from the model's `qwen38.epoch.stages`. Flash-Next
-uses the submitted token count to choose its dot-product or general suffix.
-The same file-request and layer-zero programs serve both. The
+uses the submitted token count to choose matching dot-product or matrix
+recordings for layer zero and the suffix. Both share the file request. The
 controller calls `qwen38.epoch.target` after proposal and before feedback and
 predictor catch-up. `epoch_dispatch.loom` supplies the ordinary single-command target
 and verifier paths. A model-specific provider can split that target computation

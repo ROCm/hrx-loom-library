@@ -13,5 +13,7 @@ key returns zero so the caller can bind the original tensor.
   and one FP16 scale. The scales follow the codes. This changes the
   draft weights and can affect which proposals the target accepts.
 
-The [draft tile test](../text/qwen_sparse/test/draft_tiles_test.loom)
+The [projection test](../../model/Qwen/Qwen4-35B-A3B/test/projection_test.loom)
+exercises the BF16 layout with its readers. The
+[draft tile test](../text/qwen_sparse/test/draft_tiles_test.loom)
 covers the quantized layout.
