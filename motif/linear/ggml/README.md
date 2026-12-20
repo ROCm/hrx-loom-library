@@ -120,6 +120,13 @@ empty prefixes and both tile tails require no padded global operands.
 
 ## Small-row register panels with F32 storage
 
+The F16 and Q8_0 contractions in `f32_panel.loom` share the traversal of
+activation rows, eight-element packet dots, and subgroup reduction. F16 loads
+one contiguous half packet. Q8_0 decodes eight signed bytes, forms their F32
+dot, and applies the block scale. Bias, when present, is added once when the
+subgroup publishes the channel. Text projections and single-tap audio filters use
+the same weight rows and entry points.
+
 The Q4_K and Q6_K F32 panel motifs also provide four/eight-row banks. A
 512-thread worker stages K1024 activations once for 64 Q4 or 48 Q6 output
 channels. Decoded weights serve every row in registers. The Q4 schedule uses

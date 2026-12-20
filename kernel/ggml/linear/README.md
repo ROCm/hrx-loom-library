@@ -13,6 +13,28 @@ Each source documents its layouts, rounding, aliasing, and target requirements.
 A concrete fragment implementation cannot be made portable merely by changing
 its target flag.
 
+The F16 and Q8_0 panels contract contiguous F32 activations against the
+original output-major weights and publish F32 results. A subgroup owns one
+output channel. Lanes read packets of 32 F16 coefficients when the width
+permits, or eight coefficients for narrow F16 and Q8_0 rows. One weight
+packet serves up to four activation rows. Q8_0 applies
+the scale in each original 34-byte weight block. Its residual entry adds one
+F32 value per live output element before storing the result. The residual and
+result have the same row-major shape. F16 can add a broadcast F32 bias per
+output channel as it publishes. Its biased entry accepts F16 or F32
+activation rows. F16 rows widen at the load and preserve the F32 reduction
+order. Its row span lets one count describe several
+frames per stream. Both grid axes can stride within the caller's workgroup
+budget.
+
+For F16, `ggml_f16_f32_row_workload` returns the direct workgroup count,
+the number of 32-coefficient packets per input row, and the counted-panel
+entry count. Launch the vector and panel entries with those results. A zero
+workload skips that entry. A single row of whole packets uses four independent
+output subgroups per workgroup when the budget covers the matrix. Each lane
+reads two packets per iteration. The counted panel handles all other rows,
+including narrow widths and grids that need to stride.
+
 The small Q5_K/F16 entries fix a physical 16- or 32-row F32 input bank.
 Configuration supplies an enabled bit, K/N, and channel interleaving; execution
 supplies K/N, interleaving, and disjoint input/weight/output buffers. Zero
