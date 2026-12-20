@@ -52,9 +52,9 @@ With Lefthook installed, `python dev.py hook` enables the repository's
 pre-commit hook. It checks source ownership in the Git index, then formats
 staged `.loom` files, stages their canonical form,
 and stops after any rewrite so the result can be reviewed. It refuses
-partially staged Loom files. It also checks generated model-card compiler lists
-against Bazel analysis; [model authoring](model-authoring.md#derive-compiler-files-from-provider-dependencies)
-describes the check/fix workflow and staged-input requirements.
+partially staged Loom files. When a provider graph changes, stage the build
+inputs and updated card together so the hook can check the published file
+list against Bazel analysis. [Model composition](model-authoring.md#derive-compiler-files-from-provider-dependencies)
 
 ## Repository layers
 
@@ -107,12 +107,8 @@ limits formatting to those files. Direct `bazelisk test` invocations also retain
 the generated per-library checks. Hardware execution requires a matching device
 and runtime; a skipped hardware test supplies no execution evidence.
 
-The Qwen request-ownership integration check links HRX's native serving test
-API. Source mode includes it in the ordinary test suite; installed SDK mode
-marks it incompatible because that API is not a distributed tool. The shared
-Loom policy checks run in both modes, and the model service checks exercise
-the selected `loom-serve` through HTTP. This keeps internal API qualification
-available without rebuilding the compiler behind an installed SDK selection.
+Tests that link private HRX test APIs require a source checkout. Model
+service checks exercise the selected `loom-serve` through HTTP.
 
 `loom_motif_library` emits linkable bytecode and checks that its sources are
 non-launchable. `loom_kernel_library` adds concrete kernel products, target
