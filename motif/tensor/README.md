@@ -18,6 +18,13 @@ the composition leaf supplies the concrete binding. Storage and synchronization
 remain explicit, so linking a motif introduces no hidden allocation, dispatch,
 or model-wide configuration.
 
+Use `expert_routes` to group selected experts for a tiled contraction.
+`expert_cache` can place those same selections in a smaller device bank
+before either grouped or direct contraction. Gate, up, and down share
+a physical expert ordinal. Each keeps its own packed stride, including
+any per-expert scales. The caller owns dispatch ordering, placement of
+the source banks, and the cache budget.
+
 The gated-delta update retains a 128-key state column in four adjacent lanes.
 It accepts normalized query/key fragments and explicit decay/update gates,
 returning the updated fragment and column output. Callers retain the state
@@ -41,5 +48,11 @@ returns scores and column IDs ordered by descending score and increasing ID.
 The same selection handles tied routers and short rows. The caller owns the
 input byte offset, both result spans, and any subsequent softmax.
 [Row selection](topk_row.loom)
+
+Routed experts use a compact table shared by the gate, up, and down
+contractions. One workgroup ranks each token's selected experts and publishes
+one or more records per occupied expert. A record retains the original token
+and rank for every row, including the last partial tile. Callers choose the
+tile height and allocate the table from the same bound used by its producer.
 
 Causal prompt attention processes sixteen queries from one packed span together. Q, gate, output, key, and value can occupy separate matrices or separate columns of the same row. Each model locates its heads and spans. The shared tile owns causal masking, online normalization, and matrix accumulation. A gated model supplies either raw logits or evaluated gate factors. [F16 prompt attention](attention_prefill.loom)

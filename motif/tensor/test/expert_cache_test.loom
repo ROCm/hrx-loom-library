@@ -1,0 +1,227 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Two independent layers retain two experts each and share two overflow
+// slots. Logical IDs rotate through 0, 255, 510. Check the bytes seen by
+// each route, including the last word of a partial transfer tile.
+func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
+
+func.decl @expert_cache_routes(%capacity: index, %tokens: index, %routes_per_token: index, %keys: index, %record_rows: index, %layer: index, %layers: index, %retained: index, %state: buffer, %ids: buffer, %grouped: i1, %ranks: buffer, %tasks: buffer)
+
+func.decl @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer)
+
+func.decl @expert_cache_commit(%state: buffer)
+
+func.def pure inline @cohort(%step: index) -> (index, index, i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c8 = index.constant 8 : index
+  %other = index.cmp eq, %step, %c1 : index
+  %revisit = index.cmp eq, %step, %c6 : index
+  %second = scalar.ori %other, %revisit : i1
+  %layer = scf.select %second, %c1, %c0 : index
+  %start = index.cmp ult, %step, %c2 : index
+  %end = index.cmp eq, %step, %c8 : index
+  %wide = scalar.ori %start, %end : i1
+  %normal = scf.select %wide, %c4, %c2 : index
+  %empty = index.cmp eq, %step, %c5 : index
+  %live = scf.select %empty, %c0, %normal : index
+  %interrupted = index.cmp eq, %step, %c3 : index
+  %skip = scalar.ori %interrupted, %empty : i1
+  func.return %layer, %live, %skip : index, index, i1
+}
+
+kernel.def @plan() {
+  %keys = index.constant 512 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%keys, %c1, %c1) : index
+} launch(%layer: index, %live: index, %directory: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer, %output: buffer) {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %keys = index.constant 512 : index
+  %grouped = index.cmp eq, %live, %c4 : index
+  func.call @expert_cache_routes(%c4, %live, %c1, %keys, %c1, %layer, %c2, %c2, %directory, %ids, %grouped, %ranks, %tasks) : (index, index, index, index, index, index, index, index, buffer, buffer, i1, buffer, buffer)
+  %lane = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.if %leader {
+    %origin = index.constant 0 : offset
+    %header = buffer.view %directory[%origin] : buffer -> view<2xi32>
+    %misses = view.load %header[1] : view<2xi32> -> i32
+    %result = buffer.view %output[%origin] : buffer -> view<13xi32>
+    view.store %misses, %result[12] : i32, view<13xi32>
+  }
+  kernel.return
+}
+
+// Three groups for up to nine transfer tiles exercise the strided refill.
+kernel.def @fill() {
+  %c3 = index.constant 3 : index
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  kernel.launch.config workgroups(%c3, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%state: buffer, %g: buffer, %u: buffer, %d: buffer, %a: buffer, %b: buffer, %c: buffer) {
+  %keys = index.constant 512 : index
+  %slots = index.constant 6 : index
+  %gate = index.constant 8192 : offset
+  %up = index.constant 32784 : offset
+  %down = index.constant 16384 : offset
+  func.call @expert_cache_fill(%keys, %slots, %gate, %up, %down, %state, %g, %u, %d, %a, %b, %c) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @read() {
+  %c4 = index.constant 4 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c4, %c1, %c1) : index
+} launch(%live: index, %state: buffer, %ids: buffer, %tasks: buffer, %a: buffer, %b: buffer, %c: buffer, %output: buffer) {
+  func.call @expert_cache_commit(%state) : (buffer)
+  %lane = kernel.workitem.id<x> : index
+  %active = index.cmp ult, %lane, %live : index
+  scf.if %active {
+    %origin = index.constant 0 : offset
+    %c4 = index.constant 4 : index
+    %grouped = index.cmp eq, %live, %c4 : index
+    %slot_word, %ordinal = scf.if %grouped -> (i32, index) {
+      %header = index.constant 4 : offset
+      %records = buffer.view %tasks[%header] : buffer -> view<4x3xi32>
+      %key = view.load %records[%lane, 0] : view<4x3xi32> -> i32
+      %rank = view.load %records[%lane, 2] : view<4x3xi32> -> i32
+      %route = index.cast %rank : i32 to index
+      scf.yield %key, %route : i32, index
+    } else {
+      %indices = buffer.view %ids[%origin] : buffer -> view<4xi32>
+      %key = view.load %indices[%lane] : view<4xi32> -> i32
+      scf.yield %key, %lane : i32, index
+    }
+    %value = index.cast %slot_word : i32 to index
+    %slot = index.assume %value [range(%value, 0, 5)] : index
+    %route = index.assume %ordinal [range(%ordinal, 0, 3)] : index
+    %gate = buffer.view %a[%origin] : buffer -> view<6x2048xi32>
+    %up = buffer.view %b[%origin] : buffer -> view<6x8196xi32>
+    %down = buffer.view %c[%origin] : buffer -> view<6x4096xi32>
+    %result = buffer.view %output[%origin] : buffer -> view<4x3xi32>
+    %x = view.load %gate[%slot, 2047] : view<6x2048xi32> -> i32
+    %y = view.load %up[%slot, 8195] : view<6x8196xi32> -> i32
+    %z = view.load %down[%slot, 4095] : view<6x4096xi32> -> i32
+    view.store %x, %result[%route, 0] : i32, view<4x3xi32>
+    view.store %y, %result[%route, 1] : i32, view<4x3xi32>
+    view.store %z, %result[%route, 2] : i32, view<4x3xi32>
+  }
+  kernel.return
+}
+
+command.def public @epochs() launch(%source: buffer, %ids: buffer, %directory: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c9 = index.constant 9 : index
+  %keys = index.constant 512 : index
+  %stride, %prefix, %slots = func.call pure @expert_cache_extent(%keys, %c2, %c2, %c4) : (index, index, index, index) -> (offset, offset, index)
+  %gate = index.constant 8192 : offset
+  %up = index.constant 32784 : offset
+  %down = index.constant 16384 : offset
+  %gate_bytes = index.scale %slots, %gate : index, offset -> offset
+  %up_bytes = index.scale %slots, %up : index, offset -> offset
+  %down_bytes = index.scale %slots, %down : index, offset -> offset
+  %a = buffer.alloca<global> align(16) %gate_bytes : buffer
+  %b = buffer.alloca<global> align(16) %up_bytes : buffer
+  %c = buffer.alloca<global> align(16) %down_bytes : buffer
+  %id_bytes = index.constant 16 : offset
+  %layer_shift = index.constant 48 : offset
+  %result_bytes = index.constant 64 : offset
+  %ranks = buffer.alloca<global> align(16) %id_bytes : buffer
+  %tasks = buffer.alloca<global> align(16) %result_bytes : buffer
+  scf.for %step = [%c0 to %c9 step %c1] unroll schedule(linear) {
+    %layer, %live, %skip = func.call pure @cohort(%step) : (index) -> (index, index, i1)
+    %base = index.scale %layer, %stride : index, offset -> offset
+    %state = buffer.view %directory[%base] : buffer -> view<4352xi8>
+    %at = index.scale %step, %id_bytes : index, offset -> offset
+    %routes = buffer.view %ids[%at] : buffer -> view<4xi32>
+    %result_at = index.scale %step, %result_bytes : index, offset -> offset
+    %result = buffer.view %output[%result_at] : buffer -> view<16xi32>
+    kernel.launch @plan(%layer, %live, %state, %routes, %ranks, %tasks, %result) : (index, index, view<4352xi8>, view<4xi32>, buffer, buffer, view<16xi32>)
+    %true = scalar.constant true : i1
+    %run = scalar.xori %skip, %true : i1
+    scf.if %run {
+      %x = index.scale %layer, %layer_shift : index, offset -> offset
+      %y = index.add %x, %id_bytes : offset
+      %z = index.add %y, %id_bytes : offset
+      %g = buffer.view %source[%x] : buffer -> view<512x2048xi32>
+      %u = buffer.view %source[%y] : buffer -> view<512x8196xi32>
+      %d = buffer.view %source[%z] : buffer -> view<512x4096xi32>
+      kernel.launch @fill(%state, %g, %u, %d, %a, %b, %c) : (view<4352xi8>, view<512x2048xi32>, view<512x8196xi32>, view<512x4096xi32>, buffer, buffer, buffer)
+      kernel.launch @read(%live, %state, %routes, %tasks, %a, %b, %c, %result) : (index, view<4352xi8>, view<4xi32>, buffer, buffer, buffer, buffer, view<16xi32>)
+    }
+  }
+  command.return
+}
+
+func.def @direct(%source: buffer, %ids: buffer, %directory: buffer, %output: buffer) {
+  // Overflow in both layers, one eviction, an abandoned refill, a cold
+  // restart, empty, hit in the other layer, hit after empty, overflow.
+  %expect = buffer.constant bytes("030301010200000001") : buffer
+  %origin = index.constant 0 : offset
+  %misses = buffer.view %expect[%origin] : buffer -> view<9xi8>
+  %routes = buffer.view %ids[%origin] : buffer -> view<9x4xi32>
+  %result = buffer.view %output[%origin] : buffer -> view<9x16xi32>
+  %c0 = index.constant 0 : index
+  %c1_index = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c9 = index.constant 9 : index
+  %gate = scalar.constant 2048 : i32
+  %up = scalar.constant 8196 : i32
+  %down = scalar.constant 4096 : i32
+  %bias = scalar.constant 12 : i32
+  %c1 = scalar.constant 1 : i32
+  %c4 = scalar.constant 4 : i32
+  scf.for %step = [%c0 to %c9 step %c1_index] {
+    %layer, %live, %skip = func.call pure @cohort(%step) : (index) -> (index, index, i1)
+    %limit = scf.select %skip, %c0, %live : index
+    %count = view.load %misses[%step] : view<9xi8> -> i8
+    %n = scalar.extui %count : i8 to i32
+    view.store %n, %result[%step, 12] : i32, view<9x16xi32>
+    %l = index.cast %layer : index to i32
+    %base = scalar.muli %l, %bias : i32
+    %g = scalar.subi %base, %c1 : i32
+    %u = scalar.addi %g, %c4 : i32
+    %d = scalar.addi %u, %c4 : i32
+    scf.for %r = [%c0 to %limit step %c1_index] {
+      %key = view.load %routes[%step, %r] : view<9x4xi32> -> i32
+      %end = scalar.addi %key, %c1 : i32
+      %a = scalar.muli %end, %gate : i32
+      %b = scalar.muli %end, %up : i32
+      %c = scalar.muli %end, %down : i32
+      %x = scalar.addi %a, %g : i32
+      %y = scalar.addi %b, %u : i32
+      %z = scalar.addi %c, %d : i32
+      %first = index.mul %r, %c3 : index
+      %second = index.add %first, %c1_index : index
+      %third = index.add %second, %c1_index : index
+      view.store %x, %result[%step, %first] : i32, view<9x16xi32>
+      view.store %y, %result[%step, %second] : i32, view<9x16xi32>
+      view.store %z, %result[%step, %third] : i32, view<9x16xi32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @shared_bank_churn {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %source = check.generate.iota offset(0) step(1) : tensor<4196368xi32>
+    %routes = check.generate.iota offset(0) step(255) period(3) : tensor<9x4xi32>
+    %directory = check.generate.fill value(0) : tensor<8704xi8>
+    %output = check.generate.fill value(-1) : tensor<9x16xi32>
+    check.compare<@epochs, @direct>(%source, %routes, %directory, %output) : (tensor<4196368xi32>, tensor<9x4xi32>, tensor<8704xi8>, tensor<9x16xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<9x16xi32>
+    }
+  }
+  check.return
+}
