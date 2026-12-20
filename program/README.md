@@ -6,6 +6,8 @@ They use `loom_library` providers and can depend on motifs, kernels, and other
 programs. A model supplies its identity, parameter layout, preparation, and
 selected stages; shared programs cannot depend back on a model package.
 
+[Audio playback](audio/) owns streaming sample clocks, resident waveform history, and pitch-preserving overlap processing for audio producers.
+
 [`text/`](text/) contains text-service programs. These are executable service
 adapters with explicit host imports and ownership contracts. Their source and
 bytecode providers participate in the same model-card link index as numerical
