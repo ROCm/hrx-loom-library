@@ -8,8 +8,9 @@ padding belong to the caller. [Input PCM](pcm.loom) · [Reference samples](pcm_t
 
 The convolution templates apply a filter bank to a panel of input frames.
 A streaming caller prepares the panel with the previous chunk's history and
-can share it across output channels.
-[Tiled convolution](causal_convolution.loom) · [Launchable kernel](../../kernel/audio/)
+can share it across output channels. The history helper updates a ring or
+a chronological tail once all readers of the old samples have finished.
+[Tiled convolution](causal_convolution.loom) · [Filter history](history.loom) · [Launchable kernel](../../kernel/audio/)
 
 ## Streaming PCM16
 

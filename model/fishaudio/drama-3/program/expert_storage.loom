@@ -1,0 +1,104 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Offload only the three routed projections of the last N layers. Zero
+// retention reads them directly from host RAM. Positive retention keeps that
+// many experts per layer plus one shared overflow for a full prompt cohort.
+config.def @fish.experts.host_layers = 0 : %layers: index where [range(%layers, 0, 40)]
+
+config.def @fish.experts.retained = 16 : %slots: index where [range(%slots, 0, 256)]
+
+func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
+
+func.decl @expert_cache_routes(%capacity: index, %tokens: index, %routes_per_token: index, %keys: index, %record_rows: index, %layer: index, %layers: index, %retained: index, %state: buffer, %ids: buffer, %grouped: i1, %ranks: buffer, %tasks: buffer)
+
+func.decl @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer)
+
+func.decl @expert_cache_commit(%state: buffer)
+
+// Number host layers from the end of the resident prefix.
+func.def public pure inline @fish_first_host_layer() -> (index) {
+  %count = index.constant 40 : index
+  %host = config.get @fish.experts.host_layers : index
+  %first = index.sub %count, %host : index
+  func.return %first : index
+}
+
+// One 2048 x 512 projection comprises 4,096 intact 144-byte Q4_K
+// blocks. Both projection directions have the same encoded size.
+func.def pure inline @fish_expert_bytes() -> (offset) {
+  %bytes = index.constant 589824 : offset
+  func.return %bytes : offset
+}
+
+func.def public pure inline @fish_expert_storage() -> (offset, offset, index, offset, offset) {
+  %host = config.get @fish.experts.host_layers : index
+  %retained = config.get @fish.experts.retained : index
+  %c0 = index.constant 0 : index
+  %reuse = index.cmp ne, %retained, %c0 : index
+  %layers = scf.select %reuse, %host, %c0 : index
+  %keys = index.constant 256 : index
+  %bytes = func.call pure @fish_expert_bytes() : () -> (offset)
+  %stride, %prefix, %slots = func.call pure @expert_cache_extent(%keys, %layers, %retained, %keys) : (index, index, index, index) -> (offset, offset, index)
+  %bank = index.scale %slots, %bytes : index, offset -> offset
+  %c3 = index.constant 3 : index
+  %banks = index.scale %c3, %bank : index, offset -> offset
+  %total = index.add %prefix, %banks : offset
+  func.return %stride, %prefix, %slots, %bank, %total : offset, offset, index, offset, offset
+}
+
+// The same projections read resident layers and shared cache banks.
+func.def public pure inline @fish_expert_slots() -> (index) {
+  %stride, %prefix, %slots, %bank, %total = func.call pure @fish_expert_storage() : () -> (offset, offset, index, offset, offset)
+  %resident = index.constant 256 : index
+  %maximum = index.max %resident, %slots : index
+  func.return %maximum : index
+}
+
+// A multi-frame prediction allocates one row even when the service has
+// more resident slots. Use the same capacity as the route allocation.
+kernel.def @fish_cache_routes() {
+  %c1 = index.constant 1 : index
+  %experts = index.constant 256 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%experts, %c1, %c1) : index
+} launch(%layer: index, %capacity: index, %grouped: i1, %directory: buffer, %epoch: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer) {
+  %layers = config.get @fish.experts.host_layers : index
+  %retained = config.get @fish.experts.retained : index
+  %origin = index.constant 0 : offset
+  %dimensions = buffer.view %epoch[%origin] : buffer -> view<4xi32>
+  %live = view.load %dimensions[0] : view<4xi32> -> i32
+  %count = index.cast %live : i32 to index
+  %tokens = index.assume %count [range(%count, 0, %capacity)] : index
+  %selected = index.constant 8 : index
+  %keys = index.constant 256 : index
+  %rows = index.constant 32 : index
+  func.call @expert_cache_routes(%capacity, %tokens, %selected, %keys, %rows, %layer, %layers, %retained, %directory, %ids, %grouped, %ranks, %tasks) : (index, index, index, index, index, index, index, index, buffer, buffer, i1, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @fish_cache_fill() {
+  %c1 = index.constant 1 : index
+  %workers = index.constant 256 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%workers, %c1, %c1) : index
+} launch(%directory: buffer, %gate: buffer, %up: buffer, %down: buffer, %cached_gate: buffer, %cached_up: buffer, %cached_down: buffer) {
+  %keys = index.constant 256 : index
+  %bytes = func.call pure @fish_expert_bytes() : () -> (offset)
+  %slots = func.call pure @fish_expert_slots() : () -> (index)
+  func.call @expert_cache_fill(%keys, %slots, %bytes, %bytes, %bytes, %directory, %gate, %up, %down, %cached_gate, %cached_up, %cached_down) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A partial transfer never makes new directory entries discoverable. Publish
+// from an existing consumer after all three projections have arrived.
+func.def public inline @fish_commit_experts(%directory: buffer, %publish: i32) {
+  %stride, %prefix, %slots, %bank, %total = func.call pure @fish_expert_storage() : () -> (offset, offset, index, offset, offset)
+  %none = index.constant 0 : index
+  %enabled = index.cmp ne, %slots, %none : index
+  %c0 = scalar.constant 0 : i32
+  %placed = scalar.cmpi ne, %publish, %c0 : i32
+  %cached = scalar.andi %enabled, %placed : i1
+  scf.if %cached {
+    func.call @expert_cache_commit(%directory) : (buffer)
+  }
+  func.return
+}

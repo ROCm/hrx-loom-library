@@ -1,0 +1,179 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl import("weights") @parameter(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64) -> (buffer, i64)
+
+func.decl import("weights") @input_buffer(%data: buffer, %alignment: i64) -> (i64)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.decl @fish_request_bank(%encoder: i32) -> (i64)
+
+func.def @matches(%key: buffer, %name: buffer) -> (i1) {
+  %origin = index.constant 0 : offset
+  %length = buffer.length %name
+  %actual = buffer.length %key
+  %fit = index.cmp eq, %length, %actual : offset
+  %no = scalar.constant false : i1
+  %match = scf.if %fit -> (i1) {
+    %difference = buffer.compare %key[%origin], %name[%origin], %length
+    %c0 = scalar.constant 0 : i32
+    %eq = scalar.cmpi eq, %difference, %c0 : i32
+    scf.yield %eq : i1
+  } else {
+    scf.yield %no : i1
+  }
+  func.return %match : i1
+}
+
+// Both embedding tables have 2,048 two-byte coefficients per checkpoint row.
+// Consecutive requests append their rows directly to the resident binding.
+func.def @request_embedding_rows(%key: buffer, %first: i64, %count: i64) -> (i64) {
+  %source = scalar.constant 0 : i32
+  %key_offset = scalar.constant 0 : i64
+  %extent = buffer.length %key
+  %length = index.cast %extent : offset to i64
+  %row_bytes = scalar.constant 4096 : i64
+  %offset = scalar.muli %first, %row_bytes : i64
+  %bytes = scalar.muli %count, %row_bytes : i64
+  %destination = func.call @input(%source, %key, %key_offset, %length, %offset, %bytes, %row_bytes) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  func.return %bytes : i64
+}
+
+// Score column zero is EOS, followed by the 4,096 acoustic tokens.
+func.def @request_semantic_head() -> (i64) {
+  %key = buffer.constant utf8("model_weights/lm_head.weight") : buffer
+  %end_token = scalar.constant 248046 : i64
+  %end_count = scalar.constant 1 : i64
+  %first_acoustic = scalar.constant 248099 : i64
+  %code_count = scalar.constant 4096 : i64
+  %end_bytes = func.call @request_embedding_rows(%key, %end_token, %end_count) : (buffer, i64, i64) -> (i64)
+  %code_bytes = func.call @request_embedding_rows(%key, %first_acoustic, %code_count) : (buffer, i64, i64) -> (i64)
+  %bytes = scalar.addi %end_bytes, %code_bytes : i64
+  func.return %bytes : i64
+}
+
+// A prepared key prefixes its original GGUF name with the resident format.
+func.def @has_prepared_prefix(%key: buffer, %prefix: buffer) -> (i1) {
+  %length = buffer.length %key
+  %skip = buffer.length %prefix
+  %longer = index.cmp ugt, %length, %skip : offset
+  %matches = scf.if %longer -> (i1) {
+    %origin = index.constant 0 : offset
+    %ordering = buffer.compare %key[%origin], %prefix[%origin], %skip
+    %c0 = scalar.constant 0 : i32
+    %same = scalar.cmpi eq, %ordering, %c0 : i32
+    scf.yield %same : i1
+  } else {
+    %no = scalar.constant false : i1
+    scf.yield %no : i1
+  }
+  func.return %matches : i1
+}
+
+// Capture a block count followed by the aligned checkpoint payload. Every
+// tensor of a given encoding shares its preparation command across shapes.
+func.def @request_blocks(%key: buffer, %prefix: buffer, %source_block: i64, %packed_block: i64, %root: buffer, %reason: buffer) -> (i64) {
+  %source = scalar.constant 0 : i32
+  %c0 = scalar.constant 0 : i64
+  %skip = buffer.length %prefix
+  %length = buffer.length %key
+  %suffix = index.sub %length, %skip : offset
+  %offset = index.cast %skip : offset to i64
+  %name = index.cast %suffix : offset to i64
+  %metadata, %bytes = func.call @parameter(%source, %key, %offset, %name) : (i32, buffer, i64, i64) -> (buffer, i64)
+  %blocks = scalar.divui %bytes, %source_block : i64
+  %remainder = scalar.remui %bytes, %source_block : i64
+  %whole = scalar.cmpi eq, %remainder, %c0 : i64
+  %limit = scalar.constant 2147483647 : i64
+  %bounded = scalar.cmpi ule, %blocks, %limit : i64
+  %valid = scalar.andi %whole, %bounded : i1
+  %condition = scalar.extui %valid : i1 to i32
+  func.call @require(%condition, %reason) : (i32, buffer)
+  %header_bytes = index.constant 4 : offset
+  %origin = index.constant 0 : offset
+  %header = buffer.alloca<private> align(4) %header_bytes : buffer
+  %data = buffer.view %header[%origin] : buffer -> view<1xi32>
+  %count = scalar.trunci %blocks : i64 to i32
+  view.store %count, %data[0] : i32, view<1xi32>
+  %alignment = scalar.constant 4 : i64
+  %header_offset = func.call @input_buffer(%header, %alignment) : (buffer, i64) -> (i64)
+  %weight_offset = func.call @input(%source, %key, %offset, %name, %c0, %bytes, %source_block) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  %stage = func.call @stage(%root, %c0) : (buffer, i64) -> (i32)
+  %packed_bytes = scalar.muli %blocks, %packed_block : i64
+  func.return %packed_bytes : i64
+}
+
+func.def @request_projection(%key: buffer) -> (i64) {
+  %q8 = buffer.constant utf8("q8_0/") : buffer
+  %acoustic = func.call @has_prepared_prefix(%key, %q8) : (buffer, buffer) -> (i1)
+  %size = scf.if %acoustic -> (i64) {
+    %source_bytes = scalar.constant 64 : i64
+    %packed_bytes = scalar.constant 34 : i64
+    %root = buffer.constant utf8("fish_pack_acoustic_q8") : buffer
+    %reason = buffer.constant utf8("Fish acoustic projection requires complete addressable blocks of 32 F16 coefficients") : buffer
+    %packed = func.call @request_blocks(%key, %q8, %source_bytes, %packed_bytes, %root, %reason) : (buffer, buffer, i64, i64, buffer, buffer) -> (i64)
+    scf.yield %packed : i64
+  } else {
+    %bf16 = buffer.constant utf8("bf16/") : buffer
+    %narrow = func.call @has_prepared_prefix(%key, %bf16) : (buffer, buffer) -> (i1)
+    %bytes = scf.if %narrow -> (i64) {
+      %source_bytes = scalar.constant 4 : i64
+      %packed_bytes = scalar.constant 2 : i64
+      %root = buffer.constant utf8("fish_pack_bf16") : buffer
+      %reason = buffer.constant utf8("Fish BF16 preparation requires complete addressable F32 coefficients") : buffer
+      %packed = func.call @request_blocks(%key, %bf16, %source_bytes, %packed_bytes, %root, %reason) : (buffer, buffer, i64, i64, buffer, buffer) -> (i64)
+      scf.yield %packed : i64
+    } else {
+      %direct = scalar.constant 0 : i64
+      scf.yield %direct : i64
+    }
+    scf.yield %bytes : i64
+  }
+  func.return %size : i64
+}
+
+func.def public @prepare_weight(%key: buffer) -> (i64) {
+  %wave = buffer.constant utf8("fish.dac.parameters") : buffer
+  %voice = buffer.constant utf8("fish.enc.parameters") : buffer
+  %synth = func.call @matches(%key, %wave) : (buffer, buffer) -> (i1)
+  %record = func.call @matches(%key, %voice) : (buffer, buffer) -> (i1)
+  %learned = scalar.ori %synth, %record : i1
+  %direct = scalar.constant 0 : i64
+  %result = scf.if %learned -> (i64) {
+    %encoder = scalar.extui %record : i1 to i32
+    %bytes = func.call @fish_request_bank(%encoder) : (i32) -> (i64)
+    %decode = buffer.constant utf8("fish_pack_filters") : buffer
+    %encode = buffer.constant utf8("fish_pack_voice") : buffer
+    %root = scf.select %record, %encode, %decode : buffer
+    %program = func.call @stage(%root, %direct) : (buffer, i64) -> (i32)
+    scf.yield %bytes : i64
+  } else {
+    %head = buffer.constant utf8("fish.semantic_head") : buffer
+    %semantic = func.call @matches(%key, %head) : (buffer, buffer) -> (i1)
+    %bytes = scf.if %semantic -> (i64) {
+      %size = func.call @request_semantic_head() : () -> (i64)
+      scf.yield %size : i64
+    } else {
+      %residual = buffer.constant utf8("fish.residual_embeddings") : buffer
+      %embeddings = func.call @matches(%key, %residual) : (buffer, buffer) -> (i1)
+      %extent = scf.if %embeddings -> (i64) {
+        %tensor = buffer.constant utf8("model_weights/audio_decoder.codebook_embeddings.weight") : buffer
+        %first = scalar.constant 4096 : i64
+        %rows = scalar.constant 36864 : i64
+        %bytes = func.call @request_embedding_rows(%tensor, %first, %rows) : (buffer, i64, i64) -> (i64)
+        scf.yield %bytes : i64
+      } else {
+        %projection = func.call @request_projection(%key) : (buffer) -> (i64)
+        scf.yield %projection : i64
+      }
+      scf.yield %extent : i64
+    }
+    scf.yield %bytes : i64
+  }
+  func.return %result : i64
+}

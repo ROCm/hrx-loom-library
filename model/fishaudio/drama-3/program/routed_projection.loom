@@ -1,0 +1,296 @@
+template.decl @selection.topk_row_f32(%columns: index, %count: index, %input: buffer, %origin: offset, %output_scores: buffer, %output_ids: buffer)
+
+// The row selector returns raw logits in stable expert order. Normalize over
+// the eight retained experts using exactly that order on every subgroup size.
+func.decl pure @fish_expert_slots() -> (index)
+
+func.decl @fish_commit_experts(%directory: buffer, %publish: i32)
+
+kernel.def @fish_route(%rows: i32) {
+  %unsigned_rows = scalar.extui %rows : i32 to i64
+  %count = index.cast %unsigned_rows : i64 to index
+  %c1 = index.constant 1 : index
+  %width = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %count, %c1) workgroup_size(%width, %c1, %c1) : index
+} launch(%logits: buffer, %ids: buffer, %weights: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %count = index.constant 8 : index
+  %experts = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %row_bytes = index.constant 1024 : offset
+  %winner_bytes = index.constant 32 : offset
+  %lane = kernel.workitem.id<x> : index
+  %row = kernel.workgroup.id<y> : index
+  %input_at = index.scale %row, %row_bytes : index, offset -> offset
+  %output_at = index.scale %row, %winner_bytes : index, offset -> offset
+  %scores = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  %selected = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  template.apply<@selection.topk_row_f32>(%experts, %count, %logits, %input_at, %scores, %selected) : (index, index, buffer, offset, buffer, buffer)
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %live = index.cmp ult, %lane, %count : index
+  %winners = buffer.view %scores[%origin] : buffer -> view<8xf32>
+  %weight_scratch = buffer.alloca<workgroup> align(4) %winner_bytes : buffer
+  %masses = buffer.view %weight_scratch[%origin] : buffer -> view<8xf32>
+  scf.if %live {
+    %best = view.load %winners[0] : view<8xf32> -> f32
+    %score = view.load %winners[%lane] : view<8xf32> -> f32
+    %delta = scalar.subf %score, %best : f32
+    %probability = scalar.expf<afn> %delta : f32
+    view.store %probability, %masses[%lane] : f32, view<8xf32>
+  }
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %live {
+    %indices = buffer.view %selected[%origin] : buffer -> view<8xi32>
+    %output_ids = buffer.view %ids[%output_at] : buffer -> view<8xi32>
+    %output_weights = buffer.view %weights[%output_at] : buffer -> view<8xf32>
+    %initial_mass = scalar.constant 0.0 : f32
+    %mass = scf.for %rank = [%c0 to %count step %c1](%sum = %initial_mass : f32) -> (f32) unroll {
+      %value = view.load %masses[%rank] : view<8xf32> -> f32
+      %next = scalar.addf %sum, %value : f32
+      scf.yield %next : f32
+    }
+    %mine = view.load %masses[%lane] : view<8xf32> -> f32
+    %id = view.load %indices[%lane] : view<8xi32> -> i32
+    %weight = scalar.divf<arcp> %mine, %mass : f32
+    view.store %id, %output_ids[%lane] : i32, view<8xi32>
+    view.store %weight, %output_weights[%lane] : f32, view<8xf32>
+  }
+  kernel.return
+}
+
+func.decl @ggml_routed_q4k_f32_value(%down: i1, %inputs: index, %input: buffer, %at: offset, %weight: buffer, %up: buffer, %bank: offset) -> (f32)
+
+func.def pure inline @fish_routed_grid(%active32: i32, %groups32: i32, %extent32: i32) -> (index, index, index) {
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %wide = scalar.extui %active32 : i32 to i64
+  %active = index.cast %wide : i64 to index
+  %wide_x = scalar.extui %groups32 : i32 to i64
+  %gx = index.cast %wide_x : i64 to index
+  %wide_extent = scalar.extui %extent32 : i32 to i64
+  %extent = index.cast %wide_extent : i64 to index
+  %product32 = scalar.muli %active32, %extent32 : i32
+  %wide_product = scalar.extui %product32 : i32 to i64
+  %scaled = index.cast %wide_product : i64 to index
+  %live_plane = index.max %scaled, %c1 : index
+  %budget = index.constant 4096 : index
+  %share = index.div %budget, %live_plane : index
+  %per_plane = index.max %share, %c1 : index
+  %padding = index.constant 3 : index
+  %rounded = index.add %gx, %padding : index
+  %tiles = index.div %rounded, %waves : index
+  %bounded = index.min %tiles, %per_plane : index
+  func.return %bounded, %extent, %active : index, index, index
+}
+
+// Each subgroup contracts one output channel of the selected expert. Its lanes
+// own consecutive 16-value Q4_K packets and reduce the dot in registers. Gate
+// and up share the token activation. Down reads the activation of each rank.
+func.def inline @fish_routed_columns(%down: i1, %input: buffer, %weights: buffer, %up: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %waves = index.constant 4 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %record = index.constant 144 : offset
+  %per_block = index.constant 256 : index
+  %inputs = index.cast %inputs32 : i32 to index
+  %outputs = index.cast %outputs32 : i32 to index
+  %column_group = kernel.workgroup.id<x> : index
+  %column_groups = kernel.workgroup.count<x> : index
+  %wave = kernel.subgroup.id : index
+  %first_column = index.madd %column_group, %waves, %wave : index
+  %column_step = index.mul %column_groups, %waves : index
+  %rank = kernel.workgroup.id<y> : index
+  %row = kernel.workgroup.id<z> : index
+  %lane = kernel.subgroup.lane.id : index
+  %route = index.madd %row, %c8, %rank : index
+  %id_at = index.scale %route, %word : index, offset -> offset
+  %id_view = buffer.view %ids[%id_at] : buffer -> view<1xi32>
+  %id32 = view.load %id_view[0] : view<1xi32> -> i32
+  %slots = func.call pure @fish_expert_slots() : () -> (index)
+  %slot = index.cast %id32 : i32 to index
+  %id = index.assume %slot [ge(%slot, 0), lt(%slot, %slots)] : index
+  %input_row = scf.select %down, %route, %row : index
+  %input_base = index.mul %input_row, %inputs : index
+  %input_at = index.scale %input_base, %word : index, offset -> offset
+  %blocks = index.div %inputs, %per_block : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.for %column = [%first_column to %outputs step %column_step] {
+    %bank_row = index.madd %id, %outputs, %column : index
+    %base_block = index.mul %bank_row, %blocks : index
+    %bank_at = index.scale %base_block, %record : index, offset -> offset
+    %value = func.call @ggml_routed_q4k_f32_value(%down, %inputs, %input, %input_at, %weights, %up, %bank_at) : (i1, index, buffer, offset, buffer, buffer, offset) -> (f32)
+    scf.if %leader {
+      %target = index.madd %route, %outputs, %column : index
+      %at = index.scale %target, %word : index, offset -> offset
+      %y = buffer.view %output[%at] : buffer -> view<1xf32>
+      view.store %value, %y[0] : f32, view<1xf32>
+    }
+  }
+  func.return
+}
+
+kernel.def @fish_routed_project(%active32: i32, %groups32: i32, %extent32: i32) {
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %waves, %width : index
+  %groups, %extent, %rows = func.call pure @fish_routed_grid(%active32, %groups32, %extent32) : (i32, i32, i32) -> (index, index, index)
+  kernel.launch.config workgroups(%groups, %extent, %rows) workgroup_size(%threads, %c1, %c1) : index
+} launch(%directory: buffer, %publish: i32, %input: buffer, %weights: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32) {
+  %down = scalar.constant true : i1
+  func.call @fish_routed_columns(%down, %input, %weights, %weights, %ids, %output, %inputs32, %outputs32) : (i1, buffer, buffer, buffer, buffer, buffer, i32, i32)
+  func.call @fish_commit_experts(%directory, %publish) : (buffer, i32)
+  kernel.return
+}
+
+kernel.def @fish_routed_gate_up(%active32: i32, %groups32: i32, %extent32: i32) {
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %waves, %width : index
+  %groups, %extent, %rows = func.call pure @fish_routed_grid(%active32, %groups32, %extent32) : (i32, i32, i32) -> (index, index, index)
+  kernel.launch.config workgroups(%groups, %extent, %rows) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %weights: buffer, %up: buffer, %ids: buffer, %output: buffer, %inputs32: i32, %outputs32: i32) {
+  %down = scalar.constant false : i1
+  func.call @fish_routed_columns(%down, %input, %weights, %up, %ids, %output, %inputs32, %outputs32) : (i1, buffer, buffer, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
+
+func.decl @ggml_q8_0_f32_swiglu_column(%row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %gate: buffer, %up: buffer, %product: buffer)
+
+// Size the column grid for the eight selected Q4_K experts. The ninth
+// plane evaluates the shared Q8 expert for up to four voices at a time.
+kernel.def @fish_expert_products(%active: i32, %channels: i32) {
+  %c1 = index.constant 1 : index
+  %waves = index.constant 4 : index
+  %width = target.subgroup.size : index
+  %threads = index.mul %width, %waves : index
+  %routed_planes = scalar.constant 8 : i32
+  %expert_planes = index.constant 9 : index
+  %column_groups, %routed_ranks, %rows = func.call pure @fish_routed_grid(%active, %channels, %routed_planes) : (i32, i32, i32) -> (index, index, index)
+  kernel.launch.config workgroups(%column_groups, %expert_planes, %rows) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %q4_gate: buffer, %q4_up: buffer, %ids: buffer, %products: buffer, %q8_gate: buffer, %q8_up: buffer, %shared_product: buffer, %width32: i32, %hidden32: i32) {
+  %rank = kernel.workgroup.id<y> : index
+  %ranks = index.constant 8 : index
+  %routed = index.cmp ult, %rank, %ranks : index
+  scf.if %routed {
+    %down = scalar.constant false : i1
+    func.call @fish_routed_columns(%down, %input, %q4_gate, %q4_up, %ids, %products, %width32, %hidden32) : (i1, buffer, buffer, buffer, buffer, buffer, i32, i32)
+  } else {
+    %row = kernel.workgroup.id<z> : index
+    %live = kernel.workgroup.count<z> : index
+    %mask = index.constant 3 : index
+    %c0 = index.constant 0 : index
+    %slot = index.andi %row, %mask : index
+    %panel = index.cmp eq, %slot, %c0 : index
+    scf.if %panel {
+      %width = index.cast %width32 : i32 to index
+      %hidden = index.cast %hidden32 : i32 to index
+      %group = kernel.workgroup.id<x> : index
+      %groups = kernel.workgroup.count<x> : index
+      %wave = kernel.subgroup.id : index
+      %waves = kernel.subgroup.count : index
+      %first = index.madd %group, %waves, %wave : index
+      %step = index.mul %groups, %waves : index
+      scf.for %column = [%first to %hidden step %step] {
+        func.call @ggml_q8_0_f32_swiglu_column(%row, %live, %width, %hidden, %column, %input, %q8_gate, %q8_up, %shared_product) : (index, index, index, index, index, buffer, buffer, buffer, buffer)
+      }
+    }
+  }
+  kernel.return
+}
+
+func.decl @ggml_q4k_f32_subgroup_dot(%inputs: index, %input: buffer, %input_origin: offset, %weights: buffer, %weight_origin: offset) -> (f32)
+
+func.decl @ggml_q8_0_f32_subgroup_dot(%row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer) -> (f32)
+
+func.decl @fish_mix_expert_column(%scores: buffer, %scores_at: offset, %values: buffer, %first: offset, %rank_stride: index, %shared: f32, %shared_gate: f32, %residual: f32) -> (f32)
+
+// Each workgroup owns four output channels. Two subgroups project the eight
+// active experts per channel. Neighboring subgroups read adjacent channels
+// of the same expert. One subgroup also projects the shared expert and publishes
+// the weighted residual after the routed dots reach workgroup memory.
+kernel.def @fish_expert_down(%rows32: i32, %outputs32: i32) {
+  %c1 = index.constant 1 : index
+  %tile_columns = index.constant 4 : index
+  %waves = index.constant 8 : index
+  %wide_rows = scalar.extui %rows32 : i32 to i64
+  %rows = index.cast %wide_rows : i64 to index
+  %outputs = index.cast %outputs32 : i32 to index
+  %padding = index.constant 3 : index
+  %rounded = index.add %outputs, %padding : index
+  %groups = index.div %rounded, %tile_columns : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %waves : index
+  kernel.launch.config workgroups(%groups, %rows, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%directory: buffer, %publish: i32, %routed_input: buffer, %routed_weights: buffer, %ids: buffer, %scores: buffer, %shared_input: buffer, %shared_weights: buffer, %shared_gate: buffer, %residual: buffer, %output: buffer, %inputs32: i32, %outputs32: i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %rank_waves = index.constant 2 : index
+  %tile_columns = index.constant 4 : index
+  %selected = index.constant 8 : index
+  %block = index.constant 256 : index
+  %word = index.constant 4 : offset
+  %record = index.constant 144 : offset
+  %origin = index.constant 0 : offset
+  %route_bytes = index.constant 32 : offset
+  %tile_bytes = index.constant 128 : offset
+  %inputs = index.cast %inputs32 : i32 to index
+  %outputs = index.cast %outputs32 : i32 to index
+  %row = kernel.workgroup.id<y> : index
+  %live = kernel.workgroup.count<y> : index
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %lane = kernel.subgroup.lane.id : index
+  %local_column = index.rem %wave, %tile_columns : index
+  %rank_wave = index.div %wave, %tile_columns : index
+  %column = index.madd %group, %tile_columns, %local_column : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  %first_wave = index.cmp eq, %rank_wave, %c0 : index
+  %valid = index.cmp ult, %column, %outputs : index
+  %shared_wave = scalar.andi %first_wave, %valid : i1
+  %blocks = index.div %inputs, %block : index
+  %dots = buffer.alloca<workgroup> align(16) %tile_bytes : buffer
+  %tile = buffer.view %dots[%origin] : buffer -> view<4x8xf32>
+  %id_at = index.scale %row, %route_bytes : index, offset -> offset
+  %routes = buffer.view %ids[%id_at] : buffer -> view<8xi32>
+  scf.if %valid {
+    scf.for %rank = [%rank_wave to %selected step %rank_waves] {
+      %word_id = view.load %routes[%rank] : view<8xi32> -> i32
+      %slots = func.call pure @fish_expert_slots() : () -> (index)
+      %slot = index.cast %word_id : i32 to index
+      %id = index.assume %slot [ge(%slot, 0), lt(%slot, %slots)] : index
+      %bank = index.madd %id, %outputs, %column : index
+      %first_block = index.mul %bank, %blocks : index
+      %weight_at = index.scale %first_block, %record : index, offset -> offset
+      %route = index.madd %row, %selected, %rank : index
+      %first_input = index.mul %route, %inputs : index
+      %input_at = index.scale %first_input, %word : index, offset -> offset
+      %dot = func.call @ggml_q4k_f32_subgroup_dot(%inputs, %routed_input, %input_at, %routed_weights, %weight_at) : (index, buffer, offset, buffer, offset) -> (f32)
+      scf.if %leader {
+        view.store %dot, %tile[%local_column, %rank] : f32, view<4x8xf32>
+      }
+    }
+  }
+  // All eight routed values are ready. The subgroup that computes the
+  // shared expert also owns its column's final mixture.
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  scf.if %shared_wave {
+    %shared = func.call @ggml_q8_0_f32_subgroup_dot(%row, %live, %inputs, %outputs, %column, %shared_input, %shared_weights) : (index, index, index, index, index, buffer, buffer) -> (f32)
+    scf.if %leader {
+      %gates = buffer.view %shared_gate[%origin] : buffer -> view<[%live]xf32>
+      %gate = view.load %gates[%row] : view<[%live]xf32> -> f32
+      %skip = buffer.view %residual[%origin] : buffer -> view<[%live]x[%outputs]xf32>
+      %previous = view.load %skip[%row, %column] : view<[%live]x[%outputs]xf32> -> f32
+      %first = index.scale %local_column, %route_bytes : index, offset -> offset
+      %mixed = func.call @fish_mix_expert_column(%scores, %id_at, %dots, %first, %c1, %shared, %gate, %previous) : (buffer, offset, buffer, offset, index, f32, f32, f32) -> (f32)
+      %out = buffer.view %output[%origin] : buffer -> view<[%live]x[%outputs]xf32>
+      view.store %mixed, %out[%row, %column] : f32, view<[%live]x[%outputs]xf32>
+    }
+  }
+  func.call @fish_commit_experts(%directory, %publish) : (buffer, i32)
+  kernel.return
+}

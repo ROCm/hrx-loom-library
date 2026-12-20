@@ -1,0 +1,252 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+target.decl @fish_execution
+
+// A workgroup contracts one rectangular tile of the live prompt. Eight waves
+// share activations and packed weights across two row partitions and four
+// column partitions. F16 streams use larger row tiles to amortize each weight
+// read; Q8 needs more concurrent tiles to cover its unpacking cost. Inputs
+// beyond the live prefix contribute zero. The caller pads scratch to a tile.
+template.decl @ggml.f16.contract(%f32_input: i1, %f16_weights: i1, %operand_elements: index, %accumulator_elements: index, %capacity: index, %inputs: index, %outputs: index, %streams: index, %tile_rows: index, %tile_columns: index, %wave_rows: index, %wave_columns: index, %pipeline_depth: index, %fragment_count: index, %first: index, %end: index, %channel_base: index, %split_scales: i1, %row_bytes: offset, %weight_origin: offset, %input: buffer, %weight: buffer) -> (vector<[%fragment_count]x[%accumulator_elements]xf32>)
+
+template.decl @tensor.matrix.f16_16x16x16.operand_elements() -> (index)
+
+template.decl pure @fish.prompt.tile_rows(%plain: i1) -> (index)
+
+template.def<@fish.prompt.tile_rows> pure @fish_tile_rows(%plain: i1) -> (index) {
+  %packed_rows = index.constant 64 : index
+  %plain_rows = index.constant 128 : index
+  %rows = scf.select %plain, %plain_rows, %packed_rows : index
+  template.return %rows : index
+}
+
+// A Vulkan cooperative matrix is a subgroup-wide value. One fragment per
+// subgroup carries it across every K tile without exposing its lane packing.
+target.decl @fish_vulkan
+
+template.def<@fish.prompt.tile_rows> pure target(@fish_vulkan) priority(1) @fish_cooperative_tile_rows(%plain: i1) -> (index) {
+  %rows = index.constant 32 : index
+  template.return %rows : index
+}
+
+template.decl @fish.prompt_projection(%plain_f16: i1, %input: buffer, %weight: buffer, %output: buffer, %cohort: buffer, %inputs32: i32, %outputs32: i32)
+
+template.def<@fish.prompt_projection> device @fish_prompt_projection(%plain_f16: i1, %input: buffer, %weight: buffer, %output: buffer, %cohort: buffer, %inputs32: i32, %outputs32: i32) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c16 = index.constant 16 : index
+  %block_width = index.constant 32 : index
+  %rows = template.apply<@fish.prompt.tile_rows>(%plain_f16) pure : (i1) -> (index)
+  %wave_height = index.div %rows, %c2 : index
+  %fragments = index.div %wave_height, %c16 : index
+  %columns = index.constant 64 : index
+  %origin = index.constant 0 : offset
+  %inputs = index.cast %inputs32 : i32 to index
+  %outputs = index.cast %outputs32 : i32 to index
+  %dimensions = buffer.view %cohort[%origin] : buffer -> view<4xi32>
+  %active32 = view.load %dimensions[0] : view<4xi32> -> i32
+  %active_index = index.cast %active32 : i32 to index
+  %panels = kernel.workgroup.count<y> : index
+  %panel = kernel.workgroup.id<y> : index
+  %capacity = index.mul %panels, %rows : index
+  %active = index.assume %active_index [range(%active_index, 1, %capacity)] : index
+  %first = index.mul %panel, %rows : index
+  %group = kernel.workgroup.id<x> : index
+  %column = index.mul %group, %columns : index
+  %blocks = index.div %inputs, %block_width : index
+  %q8_bytes = index.constant 34 : offset
+  %half_bytes = index.constant 2 : offset
+  %q8_row = index.scale %blocks, %q8_bytes : index, offset -> offset
+  %plain_row = index.scale %inputs, %half_bytes : index, offset -> offset
+  %stride = scf.select %plain_f16, %plain_row, %q8_row : offset
+  %interleaved = scalar.constant false : i1
+  %f32_input = scalar.constant true : i1
+  %subgroup = target.subgroup.size : index
+  %tile_size = index.constant 256 : index
+  %fragment_elements = index.div %tile_size, %subgroup : index
+  %operand_elements = template.apply<@tensor.matrix.f16_16x16x16.operand_elements>() : () -> (index)
+  %tile = template.apply<@ggml.f16.contract>(%f32_input, %plain_f16, %operand_elements, %fragment_elements, %capacity, %inputs, %outputs, %c1, %rows, %columns, %c2, %c4, %c1, %fragments, %first, %active, %column, %interleaved, %stride, %origin, %input, %weight) : (i1, i1, index, index, index, index, index, index, index, index, index, index, index, index, index, index, index, i1, offset, offset, buffer, buffer) -> (vector<[%fragments]x[%fragment_elements]xf32>)
+  %wave = kernel.subgroup.id : index
+  %wave_x = index.rem %wave, %c4 : index
+  %wave_y = index.div %wave, %c4 : index
+  %wave_first = index.madd %wave_y, %wave_height, %first : index
+  %wave_column = index.madd %wave_x, %c16, %column : index
+  %last_row = index.sub %capacity, %c16 : index
+  %last_column = index.sub %outputs, %c16 : index
+  %start = index.assume %wave_column [ge(%wave_column, 0), le(%wave_column, %last_column)] : index
+  %aligned = buffer.assume.alignment %output {minimum_alignment = 64} : buffer
+  %destination = buffer.view %aligned[%origin] : buffer -> view<[%capacity]x[%outputs]xf32>
+  scf.for %i = [%c0 to %fragments step %c1] unroll schedule(linear) {
+    %row_index = index.madd %i, %c16, %wave_first : index
+    %row = index.assume %row_index [ge(%row_index, 0), le(%row_index, %last_row)] : index
+    %values = vector.extract %tile[%i] : vector<[%fragments]x[%fragment_elements]xf32> -> vector<[%fragment_elements]xf32>
+    %result = vector.fragment<result> %values shape [%c16, %c16] : vector<[%fragment_elements]xf32>
+    vector.fragment.store<result> %result, %destination[%row, %start] shape [%c16, %c16] : vector<[%fragment_elements]xf32>, view<[%capacity]x[%outputs]xf32>
+  }
+  template.return
+}
+
+template.decl pure @fish.prompt.grid(%plain: i1, %active: i32, %outputs: i32) -> (index, index, index)
+
+template.def<@fish.prompt.grid> pure @fish_prompt_grid(%plain: i1, %active: i32, %outputs: i32) -> (index, index, index) {
+  %waves = index.constant 8 : index
+  %width = scalar.constant 64 : i32
+  %c1 = scalar.constant 1 : i32
+  %tile_rows = template.apply<@fish.prompt.tile_rows>(%plain) pure : (i1) -> (index)
+  %tile = index.cast %tile_rows : index to i32
+  %padding = scalar.subi %tile, %c1 : i32
+  %rounded = scalar.addi %active, %padding : i32
+  %panels = scalar.divui %rounded, %tile : i32
+  %columns = scalar.divui %outputs, %width : i32
+  %wide_y = scalar.extui %panels : i32 to i64
+  %wide_x = scalar.extui %columns : i32 to i64
+  %y = index.cast %wide_y : i64 to index
+  %x = index.cast %wide_x : i64 to index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %waves, %wave : index
+  template.return %x, %y, %threads : index, index, index
+}
+
+kernel.def @fish_matrix_q8(%active: i32, %outputs: i32) {
+  %c1 = index.constant 1 : index
+  %plain = scalar.constant false : i1
+  %columns, %panels, %threads = template.apply<@fish.prompt.grid>(%plain, %active, %outputs) pure : (i1, i32, i32) -> (index, index, index)
+  kernel.launch.config workgroups(%columns, %panels, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32) {
+  %plain = scalar.constant false : i1
+  template.apply<@fish.prompt_projection>(%plain, %input, %weight, %output, %dimensions, %width, %columns) : (i1, buffer, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
+
+kernel.def @fish_matrix_f16(%active: i32, %outputs: i32) {
+  %c1 = index.constant 1 : index
+  %plain = scalar.constant true : i1
+  %columns, %panels, %threads = template.apply<@fish.prompt.grid>(%plain, %active, %outputs) pure : (i1, i32, i32) -> (index, index, index)
+  kernel.launch.config workgroups(%columns, %panels, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32) {
+  %plain = scalar.constant true : i1
+  template.apply<@fish.prompt_projection>(%plain, %input, %weight, %output, %dimensions, %width, %columns) : (i1, buffer, buffer, buffer, buffer, i32, i32)
+  kernel.return
+}
+
+// Prompt rows fill matrix tiles. Small cohorts and narrow recurrent gates
+// share the counted projection for the same Q8_0 parameter layout.
+kernel.decl @ggml_linear_q8_0_f32_panel(%row_bound: i32, %channels32: i32, %budget32: i32) launch(%count: buffer, %inputs: index, %outputs: index, %input: buffer, %weights: buffer, %output: buffer)
+
+target.decl @fish_navi31
+
+target.decl @fish_strix_halo
+
+// Each subgroup owns an output column and strides to its next column.
+// Strix Halo sustains these weight reads with a smaller grid.
+template.decl pure @fish.panel.workgroup_limit() -> (i32)
+
+template.def<@fish.panel.workgroup_limit> pure priority(-1) @fish_panel_workgroup_limit() -> (i32) {
+  %limit = scalar.constant 2048 : i32
+  template.return %limit : i32
+}
+
+template.def<@fish.panel.workgroup_limit> pure target(@fish_strix_halo) @fish_compact_panel_grid() -> (i32) {
+  %limit = scalar.constant 512 : i32
+  template.return %limit : i32
+}
+
+// A counted grid can skip a finished cohort. A single four-row panel also
+// admits a directly recorded grid on targets that benefit from one.
+template.decl @fish.panel.launch_rows(%capacity: index, %live: i32) -> (i32)
+
+template.def<@fish.panel.launch_rows> pure priority(-1) @fish_counted_panel(%capacity: index, %live: i32) -> (i32) {
+  template.return %live : i32
+}
+
+template.def<@fish.panel.launch_rows> pure target(@fish_navi31) @fish_prepared_panel(%capacity: index, %live: i32) -> (i32) {
+  %panel_rows = index.constant 4 : index
+  %fits = index.cmp ule, %capacity, %panel_rows : index
+  %bound = index.cast %capacity : index to i32
+  %grid_rows = scf.select %fits, %bound, %live : i32
+  template.return %grid_rows : i32
+}
+
+func.def public pure inline @fish_dense_matrix(%capacity: index, %outputs: i32) -> (i1) {
+  %tile_rows = index.constant 32 : index
+  %tile_columns = scalar.constant 64 : i32
+  %prompt = index.cmp uge, %capacity, %tile_rows : index
+  %wide = scalar.cmpi uge, %outputs, %tile_columns : i32
+  %matrix = scalar.andi %prompt, %wide : i1
+  func.return %matrix : i1
+}
+
+command.def public target(@fish_execution) @fish_dense_q8(%capacity: index, %packed_rows: i32, %inputs: i32, %outputs: i32) launch(%input: buffer, %weights: buffer, %output: buffer, %cohort: buffer) {
+  %matrix = func.call pure @fish_dense_matrix(%capacity, %outputs) : (index, i32) -> (i1)
+  scf.if %matrix {
+    kernel.launch @fish_matrix_q8[%packed_rows, %outputs](%input, %weights, %output, %cohort, %inputs, %outputs) : [i32, i32](buffer, buffer, buffer, buffer, i32, i32)
+  } else {
+    %width = index.cast %inputs : i32 to index
+    %channels = index.cast %outputs : i32 to index
+    %workers = template.apply<@fish.panel.workgroup_limit>() pure : () -> (i32)
+    %grid_rows = template.apply<@fish.panel.launch_rows>(%capacity, %packed_rows) : (index, i32) -> (i32)
+    kernel.launch @ggml_linear_q8_0_f32_panel[%grid_rows, %outputs, %workers](%cohort, %width, %channels, %input, %weights, %output) : [i32, i32, i32](buffer, index, index, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+func.decl pure @ggml_f32_panel_grid(%entries: i32, %channels: i32, %rows_per_entry: i32, %budget: i32) -> (index, index)
+
+func.decl @ggml_q8_0_f32_panel_column(%row: index, %live: index, %inputs: index, %outputs: index, %column: index, %input: buffer, %weight: buffer, %output: buffer)
+
+// Gated delta consumes four projections with different widths. A subgroup
+// owns a whole column, so every lane selects the same matrix and destination.
+kernel.def @fish_gdn_project_inputs(%row_bound: i32) {
+  %c1 = index.constant 1 : index
+  %unit = scalar.constant 1 : i32
+  %limit = template.apply<@fish.panel.workgroup_limit>() pure : () -> (i32)
+  %channels = scalar.constant 12352 : i32
+  %x, %y = func.call pure @ggml_f32_panel_grid(%row_bound, %channels, %unit, %limit) : (i32, i32, i32, i32) -> (index, index)
+  %subgroup_width = target.subgroup.size : index
+  kernel.launch.config workgroups(%x, %y, %c1) workgroup_size(%subgroup_width, %c1, %c1) : index
+} launch(%cohort: buffer, %input: buffer, %qkv_weight: buffer, %z_weight: buffer, %alpha_weight: buffer, %beta_weight: buffer, %qkv_output: buffer, %z_output: buffer, %alpha_output: buffer, %beta_output: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c4 = index.constant 4 : index
+  %input_width = index.constant 2048 : index
+  %qkv_width = index.constant 8192 : index
+  %z_width = index.constant 4096 : index
+  %gate_width = index.constant 32 : index
+  %alpha_start = index.add %qkv_width, %z_width : index
+  %beta_start = index.add %alpha_start, %gate_width : index
+  %total = index.add %beta_start, %gate_width : index
+  %header = buffer.view %cohort[%origin] : buffer -> view<1xi32>
+  %live32 = view.load %header[0] : view<1xi32> -> i32
+  %live = index.cast %live32 : i32 to index
+  %x = kernel.workgroup.id<x> : index
+  %stride_x = kernel.workgroup.count<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %groups_y = kernel.workgroup.count<y> : index
+  %first = index.mul %y, %c4 : index
+  %stride_y = index.mul %groups_y, %c4 : index
+  scf.for %row = [%first to %live step %stride_y] {
+    scf.for %logical_column = [%x to %total step %stride_x] {
+      %in_qkv = index.cmp ult, %logical_column, %qkv_width : index
+      %before_alpha = index.cmp ult, %logical_column, %alpha_start : index
+      %before_beta = index.cmp ult, %logical_column, %beta_start : index
+      %gate_weight = scf.select %before_beta, %alpha_weight, %beta_weight : buffer
+      %gate_output = scf.select %before_beta, %alpha_output, %beta_output : buffer
+      %tail_weight = scf.select %before_alpha, %z_weight, %gate_weight : buffer
+      %tail_output = scf.select %before_alpha, %z_output, %gate_output : buffer
+      %weight = scf.select %in_qkv, %qkv_weight, %tail_weight : buffer
+      %output = scf.select %in_qkv, %qkv_output, %tail_output : buffer
+      %after_qz = scf.select %before_beta, %alpha_start, %beta_start : index
+      %other_first = scf.select %before_alpha, %qkv_width, %after_qz : index
+      %base = scf.select %in_qkv, %c0, %other_first : index
+      %other_size = scf.select %before_alpha, %z_width, %gate_width : index
+      %width = scf.select %in_qkv, %qkv_width, %other_size : index
+      %relative = index.sub %logical_column, %base : index
+      %column = index.assume %relative [ge(%relative, 0), lt(%relative, %width)] : index
+      func.call @ggml_q8_0_f32_panel_column(%row, %live, %input_width, %width, %column, %input, %weight, %output) : (index, index, index, index, index, buffer, buffer, buffer)
+    }
+  }
+  kernel.return
+}
