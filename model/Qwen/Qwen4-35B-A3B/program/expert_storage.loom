@@ -1,0 +1,179 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @qwen4.checkpoint : %value: index where [range(%value, 0, 2)]
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+func.decl pure @ggml_row_bytes(%format: index, %width: index) -> (index)
+
+template.decl pure @qwen_sparse.experts() -> (index, index, index)
+
+func.decl pure @expert_cache_overflow(%keys: index, %retained: index, %max_routes: index) -> (index)
+
+func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
+
+func.decl pure @linear_floating_expert_extent(%fp8: i1, %inputs: index, %outputs: index) -> (offset, offset, offset)
+
+func.decl pure @ggml_q8_0_expert_extent(%inputs: index, %outputs: index) -> (offset)
+
+// Only routed matrices switch source. Dense parameters and the table
+// keep their checkpoint precision. The selected bank is copied verbatim.
+config.def @qwen4.experts.q8_0 = false : i1
+
+// In the native checkpoint both orientations have 1 MiB of E4M3FN coefficients followed by
+// 64 original FP32 scales in the same order as the 128 x 128 blocks.
+func.def public pure inline @qwen4_expert_extent() -> (offset) {
+  %fp8 = scalar.constant true : i1
+  %hidden = index.constant 2048 : index
+  %channels = index.constant 512 : index
+  %codes, %scales, %stride = func.call pure @linear_floating_expert_extent(%fp8, %hidden, %channels) : (i1, index, index) -> (offset, offset, offset)
+  %q8_stride = func.call pure @ggml_q8_0_expert_extent(%hidden, %channels) : (index, index) -> (offset)
+  %q8 = config.get @qwen4.experts.q8_0 : i1
+  %bytes = scf.select %q8, %q8_stride, %stride : offset
+  func.return %bytes : offset
+}
+
+// The pinned UD checkpoints switch precision at different layer boundaries.
+// Gate and up always have the same type. Each orientation has 2048 x 512
+// coefficients, but its bank stride follows its own record size.
+func.def public pure inline @qwen4_expert_layout(%layer: index) -> (index, index, index, index) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %gate, %down, %gate_bytes, %down_bytes = scf.if %gguf -> (index, index, index, index) {
+    %recipe = config.get @qwen4.checkpoint : index
+    %m = index.constant 2 : index
+    %medium = index.cmp eq, %recipe, %m : index
+    %c8 = index.constant 8 : index
+    %c16 = index.constant 16 : index
+    %c24 = index.constant 24 : index
+    %c32 = index.constant 32 : index
+    %q4_k = index.constant 12 : index
+    %q5_k = index.constant 13 : index
+    %q6_k = index.constant 14 : index
+    %iq4_xs = index.constant 23 : index
+    %first = index.cmp ult, %layer, %c8 : index
+    %xs = scalar.andi %medium, %first : i1
+    %gate_end = scf.select %medium, %c32, %c24 : index
+    %down_end = scf.select %medium, %c32, %c16 : index
+    %low_gate = index.cmp ult, %layer, %gate_end : index
+    %low_down = index.cmp ult, %layer, %down_end : index
+    %initial = scf.select %xs, %iq4_xs, %q4_k : index
+    %gate = scf.select %low_gate, %initial, %q5_k : index
+    %down = scf.select %low_down, %q5_k, %q6_k : index
+    %count = index.constant 1048576 : index
+    %gb = func.call pure @ggml_row_bytes(%gate, %count) : (index, index) -> (index)
+    %db = func.call pure @ggml_row_bytes(%down, %count) : (index, index) -> (index)
+    scf.yield %gate, %down, %gb, %db : index, index, index, index
+  } else {
+    %native = index.constant 0 : index
+    %extent = func.call pure @qwen4_expert_extent() : () -> (offset)
+    %bytes = index.cast %extent : offset to index
+    scf.yield %native, %native, %bytes, %bytes : index, index, index, index
+  }
+  func.return %gate, %down, %gate_bytes, %down_bytes : index, index, index, index
+}
+
+// Place the last N layers in mapped host RAM. Zero retention reads them
+// directly. A positive quota enables layer-local retention and transient spill.
+config.def @qwen4.experts.host_layers = 0 : %value: index where [range(%value, 0, 40)]
+
+config.def @qwen4.experts.retained = 48 : %value: index where [range(%value, 0, 256)]
+
+// Only the directories and retained slots carry information to the next
+// invocation. Bank sizes and origins are byte offsets and can exceed 4 GiB.
+func.def public pure inline @qwen4_cache_extent(%host: index, %retained: index) -> (index, offset, offset, offset, offset) {
+  %c0 = index.constant 0 : index
+  %cache = index.cmp ne, %retained, %c0 : index
+  %layers = scf.select %cache, %host, %c0 : index
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %stride, %directories, %slots = func.call pure @expert_cache_extent(%keys, %layers, %retained, %c0) : (index, index, index, index) -> (offset, offset, index)
+  %bytes = func.call pure @qwen4_expert_extent() : () -> (offset)
+  %bank = index.scale %slots, %bytes : index, offset -> offset
+  %c3 = index.constant 3 : index
+  %payload = index.scale %c3, %bank : index, offset -> offset
+  %total = index.add %directories, %payload : offset
+  func.return %layers, %stride, %directories, %bank, %total : index, offset, offset, offset, offset
+}
+
+// A command can schedule fewer tokens than the packet can hold. Bound
+// temporary storage by the routes reachable in that command alone.
+func.def public pure inline @qwen4_overflow_bytes(%tokens: index, %retained: index) -> (offset) {
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %routes = index.mul %tokens, %selected : index
+  %extra = func.call pure @expert_cache_overflow(%keys, %retained, %routes) : (index, index, index) -> (index)
+  %stride = func.call pure @qwen4_expert_extent() : () -> (offset)
+  %bytes = index.scale %extra, %stride : index, offset -> offset
+  func.return %bytes : offset
+}
+
+template.decl pure @qwen_sparse.expert_storage(%tokens: index) -> (index, offset, offset)
+
+template.def<@qwen_sparse.expert_storage> pure @qwen4_expert_storage(%tokens: index) -> (index, offset, offset) {
+  %end = index.constant 40 : index
+  %host = config.get @qwen4.experts.host_layers : index
+  %retained = config.get @qwen4.experts.retained : index
+  %layers, %stride, %clear, %bank, %extent = func.call pure @qwen4_cache_extent(%host, %retained) : (index, index) -> (index, offset, offset, offset, offset)
+  %first = index.sub %end, %host : index
+  template.return %first, %extent, %clear : index, offset, offset
+}
+
+template.decl pure @qwen_sparse.expert.bounds() -> (index, index)
+
+template.decl pure @qwen_sparse.expert.records(%tokens: index, %verification: index) -> (i1, index)
+
+template.decl pure @qwen_sparse.expert.strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset)
+
+template.def<@qwen_sparse.expert.bounds> pure @qwen4_cache_bounds() -> (index, index) {
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %host = config.get @qwen4.experts.host_layers : index
+  %retained = config.get @qwen4.experts.retained : index
+  %c0 = index.constant 0 : index
+  %active = index.cmp ne, %host, %c0 : index
+  %quota = scf.select %active, %retained, %c0 : index
+  template.return %quota, %keys : index, index
+}
+
+config.decl @flash_next.dot_packet : %value: index where [range(%value, 0, 1)]
+
+// The command allocates route storage for the whole packet. Both the
+// resident and cached packers must agree with its consumers even when
+// the epoch holds fewer live rows than the packet capacity.
+func.def public pure inline @qwen4_expert_schedule() -> (i1, index, index) {
+  %mode = config.get @flash_next.dot_packet : index
+  %c0 = index.constant 0 : index
+  %general = index.cmp eq, %mode, %c0 : index
+  %checkpoint = config.get @qwen4.checkpoint : index
+  %native = index.cmp eq, %checkpoint, %c0 : index
+  %matrix = scalar.andi %native, %general : i1
+  %c4 = index.constant 4 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %rows = scf.select %matrix, %c64, %c4 : index
+  %threads = scf.select %matrix, %c256, %c128 : index
+  func.return %matrix, %rows, %threads : i1, index, index
+}
+
+template.def<@qwen_sparse.expert.records> pure @qwen4_records(%tokens: index, %verification: index) -> (i1, index) {
+  %grouped = scalar.constant true : i1
+  %matrix, %rows, %threads = func.call pure @qwen4_expert_schedule() : () -> (i1, index, index)
+  template.return %grouped, %rows : i1, index
+}
+
+template.def<@qwen_sparse.expert.strides> pure @qwen4_strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset) {
+  %stride = func.call pure @qwen4_expert_extent() : () -> (offset)
+  template.return %stride, %stride : offset, offset
+}
+
+template.decl pure @qwen_sparse.expert.placement() -> (index, index, index)
+
+template.def<@qwen_sparse.expert.placement> pure @qwen4_decode_placement() -> (index, index, index) {
+  %host_layers = config.get @qwen4.experts.host_layers : index
+  %retained = config.get @qwen4.experts.retained : index
+  %end = index.constant 40 : index
+  %host = index.sub %end, %host_layers : index
+  %c0 = index.constant 0 : index
+  %cached = index.cmp ne, %retained, %c0 : index
+  %first = scf.select %cached, %host, %end : index
+  template.return %host, %first, %retained : index, index, index
+}

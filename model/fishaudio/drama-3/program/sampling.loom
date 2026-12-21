@@ -1,0 +1,168 @@
+template.decl @sampling.full_nucleus.workspace() -> (buffer)
+
+template.decl @sampling.full_nucleus.draw(%key_storage: buffer, %bf16_storage: i1, %columns: index, %logits: buffer, %origin: offset, %excluded: i32, %temperature: f32, %top_p: f32, %top_k: i32, %seed: i64, %position: i64) -> (i32)
+
+// Sample one acoustic book for each live request. Book zero has 4,097
+// candidates (EOS, then the 4,096 semantic codes). The other nine books each
+// have 4,096 candidates, including acoustic code zero. Sampling writes the
+// predicted label consumed by the next layer. The repeat ring holds columns.
+// Each request owns its Philox seed, absolute frame, and 16-column history.
+// Seeds and absolute positions stay independent of packing and scheduling.
+kernel.def @fish.sample.codebook(%active32: i32) {
+  %c1 = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %wide = scalar.extui %active32 : i32 to i64
+  %active = index.cast %wide : i64 to index
+  kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%capacity: index, %book: index, %membership: buffer, %options: buffer, %states: buffer, %scores: buffer, %recent: buffer, %output: buffer, %slot_stride: offset) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %origin = index.constant 0 : offset
+  %group = kernel.workgroup.id<x> : index
+  %rows = kernel.workgroup.count<x> : index
+  %row = index.assume %group [lt(%group, %rows)] : index
+  %members = buffer.view %membership[%origin] : buffer -> view<[%rows]xi32>
+  %slot32 = view.load %members[%row] : view<[%rows]xi32> -> i32
+  %slot_index = index.cast %slot32 : i32 to index
+  %slot = index.assume %slot_index [ge(%slot_index, 0), lt(%slot_index, %capacity)] : index
+  %control = buffer.view %options[%origin] : buffer -> view<[%capacity]x3xi32>
+  %temperature_bits = view.load %control[%slot, 0] : view<[%capacity]x3xi32> -> i32
+  %probability_bits = view.load %control[%slot, 1] : view<[%capacity]x3xi32> -> i32
+  %temperature = scalar.bitcast %temperature_bits : i32 to f32
+  %top_p = scalar.bitcast %probability_bits : i32 to f32
+  %top_k = view.load %control[%slot, 2] : view<[%capacity]x3xi32> -> i32
+  %request = buffer.view %states[%origin] : buffer -> view<[%capacity]x2xi64>
+  %seed = view.load %request[%slot, 0] : view<[%capacity]x2xi64> -> i64
+  %frame = view.load %request[%slot, 1] : view<[%capacity]x2xi64> -> i64
+  %draws_per_frame = scalar.constant 11 : i64
+  %base = scalar.muli %frame, %draws_per_frame : i64
+  %active_book = index.assume %book [range(%book, 0, 9)] : index
+  %semantic = index.cmp eq, %active_book, %c0 : index
+  %book_column = index.add %active_book, %c1 : index
+  %draw = scf.select %semantic, %c0, %book_column : index
+  %draw64 = index.cast %draw : index to i64
+  %position = scalar.addi %base, %draw64 : i64
+  %codes = index.constant 4096 : index
+  %with_eos = index.constant 4097 : index
+  %columns = scf.select %semantic, %with_eos, %codes : index
+  %word = index.constant 4 : offset
+  %row_bytes = index.scale %columns, %word : index, offset -> offset
+  %scores_at = index.scale %row, %row_bytes : index, offset -> offset
+  %none = scalar.constant -1 : i32
+  %f32_storage = scalar.constant false : i1
+  %ring_at = index.scale %slot, %slot_stride : index, offset -> offset
+  %ring = buffer.view %recent[%ring_at] : buffer -> view<16xi32>
+  %thread = kernel.workitem.id<x> : index
+  %stop = scalar.constant 0 : i32
+  // A repeated semantic code permits one retry. Both draws use the same
+  // score row and workgroup sampler, including its shared selection storage.
+  %true = scalar.constant true : i1
+  %false = scalar.constant false : i1
+  %one64 = scalar.constant 1 : i64
+  %retry_position = scalar.addi %base, %one64 : i64
+  %retry_temperature = scalar.constant 1.0 : f32
+  %retry_p = scalar.constant 0.94999999999999996 : f32
+  %retry_k = scalar.constant 30 : i32
+  %key_storage = template.apply<@sampling.full_nucleus.workspace>() : () -> (buffer)
+  %retried, %chosen = scf.while(%retry = %false : i1, %prior = %stop : i32) -> (i1, i32) {
+    %draw_temperature = scf.select %retry, %retry_temperature, %temperature : f32
+    %draw_p = scf.select %retry, %retry_p, %top_p : f32
+    %draw_k = scf.select %retry, %retry_k, %top_k : i32
+    %draw_position = scf.select %retry, %retry_position, %position : i64
+    %sample = template.apply<@sampling.full_nucleus.draw>(%key_storage, %f32_storage, %columns, %scores, %scores_at, %none, %draw_temperature, %draw_p, %draw_k, %seed, %draw_position) : (buffer, i1, index, buffer, offset, i32, f32, f32, i32, i64, i64) -> (i32)
+    %audible = scalar.cmpi ne, %sample, %stop : i32
+    %semantic_code = scalar.andi %semantic, %audible : i1
+    %first = scalar.xori %retry, %true : i1
+    %inspect = scalar.andi %semantic_code, %first : i1
+    %repeat = scf.if %inspect -> (i1) {
+      %c16 = scalar.constant 16 : i64
+      %count64 = scalar.minui %frame, %c16 : i64
+      %count = index.cast %count64 : i64 to index
+      %live = index.cmp ult, %thread, %count : index
+      %vote = scf.if %live -> (i32) {
+        %slot_lane = index.assume %thread [range(%thread, 0, 15)] : index
+        %previous = view.load %ring[%slot_lane] : view<16xi32> -> i32
+        %equal = scalar.cmpi eq, %previous, %sample : i32
+        %v = scalar.extui %equal : i1 to i32
+        scf.yield %v : i32
+      } else {
+        %v = scalar.constant 0 : i32
+        scf.yield %v : i32
+      }
+      %votes = kernel.workgroup.reduce<maxui> %vote : i32
+      %found = scalar.cmpi ne, %votes, %stop : i32
+      scf.yield %found : i1
+    } else {
+      scf.yield %false : i1
+    }
+    scf.condition %repeat, %true, %sample : i1, i1, i32
+  } do(%next_retry: i1, %sampled: i32) {
+    // Every worker finishes reading the previous draw's shared candidates
+    // before the retry reuses the same workgroup storage.
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+    scf.yield %next_retry, %sampled : i1, i32
+  }
+  %publish = index.cmp eq, %thread, %c0 : index
+  scf.if %publish {
+    %labels = buffer.view %output[%origin] : buffer -> view<[%rows]x11xi32>
+    scf.if %semantic {
+      %speech = scalar.cmpi ne, %chosen, %stop : i32
+      %c1_i32 = scalar.constant 1 : i32
+      %first = scalar.constant 248099 : i32
+      %end = scalar.constant 248046 : i32
+      %code_index = scalar.subi %chosen, %c1_i32 : i32
+      %token = scalar.addi %first, %code_index : i32
+      %label = scf.select %speech, %token, %end : i32
+      %code = scf.select %speech, %code_index, %stop : i32
+      view.store %label, %labels[%row, 0] : i32, view<[%rows]x11xi32>
+      view.store %code, %labels[%row, 1] : i32, view<[%rows]x11xi32>
+      scf.if %speech {
+        %mask = scalar.constant 15 : i64
+        %ordinal = scalar.andi %frame, %mask : i64
+        %i = index.cast %ordinal : i64 to index
+        view.store %chosen, %ring[%i] : i32, view<16xi32>
+      }
+    } else {
+      view.store %chosen, %labels[%row, %book_column] : i32, view<[%rows]x11xi32>
+    }
+  }
+  kernel.return
+}
+
+func.decl pure @fish_batch_slots() -> (index)
+
+func.decl pure @fish_member_offset() -> (offset)
+
+func.decl pure @fish_options_offset() -> (offset)
+
+func.decl pure @fish_sampler_offset() -> (offset)
+
+func.decl pure @fish_history_offset() -> (offset)
+
+func.decl pure @fish_stream_bytes() -> (i64)
+
+// Scores and labels are packed by active row. The sampler reads controls and
+// history by resident slot, so finishing a neighbor changes neither RNG stream.
+command.def public @fish_draw_book(%packed_rows: i32, %book: index) launch(%work: buffer, %stream: buffer, %scores: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %capacity = func.call pure @fish_batch_slots() : () -> (index)
+  %members_at = func.call pure @fish_member_offset() : () -> (offset)
+  %members = buffer.view %work[%members_at] : buffer -> view<[%capacity]xi32>
+  %options_at = func.call pure @fish_options_offset() : () -> (offset)
+  %options = buffer.view %work[%options_at] : buffer -> view<[%capacity]x3xi32>
+  %states_at = func.call pure @fish_sampler_offset() : () -> (offset)
+  %states = buffer.view %work[%states_at] : buffer -> view<[%capacity]x2xi64>
+  %history_at = func.call pure @fish_history_offset() : () -> (offset)
+  %bytes = func.call pure @fish_stream_bytes() : () -> (i64)
+  %stride = index.cast %bytes : i64 to offset
+  %c1 = index.constant 1 : index
+  %last = index.sub %capacity, %c1 : index
+  %last_at = index.scale %last, %stride : index, offset -> offset
+  %ring_bytes = index.constant 64 : offset
+  %size = index.add %last_at, %ring_bytes : offset
+  %span = index.cast %size : offset to index
+  %recent = buffer.view %stream[%history_at] : buffer -> view<[%span]xi8>
+  %labels = buffer.view %output[%origin] : buffer -> view<[%capacity]x11xi32>
+  kernel.launch @fish.sample.codebook[%packed_rows](%capacity, %book, %members, %options, %states, %scores, %recent, %labels, %stride) : [i32](index, index, view<[%capacity]xi32>, view<[%capacity]x3xi32>, view<[%capacity]x2xi64>, buffer, view<[%span]xi8>, view<[%capacity]x11xi32>, offset)
+  command.return
+}

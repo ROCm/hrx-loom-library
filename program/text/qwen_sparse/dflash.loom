@@ -1,0 +1,292 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+config.decl @dflash.linear.q8 : i1
+
+// Warm and proposal share each prepared K/V matrix. A nonzero draft
+// key carries the input width through parameter preparation. Swapping
+// input and output leaves byte length unchanged but changes the tiling.
+func.def pure inline @dflash.matrix(%inputs: index, %outputs: index) -> (index, index) {
+  %q8 = config.get @dflash.linear.q8 : i1
+  %c0 = index.constant 0 : index
+  %c32 = index.constant 32 : index
+  %compact = index.constant 34 : index
+  %bf16 = index.constant 64 : index
+  %k = scf.select %q8, %inputs, %c0 : index
+  %stride = scf.select %q8, %compact, %bf16 : index
+  %groups = index.div %inputs, %c32 : index
+  %records = index.mul %outputs, %groups : index
+  %bytes = index.mul %records, %stride : index
+  func.return %k, %bytes : index, index
+}
+
+config.decl @runner.qwen38.verification_width : %value: index where [range(%value, 2, 8)]
+
+config.decl @runner.qwen38.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+config.decl @qwen38.attention.pool_capacity : %value: index where [range(%value, 0, 2147483584), multiple_of(%value, 64)]
+
+template.decl pure @dflash.geometry() -> (index, index, index, i32, i1)
+
+template.decl @dflash.embedding(%count: index, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.decl @qwen_sparse.vocabulary(%expanded: i1, %parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+func.decl pure @dflash_domain() -> (index, index, index)
+
+template.decl @dflash.project(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer)
+
+template.def<@dflash.project> priority(-1) @dflash_full_projection(%parameters: buffer, %epoch: buffer, %input: buffer, %output: buffer) {
+  %expanded = scalar.constant false : i1
+  template.apply<@qwen_sparse.vocabulary>(%expanded, %parameters, %epoch, %input, %output) : (i1, buffer, buffer, buffer, buffer)
+  template.return
+}
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @qwen_sparse.feature_origin(%capacity: index) -> (offset)
+
+kernel.decl @dflash_linear(%active: index, %outputs: index) launch(%capacity: index, %inputs_arg: index, %outputs_arg: index, %packed: i1, %epoch: buffer, %origin: offset, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qwen38_dflash_query_prepare(%spans: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @qwen38_dflash_block_prepare(%spans: index) launch(%capacity: index, %epoch: buffer, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer)
+
+kernel.decl @qwen38_dflash_context_prepare(%token_extent: index, %span_capacity: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %key: buffer, %value: buffer, %weight: buffer, %cache: buffer)
+
+kernel.decl @qwen38_dflash_attention(%spans: index) launch(%capacity: index, %epoch: buffer, %rows: buffer, %layer_origin: offset, %query: buffer, %block_cache: buffer, %context: buffer, %output: buffer)
+
+kernel.decl @qwen38_dflash_proposal_prepare() launch(%epoch: buffer, %target_tokens: buffer, %draft: buffer, %owners: buffer, %draft_tokens: buffer, %selection: buffer, %carry: buffer)
+
+kernel.decl @qwen38_dflash_proposal_finish() launch(%epoch: buffer, %target_tokens: buffer, %draft: buffer, %results: buffer)
+
+command.decl @qwen38_dflash_publish() launch(%draft: buffer, %owners: buffer, %epoch: buffer, %tokens: buffer, %candidates: buffer, %unary: buffer, %hidden: buffer, %predecessors: buffer, %successors: buffer, %results: buffer)
+
+func.decl readonly @qwen38_span_count(%epoch: buffer) -> (index)
+
+kernel.decl @qwen38_dflash_convolve(%active: index) launch(%epoch: buffer, %add: i1, %input: buffer, %dynamic: buffer, %base: buffer, %output: buffer)
+
+kernel.decl @dflash_norm(%tokens: index) launch(%capacity: index, %compact: i1, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @dflash_swiglu(%tokens: index) launch(%capacity: index, %epoch: buffer, %gate: buffer, %up: buffer, %output: buffer)
+
+kernel.decl @dflash_topk(%tokens: index) launch(%capacity: index, %epoch: buffer, %logits: buffer, %scores: buffer, %ids: buffer)
+
+kernel.decl @dflash_merge(%rows: index) launch(%capacity: index, %epoch: buffer, %partial: buffer, %partial_ids: buffer, %scores: buffer, %ids: buffer)
+
+// A committed prefix keeps its original packed offsets. Context preparation
+// writes only those committed positions into the service's shared page map.
+command.def public @qwen_sparse_dflash_warm() launch(%parameters: buffer, %context_parameters: buffer, %workspace: buffer, %epoch: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %ids: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %live_spans = func.call readonly @qwen38_span_count(%epoch) : (buffer) -> (index)
+  %capacity = config.get @qwen38.packet_capacity : index
+  %live = func.call readonly @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c5 = index.constant 5 : index
+  %channels = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %no = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %keys = index.mul %kv_heads, %channels : index
+  %features = index.mul %c5, %hidden : index
+  %feature_origin = func.call pure @qwen_sparse.feature_origin(%capacity) : (index) -> (offset)
+  %row_stride = index.scale %hidden, %word : index, offset -> offset
+  %row_bytes = index.scale %tokens, %row_stride : index, offset -> offset
+  %projected = buffer.alloca<global> align(256) %row_bytes : buffer
+  %normalized = buffer.alloca<global> align(256) %row_bytes : buffer
+  %key_stride = index.scale %keys, %word : index, offset -> offset
+  %key_bytes = index.scale %tokens, %key_stride : index, offset -> offset
+  %key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %value = buffer.alloca<global> align(256) %key_bytes : buffer
+  %pool = config.get @qwen38.attention.pool_capacity : index
+  %layer_bytes = index.scale %pool, %key_stride : index, offset -> offset
+  %encoder_input, %encoder_matrix_bytes = func.call pure @dflash.matrix(%features, %hidden) : (index, index) -> (index, index)
+  %keys_input, %keys_matrix_bytes = func.call pure @dflash.matrix(%hidden, %keys) : (index, index) -> (index, index)
+  %encoder = command.parameter %parameters, "draft/{}/fc.weight"[%encoder_input] : view<[%encoder_matrix_bytes]xi8>
+  %scale = command.parameter %parameters, "hidden_norm.weight" : view<[%hidden]xbf16>
+  kernel.launch @dflash_linear[%live, %hidden](%tokens, %features, %hidden, %yes, %epoch, %feature_origin, %workspace, %encoder, %projected) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%encoder_matrix_bytes]xi8>, buffer)
+  kernel.launch @dflash_norm[%live](%tokens, %no, %epoch, %projected, %scale, %normalized) : [index](index, i1, buffer, buffer, view<[%hidden]xbf16>, buffer)
+  scf.for %layer = [%c0 to %c5 step %c1] unroll {
+    %key_weight = command.parameter %context_parameters, "draft/{}/layers.{}.self_attn.k_proj.weight"[%keys_input, %layer] : view<[%keys_matrix_bytes]xi8>
+    %value_weight = command.parameter %context_parameters, "draft/{}/layers.{}.self_attn.v_proj.weight"[%keys_input, %layer] : view<[%keys_matrix_bytes]xi8>
+    %key_norm = command.parameter %context_parameters, "layers.{}.self_attn.k_norm.weight"[%layer] : view<128xbf16>
+    %layer_origin = index.scale %layer, %layer_bytes : index, offset -> offset
+    command.concurrent {
+      kernel.launch @dflash_linear[%live, %keys](%tokens, %hidden, %keys, %no, %epoch, %origin, %normalized, %key_weight, %key) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%keys_matrix_bytes]xi8>, buffer)
+      kernel.launch @dflash_linear[%live, %keys](%tokens, %hidden, %keys, %no, %epoch, %origin, %normalized, %value_weight, %value) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%keys_matrix_bytes]xi8>, buffer)
+    }
+    kernel.launch @qwen38_dflash_context_prepare[%live, %live_spans](%tokens, %epoch, %rows, %layer_origin, %key, %value, %key_norm, %cache) : [index, index](index, buffer, buffer, offset, buffer, buffer, view<128xbf16>, buffer)
+  }
+  command.return
+}
+
+// One anchor followed by masked positions per proposing span. The layer
+// updates the local residual twice. Its block K/V stay private to this
+// proposal; only warm publishes target-derived context.
+command.def @qwen_sparse_dflash_transform() launch(%parameters: buffer, %context_parameters: buffer, %epoch: buffer, %rows: buffer, %cache: buffer, %residual: buffer, %selected: buffer) {
+  %live_spans = func.call readonly @qwen38_span_count(%epoch) : (buffer) -> (index)
+  %tokens = config.get @flash_next.token_count : index
+  %live_tokens = func.call readonly @flash_next_token_count(%epoch, %tokens) : (buffer, index) -> (index)
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c5 = index.constant 5 : index
+  %channels = index.constant 128 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %no = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %keys = index.mul %kv_heads, %channels : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %query_width = index.mul %queries, %channels : index
+  %intermediate = index.mul %hidden, %c3 : index
+  %coefficients = index.div %hidden, %c4 : index
+  %keys_input, %keys_matrix_bytes = func.call pure @dflash.matrix(%hidden, %keys) : (index, index) -> (index, index)
+  %query_input, %query_matrix_bytes = func.call pure @dflash.matrix(%hidden, %query_width) : (index, index) -> (index, index)
+  %output_input, %output_matrix_bytes = func.call pure @dflash.matrix(%query_width, %hidden) : (index, index) -> (index, index)
+  %control_input, %control_matrix_bytes = func.call pure @dflash.matrix(%hidden, %coefficients) : (index, index) -> (index, index)
+  %mlp_input, %mlp_matrix_bytes = func.call pure @dflash.matrix(%hidden, %intermediate) : (index, index) -> (index, index)
+  %down_input, %down_matrix_bytes = func.call pure @dflash.matrix(%intermediate, %hidden) : (index, index) -> (index, index)
+  %row_stride = index.scale %hidden, %word : index, offset -> offset
+  %row_bytes = index.scale %tokens, %row_stride : index, offset -> offset
+  %normalized = buffer.alloca<global> align(256) %row_bytes : buffer
+  %convolved = buffer.alloca<global> align(256) %row_bytes : buffer
+  %projected = buffer.alloca<global> align(256) %row_bytes : buffer
+  %control_stride = index.scale %coefficients, %word : index, offset -> offset
+  %control_bytes = index.scale %tokens, %control_stride : index, offset -> offset
+  %dynamic = buffer.alloca<global> align(256) %control_bytes : buffer
+  %query_stride = index.scale %query_width, %word : index, offset -> offset
+  %query_bytes = index.scale %tokens, %query_stride : index, offset -> offset
+  %query = buffer.alloca<global> align(256) %query_bytes : buffer
+  %rotated = buffer.alloca<global> align(256) %query_bytes : buffer
+  %attended = buffer.alloca<global> align(256) %query_bytes : buffer
+  %key_stride = index.scale %keys, %word : index, offset -> offset
+  %key_bytes = index.scale %tokens, %key_stride : index, offset -> offset
+  %key = buffer.alloca<global> align(256) %key_bytes : buffer
+  %value = buffer.alloca<global> align(256) %key_bytes : buffer
+  %block_cache = buffer.alloca<global> align(256) %key_bytes : buffer
+  %mlp_stride = index.scale %intermediate, %word : index, offset -> offset
+  %mlp_bytes = index.scale %tokens, %mlp_stride : index, offset -> offset
+  %gate = buffer.alloca<global> align(256) %mlp_bytes : buffer
+  %up = buffer.alloca<global> align(256) %mlp_bytes : buffer
+  %activated = buffer.alloca<global> align(256) %mlp_bytes : buffer
+  %pool = config.get @qwen38.attention.pool_capacity : index
+  %layer_bytes = index.scale %pool, %key_stride : index, offset -> offset
+  scf.for %layer = [%c0 to %c5 step %c1] unroll {
+    %key_weight = command.parameter %context_parameters, "draft/{}/layers.{}.self_attn.k_proj.weight"[%keys_input, %layer] : view<[%keys_matrix_bytes]xi8>
+    %value_weight = command.parameter %context_parameters, "draft/{}/layers.{}.self_attn.v_proj.weight"[%keys_input, %layer] : view<[%keys_matrix_bytes]xi8>
+    %key_norm = command.parameter %context_parameters, "layers.{}.self_attn.k_norm.weight"[%layer] : view<128xbf16>
+    %layer_origin = index.scale %layer, %layer_bytes : index, offset -> offset
+    %attention_scale = command.parameter %parameters, "layers.{}.input_layernorm.weight"[%layer] : view<[%hidden]xbf16>
+    %attention_dynamic = command.parameter %parameters, "draft/{}/layers.{}.attention_conv.kernel_projection.weight"[%control_input, %layer] : view<[%control_matrix_bytes]xi8>
+    %attention_base = command.parameter %parameters, "layers.{}.attention_conv.base_kernel"[%layer] : view<2x2x[%hidden]xbf16>
+    kernel.launch @dflash_norm[%live_tokens](%tokens, %no, %epoch, %residual, %attention_scale, %normalized) : [index](index, i1, buffer, buffer, view<[%hidden]xbf16>, buffer)
+    kernel.launch @dflash_linear[%live_tokens, %coefficients](%tokens, %hidden, %coefficients, %no, %epoch, %origin, %normalized, %attention_dynamic, %dynamic) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%control_matrix_bytes]xi8>, buffer)
+    kernel.launch @qwen38_dflash_convolve[%live_spans](%epoch, %no, %normalized, %dynamic, %attention_base, %convolved) : [index](buffer, i1, buffer, buffer, view<2x2x[%hidden]xbf16>, buffer)
+    %query_weight = command.parameter %parameters, "draft/{}/layers.{}.self_attn.q_proj.weight"[%query_input, %layer] : view<[%query_matrix_bytes]xi8>
+    %query_norm = command.parameter %parameters, "layers.{}.self_attn.q_norm.weight"[%layer] : view<128xbf16>
+    %output_weight = command.parameter %parameters, "draft/{}/layers.{}.self_attn.o_proj.weight"[%output_input, %layer] : view<[%output_matrix_bytes]xi8>
+    command.concurrent {
+      kernel.launch @dflash_linear[%live_tokens, %query_width](%tokens, %hidden, %query_width, %no, %epoch, %origin, %convolved, %query_weight, %query) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%query_matrix_bytes]xi8>, buffer)
+      kernel.launch @dflash_linear[%live_tokens, %keys](%tokens, %hidden, %keys, %no, %epoch, %origin, %convolved, %key_weight, %key) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%keys_matrix_bytes]xi8>, buffer)
+      kernel.launch @dflash_linear[%live_tokens, %keys](%tokens, %hidden, %keys, %no, %epoch, %origin, %convolved, %value_weight, %value) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%keys_matrix_bytes]xi8>, buffer)
+    }
+    command.concurrent {
+      kernel.launch @qwen38_dflash_query_prepare[%live_spans](%tokens, %epoch, %query, %query_norm, %rotated) : [index](index, buffer, buffer, view<128xbf16>, buffer)
+      kernel.launch @qwen38_dflash_block_prepare[%live_spans](%tokens, %epoch, %key, %value, %key_norm, %block_cache) : [index](index, buffer, buffer, buffer, view<128xbf16>, buffer)
+    }
+    kernel.launch @qwen38_dflash_attention[%live_spans](%tokens, %epoch, %rows, %layer_origin, %rotated, %block_cache, %cache, %attended) : [index](index, buffer, buffer, offset, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_linear[%live_tokens, %hidden](%tokens, %query_width, %hidden, %no, %epoch, %origin, %attended, %output_weight, %projected) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%output_matrix_bytes]xi8>, buffer)
+    kernel.launch @qwen38_dflash_convolve[%live_spans](%epoch, %yes, %projected, %dynamic, %attention_base, %residual) : [index](buffer, i1, buffer, buffer, view<2x2x[%hidden]xbf16>, buffer)
+    %mlp_scale = command.parameter %parameters, "layers.{}.post_attention_layernorm.weight"[%layer] : view<[%hidden]xbf16>
+    %mlp_dynamic = command.parameter %parameters, "draft/{}/layers.{}.mlp_conv.kernel_projection.weight"[%control_input, %layer] : view<[%control_matrix_bytes]xi8>
+    %mlp_base = command.parameter %parameters, "layers.{}.mlp_conv.base_kernel"[%layer] : view<2x2x[%hidden]xbf16>
+    kernel.launch @dflash_norm[%live_tokens](%tokens, %no, %epoch, %residual, %mlp_scale, %normalized) : [index](index, i1, buffer, buffer, view<[%hidden]xbf16>, buffer)
+    kernel.launch @dflash_linear[%live_tokens, %coefficients](%tokens, %hidden, %coefficients, %no, %epoch, %origin, %normalized, %mlp_dynamic, %dynamic) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%control_matrix_bytes]xi8>, buffer)
+    kernel.launch @qwen38_dflash_convolve[%live_spans](%epoch, %no, %normalized, %dynamic, %mlp_base, %convolved) : [index](buffer, i1, buffer, buffer, view<2x2x[%hidden]xbf16>, buffer)
+    %gate_weight = command.parameter %parameters, "draft/{}/layers.{}.mlp.gate_proj.weight"[%mlp_input, %layer] : view<[%mlp_matrix_bytes]xi8>
+    %up_weight = command.parameter %parameters, "draft/{}/layers.{}.mlp.up_proj.weight"[%mlp_input, %layer] : view<[%mlp_matrix_bytes]xi8>
+    %down_weight = command.parameter %parameters, "draft/{}/layers.{}.mlp.down_proj.weight"[%down_input, %layer] : view<[%down_matrix_bytes]xi8>
+    command.concurrent {
+      kernel.launch @dflash_linear[%live_tokens, %intermediate](%tokens, %hidden, %intermediate, %no, %epoch, %origin, %convolved, %gate_weight, %gate) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%mlp_matrix_bytes]xi8>, buffer)
+      kernel.launch @dflash_linear[%live_tokens, %intermediate](%tokens, %hidden, %intermediate, %no, %epoch, %origin, %convolved, %up_weight, %up) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%mlp_matrix_bytes]xi8>, buffer)
+    }
+    kernel.launch @dflash_swiglu[%live_tokens](%tokens, %epoch, %gate, %up, %activated) : [index](index, buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_linear[%live_tokens, %hidden](%tokens, %intermediate, %hidden, %no, %epoch, %origin, %activated, %down_weight, %projected) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%down_matrix_bytes]xi8>, buffer)
+    kernel.launch @qwen38_dflash_convolve[%live_spans](%epoch, %yes, %projected, %dynamic, %mlp_base, %residual) : [index](buffer, i1, buffer, buffer, view<2x2x[%hidden]xbf16>, buffer)
+  }
+  %final = command.parameter %parameters, "norm.weight" : view<[%hidden]xbf16>
+  kernel.launch @dflash_norm[%live_tokens](%tokens, %yes, %epoch, %residual, %final, %selected) : [index](index, i1, buffer, buffer, view<[%hidden]xbf16>, buffer)
+  command.return
+}
+
+command.def public @qwen_sparse_dflash_propose() launch(%parameters: buffer, %context_parameters: buffer, %head_parameters: buffer, %embedding_parameters: buffer, %epoch: buffer, %target_tokens: buffer, %rows: buffer, %cache: buffer, %carry: buffer, %results: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @runner.qwen38.span_capacity : index
+  %count = index.sub %tokens, %spans : index
+  %rank = index.constant 256 : index
+  %origin = index.constant 0 : offset
+  %word = index.constant 4 : offset
+  %yes = scalar.constant true : i1
+  %hidden, %queries, %kv_heads, %mask_id, %causal = template.apply<@dflash.geometry>() pure : () -> (index, index, index, i32, i1)
+  %header_bytes = index.constant 12 : offset
+  %descriptor_stride = index.constant 24 : offset
+  %descriptor_bytes = index.scale %spans, %descriptor_stride : index, offset -> offset
+  %metadata_bytes = index.add %header_bytes, %descriptor_bytes : offset
+  %token_bytes = index.scale %tokens, %word : index, offset -> offset
+  %mapping_bytes = index.scale %spans, %word : index, offset -> offset
+  %draft = buffer.alloca<global> align(256) %metadata_bytes : buffer
+  %mapping = buffer.alloca<global> align(256) %mapping_bytes : buffer
+  %inputs = buffer.alloca<global> align(256) %token_bytes : buffer
+  %selection_bytes = index.constant 16 : offset
+  %selection = buffer.alloca<global> align(256) %selection_bytes : buffer
+  %row_stride = index.scale %hidden, %word : index, offset -> offset
+  %row_bytes = index.scale %tokens, %row_stride : index, offset -> offset
+  %residual = buffer.alloca<global> align(256) %row_bytes : buffer
+  %element = index.constant 2 : offset
+  %compact_stride = index.scale %hidden, %element : index, offset -> offset
+  %compact_bytes = index.scale %count, %compact_stride : index, offset -> offset
+  %compact = buffer.alloca<global> align(256) %compact_bytes : buffer
+  kernel.launch @qwen38_dflash_proposal_prepare(%epoch, %target_tokens, %draft, %mapping, %inputs, %selection, %carry) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  %live_selections = func.call readonly @flash_next_token_count(%selection, %count) : (buffer, index) -> (index)
+  template.apply<@dflash.embedding>(%tokens, %embedding_parameters, %draft, %inputs, %residual) : (index, buffer, buffer, buffer, buffer)
+  command.launch @qwen_sparse_dflash_transform(%parameters, %context_parameters, %draft, %rows, %cache, %residual, %compact) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  // Restrict the selector to actual tokenizer IDs. Padding and the mask
+  // embedding are storage rows, never candidates.
+  %columns, %stride, %partitions = func.call pure @dflash_domain() : () -> (index, index, index)
+  %logit_stride = index.scale %stride, %element : index, offset -> offset
+  %logit_bytes = index.scale %count, %logit_stride : index, offset -> offset
+  %logits = buffer.alloca<global> align(256) %logit_bytes : buffer
+  %candidate_row = index.constant 64 : offset
+  %partial_stride = index.scale %partitions, %candidate_row : index, offset -> offset
+  %partial_bytes = index.scale %count, %partial_stride : index, offset -> offset
+  %partial = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %partial_ids = buffer.alloca<global> align(256) %partial_bytes : buffer
+  %candidate_stride = index.constant 64 : offset
+  %candidate_bytes = index.scale %count, %candidate_stride : index, offset -> offset
+  %scores = buffer.alloca<global> align(256) %candidate_bytes : buffer
+  %candidates = buffer.alloca<global> align(256) %candidate_bytes : buffer
+  %hidden_stride = index.constant 1024 : offset
+  %hidden_bytes = index.scale %count, %hidden_stride : index, offset -> offset
+  %projected = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  %selector_input, %selector_matrix_bytes = func.call pure @dflash.matrix(%hidden, %rank) : (index, index) -> (index, index)
+  %projection = command.parameter %parameters, "draft/{}/candidate_selector.hidden_projection.weight"[%selector_input] : view<[%selector_matrix_bytes]xi8>
+  %prev = command.parameter %parameters, "candidate_selector.predecessor_codebook" : view<248320x256xbf16>
+  %next = command.parameter %parameters, "candidate_selector.successor_codebook" : view<248320x256xbf16>
+  command.concurrent {
+    template.apply<@dflash.project>(%head_parameters, %selection, %compact, %logits) : (buffer, buffer, buffer, buffer)
+    kernel.launch @dflash_linear[%live_selections, %rank](%count, %hidden, %rank, %yes, %selection, %origin, %compact, %projection, %projected) : [index, index](index, index, index, i1, buffer, offset, buffer, view<[%selector_matrix_bytes]xi8>, buffer)
+  }
+  kernel.launch @dflash_topk[%live_selections](%count, %selection, %logits, %partial, %partial_ids) : [index](index, buffer, buffer, buffer, buffer)
+  kernel.launch @dflash_merge[%live_selections](%count, %selection, %partial, %partial_ids, %scores, %candidates) : [index](index, buffer, buffer, buffer, buffer, buffer)
+  command.launch @qwen38_dflash_publish(%draft, %mapping, %epoch, %target_tokens, %candidates, %scores, %projected, %prev, %next, %results) : (buffer, buffer, buffer, buffer, buffer, buffer, buffer, view<248320x256xbf16>, view<248320x256xbf16>, buffer)
+  command.return
+}

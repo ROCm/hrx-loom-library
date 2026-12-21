@@ -120,6 +120,13 @@ empty prefixes and both tile tails require no padded global operands.
 
 ## Small-row register panels with F32 storage
 
+The F16 and Q8_0 contractions in `f32_panel.loom` share the traversal of
+activation rows, eight-element packet dots, and subgroup reduction. F16 loads
+one contiguous half packet. Q8_0 decodes eight signed bytes, forms their F32
+dot, and applies the block scale. Bias, when present, is added once when the
+subgroup publishes the channel. Text projections and single-tap audio filters use
+the same weight rows and entry points.
+
 The Q4_K and Q6_K F32 panel motifs also provide four/eight-row banks. A
 512-thread worker stages K1024 activations once for 64 Q4 or 48 Q6 output
 channels. Decoded weights serve every row in registers. The Q4 schedule uses
@@ -178,7 +185,10 @@ rows and staged inputs across columns; returned fragments can feed fused
 operations before publication.
 
 Raw interleaved records and prepared four-channel scale/code planes share the
-same contraction. A byte origin and physical row stride select a submatrix of
+same contraction. The BF16 path also accepts consecutive panels within a
+row. Each panel stores its F16 scales followed by the corresponding 32-code
+blocks. One block per panel gives the original GGML layout. A byte origin
+and physical row stride select a submatrix of
 a larger weight bank without copying it. Stream-major weight rows can supply
 multiple feature panels to each wave for fused epilogues. These fragments use
 the RDNA wave32 layout; a CDNA/wave64 contraction is a different implementation,
@@ -188,3 +198,10 @@ The independent [Q8 matrix suite](../../../kernel/ggml/linear/test/) owns tile,
 wave, staging, stream, layout, tail, and numerical coverage. Model suites retain
 only their distinct launch policy, preparation, and fused state/publication
 contracts, reusing its scalar-byte oracle.
+
+Routed prompt projections consume the same expert-major records for gate/up
+and down. On RDNA3 eight subgroups share one K64 activation window, retain
+each packed weight bank across its subpanels, and accumulate in F32. The
+paired path fuses SiLU and the up product before scattering to route order.
+The caller selects record height, original weight encoding, and the precision
+of the published activation.

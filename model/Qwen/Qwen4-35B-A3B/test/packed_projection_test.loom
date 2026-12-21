@@ -1,0 +1,250 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+template.decl @qwen4.dense_input(%count: index, %width: index, %expanded: i1, %epoch: buffer, %input: buffer) -> (buffer)
+
+command.decl @qwen4_dense_prepared(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %prepared: buffer, %weight: buffer, %output: buffer)
+
+// Compact verification has fewer capture rows than token capacity. Both
+// projections consume the same packet. Its metadata must follow the full
+// code plane even when neither output occupies the full packet.
+command.def @project_gates() launch(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %alpha: buffer, %beta: buffer) {
+  %count = index.constant 11 : index
+  %width = index.constant 512 : index
+  %heads = index.constant 32 : index
+  %wide = scalar.constant true : i1
+  %prepared = template.apply<@qwen4.dense_input>(%count, %width, %wide, %epoch, %input) : (index, index, i1, buffer, buffer) -> (buffer)
+  command.concurrent {
+    command.launch @qwen4_dense_prepared[%count, %width, %heads, %wide](%epoch, %input, %prepared, %a, %alpha) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer)
+    command.launch @qwen4_dense_prepared[%count, %width, %heads, %wide](%epoch, %input, %prepared, %b, %beta) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+// In the first bank each 0x4040 F16 scale is 2.125 and every code
+// is 64. The second bank has zero scales. Inputs quantize exactly.
+func.def @reference_gates(%epoch: buffer, %input: buffer, %a: buffer, %b: buffer, %alpha: buffer, %beta: buffer) {
+  %origin = index.constant 0 : offset
+  %left = buffer.view %alpha[%origin] : buffer -> view<13x32xf32>
+  %right = buffer.view %beta[%origin] : buffer -> view<13x32xf32>
+  // The rows of 512 codes sum to -127, 0, and 127 in turn.
+  // Two sentinel rows after the partial second panel stay untouched.
+  %negative = scalar.constant -17272.0 : f32
+  %positive = scalar.constant 17272.0 : f32
+  %neutral = scalar.constant 0.0 : f32
+  %v0 = vector.splatf 0.0 : vector<32xf32>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %end = index.constant 11 : index
+  scf.for %token = [%c0 to %end step %c1] {
+    %phase = index.rem %token, %c3 : index
+    %first = index.cmp eq, %phase, %c0 : index
+    %middle = index.cmp eq, %phase, %c1 : index
+    %sign = scf.select %first, %negative, %positive : f32
+    %value = scf.select %middle, %neutral, %sign : f32
+    %product = vector.splat %value : vector<32xf32>
+    vector.store %product, %left[%token, 0] : vector<32xf32>, view<13x32xf32>
+    vector.store %v0, %right[%token, 0] : vector<32xf32>, view<13x32xf32>
+  }
+  func.return
+}
+
+check.scenario public @partial_gdn_capture {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic", "gfx1170", "gfx1171", "gfx1172"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %span = check.generate.fill value(11) : tensor<3xi32>
+    %input = check.generate.iota offset(-127.0) step(127.0) period(3) : tensor<11x512xbf16>
+    %a = check.generate.fill value(64) : tensor<32x16x34xi8>
+    %b = check.generate.fill value(0) : tensor<32x16x34xi8>
+    %alpha = check.generate.fill value(-1.0) : tensor<13x32xf32>
+    %beta = check.generate.fill value(-1.0) : tensor<13x32xf32>
+    check.compare<@project_gates, @reference_gates>(%span, %input, %a, %b, %alpha, %beta) : (tensor<3xi32>, tensor<11x512xbf16>, tensor<32x16x34xi8>, tensor<32x16x34xi8>, tensor<13x32xf32>, tensor<13x32xf32>) -> () {
+      check.expect.bitwise actual(%alpha) expected(%alpha) : tensor<13x32xf32>
+      check.expect.bitwise actual(%beta) expected(%beta) : tensor<13x32xf32>
+    }
+  }
+  check.return
+}
+
+kernel.decl @hc_up_mix(%enabled: i1, %rows: index) launch(%capacity: index, %epoch: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @hc_matrix_up(%rows: index) launch(%epoch: buffer, %normalized: buffer, %lowrank: buffer, %weight: buffer, %output: buffer)
+
+// Each rank row advances one phase through the five values. Every
+// weight is exactly 136, so both contraction orders give the same
+// gates. Residuals distinguish all four streams and consecutive tokens.
+// The eleventh row ends inside the second panel. All later rows stay put.
+check.case public @packed_stream_mix {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic", "gfx1170", "gfx1171", "gfx1172"]}
+  %capacity = check.literal value(32) : index
+  %rows = check.literal value(11) : index
+  %enabled = check.literal value(true) : i1
+  %span = check.generate.fill value(11) : tensor<3xi32>
+  %residual = check.generate.iota offset(-0.625) step(0.125) period(11) : tensor<32x4x2048xbf16>
+  %rank = check.generate.iota offset(-0.125) step(0.0625) period(5) : tensor<32x256xbf16>
+  %weight = check.generate.fill value(64) : tensor<8192x8x34xi8>
+  %packet = check.generate.fill value(-17.0) : tensor<32x2048xbf16>
+  %whole = check.generate.fill value(-17.0) : tensor<32x2048xbf16>
+  kernel.launch @hc_up_mix[%enabled, %rows](%capacity, %span, %residual, %rank, %weight, %packet) : [i1, index](index, tensor<3xi32>, tensor<32x4x2048xbf16>, tensor<32x256xbf16>, tensor<8192x8x34xi8>, tensor<32x2048xbf16>)
+  kernel.launch @hc_matrix_up[%rows](%span, %residual, %rank, %weight, %whole) : [index](tensor<3xi32>, tensor<32x4x2048xbf16>, tensor<32x256xbf16>, tensor<8192x8x34xi8>, tensor<32x2048xbf16>)
+  check.expect.bitwise actual(%packet) expected(%whole) : tensor<32x2048xbf16>
+  check.return
+}
+
+kernel.decl @hc_down(%rows: index) launch(%capacity: index, %epoch: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @hc_inject_only_packed(%enabled: i1) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
+
+kernel.decl @hc_down_inject_packed(%rows: index) launch(%span: buffer, %normalized: buffer, %down_weight: buffer, %injection_weight: buffer, %lowrank: buffer, %injection: buffer)
+
+// Unequal scales, mixed signs, and cancellation distinguish the
+// original FP32 summation order from a tree over all 256 blocks.
+check.case public @ordered_residual_down {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic", "gfx1170", "gfx1171", "gfx1172"]}
+  %capacity = check.literal value(32) : index
+  %rows = check.literal value(27) : index
+  %enabled = check.literal value(true) : i1
+  %span = check.generate.fill value(27) : tensor<3xi32>
+  %input = check.generate.iota offset(-0.380859375) step(0.029296875) period(27) : tensor<32x8192xbf16>
+  %down = check.generate.iota offset(24) step(1) period(13) : tensor<256x256x34xi8>
+  %weight = check.generate.iota offset(21) step(1) period(19) : tensor<4x256x34xi8>
+  %rank = check.generate.fill value(-17.0) : tensor<32x256xbf16>
+  %gates = check.generate.fill value(-17.0) : tensor<32x4xf32>
+  %serial_rank = check.generate.fill value(-17.0) : tensor<32x256xbf16>
+  %serial_gates = check.generate.fill value(-17.0) : tensor<32x4xf32>
+  kernel.launch @hc_down_inject_packed[%rows](%span, %input, %down, %weight, %rank, %gates) : [index](tensor<3xi32>, tensor<32x8192xbf16>, tensor<256x256x34xi8>, tensor<4x256x34xi8>, tensor<32x256xbf16>, tensor<32x4xf32>)
+  kernel.launch @hc_down[%rows](%capacity, %span, %input, %down, %serial_rank) : [index](index, tensor<3xi32>, tensor<32x8192xbf16>, tensor<256x256x34xi8>, tensor<32x256xbf16>)
+  kernel.launch @hc_inject_only_packed[%enabled](%span, %input, %down, %weight, %serial_rank, %serial_gates) : [i1](tensor<3xi32>, tensor<32x8192xbf16>, tensor<256x256x34xi8>, tensor<4x256x34xi8>, tensor<32x256xbf16>, tensor<32x4xf32>)
+  check.expect.bitwise actual(%rank) expected(%serial_rank) : tensor<32x256xbf16>
+  check.expect.bitwise actual(%gates) expected(%serial_gates) : tensor<32x4xf32>
+  check.return
+}
+
+kernel.decl @hc_combine(%enabled: i1) launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %output: buffer)
+
+kernel.decl @hc_normalize(%enabled: i1, %count: index) launch(%capacity: index, %span: buffer, %residual: buffer, %gamma: buffer, %normalized: buffer)
+
+kernel.decl @hc_combine_normalize(%count: index) launch(%span: buffer, %residual: buffer, %projected: buffer, %injection: buffer, %gamma: buffer, %output: buffer, %normalized: buffer)
+
+// The gate varies over tokens and streams. The fused normalization
+// must see the same rounded residual as the separate dispatches.
+check.case public @ordered_residual_norm {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic", "gfx1170", "gfx1171", "gfx1172"]}
+  %capacity = check.literal value(32) : index
+  %rows = check.literal value(23) : index
+  %enabled = check.literal value(true) : i1
+  %span = check.generate.fill value(23) : tensor<3xi32>
+  %residual = check.generate.iota offset(-1.0) step(0.03125) period(65) : tensor<32x4x2048xbf16>
+  %projected = check.generate.iota offset(-0.375) step(0.0390625) period(19) : tensor<32x2048xbf16>
+  %injection = check.generate.iota offset(0.5) step(0.09375) period(13) : tensor<32x4xf32>
+  %gamma = check.generate.iota offset(0.875) step(0.03125) period(17) : tensor<4x2048xf32>
+  %output = check.generate.fill value(-17.0) : tensor<32x4x2048xbf16>
+  %normalized = check.generate.fill value(-17.0) : tensor<32x4x2048xbf16>
+  %serial_output = check.generate.fill value(-17.0) : tensor<32x4x2048xbf16>
+  %serial_normalized = check.generate.fill value(-17.0) : tensor<32x4x2048xbf16>
+  kernel.launch @hc_combine_normalize[%rows](%span, %residual, %projected, %injection, %gamma, %output, %normalized) : [index](tensor<3xi32>, tensor<32x4x2048xbf16>, tensor<32x2048xbf16>, tensor<32x4xf32>, tensor<4x2048xf32>, tensor<32x4x2048xbf16>, tensor<32x4x2048xbf16>)
+  kernel.launch @hc_combine[%enabled](%span, %residual, %projected, %injection, %serial_output) : [i1](tensor<3xi32>, tensor<32x4x2048xbf16>, tensor<32x2048xbf16>, tensor<32x4xf32>, tensor<32x4x2048xbf16>)
+  kernel.launch @hc_normalize[%enabled, %rows](%capacity, %span, %serial_output, %gamma, %serial_normalized) : [i1, index](index, tensor<3xi32>, tensor<32x4x2048xbf16>, tensor<4x2048xf32>, tensor<32x4x2048xbf16>)
+  check.expect.bitwise actual(%output) expected(%serial_output) : tensor<32x4x2048xbf16>
+  check.expect.bitwise actual(%normalized) expected(%serial_normalized) : tensor<32x4x2048xbf16>
+  check.return
+}
+
+command.decl @qwen4_prepare_q8() launch(%output: buffer, %input: buffer)
+
+kernel.decl @qwen4_project_q8(%count: index, %width: index) launch(%inputs: index, %outputs: index, %span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.def @panel_header() {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%packet: buffer) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %packet[%origin] : buffer -> view<2xi32>
+  %panels = scalar.constant 4160 : i32
+  %kind = scalar.constant 3 : i32
+  view.store %panels, %header[0] : i32, view<2xi32>
+  view.store %kind, %header[1] : i32, view<2xi32>
+  kernel.return
+}
+
+// Cross the packer's grid stride with two panels per weight row and
+// partial input and output tiles. Both contractions read the same bank.
+command.def @project_panels() launch(%span: buffer, %input: buffer, %raw: buffer, %weight: buffer, %short: buffer, %wide: buffer) {
+  %rows = index.constant 11 : index
+  %inputs = index.constant 1024 : index
+  %outputs = index.constant 2080 : index
+  %expanded = scalar.constant true : i1
+  command.serial {
+    kernel.launch @panel_header(%raw) : (buffer)
+    command.launch @qwen4_prepare_q8(%weight, %raw) : (buffer, buffer)
+    %prepared = template.apply<@qwen4.dense_input>(%rows, %inputs, %expanded, %span, %input) : (index, index, i1, buffer, buffer) -> (buffer)
+    command.launch @qwen4_dense_prepared[%rows, %inputs, %outputs, %expanded](%span, %input, %prepared, %weight, %short) : [index, index, index, i1](buffer, buffer, buffer, buffer, buffer)
+    kernel.launch @qwen4_project_q8[%rows, %outputs](%inputs, %outputs, %span, %input, %weight, %wide) : [index, index](index, index, buffer, buffer, buffer, buffer)
+  }
+  command.return
+}
+
+func.def @reference_panels(%span: buffer, %input: buffer, %raw: buffer, %weight: buffer, %short: buffer, %wide: buffer) {
+  %origin = index.constant 0 : offset
+  %header = index.constant 8 : offset
+  %records = buffer.view %raw[%header] : buffer -> view<4160x16x17xi16>
+  %panels = buffer.view %weight[%origin] : buffer -> view<4160x17x16xi16>
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c16 = index.constant 16 : index
+  %count = index.constant 4160 : index
+  scf.for %panel = [%c0 to %count step %c1] {
+    scf.for %i = [%c0 to %c16 step %c1] {
+      %scale = view.load %records[%panel, %i, 0] : view<4160x16x17xi16> -> i16
+      %codes = vector.load %records[%panel, %i, 1] : view<4160x16x17xi16> -> vector<16xi16>
+      %slot = index.add %i, %c1 : index
+      view.store %scale, %panels[%panel, 0, %i] : i16, view<4160x17x16xi16>
+      vector.store %codes, %panels[%panel, %slot, 0] : vector<16xi16>, view<4160x17x16xi16>
+    }
+  }
+  // The repeating words 0x4000, 0x4040, 0x4080 encode scales
+  // 2, 2.125, 2.25. As code pairs they give (0,64), (64,64),
+  // (-128,64). Each pair contributes 127 * scale * (64 - low).
+  // The four header words and 32 records advance the phase by
+  // one each. These are the three exact sums before output rounding.
+  %a = scalar.constant 11786616.0 : f32
+  %b = scalar.constant 11845544.0 : f32
+  %c = scalar.constant 11773408.0 : f32
+  %columns = index.constant 2080 : index
+  %end = index.constant 11 : index
+  %dots = buffer.view %short[%origin] : buffer -> view<13x2080xf32>
+  %matrix = buffer.view %wide[%origin] : buffer -> view<13x2080xbf16>
+  scf.for %column = [%c0 to %columns step %c1] {
+    %phase = index.rem %column, %c3 : index
+    %first = index.cmp eq, %phase, %c0 : index
+    %second = index.cmp eq, %phase, %c1 : index
+    %tail = scf.select %second, %b, %c : f32
+    %dot = scf.select %first, %a, %tail : f32
+    %rounded = scalar.fptrunc %dot : f32 to bf16
+    scf.for %row = [%c0 to %end step %c1] {
+      view.store %dot, %dots[%row, %column] : f32, view<13x2080xf32>
+      view.store %rounded, %matrix[%row, %column] : bf16, view<13x2080xbf16>
+    }
+  }
+  func.return
+}
+
+check.scenario public @dense_q8_panels {
+  check.requires<hal.amdgpu.target> {targets = ["gfx11-generic", "gfx12-generic", "gfx1170", "gfx1171", "gfx1172"]}
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %span = check.generate.fill value(11) : tensor<3xi32>
+    %input = check.generate.iota offset(-127.0) step(254.0) period(2) : tensor<11x1024xbf16>
+    %raw = check.generate.iota offset(16384) step(64) period(3) : tensor<1131524xi16>
+    %weight = check.generate.fill value(-17) : tensor<4160x17x16xi16>
+    %short = check.generate.fill value(-17.0) : tensor<13x2080xf32>
+    %wide = check.generate.fill value(-17.0) : tensor<13x2080xbf16>
+    check.compare<@project_panels, @reference_panels>(%span, %input, %raw, %weight, %short, %wide) : (tensor<3xi32>, tensor<11x1024xbf16>, tensor<1131524xi16>, tensor<4160x17x16xi16>, tensor<13x2080xf32>, tensor<13x2080xbf16>) -> () {
+      check.expect.bitwise actual(%weight) expected(%weight) : tensor<4160x17x16xi16>
+      check.expect.bitwise actual(%short) expected(%short) : tensor<13x2080xf32>
+      check.expect.bitwise actual(%wide) expected(%wide) : tensor<13x2080xbf16>
+    }
+  }
+  check.return
+}

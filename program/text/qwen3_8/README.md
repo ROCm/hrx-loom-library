@@ -59,11 +59,14 @@ service caller.
 
 Clients compacting a conversation can count its full Qwen prompt even when
 it exceeds the deployment's execution window. The reported positions include
-ChatML framing, tools, and image or video features. A text-only measurement
-streams through the tokenizer with fixed ID scratch. When media markers are
-present, the source also checks their actual token IDs and produces the same
-projection spans as generation. Generation continues to enforce the window
-before admitting the request.
+ChatML framing, tools, and image or video features. The renderer records the
+byte ranges reserved for each projection. During one prompt encode,
+`input.encode_marked` maps these ranges to whole runs of raw added tokens.
+The policy checks each run against its feature count. Identical pad text
+typed by a user receives no projection. Measurement returns the same spans
+using fixed ID scratch. Generation probes one position beyond the execution
+window to detect overflow before admission. The ID buffer can be shorter
+than the window. Only the returned count identifies the live tokens.
 
 Completion receives the native stop cause. A token-limit stop omits an unfinished
 XML tool call while preserving preceding complete calls, content, and reasoning;
@@ -162,8 +165,8 @@ wait for a device or infer ownership from buffer contents.
 
 The shared epoch gets its target, proposal, catch-up, verification, and
 continuation command IDs from the model's `qwen38.epoch.stages`. Flash-Next
-uses the submitted token count to choose its dot-product or general suffix.
-The same file-request and layer-zero programs serve both. The
+uses the submitted token count to choose matching dot-product or matrix
+recordings for layer zero and the suffix. Both share the file request. The
 controller calls `qwen38.epoch.target` after proposal and before feedback and
 predictor catch-up. `epoch_dispatch.loom` supplies the ordinary single-command target
 and verifier paths. A model-specific provider can split that target computation

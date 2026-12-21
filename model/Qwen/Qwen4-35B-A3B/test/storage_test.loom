@@ -1,0 +1,141 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @qwen4_cache_extent(%host: index, %retained: index) -> (index, offset, offset, offset, offset)
+
+func.decl pure @qwen4_overflow_bytes(%tokens: index, %retained: index) -> (offset)
+
+func.def @expert_cache_bytes(%host: index, %retained: index) -> (i64) {
+  %layers, %stride, %clear, %bank, %extent = func.call pure @qwen4_cache_extent(%host, %retained) : (index, index) -> (index, offset, offset, offset, offset)
+  %bytes = index.cast %extent : offset to i64
+  func.return %bytes : i64
+}
+
+// Each of 32 layers retains 88 experts in three banks, including the
+// FP32 scales, and a 2304-byte directory. No overflow persists.
+check.case public @retained_layers {
+  %host = check.literal value(32) : index
+  %retained = check.literal value(88) : index
+  %expected = check.literal value(8860606464) : i64
+  %actual = func.call @expert_cache_bytes(%host, %retained) : (index, index) -> (i64)
+  check.expect.equal actual(%actual) expected(%expected) : i64
+  check.return
+}
+
+// Eleven tokens fit exactly. The next can touch eight new experts.
+// Even a large command can use at most 256 - 88 temporary slots per bank.
+check.case public @command_overflow {
+  %retained = check.literal value(88) : index
+  %fits = check.literal value(11) : index
+  %partial = check.literal value(12) : index
+  %full = check.literal value(128) : index
+  %zero = check.literal value(0) : offset
+  %eight = check.literal value(8390656) : offset
+  %maximum = check.literal value(176203776) : offset
+  %a = func.call pure @qwen4_overflow_bytes(%fits, %retained) : (index, index) -> (offset)
+  %b = func.call pure @qwen4_overflow_bytes(%partial, %retained) : (index, index) -> (offset)
+  %c = func.call pure @qwen4_overflow_bytes(%full, %retained) : (index, index) -> (offset)
+  check.expect.equal actual(%a) expected(%zero) : offset
+  check.expect.equal actual(%b) expected(%eight) : offset
+  check.expect.equal actual(%c) expected(%maximum) : offset
+  check.return
+}
+
+check.case public @no_copy {
+  %c0 = check.literal value(0) : index
+  %host = check.literal value(40) : index
+  %retained = check.literal value(48) : index
+  %empty = check.literal value(0) : i64
+  %direct = func.call @expert_cache_bytes(%host, %c0) : (index, index) -> (i64)
+  %resident = func.call @expert_cache_bytes(%c0, %retained) : (index, index) -> (i64)
+  check.expect.equal actual(%direct) expected(%empty) : i64
+  check.expect.equal actual(%resident) expected(%empty) : i64
+  check.return
+}
+
+func.decl pure @qwen_sparse.capture_layout() -> (offset, offset, offset, offset, offset)
+
+// Thirty GDN layers with 32 value heads, four 2048-channel PLE streams,
+// ten 128-channel indexer tails, and one ID per verification input.
+check.case public @verification_planes {
+  %transition, %ple, %keys, %ids, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
+  %gdn_stride = check.literal value(16640) : offset
+  %ple_begin = check.literal value(499200) : offset
+  %keys_begin = check.literal value(515584) : offset
+  %ids_begin = check.literal value(518144) : offset
+  %extent = check.literal value(518148) : offset
+  check.expect.equal actual(%transition) expected(%gdn_stride) : offset
+  check.expect.equal actual(%ple) expected(%ple_begin) : offset
+  check.expect.equal actual(%keys) expected(%keys_begin) : offset
+  check.expect.equal actual(%ids) expected(%ids_begin) : offset
+  check.expect.equal actual(%total) expected(%extent) : offset
+  check.return
+}
+
+func.decl pure @qwen_sparse.ple.cache_layout(%tokens: index) -> (offset, offset, offset, offset, offset)
+
+func.def @ple_payload_bytes(%tokens: index) -> (offset) {
+  %total, %header, %directory, %payload, %mapping = func.call pure @qwen_sparse.ple.cache_layout(%tokens) : (index) -> (offset, offset, offset, offset, offset)
+  %bytes = index.sub %mapping, %payload : offset
+  func.return %bytes : offset
+}
+
+// Two tokens can require 32 distinct rows even with only one eight-way
+// set. The mapping starts after all eight retained and 32 spill rows.
+check.case public @ple_spill_capacity {
+  %tokens = check.literal value(2) : index
+  %expected = check.literal value(10240) : offset
+  %actual = func.call @ple_payload_bytes(%tokens) : (index) -> (offset)
+  check.expect.equal actual(%actual) expected(%expected) : offset
+  check.return
+}
+
+func.decl @qwen38.control_create(%packet_capacity: i64, %feedback_capacity: i64, %context: i64, %pool: i64, %rows: i64, %pins: i64, %packed: i1, %enabled: i1, %dflash: i1, %provider_bytes: offset) -> (buffer)
+
+func.decl @qwen38.control_context(%state: buffer) -> (i64, offset)
+
+template.decl @qwen38.epoch.stages(%state: buffer, %mixed: i1, %token_count: i32, %span_count: i32) -> (i32, i32, i32, i32, i32)
+
+func.decl readonly @flash_next_direct_prefix(%state: buffer, %provider_origin: offset, %mixed: i1, %suffix: i32) -> (i32)
+
+// Ordinary decoding runs layer zero while n-gram reads are in flight.
+// Its independent recordings must switch reductions together at row 16.
+func.def @selected_prefix(%count: i32, %mixed: i1) -> (i32) {
+  %capacity = scalar.constant 32 : i64
+  %c1 = scalar.constant 1 : i64
+  %none = scalar.constant 0 : i64
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %bytes = index.constant 80 : offset
+  %state = func.call @qwen38.control_create(%capacity, %c1, %capacity, %capacity, %c1, %none, %yes, %no, %no, %bytes) : (i64, i64, i64, i64, i64, i64, i1, i1, i1, offset) -> (buffer)
+  %packet, %origin = func.call @qwen38.control_context(%state) : (buffer) -> (i64, offset)
+  %handles = buffer.view %state[%origin] : buffer -> view<20xi32>
+  %begin = index.constant 0 : index
+  %step = index.constant 1 : index
+  %end = index.constant 20 : index
+  scf.for %slot = [%begin to %end step %step] {
+    %ordinal = index.cast %slot : index to i32
+    view.store %ordinal, %handles[%slot] : i32, view<20xi32>
+  }
+  %span = scalar.constant 1 : i32
+  %suffix, %proposal, %warm, %verify, %next = template.apply<@qwen38.epoch.stages>(%state, %mixed, %count, %span) : (buffer, i1, i32, i32) -> (i32, i32, i32, i32, i32)
+  %prefix = func.call readonly @flash_next_direct_prefix(%state, %origin, %mixed, %suffix) : (buffer, offset, i1, i32) -> (i32)
+  func.return %prefix : i32
+}
+
+check.case public @direct_prefix_follows_suffix {
+  %text = check.literal value(false) : i1
+  %mixed = check.literal value(true) : i1
+  %below = check.literal value(15) : i32
+  %tile = check.literal value(16) : i32
+  %short = check.literal value(7) : i32
+  %wide = check.literal value(1) : i32
+  %image = check.literal value(3) : i32
+  %a = func.call @selected_prefix(%below, %text) : (i32, i1) -> (i32)
+  %b = func.call @selected_prefix(%tile, %text) : (i32, i1) -> (i32)
+  %c = func.call @selected_prefix(%below, %mixed) : (i32, i1) -> (i32)
+  check.expect.equal actual(%a) expected(%short) : i32
+  check.expect.equal actual(%b) expected(%wide) : i32
+  check.expect.equal actual(%c) expected(%image) : i32
+  check.return
+}

@@ -4,7 +4,7 @@
 36 recurrent layers and 12 sparse-attention layers. Its mixture-of-experts
 blocks select ten of 512 experts plus a shared expert. This card describes the
 48-layer composition using the original packed Unsloth UD-Q4_K_XL files,
-with an optional BF16 image projector and Q8_0 multi-token predictor.
+with an optional BF16 image projector and a choice of Q8_0 MTP or BF16 DFlash2.
 
 The composition includes native AMD RDNA providers for Loom's text service,
 with source and bytecode program representations. Its source preset
@@ -143,6 +143,16 @@ image-specific stages.
 
 ## Optional multi-token prediction
 
+`dflash2` and `vision-dflash2` use the [BF16 DFlash2 checkpoint](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/a22a1744e85c17364dcc54a6a420af7135d4c7f6).
+Its five layers attend to the mean of four target streams captured after
+layers 5, 15, 25, 35, and 45 (zero-based). The block of up to seven
+guesses shares the target vocabulary. The GPU verifies a prefix selected
+by joint confidence. `dflash.confidence_percent` sets the minimum
+confidence for another guess. Zero submits the entire reservation.
+The draft adds about 1.12 GiB of weights, 20 KiB per pooled token, and
+256 bytes per retained owner. The two presets reserve 2,048 tokens per
+prefill epoch and allow longer prompts to span multiple epochs.
+
 `ud-q4-k-xl-mtp` adds
 [`mtp-Qwen3.8-Flash-Next-Q8_0.gguf`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/mtp-Qwen3.8-Flash-Next-Q8_0.gguf)
 in the `draft` parameter scope. The predictor proposes up to seven tokens
@@ -191,8 +201,8 @@ and the composition requires pooled cache storage. Resident rows can grow
 while the same prepared programs continue serving. Available cache space and
 the token budget per packet bound how much work the service can admit.
 
-The resident target parameters occupy approximately 76.86 GiB; adding MTP
-brings them to approximately 79.44 GiB. The 26.82 GiB packed PLE n-gram table
+By default, resident target parameters occupy approximately 76.86 GiB.
+Adding MTP brings them to approximately 79.44 GiB. The 26.82 GiB packed PLE n-gram table
 stays in the original checkpoint file. Missing rows are read asynchronously
 into a bounded cache while independent model work runs; decoding uses the same
 original quantized bytes. No checkpoint conversion or streaming flag is needed.
@@ -218,3 +228,27 @@ tokenizer, and driver overhead are also additional, so no complete transient
 peak is claimed.
 Physical placement remains a serving decision; the shard array describes
 parameter loading rather than a multi-server topology.
+
+### Placing routed experts in RAM
+
+On a device that can read host memory, add these settings to
+`variants.<variant>.services.<service>.config` in the local card before
+starting the server. For example, this keeps the last 44 target layers'
+routed weights in RAM and retains 32 experts per layer on the GPU.
+
+```json
+{
+  "flash_next.experts.host_layers": 44,
+  "flash_next.experts.retained": 32
+}
+```
+
+The GPU gathers missing experts in their original packed formats.
+All layers share temporary space for active experts beyond the retention
+quota. Dense weights, shared experts, and the predictor remain resident.
+Set `retained` to zero for direct reads, which avoid the extra copy on
+unified memory. The default `host_layers` of zero reserves no expert cache.
+
+For a small GPU, also lower the preset's `execution.prefill_capacity`
+(for example to 256). Longer prompts then consume several packets with
+less workspace. The context limit is independent of the packet size.

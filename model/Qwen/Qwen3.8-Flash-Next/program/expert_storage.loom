@@ -1,0 +1,238 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The predictor always stays resident. Direct host reads need no workspace.
+config.def @flash_next.experts.host_layers = 0 : %value: index where [range(%value, 0, 48)]
+
+config.def @flash_next.experts.retained = 16 : %value: index where [range(%value, 0, 512)]
+
+func.decl pure @expert_cache_extent(%keys: index, %layers: index, %retained: index, %max_routes: index) -> (offset, offset, index)
+
+// Return the starts of the host and cached suffixes and the retention quota.
+func.def public pure inline @flash_next_expert_placement() -> (index, index, index) {
+  %layers = config.get @flash_next.experts.host_layers : index
+  %retained = config.get @flash_next.experts.retained : index
+  %c0 = index.constant 0 : index
+  %end = index.constant 48 : index
+  %host = index.sub %end, %layers : index
+  %cache = index.cmp ne, %retained, %c0 : index
+  %first = scf.select %cache, %host, %end : index
+  func.return %host, %first, %retained : index, index, index
+}
+
+// Number of Q8_0 down projections from this target layer through the end.
+// Layers 2, 4, 30, 46 and 47 are the five wide layers.
+func.def pure inline @flash_next_wide_count(%layer: index) -> (index) {
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c30 = index.constant 30 : index
+  %end = index.constant 48 : index
+  %remaining = index.sub %end, %layer : index
+  %tail = index.min %remaining, %c2 : index
+  %has30 = index.cmp ule, %layer, %c30 : index
+  %has4 = index.cmp ule, %layer, %c4 : index
+  %has2 = index.cmp ule, %layer, %c2 : index
+  %late = scf.select %has30, %c3, %tail : index
+  %early = scf.select %has4, %c4, %late : index
+  %wide = scf.select %has2, %c5, %early : index
+  func.return %wide : index
+}
+
+// The ggml tensor layout varies by layer. The two gate projections each
+// have 640 rows of 2560 weights. Down reverses those dimensions. Q4_K
+// and Q5_K use 144 and 176 bytes per 256 weights. Q5_1 and Q8_0 use
+// 24 and 34 bytes per 32 weights. Layer 48 is the Q8_0 predictor.
+func.def pure inline @flash_next_expert_bytes() -> (index, index, index, index) {
+  %q8_bytes = index.constant 1740800 : index
+  %q51_bytes = index.constant 1228800 : index
+  %q4k_bytes = index.constant 921600 : index
+  %q5k_bytes = index.constant 1126400 : index
+  func.return %q8_bytes, %q51_bytes, %q4k_bytes, %q5k_bytes : index, index, index, index
+}
+
+func.def public pure inline @flash_next_expert_profile(%layer: index) -> (index, index, index, index) {
+  %q8 = index.constant 0 : index
+  %q51 = index.constant 1 : index
+  %q4k = index.constant 2 : index
+  %q5k = index.constant 3 : index
+  %c2 = index.constant 2 : index
+  %end = index.constant 48 : index
+  %layer2 = index.cmp eq, %layer, %c2 : index
+  %predictor = index.cmp eq, %layer, %end : index
+  %c1 = index.constant 1 : index
+  %next = index.add %layer, %c1 : index
+  %after = index.min %next, %end : index
+  %remaining = func.call pure @flash_next_wide_count(%layer) : (index) -> (index)
+  %following = func.call pure @flash_next_wide_count(%after) : (index) -> (index)
+  %wide_target = index.cmp ne, %remaining, %following : index
+  %wide = scalar.ori %wide_target, %predictor : i1
+  %target_gate = scf.select %layer2, %q5k, %q4k : index
+  %gate = scf.select %predictor, %q8, %target_gate : index
+  %down = scf.select %wide, %q8, %q51 : index
+  %q8_bytes, %q51_bytes, %q4k_bytes, %q5k_bytes = func.call pure @flash_next_expert_bytes() : () -> (index, index, index, index)
+  %target_bytes = scf.select %layer2, %q5k_bytes, %q4k_bytes : index
+  %gate_bytes = scf.select %predictor, %q8_bytes, %target_bytes : index
+  %down_bytes = scf.select %wide, %q8_bytes, %q51_bytes : index
+  func.return %gate, %down, %gate_bytes, %down_bytes : index, index, index, index
+}
+
+// Each of the three banks ends with an overflow shared by all layers.
+// Number retained groups backwards from that boundary. Q8_0 down groups
+// come first. A Q5_1 down group must start beyond ceil(wide * 34/24)
+// groups. That gap also covers layer 2's larger gate (176/144 < 34/24).
+// This gives all three banks the same slot IDs with no per-row padding.
+func.def pure inline @flash_next_expert_groups(%first: index) -> (index, index, index) {
+  %end = index.constant 48 : index
+  %layers = index.sub %end, %first : index
+  %wide = func.call pure @flash_next_wide_count(%first) : (index) -> (index)
+  %narrow = index.sub %layers, %wide : index
+  %c23 = index.constant 23 : index
+  %c24 = index.constant 24 : index
+  %c34 = index.constant 34 : index
+  %rounded = index.madd %wide, %c34, %c23 : index
+  %skip = index.div %rounded, %c24 : index
+  %mixed = index.add %narrow, %skip : index
+  %same = index.cmp eq, %layers, %wide : index
+  %groups = scf.select %same, %wide, %mixed : index
+  func.return %layers, %skip, %groups : index, index, index
+}
+
+// Upper bound for the encoded physical slot in resident and cached tasks.
+func.def public pure inline @flash_next_expert_slots() -> (index) {
+  %host, %first, %retained = func.call pure @flash_next_expert_placement() : () -> (index, index, index)
+  %layers, %skip, %groups = func.call pure @flash_next_expert_groups(%first) : (index) -> (index, index, index)
+  %keys = index.constant 512 : index
+  %stride, %prefix, %slots = func.call pure @expert_cache_extent(%keys, %groups, %retained, %keys) : (index, index, index, index) -> (offset, offset, index)
+  %bound = index.max %keys, %slots : index
+  func.return %bound : index
+}
+
+// Given the first cached layer and a layer within the suffix, return the
+// end of the workspace, bytes to clear, and the layer's directory and
+// three weight bindings. Within each binding, retained rows start at 0
+// and overflow at distance * retained. The intervening rows are never
+// read or written by this layer. first = layer = 48 adds no storage.
+func.def public pure inline @flash_next_expert_layout(%base: offset, %tokens: index, %first: index, %retained: index, %layer: index) -> (offset, offset, offset, offset, offset, offset, offset, index, index) {
+  %layers, %skip, %groups = func.call pure @flash_next_expert_groups(%first) : (index) -> (index, index, index)
+  %keys = index.constant 512 : index
+  %selected = index.constant 10 : index
+  %live = index.min %tokens, %keys : index
+  %routes = index.mul %live, %selected : index
+  %stride, %clear, %slots = func.call pure @expert_cache_extent(%keys, %layers, %retained, %routes) : (index, index, index, index) -> (offset, offset, index)
+  %retained_slots = index.mul %layers, %retained : index
+  %overflow = index.sub %slots, %retained_slots : index
+  %prefix = index.mul %groups, %retained : index
+  %ordinal = index.sub %layer, %first : index
+  %delta = index.scale %ordinal, %stride : index, offset -> offset
+  %directory = index.add %base, %delta : offset
+  %banks = index.add %base, %clear : offset
+
+  %gate_format, %down_format, %gate_bytes, %down_bytes = func.call pure @flash_next_expert_profile(%layer) : (index) -> (index, index, index, index)
+  %wide = func.call pure @flash_next_wide_count(%layer) : (index) -> (index)
+  %tail = index.sub %layers, %ordinal : index
+  %narrow = index.sub %tail, %wide : index
+  %past_wide = index.add %skip, %narrow : index
+  %q8 = index.constant 0 : index
+  %wide_down = index.cmp eq, %down_format, %q8 : index
+  %distance = scf.select %wide_down, %wide, %past_wide : index
+  %before = index.mul %distance, %retained : index
+  %count = index.add %before, %overflow : index
+
+  %q80_size, %q51_size, %q4k_size, %q5k_size = func.call pure @flash_next_expert_bytes() : () -> (index, index, index, index)
+  %q80 = index.cast %q80_size : index to offset
+  %q51 = index.cast %q51_size : index to offset
+  %q4k = index.cast %q4k_size : index to offset
+  %q5k = index.cast %q5k_size : index to offset
+  %c2 = index.constant 2 : index
+  %wide_only = index.cmp ule, %layers, %c2 : index
+  %down_unit = scf.select %wide_only, %q80, %q51 : offset
+  %has_q5k = index.cmp ule, %first, %c2 : index
+  %gate_max = scf.select %has_q5k, %q5k, %q4k : offset
+  %gate_prefix = index.scale %prefix, %q4k : index, offset -> offset
+  %down_prefix = index.scale %prefix, %down_unit : index, offset -> offset
+  %gate_extra = index.scale %overflow, %gate_max : index, offset -> offset
+  %down_extra = index.scale %overflow, %q80 : index, offset -> offset
+  %gate_length = index.add %gate_prefix, %gate_extra : offset
+  %gate_spill = index.add %banks, %gate_prefix : offset
+  %up_spill = index.add %gate_spill, %gate_length : offset
+  %down_begin = index.add %up_spill, %gate_extra : offset
+  %down_spill = index.add %down_begin, %down_prefix : offset
+  %total = index.add %down_spill, %down_extra : offset
+  %gate_stride = index.cast %gate_bytes : index to offset
+  %down_stride = index.cast %down_bytes : index to offset
+  %gate_distance = index.scale %before, %gate_stride : index, offset -> offset
+  %down_distance = index.scale %before, %down_stride : index, offset -> offset
+  %gate = index.sub %gate_spill, %gate_distance : offset
+  %up = index.sub %up_spill, %gate_distance : offset
+  %down = index.sub %down_spill, %down_distance : offset
+  func.return %total, %clear, %stride, %directory, %gate, %up, %down, %distance, %count : offset, offset, offset, offset, offset, offset, offset, index, index
+}
+
+// The route producer and all three consumers agree on one record format.
+func.def public pure inline @flash_next_record_modes(%tokens: index, %verification_width: index) -> (i1, i1) {
+  %direct_rows = index.constant 1 : index
+  %grouped_rows = index.constant 4 : index
+  %matrix_tile = index.constant 16 : index
+  %verification = index.cmp ugt, %verification_width, %direct_rows : index
+  %many_tokens = index.cmp ugt, %tokens, %grouped_rows : index
+  %use_records = scalar.ori %many_tokens, %verification : i1
+  %use_matrix = index.cmp uge, %tokens, %matrix_tile : index
+  func.return %use_records, %use_matrix : i1, i1
+}
+
+// Preparation needs only the first host layer, allocation size, and the
+// directory prefix to initialize. Layer-specific strides stay in the decoder.
+template.decl pure @qwen_sparse.expert_storage(%tokens: index) -> (index, offset, offset)
+
+template.def<@qwen_sparse.expert_storage> pure @flash_next_expert_storage(%tokens: index) -> (index, offset, offset) {
+  %origin = index.constant 0 : offset
+  %host, %first, %retained = func.call pure @flash_next_expert_placement() : () -> (index, index, index)
+  %extent, %clear, %stride, %state, %gate, %up, %down, %distance, %slots = func.call pure @flash_next_expert_layout(%origin, %tokens, %first, %retained, %first) : (offset, index, index, index, index) -> (offset, offset, offset, offset, offset, offset, offset, index, index)
+  template.return %host, %extent, %clear : index, offset, offset
+}
+
+template.decl pure @qwen_sparse.expert.bounds() -> (index, index)
+
+template.decl pure @qwen_sparse.expert.records(%tokens: index, %verification: index) -> (i1, index)
+
+template.decl pure @qwen_sparse.expert.strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset)
+
+// A zero effective quota erases publication from every resident-only
+// combine. The slot bound includes the shared overflow of the widest
+// layer-relative window.
+template.def<@qwen_sparse.expert.bounds> pure @flash_next_cache_bounds() -> (index, index) {
+  %host, %first, %retained = func.call pure @flash_next_expert_placement() : () -> (index, index, index)
+  %slots = func.call pure @flash_next_expert_slots() : () -> (index)
+  %end = index.constant 48 : index
+  %c0 = index.constant 0 : index
+  %enabled = index.cmp ult, %first, %end : index
+  %quota = scf.select %enabled, %retained, %c0 : index
+  template.return %quota, %slots : index, index
+}
+
+template.def<@qwen_sparse.expert.records> pure @flash_next_cache_records(%tokens: index, %verification: index) -> (i1, index) {
+  %grouped, %matrix = func.call pure @flash_next_record_modes(%tokens, %verification) : (index, index) -> (i1, i1)
+  %tile = index.constant 128 : index
+  %small = index.constant 4 : index
+  %rows = scf.select %matrix, %tile, %small : index
+  template.return %grouped, %rows : i1, index
+}
+
+// Packed sizes vary by layer. The bounds and alignment hold across the
+// complete suffix, so the fill can share one kernel across all layers.
+template.def<@qwen_sparse.expert.strides> pure @flash_next_cache_strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset) {
+  %gate_span = index.assume %gate_bytes [range(%gate_bytes, 921600, 1126400), multiple_of(%gate_bytes, 4096)] : index
+  %down_span = index.assume %down_bytes [range(%down_bytes, 1228800, 1740800), multiple_of(%down_bytes, 4096)] : index
+  %gs = index.cast %gate_span : index to offset
+  %ds = index.cast %down_span : index to offset
+  template.return %gs, %ds : offset, offset
+}
+
+template.decl pure @qwen_sparse.expert.placement() -> (index, index, index)
+
+template.def<@qwen_sparse.expert.placement> pure @flash_decode_placement() -> (index, index, index) {
+  %host, %first, %retained = func.call pure @flash_next_expert_placement() : () -> (index, index, index)
+  template.return %host, %first, %retained : index, index, index
+}

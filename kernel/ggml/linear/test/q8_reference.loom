@@ -1,18 +1,16 @@
 // Independent scalar-byte Q8_0 oracle shared by numerical and fused callers.
-// Inputs are BF16; weights retain original interleaved 34-byte records. The
+// Inputs use BF16 or F32 storage. Weights retain original 34-byte records. The
 // optional F16 operand rounding is explicit, and accumulation is F64. Dense
 // output is stream-major [streams,tokens,outputs]; inactive rows stay untouched.
 // No global configuration, model protocol, matrix fragments, or production
 // decoder participates in the reference.
 
-// Random codes receive distinct finite block scales. Inactive rows contain
-// NaNs so accidental participation contaminates the output instead of hiding.
-func.def public @ggml_q8_0_fixture(%tokens: index, %count_value: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer) {
+// Fill the scale of each randomly populated original block.
+func.def public @ggml_q8_0_fixture_scales(%inputs: index, %outputs: index, %weight: buffer) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
   %scale_period = index.constant 13 : index
-  %count = index.assume %count_value [range(%count_value, 0, %tokens)] : index
   %block_size = index.constant 32 : index
   %block_bytes = index.constant 34 : offset
   %blocks = index.div %inputs, %block_size : index
@@ -28,6 +26,17 @@ func.def public @ggml_q8_0_fixture(%tokens: index, %count_value: index, %inputs:
     %packed = scalar.fptrunc %scaled : f64 to f16
     view.store %packed, %scale_view[0] : f16, view<1xf16>
   }
+  func.return
+}
+
+// Random codes receive distinct finite block scales. Inactive rows contain
+// NaNs so accidental participation contaminates the output instead of hiding.
+func.def public @ggml_q8_0_fixture(%tokens: index, %count_value: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer) {
+  func.call @ggml_q8_0_fixture_scales(%inputs, %outputs, %weight) : (index, index, buffer)
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %count = index.assume %count_value [range(%count_value, 0, %tokens)] : index
   %input_view = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%inputs]xbf16>
   %nan_word = scalar.constant 32705 : i16
   %nan = scalar.bitcast %nan_word : i16 to bf16
@@ -41,7 +50,7 @@ func.def public @ggml_q8_0_fixture(%tokens: index, %count_value: index, %inputs:
 
 // Decode each original Q8 value independently and accumulate in F64. The
 // reference has no matrix fragments, lane partitioning, or subgroup reduction.
-func.def public inline @ggml_q8_0_reference_dot(%half_coefficients: i1, %tokens: index, %inputs: index, %token: index, %row: index, %input: buffer, %weight: buffer) -> (f64) {
+func.def public inline @ggml_q8_0_storage_reference_dot(%f32_input: i1, %half_coefficients: i1, %tokens: index, %inputs: index, %token: index, %row: index, %input: buffer, %weight: buffer) -> (f64) {
   %origin = index.constant 0 : offset
   %c0 = index.constant 0 : index
   %c1 = index.constant 1 : index
@@ -49,7 +58,6 @@ func.def public inline @ggml_q8_0_reference_dot(%half_coefficients: i1, %tokens:
   %block_bytes = index.constant 34 : offset
   %scale_bytes = index.constant 2 : offset
   %blocks = index.div %inputs, %block_size : index
-  %input_view = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%inputs]xbf16>
   %initial = scalar.constant 0.0 : f64
   %result = scf.for %column = [%c0 to %inputs step %c1](%sum = %initial : f64) -> (f64) {
     %block = index.div %column, %block_size : index
@@ -61,10 +69,19 @@ func.def public inline @ggml_q8_0_reference_dot(%half_coefficients: i1, %tokens:
     %codes = buffer.view %weight[%code_origin] : buffer -> view<32xi8>
     %scale_packed = view.load %scales[0] : view<1xf16> -> f16
     %code = view.load %codes[%element] : view<32xi8> -> i8
-    %input_packed = view.load %input_view[%token, %column] : view<[%tokens]x[%inputs]xbf16> -> bf16
     %scale = scalar.extf %scale_packed : f16 to f64
     %value = scalar.sitofp %code : i8 to f64
-    %x = scalar.extf %input_packed : bf16 to f64
+    %x = scf.if %f32_input -> (f64) {
+      %values = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%inputs]xf32>
+      %packed = view.load %values[%token, %column] : view<[%tokens]x[%inputs]xf32> -> f32
+      %wide = scalar.extf %packed : f32 to f64
+      scf.yield %wide : f64
+    } else {
+      %values = buffer.view %input[%origin] : buffer -> view<[%tokens]x[%inputs]xbf16>
+      %packed = view.load %values[%token, %column] : view<[%tokens]x[%inputs]xbf16> -> bf16
+      %wide = scalar.extf %packed : bf16 to f64
+      scf.yield %wide : f64
+    }
     %w = scalar.mulf %value, %scale : f64
     %operand_x, %operand_w = scf.if %half_coefficients -> (f64, f64) {
       %x_half = scalar.fptrunc %x : f64 to f16
@@ -79,6 +96,12 @@ func.def public inline @ggml_q8_0_reference_dot(%half_coefficients: i1, %tokens:
     %next = scalar.addf %sum, %product : f64
     scf.yield %next : f64
   }
+  func.return %result : f64
+}
+
+func.def public inline @ggml_q8_0_reference_dot(%half_coefficients: i1, %tokens: index, %inputs: index, %token: index, %row: index, %input: buffer, %weight: buffer) -> (f64) {
+  %bf16 = scalar.constant false : i1
+  %result = func.call @ggml_q8_0_storage_reference_dot(%bf16, %half_coefficients, %tokens, %inputs, %token, %row, %input, %weight) : (i1, i1, index, index, index, index, buffer, buffer) -> (f64)
   func.return %result : f64
 }
 

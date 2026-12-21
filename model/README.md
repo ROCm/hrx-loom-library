@@ -8,8 +8,10 @@ licenses, execution limits, and a complete fetch-to-request workflow.
 | --- | --- |
 | [Moonshine Streaming Tiny](moonshine-ai/moonshine-streaming-tiny/OVERVIEW.md) | English speech recognition. |
 | [Pocket TTS](kyutai/pocket-tts/OVERVIEW.md) | English speech synthesis with stock voices or uploaded voice samples. |
+| [Fish Audio Drama 3](fishaudio/drama-3/OVERVIEW.md) | Stage-directed English speech with uploaded voices and reusable dialogue history. |
 | [Qwen3.8 27B](Qwen/Qwen3.8-27B/OVERVIEW.md) | Text and image-conditioned chat, with optional speculative drafting. |
-| [Qwen3.8 Flash-Next](Qwen/Qwen3.8-Flash-Next/OVERVIEW.md) | Mixture-of-experts text generation with optional multi-token prediction. |
+| [Qwen3.8 Flash-Next](Qwen/Qwen3.8-Flash-Next/OVERVIEW.md) | Mixture-of-experts text and image-conditioned chat with optional MTP or DFlash2 drafting. |
+| [Qwen4 35B A3B](Qwen/Qwen4-35B-A3B/OVERVIEW.md) | Mixture-of-experts chat with optional speculative decoding and expert paging. |
 | [Qwen3 Embedding 0.6B](Qwen/Qwen3-Embedding-0.6B/OVERVIEW.md) | Text embeddings on the Strix Halo NPU. |
 | [Krea 2 Turbo](krea/Krea-2-Turbo/OVERVIEW.md) | Image generation with BF16 or INT8 parameters and request-selected adapters. |
 

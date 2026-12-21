@@ -1,0 +1,135 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @qwen4_gguf() -> (i1)
+
+func.decl @ggml_iq4_nl_block(%input: buffer, %block_origin: offset) -> (vector<32xi8>, f32)
+
+// Each n-gram shard stays file-backed. Publication follows completion
+// of every accepted row read. Decode a BF16 or IQ4_NL payload into
+// the same BF16 input panel. The convolution widens the original taps.
+command.decl @flash_next_capture_inputs(%neural_enabled: i1, %prefix_bytes: offset, %row_bytes: offset) launch(%epoch: buffer, %input: buffer, %capture: buffer)
+
+template.decl @qwen_sparse.capture.storage(%capture: buffer, %prefix: offset, %stride: offset) -> (buffer, offset, index, i1)
+
+func.decl pure @qwen_sparse.capture_layout() -> (offset, offset, offset, offset, offset)
+
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+command.decl @qwen4_bf16_dense(%count: index, %inputs: index, %width: index, %expanded: i1) launch(%span: buffer, %input: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_ple_cache_publish() launch(%header: buffer, %directory: buffer, %mapping: buffer)
+
+kernel.decl @flash_next_ple_lookup_stream() launch(%span: buffer, %weight: buffer, %output: buffer)
+
+kernel.decl @flash_next_ple_publish_history() launch(%history_origin: offset, %span: buffer, %origins: buffer, %tokens: buffer, %arena: buffer)
+
+kernel.decl @flash_next_ple_convolve() launch(%history_origin: offset, %origins: buffer, %span_arg: buffer, %gated_arg: buffer, %normalized_arg: buffer, %weight_arg: buffer, %history_arg: buffer, %residual_arg: buffer, %output_arg: buffer)
+
+kernel.decl @flash_next_ple_gate_normalize() launch(%span_arg: buffer, %key_arg: buffer, %value_arg: buffer, %residual_arg: buffer, %key_gamma_arg: buffer, %query_gamma_arg: buffer, %conv_gamma_arg: buffer, %gated_arg: buffer, %normalized_arg: buffer)
+
+template.decl @qwen_sparse.ple.decode(%weight: buffer, %block_origin: offset) -> (vector<32xbf16>)
+
+template.def<@qwen_sparse.ple.decode> device @qwen4_ple_decode(%weight: buffer, %block_origin: offset) -> (vector<32xbf16>) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %result = scf.if %gguf -> (vector<32xbf16>) {
+    %codes, %scale = func.call @ggml_iq4_nl_block(%weight, %block_origin) : (buffer, offset) -> (vector<32xi8>, f32)
+    %values = vector.sitofp %codes : vector<32xi8> to vector<32xf32>
+    %factors = vector.splat %scale : vector<32xf32>
+    %scaled = vector.mulf %values, %factors : vector<32xf32>
+    %result = vector.fptrunc %scaled : vector<32xf32> to vector<32xbf16>
+    scf.yield %result : vector<32xbf16>
+  } else {
+    %view = buffer.view %weight[%block_origin] : buffer -> view<32xbf16>
+    %values = vector.load %view[0] : view<32xbf16> -> vector<32xbf16>
+    scf.yield %values : vector<32xbf16>
+  }
+  template.return %result : vector<32xbf16>
+}
+
+template.decl @qwen_sparse.ple.taps(%weight: buffer, %channel: index) -> (vector<4x4xf32>)
+
+template.def<@qwen_sparse.ple.taps> device @qwen4_ple_taps(%weight: buffer, %channel: index) -> (vector<4x4xf32>) {
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %result = scf.if %gguf -> (vector<4x4xf32>) {
+    %origin = index.constant 0 : offset
+    %view = buffer.view %weight[%origin] : buffer -> view<8192x4xf16>
+    %packed = vector.load %view[%channel, 0] : view<8192x4xf16> -> vector<4x4xf16>
+    %weights = vector.extf %packed : vector<4x4xf16> to vector<4x4xf32>
+    scf.yield %weights : vector<4x4xf32>
+  } else {
+    %origin = index.constant 0 : offset
+    %view = buffer.view %weight[%origin] : buffer -> view<8192x4xbf16>
+    %packed = vector.load %view[%channel, 0] : view<8192x4xbf16> -> vector<4x4xbf16>
+    %weights = vector.extf %packed : vector<4x4xbf16> to vector<4x4xf32>
+    scf.yield %weights : vector<4x4xf32>
+  }
+  template.return %result : vector<4x4xf32>
+}
+
+command.def @qwen4_ple_consume(%layer: index, %history_origin: offset) launch(%parameters: buffer, %span: buffer, %origins: buffer, %key: buffer, %value: buffer, %residual: buffer, %history: buffer, %output: buffer, %capture: buffer) {
+  %transition, %ple, %keys, %ids, %total = func.call pure @qwen_sparse.capture_layout() : () -> (offset, offset, offset, offset, offset)
+  %row_bytes = index.constant 16384 : offset
+  %storage, %origin, %capacity, %copy = template.apply<@qwen_sparse.capture.storage>(%capture, %ple, %row_bytes) : (buffer, offset, offset) -> (buffer, offset, index, i1)
+  %bytes = index.scale %capacity, %row_bytes : index, offset -> offset
+  %gated = buffer.alloca<global> align(256) %bytes : buffer
+  %normalized = buffer.view %storage[%origin] : buffer -> view<[%capacity]x8192xbf16>
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %key_gamma, %query_gamma, %conv_gamma, %conv_weight = scf.if %gguf -> (view<4x2048xf32>, view<4x2048xf32>, view<4x2048xf32>, view<8192x4xi16>) {
+    %key_gamma = command.parameter %parameters, "blk.{}.ple_norm_key.weight"[%layer] : view<4x2048xf32>
+    %query_gamma = command.parameter %parameters, "blk.{}.ple_norm_query.weight"[%layer] : view<4x2048xf32>
+    %conv_gamma = command.parameter %parameters, "blk.{}.ple_norm_conv.weight"[%layer] : view<4x2048xf32>
+    %conv_weight = command.parameter %parameters, "blk.{}.ple_conv1d.weight"[%layer] : view<8192x4xi16>
+    scf.yield %key_gamma, %query_gamma, %conv_gamma, %conv_weight : view<4x2048xf32>, view<4x2048xf32>, view<4x2048xf32>, view<8192x4xi16>
+  } else {
+    %key_gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.ple.norm_key.weight"[%layer] : view<4x2048xf32>
+    %query_gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.ple.norm_query.weight"[%layer] : view<4x2048xf32>
+    %conv_gamma = command.parameter %parameters, "gamma/model.language_model.layers.{}.ple.norm_conv.weight"[%layer] : view<4x2048xf32>
+    %conv_weight = command.parameter %parameters, "model.language_model.layers.{}.ple.conv1d.weight"[%layer] : view<8192x4xi16>
+    scf.yield %key_gamma, %query_gamma, %conv_gamma, %conv_weight : view<4x2048xf32>, view<4x2048xf32>, view<4x2048xf32>, view<8192x4xi16>
+  }
+  kernel.launch @flash_next_ple_gate_normalize(%span, %key, %value, %residual, %key_gamma, %query_gamma, %conv_gamma, %gated, %normalized) : (buffer, buffer, buffer, buffer, view<4x2048xf32>, view<4x2048xf32>, view<4x2048xf32>, buffer, view<[%capacity]x8192xbf16>)
+  scf.if %copy {
+    command.launch @flash_next_capture_inputs[%copy, %ple, %row_bytes](%span, %normalized, %capture) : [i1, offset, offset](buffer, view<[%capacity]x8192xbf16>, buffer)
+  }
+  kernel.launch @flash_next_ple_convolve(%history_origin, %origins, %span, %gated, %normalized, %conv_weight, %history, %residual, %output) : (offset, buffer, buffer, buffer, view<[%capacity]x8192xbf16>, view<8192x4xi16>, buffer, buffer, buffer)
+  command.return
+}
+
+template.decl @qwen_sparse.decode.ple(%stream: i1, %workload_count: index, %layer: index, %token_history_origin: offset, %convolution_history_origin: offset, %parameters: buffer, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %residual: buffer, %arena: buffer, %output: buffer, %capture: buffer, %cache: buffer)
+
+template.def<@qwen_sparse.decode.ple> @qwen4_decode_ple(%stream: i1, %workload_count: index, %layer: index, %token_history_origin: offset, %convolution_history_origin: offset, %parameters: buffer, %span: buffer, %mapping: buffer, %origins: buffer, %tokens: buffer, %residual: buffer, %arena: buffer, %output: buffer, %capture: buffer, %cache: buffer) where [eq(%stream, 1)] {
+  %compact_output = scalar.constant false : i1
+  %capacity = config.get @flash_next.token_count : index
+  %hidden = index.constant 2048 : index
+  %residual_width = index.constant 8192 : index
+  %hidden_row_bytes = index.constant 4096 : offset
+  %residual_row_bytes = index.constant 16384 : offset
+  %hidden_bytes = index.scale %capacity, %hidden_row_bytes : index, offset -> offset
+  %residual_bytes = index.scale %capacity, %residual_row_bytes : index, offset -> offset
+  %gguf = func.call pure @qwen4_gguf() : () -> (i1)
+  %key_weight, %value_weight = scf.if %gguf -> (view<512x16x8x256xbf16>, view<128x16x8x256xbf16>) {
+    %key_weight = command.parameter %parameters, "panels/blk.{}.ple_key.weight"[%layer] : view<512x16x8x256xbf16>
+    %value_weight = command.parameter %parameters, "panels/blk.{}.ple_value.weight"[%layer] : view<128x16x8x256xbf16>
+    scf.yield %key_weight, %value_weight : view<512x16x8x256xbf16>, view<128x16x8x256xbf16>
+  } else {
+    %key_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.ple.key_proj.weight"[%layer] : view<512x16x8x256xbf16>
+    %value_weight = command.parameter %parameters, "panels/model.language_model.layers.{}.ple.value_proj.weight"[%layer] : view<128x16x8x256xbf16>
+    scf.yield %key_weight, %value_weight : view<512x16x8x256xbf16>, view<128x16x8x256xbf16>
+  }
+
+  %embedding = buffer.alloca<global> align(256) %hidden_bytes : buffer
+  // The containing epoch waits for every accepted fill before entering here.
+  // Each token also extends its sequence’s four-tap convolution history.
+  kernel.launch @flash_next_ple_cache_publish(%cache, %cache, %cache) : (buffer, buffer, buffer)
+  kernel.launch @flash_next_ple_lookup_stream(%span, %cache, %embedding) : (buffer, buffer, buffer)
+  kernel.launch @flash_next_ple_publish_history(%token_history_origin, %span, %origins, %tokens, %arena) : (offset, buffer, buffer, buffer, buffer)
+  %key = buffer.alloca<global> align(256) %residual_bytes : buffer
+
+  command.launch @qwen4_bf16_dense[%workload_count, %hidden, %residual_width, %compact_output](%span, %embedding, %key_weight, %key) : [index, index, index, i1](buffer, buffer, view<512x16x8x256xbf16>, buffer)
+  %value = buffer.alloca<global> align(256) %hidden_bytes : buffer
+
+  command.launch @qwen4_bf16_dense[%workload_count, %hidden, %hidden, %compact_output](%span, %embedding, %value_weight, %value) : [index, index, index, i1](buffer, buffer, view<128x16x8x256xbf16>, buffer)
+  command.launch @qwen4_ple_consume[%layer, %convolution_history_origin](%parameters, %span, %origins, %key, %value, %residual, %arena, %output, %capture) : [index, offset](buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  template.return
+}

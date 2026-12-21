@@ -1,0 +1,127 @@
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+// Merge selected blocks into query cohorts with resolved ownership and
+// membership. Sorted unions publish disjoint intervals, and explicit
+// visibility distinguishes padding from valid block IDs.
+config.decl @flash_next.span_capacity : %value: index where [range(%value, 1, 2147483647)]
+
+// One cohort owns up to four consecutive queries within one epoch span.
+// Rounding each span independently can add at most span_count - 1 cohorts.
+// This capacity bounds the temporary records without host work or a clear.
+func.def public pure inline @qsa_cohort_capacity() -> (index) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %rounded = index.add %tokens, %c3 : index
+  %groups = index.div %rounded, %c4 : index
+  %slack = index.sub %spans, %c1 : index
+  %capacity = index.add %groups, %slack : index
+  func.return %capacity : index
+}
+
+// A span of n queries contributes ceil(n/4) groups. Summing the
+// per-span rounding allowance bounds the shared live prefix for every
+// partition of the epoch. Its suffix never needs clearing or reading.
+func.def public readonly inline @qsa_cohort_extent(%epoch: buffer) -> (index) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %token_word = view.load %header[0] : view<3xi32> -> i32
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %token_value = index.cast %token_word : i32 to index
+  %span_value = index.cast %span_word : i32 to index
+  %tokens = index.assume %token_value [range(%token_value, 0, 32768)] : index
+  %spans = index.assume %span_value [ge(%span_value, 0), le(%span_value, %tokens)] : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %rounded = index.madd %spans, %c3, %tokens : index
+  %groups = index.div %rounded, %c4 : index
+  func.return %groups : index
+}
+
+// Resolve a cohort once in the producer. Four-query groups cannot cross an
+// authoritative span, even when resident rows share physical prefix pages.
+// Inactive capacity groups return a zero query count.
+func.def inline @qsa_cohort_binding(%epoch: buffer, %group: index) -> (index, index, index, index) {
+  %tokens = config.get @flash_next.token_count : index
+  %spans = config.get @flash_next.span_capacity : index
+  %origin = index.constant 0 : offset
+  %header = buffer.view %epoch[%origin] : buffer -> view<3xi32>
+  %span_word = view.load %header[1] : view<3xi32> -> i32
+  %span_value = index.cast %span_word : i32 to index
+  %span_count = index.assume %span_value [range(%span_value, 0, %spans)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %header_bytes = index.constant 12 : offset
+  %record_bytes = index.constant 24 : offset
+  %no = scalar.constant false : i1
+  %yes = scalar.constant true : i1
+  %last_span, %remaining, %begin, %length, %row, %position, %found = scf.while(%span_before = %c0 : index, %remaining_before = %group : index, %begin_before = %c0 : index, %length_before = %c0 : index, %row_before = %c0 : index, %position_before = %c0 : index, %found_before = %no : i1) -> (index, index, index, index, index, index, i1) {
+    %has_span = index.cmp ult, %span_before, %span_count : index
+    %searching = scalar.xori %found_before, %yes : i1
+    %more = scalar.andi %has_span, %searching : i1
+    scf.condition %more, %span_before, %remaining_before, %begin_before, %length_before, %row_before, %position_before, %found_before : i1, index, index, index, index, index, index, i1
+  } do(%span: index, %left: index, %old_begin: index, %old_length: index, %old_row: index, %old_position: index, %old_found: i1) {
+    %relative = index.scale %span, %record_bytes : index, offset -> offset
+    %record_origin = index.add %header_bytes, %relative : offset
+    %record = buffer.view %epoch[%record_origin] : buffer -> view<6xi32>
+    %length_word = view.load %record[0] : view<6xi32> -> i32
+    %position_word = view.load %record[1] : view<6xi32> -> i32
+    %begin_word = view.load %record[2] : view<6xi32> -> i32
+    %row_word = view.load %record[3] : view<6xi32> -> i32
+    %length_value = index.cast %length_word : i32 to index
+    %span_length = index.assume %length_value [range(%length_value, 1, %tokens)] : index
+    %rounded = index.add %span_length, %c3 : index
+    %groups = index.div %rounded, %c4 : index
+    %belongs = index.cmp ult, %left, %groups : index
+    %next_left, %next_begin, %next_length, %next_row, %next_position = scf.if %belongs -> (index, index, index, index, index) {
+      %relative = index.mul %left, %c4 : index
+      %unbounded_begin = index.cast %begin_word : i32 to index
+      %begin_value = index.add %unbounded_begin, %relative : index
+      %begin = index.assume %begin_value [range(%begin_value, 0, 32767), lt(%begin_value, %tokens)] : index
+      %remaining = index.sub %span_length, %relative : index
+      %partial = index.cmp ult, %remaining, %c4 : index
+      %count_value = scf.select %partial, %remaining, %c4 : index
+      %count = index.assume %count_value [range(%count_value, 1, 4)] : index
+      %row_value = index.cast %row_word : i32 to index
+      %row = index.assume %row_value [range(%row_value, 0, 2147483647)] : index
+      %first = index.cast %position_word : i32 to index
+      %position = index.add %first, %relative : index
+      scf.yield %left, %begin, %count, %row, %position : index, index, index, index, index
+    } else {
+      %next = index.sub %left, %groups : index
+      scf.yield %next, %old_begin, %old_length, %old_row, %old_position : index, index, index, index, index
+    }
+    %next_span = index.add %span, %c1 : index
+    scf.yield %next_span, %next_left, %next_begin, %next_length, %next_row, %next_position, %belongs : index, index, index, index, index, index, i1
+  }
+  func.return %begin, %length, %row, %position : index, index, index, index
+}
+
+func.decl @qsa.cohort.merge(%tokens: index, %ids: view<[%tokens]x512xi32>, %begin: index, %query_count: index, %row: index, %position: index, %group: index, %cohorts: buffer)
+
+kernel.def @qsa_merge_cohorts(%cohort_tokens: index) requires [#target.subgroup.size<32>] {
+  %units = target.execution.unit.count : index
+  %groups_per_unit = index.constant 8 : index
+  %budget = index.mul %units, %groups_per_unit : index
+  %workers = index.min %cohort_tokens, %budget : index
+  %threads = index.constant 128 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%epoch: buffer, %selected: buffer, %cohorts: buffer) {
+  %tokens = config.get @flash_next.token_count : index
+  %origin = index.constant 0 : offset
+  %ids = buffer.view %selected[%origin] : buffer -> view<[%tokens]x512xi32>
+  %first = kernel.workgroup.id<x> : index
+  %workers = kernel.workgroup.count<x> : index
+  %count = func.call readonly @qsa_cohort_extent(%epoch) : (buffer) -> (index)
+  scf.for %group = [%first to %count step %workers] {
+    %begin, %query_count, %row, %position = func.call @qsa_cohort_binding(%epoch, %group) : (buffer, index) -> (index, index, index, index)
+    func.call @qsa.cohort.merge(%tokens, %ids, %begin, %query_count, %row, %position, %group, %cohorts) : (index, view<[%tokens]x512xi32>, index, index, index, index, index, buffer)
+    kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  }
+  kernel.return
+}

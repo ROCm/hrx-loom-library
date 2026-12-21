@@ -1,0 +1,582 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl pure @fish_span_offset() -> (offset)
+
+func.decl @fish_retire(%state: buffer, %work: buffer, %ordinal: i32, %output: buffer) -> (i32)
+
+func.decl pure @fish_prompt_rows() -> (index)
+
+func.decl pure @fish_current_offset(%capacity: index) -> (offset)
+
+func.decl pure @fish_successor_offset(%capacity: index) -> (offset)
+
+func.decl @fish_offer(%state: buffer) -> (buffer)
+
+func.decl @fish_cohort(%ranges: buffer, %offers: buffer, %context: i32) -> (buffer)
+
+func.def @test_cohort(%ranges: buffer, %offers: buffer) -> (buffer) {
+  %context = scalar.constant 2048 : i32
+  %packed = func.call @fish_cohort(%ranges, %offers, %context) : (buffer, buffer, i32) -> (buffer)
+  func.return %packed : buffer
+}
+
+func.decl @fish_execution_role(%plan: buffer, %phase: i32) -> (i32)
+
+func.decl pure @fish_stream_span(%row_bytes: index) -> (index)
+
+func.decl pure @fish_batch_slots() -> (index)
+
+func.decl pure @fish_stream_floats() -> (i32)
+
+// Convolutions read the final voice at a float stride. The byte view bound
+// handed to the dispatch must reach the end of exactly that voice's history.
+func.def @last_history_word(%row_bytes: index) -> (index) {
+  %slots = func.call pure @fish_batch_slots() : () -> (index)
+  %stride32 = func.call pure @fish_stream_floats() : () -> (i32)
+  %stride = index.cast %stride32 : i32 to index
+  %c1 = index.constant 1 : index
+  %last = index.sub %slots, %c1 : index
+  %word = index.mul %last, %stride : index
+  %word_bytes = index.constant 4 : index
+  %origin = index.mul %word, %word_bytes : index
+  %end = index.add %origin, %row_bytes : index
+  func.return %end : index
+}
+
+check.case public @last_voice_history_bound {
+  %row_bytes = check.literal value(2304) : index
+  %span = func.call pure @fish_stream_span(%row_bytes) : (index) -> (index)
+  %end = func.call @last_history_word(%row_bytes) : (index) -> (index)
+  check.expect.equal actual(%span) expected(%end) : index
+  check.return
+}
+
+func.decl @fish_cache_plane(%table: buffer, %slot: i32, %layer: i32) -> (offset, index)
+
+// The last layer of a long context and a nonzero stream can both cross 4 GiB.
+// Only the in-plane position fits in the narrow index used by the attention tile.
+func.def @last_wide_plane(%slot: i32, %layer: i32) -> (offset, index) {
+  %slots = func.call pure @fish_batch_slots() : () -> (index)
+  %entry_bytes = index.constant 16 : offset
+  %bytes = index.scale %slots, %entry_bytes : index, offset -> offset
+  %table = buffer.alloca<private> align(8) %bytes : buffer
+  %c0 = index.constant 0 : offset
+  %entries = buffer.view %table[%c0] : buffer -> view<[%slots]x2xi64>
+  %origin = scalar.constant 4294967296 : i64
+  %window = scalar.constant 262144 : i64
+  view.store %origin, %entries[2, 0] : i64, view<[%slots]x2xi64>
+  view.store %window, %entries[2, 1] : i64, view<[%slots]x2xi64>
+  %start, %positions = func.call @fish_cache_plane(%table, %slot, %layer) : (buffer, i32, i32) -> (offset, index)
+  func.return %start, %positions : offset, index
+}
+
+check.case public @wide_cache_plane {
+  %slot = check.literal value(2) : i32
+  %layer = check.literal value(22) : i32
+  %start, %positions = func.call @last_wide_plane(%slot, %layer) : (i32, i32) -> (offset, index)
+  %expected = check.literal value(16106127360) : offset
+  %count = check.literal value(262144) : index
+  check.expect.equal actual(%start) expected(%expected) : offset
+  check.expect.equal actual(%positions) expected(%count) : index
+  check.return
+}
+
+// The last prompt row feeds generation. A partially consumed prompt offers
+// only the intervening rows and the next acoustic label for each row.
+func.def @remaining_prompt() -> (i32, i32, i32, i32) {
+  %length = index.constant 1824 : offset
+  %state = buffer.alloca<private> align(8) %length : buffer
+  %origin = index.constant 0 : offset
+  %clear = scalar.constant 0 : i8
+  buffer.fill %clear, %state[%origin], %length : i8
+  %header = buffer.view %state[%origin] : buffer -> view<4xi32>
+  %rows = scalar.constant 40 : i32
+  %consumed = scalar.constant 32 : i32
+  %c0 = scalar.constant 0 : i32
+  view.store %rows, %header[0] : i32, view<4xi32>
+  view.store %consumed, %header[1] : i32, view<4xi32>
+  view.store %c0, %header[2] : i32, view<4xi32>
+  view.store %c0, %header[3] : i32, view<4xi32>
+  %offer = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %range = buffer.view %offer[%origin] : buffer -> view<4xi32>
+  %phase = view.load %range[0] : view<4xi32> -> i32
+  %count = view.load %range[1] : view<4xi32> -> i32
+  %start = view.load %range[2] : view<4xi32> -> i32
+  %bytes = buffer.length %offer
+  %length32 = index.cast %bytes : offset to i32
+  func.return %phase, %count, %start, %length32 : i32, i32, i32, i32
+}
+
+check.case public @last_prefill_quantum {
+  %phase, %rows, %start, %bytes = func.call @remaining_prompt() : () -> (i32, i32, i32, i32)
+  %prefill = check.literal value(0) : i32
+  %seven = check.literal value(7) : i32
+  %position = check.literal value(32) : i32
+  %lookahead = check.literal value(376) : i32
+  check.expect.equal actual(%phase) expected(%prefill) : i32
+  check.expect.equal actual(%rows) expected(%seven) : i32
+  check.expect.equal actual(%start) expected(%position) : i32
+  check.expect.equal actual(%bytes) expected(%lookahead) : i32
+  check.return
+}
+
+// A full prompt packet borrows the first label of the next packet. Retiring
+// it must leave that same label available as the next packet's current input.
+func.def @prompt_seam(%bytes: offset) -> (index, i32, i32, i32, index, i32) {
+  %capacity = func.call pure @fish_prompt_rows() : () -> (index)
+  %c1 = index.constant 1 : index
+  %c3 = index.constant 3 : index
+  %row_count = index.add %capacity, %c3 : index
+  %last_index = index.sub %capacity, %c1 : index
+  %labels_at = index.constant 64 : offset
+  %c0 = index.constant 0 : offset
+  %clear = scalar.constant 0 : i8
+  %state = buffer.alloca<private> align(8) %bytes : buffer
+  buffer.fill %clear, %state[%c0], %bytes : i8
+  %header = buffer.view %state[%c0] : buffer -> view<16xi32>
+  %window = scalar.constant 2048 : i32
+  view.store %window, %header[13] : i32, view<16xi32>
+  %rows = index.cast %row_count : index to i32
+  view.store %rows, %header[0] : i32, view<16xi32>
+  %labels = buffer.view %state[%labels_at] : buffer -> view<[%row_count]x11xi32>
+  %last = scalar.constant 71 : i32
+  %next = scalar.constant 83 : i32
+  view.store %last, %labels[%last_index, 10] : i32, view<[%row_count]x11xi32>
+  view.store %next, %labels[%capacity, 10] : i32, view<[%row_count]x11xi32>
+  %offer = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %range_bytes = index.constant 40 : offset
+  %ranges = buffer.alloca<private> align(8) %range_bytes : buffer
+  %range = buffer.view %ranges[%c0] : buffer -> view<5xi64>
+  %slot = scalar.constant 2 : i64
+  %start = scalar.constant 0 : i64
+  %offer_bytes = buffer.length %offer
+  %size = index.cast %offer_bytes : offset to i64
+  view.store %slot, %range[0] : i64, view<5xi64>
+  view.store %start, %range[1] : i64, view<5xi64>
+  view.store %size, %range[2] : i64, view<5xi64>
+  %cache_length = scalar.constant 96468992 : i64
+  view.store %start, %range[3] : i64, view<5xi64>
+  view.store %cache_length, %range[4] : i64, view<5xi64>
+  %work = func.call @test_cohort(%ranges, %offer) : (buffer, buffer) -> (buffer)
+  %header2 = buffer.view %work[%c0] : buffer -> view<4xi32>
+  %packed = view.load %header2[0] : view<4xi32> -> i32
+  %current_at = func.call pure @fish_current_offset(%capacity) : (index) -> (offset)
+  %next_at = func.call pure @fish_successor_offset(%capacity) : (index) -> (offset)
+  %current = buffer.view %work[%current_at] : buffer -> view<[%capacity]x11xi32>
+  %successor = buffer.view %work[%next_at] : buffer -> view<[%capacity]x11xi32>
+  %a = view.load %current[%last_index, 10] : view<[%capacity]x11xi32> -> i32
+  %b = view.load %successor[%last_index, 10] : view<[%capacity]x11xi32> -> i32
+  %first = scalar.constant 0 : i32
+  %retired = func.call @fish_retire(%state, %work, %first, %offer) : (buffer, buffer, i32, buffer) -> (i32)
+  %tail = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %offer_header = buffer.view %tail[%c0] : buffer -> view<6xi32>
+  %length = view.load %offer_header[1] : view<6xi32> -> i32
+  %position = view.load %offer_header[2] : view<6xi32> -> i32
+  %data_at = index.constant 24 : offset
+  %tail_labels = buffer.view %tail[%data_at] : buffer -> view<3x11xi32>
+  %c = view.load %tail_labels[0, 10] : view<3x11xi32> -> i32
+  %packed_count = index.cast %packed : i32 to index
+  %tail_start = index.cast %position : i32 to index
+  func.return %packed_count, %a, %b, %length, %tail_start, %c : index, i32, i32, i32, index, i32
+}
+
+check.case public @prompt_packet_lookahead {
+  // The request owns its header, 2,048 acoustic labels, and four pending frames.
+  %state_bytes = check.literal value(90256) : offset
+  %full = func.call pure @fish_prompt_rows() : () -> (index)
+  %packed, %a, %b, %tail, %position, %c = func.call @prompt_seam(%state_bytes) : (offset) -> (index, i32, i32, i32, index, i32)
+  %two = check.literal value(2) : i32
+  %last = check.literal value(71) : i32
+  %next = check.literal value(83) : i32
+  check.expect.equal actual(%packed) expected(%full) : index
+  check.expect.equal actual(%a) expected(%last) : i32
+  check.expect.equal actual(%b) expected(%next) : i32
+  check.expect.equal actual(%tail) expected(%two) : i32
+  check.expect.equal actual(%position) expected(%full) : index
+  check.expect.equal actual(%c) expected(%next) : i32
+  check.return
+}
+
+// A partial last reference quantum in resident slot three is still packed
+// into row zero. The encoder consumes the recording length, then retires
+// only the five valid frames even though it may compute sixteen.
+func.def @last_reference(%ranges: buffer, %offers: buffer, %output: buffer) {
+  %work = func.call @test_cohort(%ranges, %offers) : (buffer, buffer) -> (buffer)
+  %at = func.call pure @fish_span_offset() : () -> (offset)
+  %c0 = index.constant 0 : offset
+  %span = index.constant 16 : offset
+  buffer.copy %work[%at], %output[%c0], %span
+  func.return
+}
+
+func.def @reference_offers(%ranges: buffer, %offers: buffer) {
+  %slot = buffer.constant bytes("03000000000000000000000000000000180000000000000000000000000000000000c00500000000") : buffer
+  %last = buffer.constant bytes("02000000010000001000000000a000000500000000000000") : buffer
+  %c0 = index.constant 0 : offset
+  %bytes = index.constant 40 : offset
+  buffer.copy %slot[%c0], %ranges[%c0], %bytes
+  %offer_bytes = index.constant 24 : offset
+  buffer.copy %last[%c0], %offers[%c0], %offer_bytes
+  func.return
+}
+
+func.def @expected_span(%ranges: buffer, %offers: buffer, %output: buffer) {
+  %span = buffer.constant bytes("030000001000000000a0000005000000") : buffer
+  %c0 = index.constant 0 : offset
+  %bytes = index.constant 16 : offset
+  buffer.copy %span[%c0], %output[%c0], %bytes
+  func.return
+}
+
+check.scenario public @sparse_reference_slot {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %ranges = check.generate.fill value(0) : tensor<5xi64>
+    %offers = check.generate.fill value(0) : tensor<6xi32>
+    %output = check.generate.fill value(-1) : tensor<4xi32>
+    check.generate<@reference_offers>(%ranges, %offers) : (tensor<5xi64>, tensor<6xi32>) -> ()
+    check.compare<@last_reference, @expected_span>(%ranges, %offers, %output) : (tensor<5xi64>, tensor<6xi32>, tensor<4xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<4xi32>
+    }
+  }
+  check.return
+}
+
+func.decl pure @fish_query_tiles_offset() -> (offset)
+
+// The same 17-row request submitted alone or behind a 3-row request gets
+// the same two query tiles. Both offers include their final lookahead label.
+func.def @two_prompts(%ranges: buffer, %offers: buffer) {
+  %bytes = buffer.constant bytes("02000000000000000000000000000000c80000000000000000000000000000000000c005000000000000000000000000c800000000000000300300000000000000000000000000000000c00500000000") : buffer
+  %c0 = index.constant 0 : offset
+  %length = index.constant 80 : offset
+  buffer.copy %bytes[%c0], %ranges[%c0], %length
+  %first = buffer.view %offers[%c0] : buffer -> view<6xi32>
+  %next = index.constant 200 : offset
+  %second = buffer.view %offers[%next] : buffer -> view<6xi32>
+  %c3 = scalar.constant 3 : i32
+  %c17 = scalar.constant 17 : i32
+  view.store %c3, %first[1] : i32, view<6xi32>
+  view.store %c17, %second[1] : i32, view<6xi32>
+  func.return
+}
+
+func.def @query_tiles(%ranges: buffer, %offers: buffer, %output: buffer) {
+  %work = func.call @test_cohort(%ranges, %offers) : (buffer, buffer) -> (buffer)
+  %c0 = index.constant 0 : offset
+  %c4 = index.constant 4 : offset
+  %c12 = index.constant 12 : offset
+  buffer.copy %work[%c12], %output[%c0], %c4
+  %at = func.call pure @fish_query_tiles_offset() : () -> (offset)
+  buffer.copy %work[%at], %output[%c4], %c12
+  func.return
+}
+
+func.def @request_tiles(%ranges: buffer, %offers: buffer, %output: buffer) {
+  %tiles = buffer.constant bytes("03000000000000000300000013000000") : buffer
+  %c0 = index.constant 0 : offset
+  %length = index.constant 16 : offset
+  buffer.copy %tiles[%c0], %output[%c0], %length
+  func.return
+}
+
+check.scenario public @attention_tiles_start_at_each_request {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %ranges = check.generate.fill value(0) : tensor<10xi64>
+    %offers = check.generate.fill value(0) : tensor<254xi32>
+    %tiles = check.generate.fill value(-1) : tensor<4xi32>
+    check.generate<@two_prompts>(%ranges, %offers) : (tensor<10xi64>, tensor<254xi32>) -> ()
+    check.compare<@query_tiles, @request_tiles>(%ranges, %offers, %tiles) : (tensor<10xi64>, tensor<254xi32>, tensor<4xi32>) -> () {
+      check.expect.bitwise actual(%tiles) expected(%tiles) : tensor<4xi32>
+    }
+  }
+  check.return
+}
+
+// Row 3 publishes 32 rows at byte 8192 while row 1 restores 16 rows from
+// 4 GiB + 8192. The two offsets have the same low word. Both performances continue their
+// own prompt at the first unconsumed row after the transfer.
+func.def @finish_voice_transfer(%ranges: buffer, %writer: buffer, %reader: buffer, %offers: buffer, %feedback: buffer, %output: buffer) {
+  %c0 = index.constant 0 : offset
+  %entry = index.constant 24 : offset
+  %save = func.call @fish_offer(%writer) : (buffer) -> (buffer)
+  %restore = func.call @fish_offer(%reader) : (buffer) -> (buffer)
+  buffer.copy %save[%c0], %offers[%c0], %entry
+  buffer.copy %restore[%c0], %offers[%entry], %entry
+  %work = func.call @test_cohort(%ranges, %offers) : (buffer, buffer) -> (buffer)
+  %spans = func.call pure @fish_span_offset() : () -> (offset)
+  %bytes = index.constant 32 : offset
+  buffer.copy %work[%spans], %output[%c0], %bytes
+  %first = scalar.constant 0 : i32
+  %second = scalar.constant 1 : i32
+  %writer_done = func.call @fish_retire(%writer, %work, %first, %feedback) : (buffer, buffer, i32, buffer) -> (i32)
+  %reader_done = func.call @fish_retire(%reader, %work, %second, %feedback) : (buffer, buffer, i32, buffer) -> (i32)
+  %tail = buffer.view %output[%bytes] : buffer -> view<4xi32>
+  view.store %writer_done, %tail[0] : i32, view<4xi32>
+  view.store %reader_done, %tail[1] : i32, view<4xi32>
+  %saved_next = func.call @fish_offer(%writer) : (buffer) -> (buffer)
+  %saved_offer = buffer.view %saved_next[%c0] : buffer -> view<3xi32>
+  %saved_position = view.load %saved_offer[2] : view<3xi32> -> i32
+  view.store %saved_position, %tail[2] : i32, view<4xi32>
+  %after = func.call @fish_offer(%reader) : (buffer) -> (buffer)
+  %offer = buffer.view %after[%c0] : buffer -> view<3xi32>
+  %position = view.load %offer[2] : view<3xi32> -> i32
+  view.store %position, %tail[3] : i32, view<4xi32>
+  func.return
+}
+
+func.def @two_voices(%ranges: buffer, %writer: buffer, %reader: buffer) {
+  %members = buffer.constant bytes("03000000000000000000000000000000180000000000000000000000000000000000c0050000000001000000000000001800000000000000180000000000000000000000000000000000c00500000000") : buffer
+  %c0 = index.constant 0 : offset
+  %bytes = index.constant 80 : offset
+  buffer.copy %members[%c0], %ranges[%c0], %bytes
+  %save = buffer.view %writer[%c0] : buffer -> view<12xi32>
+  %restore = buffer.view %reader[%c0] : buffer -> view<12xi32>
+  %saving = scalar.constant 4 : i32
+  %restoring = scalar.constant 5 : i32
+  %origin = index.constant 56 : offset
+  %save_origin = buffer.view %writer[%origin] : buffer -> view<1xi64>
+  %restore_origin = buffer.view %reader[%origin] : buffer -> view<1xi64>
+  %near = scalar.constant 8192 : i64
+  %far = scalar.constant 4294975488 : i64
+  view.store %near, %save_origin[0] : i64, view<1xi64>
+  view.store %far, %restore_origin[0] : i64, view<1xi64>
+  %saved = scalar.constant 32 : i32
+  %resumed = scalar.constant 16 : i32
+  %prompt = scalar.constant 18 : i32
+  %writer_prompt = scalar.constant 34 : i32
+  view.store %writer_prompt, %save[0] : i32, view<12xi32>
+  view.store %saved, %save[1] : i32, view<12xi32>
+  view.store %saving, %save[3] : i32, view<12xi32>
+  view.store %saved, %save[11] : i32, view<12xi32>
+  view.store %prompt, %restore[0] : i32, view<12xi32>
+  view.store %resumed, %restore[1] : i32, view<12xi32>
+  view.store %restoring, %restore[3] : i32, view<12xi32>
+  view.store %resumed, %restore[11] : i32, view<12xi32>
+  func.return
+}
+
+func.def @expected_voice_transfer(%ranges: buffer, %writer: buffer, %reader: buffer, %offers: buffer, %feedback: buffer, %output: buffer) {
+  // Each packed transfer holds the origin, physical row, direction, and row count.
+  %spans = buffer.constant bytes("0020000000000000030001002000000000200000010000000100000010000000") : buffer
+  %c0 = index.constant 0 : offset
+  %bytes = index.constant 32 : offset
+  buffer.copy %spans[%c0], %output[%c0], %bytes
+  %tail = buffer.view %output[%bytes] : buffer -> view<4xi32>
+  %continuing = scalar.constant 0 : i32
+  %writer_position = scalar.constant 32 : i32
+  %reader_position = scalar.constant 16 : i32
+  view.store %continuing, %tail[0] : i32, view<4xi32>
+  view.store %continuing, %tail[1] : i32, view<4xi32>
+  view.store %writer_position, %tail[2] : i32, view<4xi32>
+  view.store %reader_position, %tail[3] : i32, view<4xi32>
+  func.return
+}
+
+check.scenario public @publish_and_restore_distinct_voices {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %ranges = check.generate.fill value(0) : tensor<10xi64>
+    %writer = check.generate.fill value(0) : tensor<390xi32>
+    %reader = check.generate.fill value(0) : tensor<214xi32>
+    %offers = check.generate.fill value(0) : tensor<12xi32>
+    %feedback = check.generate.fill value(0) : tensor<0xi8>
+    %output = check.generate.fill value(-1) : tensor<12xi32>
+    check.generate<@two_voices>(%ranges, %writer, %reader) : (tensor<10xi64>, tensor<390xi32>, tensor<214xi32>) -> ()
+    check.compare<@finish_voice_transfer, @expected_voice_transfer>(%ranges, %writer, %reader, %offers, %feedback, %output) : (tensor<10xi64>, tensor<390xi32>, tensor<214xi32>, tensor<12xi32>, tensor<0xi8>, tensor<12xi32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<12xi32>
+    }
+  }
+  check.return
+}
+
+// One request is due for a full four-frame block. Its neighbor may need fewer
+// frames for first audio, a partly filled block, or the end of its context.
+func.def @two_generation_offers(%trial: index, %ranges: buffer, %offers: buffer) {
+  %origin = index.constant 0 : offset
+  %packing = buffer.constant bytes("000000000000000000000000000000004c0000000000000000000000000000000000c00500000000010000000000000050000000000000004c0000000000000000000000000000000000c00500000000") : buffer
+  %size = index.constant 80 : offset
+  buffer.copy %packing[%origin], %ranges[%origin], %size
+  // (Position, completed frames): onset, full block, partial block, penultimate
+  // context row, and a packet crossing 1,024 generated frames.
+  %examples = buffer.constant bytes("500000000000000050000000010000005000000003000000fe070000010000004e040000fe030000") : buffer
+  %example = index.assume %trial [range(%trial, 0, 4)] : index
+  %progress = buffer.view %examples[%origin] : buffer -> view<5x2xi32>
+  %position = view.load %progress[%example, 0] : view<5x2xi32> -> i32
+  %frame = view.load %progress[%example, 1] : view<5x2xi32> -> i32
+  %c1 = scalar.constant 1 : i32
+  %rows = buffer.view %offers[%origin] : buffer -> view<2x20xi32>
+  view.store %c1, %rows[0, 0] : i32, view<2x20xi32>
+  view.store %c1, %rows[0, 1] : i32, view<2x20xi32>
+  view.store %c1, %rows[0, 3] : i32, view<2x20xi32>
+  view.store %c1, %rows[1, 0] : i32, view<2x20xi32>
+  view.store %c1, %rows[1, 1] : i32, view<2x20xi32>
+  view.store %position, %rows[1, 2] : i32, view<2x20xi32>
+  view.store %frame, %rows[1, 3] : i32, view<2x20xi32>
+  func.return
+}
+
+func.def @shared_prediction_budget(%trial: index, %ranges: buffer, %offers: buffer) -> (i32, i32, i32) {
+  %origin = index.constant 0 : offset
+  %work = func.call @test_cohort(%ranges, %offers) : (buffer, buffer) -> (buffer)
+  %header = buffer.view %work[%origin] : buffer -> view<10xi32>
+  %steps = view.load %header[4] : view<10xi32> -> i32
+  %neighbor = view.load %header[9] : view<10xi32> -> i32
+  %phase = view.load %header[2] : view<10xi32> -> i32
+  %role = func.call @fish_execution_role(%work, %phase) : (buffer, i32) -> (i32)
+  func.return %steps, %neighbor, %role : i32, i32, i32
+}
+
+func.def @listener_budget(%trial: index, %ranges: buffer, %offers: buffer) -> (i32, i32, i32) {
+  // Onset takes one prediction. In a steady cohort each request can accept
+  // four frames, up to its remaining context.
+  %counts = buffer.constant bytes("01010404040404010404") : buffer
+  %origin = index.constant 0 : offset
+  %values = buffer.view %counts[%origin] : buffer -> view<5x2xi8>
+  %example = index.assume %trial [range(%trial, 0, 4)] : index
+  %group = view.load %values[%example, 0] : view<5x2xi8> -> i8
+  %limit = view.load %values[%example, 1] : view<5x2xi8> -> i8
+  %steps = scalar.extui %group : i8 to i32
+  %neighbor = scalar.extui %limit : i8 to i32
+  %per_frame = scalar.constant 1 : i32
+  func.return %steps, %neighbor, %per_frame : i32, i32, i32
+}
+
+check.scenario public @per_request_prediction_boundaries {
+  check.trial[5](%trial: index, %entropy: check.entropy) {
+    %ranges = check.generate.fill value(0) : tensor<10xi64>
+    %offers = check.generate.fill value(0) : tensor<2x20xi32>
+    check.generate<@two_generation_offers>(%trial, %ranges, %offers) : (index, tensor<10xi64>, tensor<2x20xi32>) -> ()
+    check.compare<@shared_prediction_budget, @listener_budget>(%trial, %ranges, %offers) : (index, tensor<10xi64>, tensor<2x20xi32>) -> [actual(%steps: i32, %limit: i32, %role: i32), expected(%budget: i32, %neighbor: i32, %per_frame: i32)] {
+      check.expect.equal actual(%steps) expected(%budget) : i32
+      check.expect.equal actual(%limit) expected(%neighbor) : i32
+      check.expect.equal actual(%role) expected(%per_frame) : i32
+    }
+  }
+  check.return
+}
+
+func.decl @fish_playback_position(%state: buffer) -> (i64)
+
+// A solo request can deliver every packet immediately and still batch four
+// predictions. Its first frame always runs on its own for prompt playback.
+func.def @solo_immediate_prediction(%frame: i32, %rate_delta: i32) -> (i32, i32) {
+  %origin = index.constant 0 : offset
+  %length = index.constant 108 : offset
+  %state = buffer.alloca<private> align(8) %length : buffer
+  %clear = scalar.constant 0 : i8
+  buffer.fill %clear, %state[%origin], %length : i8
+  %header = buffer.view %state[%origin] : buffer -> view<16xi32>
+  %window = scalar.constant 2048 : i32
+  view.store %window, %header[13] : i32, view<16xi32>
+  %prompt_rows = scalar.constant 1 : i32
+  view.store %prompt_rows, %header[0] : i32, view<16xi32>
+  view.store %frame, %header[2] : i32, view<16xi32>
+  view.store %frame, %header[9] : i32, view<16xi32>
+  view.store %rate_delta, %header[10] : i32, view<16xi32>
+  %offer = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %member_bytes = index.constant 40 : offset
+  %ranges = buffer.alloca<private> align(8) %member_bytes : buffer
+  %range = buffer.view %ranges[%origin] : buffer -> view<5xi64>
+  %slot = scalar.constant 3 : i64
+  %start = scalar.constant 0 : i64
+  %offer_bytes = buffer.length %offer
+  %bytes = index.cast %offer_bytes : offset to i64
+  %cache_length = scalar.constant 96468992 : i64
+  %member = vector.from_elements %slot, %start, %bytes, %start, %cache_length : vector<5xi64>
+  vector.store %member, %range[0] : vector<5xi64>, view<5xi64>
+  %plan = func.call @test_cohort(%ranges, %offer) : (buffer, buffer) -> (buffer)
+  %work = buffer.view %plan[%origin] : buffer -> view<5xi32>
+  %phase = view.load %work[2] : view<5xi32> -> i32
+  %role = func.call @fish_execution_role(%plan, %phase) : (buffer, i32) -> (i32)
+  func.return %phase, %role : i32, i32
+}
+
+check.case public @prediction_with_immediate_audio {
+  %zero = check.literal value(0) : i32
+  %one = check.literal value(1) : i32
+  %past_onset = check.literal value(17) : i32
+  %quarter_rate_delta = check.literal value(8388608) : i32
+  %four_frame_command = check.literal value(8) : i32
+  %onset, %single = func.call @solo_immediate_prediction(%zero, %quarter_rate_delta) : (i32, i32) -> (i32, i32)
+  %early, %native = func.call @solo_immediate_prediction(%one, %zero) : (i32, i32) -> (i32, i32)
+  %continued, %faster = func.call @solo_immediate_prediction(%past_onset, %quarter_rate_delta) : (i32, i32) -> (i32, i32)
+  check.expect.equal actual(%onset) expected(%one) : i32
+  check.expect.equal actual(%single) expected(%one) : i32
+  check.expect.equal actual(%early) expected(%one) : i32
+  check.expect.equal actual(%native) expected(%four_frame_command) : i32
+  check.expect.equal actual(%continued) expected(%one) : i32
+  check.expect.equal actual(%faster) expected(%four_frame_command) : i32
+  check.return
+}
+
+// Three accepted codes followed by EOS leave a short final waveform packet.
+// Its first PCM sample belongs to frame seventeen, even though prediction
+// has advanced to frame twenty.
+func.def @buffered_tail(%state: buffer, %feedback: buffer, %pcm: buffer) -> (i32, i32, i32, i32, i32, i64, i64, i32) {
+  %origin = index.constant 0 : offset
+  %header = buffer.view %state[%origin] : buffer -> view<16xi32>
+  %window = scalar.constant 2048 : i32
+  view.store %window, %header[13] : i32, view<16xi32>
+  %prompt_rows = scalar.constant 1 : i32
+  %rendered = scalar.constant 17 : i32
+  view.store %prompt_rows, %header[0] : i32, view<16xi32>
+  view.store %rendered, %header[2] : i32, view<16xi32>
+  view.store %rendered, %header[9] : i32, view<16xi32>
+  %offer = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %member = buffer.constant bytes("03000000000000000000000000000000200000000000000000000000000000000000c00500000000") : buffer
+  %prediction = func.call @test_cohort(%member, %offer) : (buffer, buffer) -> (buffer)
+  %prediction_header = buffer.view %prediction[%origin] : buffer -> view<4xi32>
+  %phase = view.load %prediction_header[2] : view<4xi32> -> i32
+  %role = func.call @fish_execution_role(%prediction, %phase) : (buffer, i32) -> (i32)
+  %ordinal = scalar.constant 0 : i32
+  %record = buffer.view %feedback[%origin] : buffer -> view<2xi32>
+  %accepted = scalar.constant 3 : i32
+  %samples = scalar.constant 6144 : i32
+  view.store %accepted, %record[0] : i32, view<2xi32>
+  view.store %samples, %record[1] : i32, view<2xi32>
+  %pending = func.call @fish_retire(%state, %prediction, %ordinal, %feedback) : (buffer, buffer, i32, buffer) -> (i32)
+  %begin = func.call @fish_playback_position(%state) : (buffer) -> (i64)
+  %wave = func.call @fish_offer(%state) : (buffer) -> (buffer)
+  %short_member = buffer.constant bytes("03000000000000000000000000000000100000000000000000000000000000000000c00500000000") : buffer
+  %plan = func.call @test_cohort(%short_member, %wave) : (buffer, buffer) -> (buffer)
+  %batch = buffer.view %plan[%origin] : buffer -> view<4xi32>
+  %stage = view.load %batch[2] : view<4xi32> -> i32
+  %spans_at = func.call pure @fish_span_offset() : () -> (offset)
+  %spans = buffer.view %plan[%spans_at] : buffer -> view<4xi32>
+  %first = view.load %spans[1] : view<4xi32> -> i32
+  %count = view.load %spans[3] : view<4xi32> -> i32
+  %done = func.call @fish_retire(%state, %plan, %ordinal, %pcm) : (buffer, buffer, i32, buffer) -> (i32)
+  %end = func.call @fish_playback_position(%state) : (buffer) -> (i64)
+  func.return %role, %pending, %stage, %first, %count, %begin, %end, %done : i32, i32, i32, i32, i32, i64, i64, i32
+}
+
+func.def @expected_buffered_tail(%state: buffer, %feedback: buffer, %pcm: buffer) -> (i32, i32, i32, i32, i32, i64, i64, i32) {
+  %four_frames = scalar.constant 8 : i32
+  %continuing = scalar.constant 0 : i32
+  %waveform = scalar.constant 7 : i32
+  %start_frame = scalar.constant 17 : i32
+  %frames = scalar.constant 3 : i32
+  %first_sample = scalar.constant 34816 : i64
+  %end_sample = scalar.constant 40960 : i64
+  %finished = scalar.constant 1 : i32
+  func.return %four_frames, %continuing, %waveform, %start_frame, %frames, %first_sample, %end_sample, %finished : i32, i32, i32, i32, i32, i64, i64, i32
+}
+
+check.scenario public @publish_tail_before_completion {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %state = check.generate.fill value(0) : tensor<22544xi32>
+    %feedback = check.generate.fill value(0) : tensor<2xi32>
+    %pcm = check.generate.fill value(0) : tensor<16640xi32>
+    check.compare<@buffered_tail, @expected_buffered_tail>(%state, %feedback, %pcm) : (tensor<22544xi32>, tensor<2xi32>, tensor<16640xi32>) -> [actual(%role: i32, %pending: i32, %stage: i32, %first: i32, %count: i32, %begin: i64, %end: i64, %done: i32), expected(%four_frames: i32, %continuing: i32, %waveform: i32, %start_frame: i32, %frames: i32, %first_sample: i64, %end_sample: i64, %finished: i32)] {
+      check.expect.equal actual(%role) expected(%four_frames) : i32
+      check.expect.equal actual(%pending) expected(%continuing) : i32
+      check.expect.equal actual(%stage) expected(%waveform) : i32
+      check.expect.equal actual(%first) expected(%start_frame) : i32
+      check.expect.equal actual(%count) expected(%frames) : i32
+      check.expect.equal actual(%begin) expected(%first_sample) : i64
+      check.expect.equal actual(%end) expected(%end_sample) : i64
+      check.expect.equal actual(%done) expected(%finished) : i32
+    }
+  }
+  check.return
+}

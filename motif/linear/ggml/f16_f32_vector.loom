@@ -1,0 +1,107 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// The single-row kernel assigns a 32-coefficient packet to each lane and four
+// output columns to each workgroup. The counted panel handles shorter packets,
+// grids exceeding the workgroup budget, and multiple live rows.
+func.def public pure inline @ggml_f16_f32_row_workload(%entries: i32, %span: i32, %width: i32, %channels: i32, %budget: i32) -> (i32, index, i32) {
+  %c0 = scalar.constant 0 : i32
+  %c1 = scalar.constant 1 : i32
+  %padding = scalar.constant 3 : i64
+  %c4 = scalar.constant 4 : i64
+  %c32 = scalar.constant 32 : i32
+  %single_entry = scalar.cmpi eq, %entries, %c1 : i32
+  %single_frame = scalar.cmpi eq, %span, %c1 : i32
+  %one_row = scalar.andi %single_entry, %single_frame : i1
+  %tail = scalar.remui %width, %c32 : i32
+  %full_packets = scalar.cmpi eq, %tail, %c0 : i32
+  %channels64 = scalar.extui %channels : i32 to i64
+  %rounded = scalar.addi %channels64, %padding : i64
+  %group_count = scalar.divui %rounded, %c4 : i64
+  %groups = scalar.trunci %group_count : i64 to i32
+  %fits = scalar.cmpi ule, %groups, %budget : i32
+  %complete = scalar.andi %full_packets, %fits : i1
+  %direct = scalar.andi %one_row, %complete : i1
+  %row_groups = scf.select %direct, %groups, %c0 : i32
+  %panel_entries = scf.select %direct, %c0, %entries : i32
+  %packet_count = scalar.divui %width, %c32 : i32
+  %packets = index.cast %packet_count : i32 to index
+  func.return %row_groups, %packets, %panel_entries : i32, index, i32
+}
+
+// Consecutive lanes own consecutive K packets. A lane accumulates its packets
+// in increasing K order, including the partial band at the end of a row.
+func.def inline @ggml_f16_row_packet(%packets: index, %x: view<[%packets]x32xf32>, %w: view<[%packets]x32xf16>, %position: index, %prior: f32) -> (f32) {
+  %p = index.assume %position [ge(%position, 0), lt(%position, %packets)] : index
+  %activation = vector.load %x[%p, 0] : view<[%packets]x32xf32> -> vector<32xf32>
+  %half = vector.load %w[%p, 0] : view<[%packets]x32xf16> -> vector<32xf16>
+  %coefficients = vector.extf %half : vector<32xf16> to vector<32xf32>
+  %identity = scalar.constant 0.0 : f32
+  %products = vector.mulf<contract> %activation, %coefficients : vector<32xf32>
+  %dot = vector.reduce<addf> %products, %identity : vector<32xf32>, f32
+  %sum = scalar.addf<contract> %dot, %prior : f32
+  func.return %sum : f32
+}
+
+// A complete pair gives each lane two independent memory reads before it
+// needs either result. The one-row path carries a scalar accumulator.
+func.def public inline @ggml_f16_f32_vector(%packets: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %group = kernel.workgroup.id<x> : index
+  %wave = kernel.subgroup.id : index
+  %waves = kernel.subgroup.count : index
+  %candidate = index.madd %group, %waves, %wave : index
+  %active = index.cmp ult, %candidate, %outputs : index
+  scf.if %active {
+    %column = index.assume %candidate [ge(%candidate, 0), lt(%candidate, %outputs)] : index
+    %origin = index.constant 0 : offset
+    %packet_bytes = index.constant 64 : offset
+    %w_stride = index.scale %packets, %packet_bytes : index, offset -> offset
+    %w_origin = index.scale %column, %w_stride : index, offset -> offset
+    %x = buffer.view %input[%origin] : buffer -> view<[%packets]x32xf32>
+    %w = buffer.view %weight[%w_origin] : buffer -> view<[%packets]x32xf16>
+    %subgroup = target.subgroup.size : index
+    %lane = kernel.subgroup.lane.id : index
+    %bands = index.div %packets, %subgroup : index
+    %pairs = index.div %bands, %c2 : index
+    %stride = index.mul %c2, %subgroup : index
+    %identity = scalar.constant 0.0 : f32
+    %bulk = scf.for %pair = [%c0 to %pairs step %c1](%prior = %identity : f32) -> (f32) {
+      %base = index.mul %pair, %stride : index
+      %lo = index.add %base, %lane : index
+      %hi = index.add %lo, %subgroup : index
+      %a = func.call @ggml_f16_row_packet(%packets, %x, %w, %lo, %prior) : (index, view<[%packets]x32xf32>, view<[%packets]x32xf16>, index, f32) -> (f32)
+      %b = func.call @ggml_f16_row_packet(%packets, %x, %w, %hi, %a) : (index, view<[%packets]x32xf32>, view<[%packets]x32xf16>, index, f32) -> (f32)
+      scf.yield %b : f32
+    }
+    %trailing = index.andi %bands, %c1 : index
+    %has_full = index.cmp ne, %trailing, %c0 : index
+    %full = scf.if %has_full -> (f32) {
+      %base = index.mul %pairs, %stride : index
+      %p = index.add %base, %lane : index
+      %next = func.call @ggml_f16_row_packet(%packets, %x, %w, %p, %bulk) : (index, view<[%packets]x32xf32>, view<[%packets]x32xf16>, index, f32) -> (f32)
+      scf.yield %next : f32
+    } else {
+      scf.yield %bulk : f32
+    }
+    %remainder = index.rem %packets, %subgroup : index
+    %has_tail = index.cmp ult, %lane, %remainder : index
+    %value = scf.if %has_tail -> (f32) {
+      %base = index.mul %bands, %subgroup : index
+      %p = index.add %base, %lane : index
+      %next = func.call @ggml_f16_row_packet(%packets, %x, %w, %p, %full) : (index, view<[%packets]x32xf32>, view<[%packets]x32xf16>, index, f32) -> (f32)
+      scf.yield %next : f32
+    } else {
+      scf.yield %full : f32
+    }
+    %sum = kernel.subgroup.reduce<addf> %value : f32
+    %leader = index.cmp eq, %lane, %c0 : index
+    scf.if %leader {
+      %y = buffer.view %output[%origin] : buffer -> view<[%outputs]xf32>
+      view.store %sum, %y[%column] : f32, view<[%outputs]xf32>
+    }
+  }
+  func.return
+}

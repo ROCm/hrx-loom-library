@@ -1,0 +1,97 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Each bank entry holds one row-major projection. A BF16 projection
+// consumes whole K32 packets. An E4M3 projection consists of whole
+// 128 x 128 tiles with a row-major F32 tile scale plane after the codes.
+// The stride includes padding up to the next 16-byte copy boundary.
+func.def public pure inline @linear_floating_expert_extent(%fp8: i1, %inputs: index, %outputs: index) -> (offset, offset, offset) {
+  %elements = index.mul %inputs, %outputs : index
+  %codes, %scales, %stride = scf.if %fp8 -> (offset, offset, offset) {
+    %tile = index.constant 16384 : index
+    %count = index.div %elements, %tile : index
+    %c4 = index.constant 4 : offset
+    %codes = index.cast %elements : index to offset
+    %scales = index.scale %count, %c4 : index, offset -> offset
+    %c3 = index.constant 3 : index
+    %group = index.constant 4 : index
+    %alignment = index.constant 16 : offset
+    %rounded = index.add %count, %c3 : index
+    %groups = index.div %rounded, %group : index
+    %padded = index.scale %groups, %alignment : index, offset -> offset
+    %stride = index.add %codes, %padded : offset
+    scf.yield %codes, %scales, %stride : offset, offset, offset
+  } else {
+    %c2 = index.constant 2 : offset
+    %codes = index.scale %elements, %c2 : index, offset -> offset
+    %none = index.constant 0 : offset
+    scf.yield %codes, %none, %codes : offset, offset, offset
+  }
+  func.return %codes, %scales, %stride : offset, offset, offset
+}
+
+// Read an aligned packet from one row. FP8 packets stay inside one
+// scale tile. Keeping the FP32 multiplier separate preserves it for
+// both 16-element matrix panels and 32-element subgroup dots.
+func.def public inline @linear_floating_expert_packet(%fp8: i1, %packet: index, %inputs: index, %outputs: index, %slot: index, %channel: index, %column: index, %weight: buffer) -> (vector<[%packet]xbf16>, f32) {
+  %code_bytes, %scale_bytes, %entry = func.call pure @linear_floating_expert_extent(%fp8, %inputs, %outputs) : (i1, index, index) -> (offset, offset, offset)
+  %origin = index.scale %slot, %entry : index, offset -> offset
+  %codes, %scale = scf.if %fp8 -> (vector<[%packet]xbf16>, f32) {
+    %tile = index.constant 128 : index
+    %height = index.div %outputs, %tile : index
+    %width = index.div %inputs, %tile : index
+    %y = index.div %channel, %tile : index
+    %x = index.div %column, %tile : index
+    %metadata = index.add %origin, %code_bytes : offset
+    %scales = buffer.view %weight[%metadata] : buffer -> view<[%height]x[%width]xf32>
+    %scale = view.load %scales[%y, %x] : view<[%height]x[%width]xf32> -> f32
+    %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xf8E4M3>
+    %packed = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xf8E4M3> -> vector<[%packet]xf8E4M3>
+    // Every finite E4M3 code is exactly representable in BF16.
+    %values = vector.extf %packed : vector<[%packet]xf8E4M3> to vector<[%packet]xf32>
+    %codes = vector.fptrunc %values : vector<[%packet]xf32> to vector<[%packet]xbf16>
+    scf.yield %codes, %scale : vector<[%packet]xbf16>, f32
+  } else {
+    %matrix = buffer.view %weight[%origin] : buffer -> view<[%outputs]x[%inputs]xbf16>
+    %codes = vector.load %matrix[%channel, %column] : view<[%outputs]x[%inputs]xbf16> -> vector<[%packet]xbf16>
+    %c1 = scalar.constant 1.0 : f32
+    scf.yield %codes, %c1 : vector<[%packet]xbf16>, f32
+  }
+  func.return %codes, %scale : vector<[%packet]xbf16>, f32
+}
+
+func.decl @linear_bf16_accumulate4(%capacity: index, %rows: vector<4xi32>, %live: index, %row_bytes: offset, %column_bytes: offset, %input: buffer, %codes: vector<32xbf16>, %scale: f32, %sums: vector<4xf32>) -> (vector<4xf32>)
+
+// The routing record supplies the physical slot and the live activation
+// rows. Reduce the returned partials across lanes before publishing.
+// Specialize %fp8 and the matrix dimensions in the caller.
+func.def public inline @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>) {
+  %packet = index.constant 32 : index
+  %blocks = index.div %inputs, %packet : index
+  %half = index.constant 2 : offset
+  %row_bytes = index.scale %inputs, %half : index, offset -> offset
+  %v0 = vector.splatf 0.0 : vector<4xf32>
+  %result = scf.for %block = [%lane to %blocks step %stride](%sums = %v0 : vector<4xf32>) -> (vector<4xf32>) {
+    %column = index.mul %block, %packet : index
+    %panel, %scale = func.call @linear_floating_expert_packet(%fp8, %packet, %inputs, %outputs, %slot, %channel, %column, %weight) : (i1, index, index, index, index, index, index, buffer) -> (vector<[%packet]xbf16>, f32)
+    %codes = vector.refine %panel : vector<[%packet]xbf16> -> vector<32xbf16>
+    %column_bytes = index.scale %column, %half : index, offset -> offset
+    %next = func.call @linear_bf16_accumulate4(%capacity, %rows, %live, %row_bytes, %column_bytes, %input, %codes, %scale, %sums) : (index, vector<4xi32>, index, offset, offset, buffer, vector<32xbf16>, f32, vector<4xf32>) -> (vector<4xf32>)
+    scf.yield %next : vector<4xf32>
+  }
+  func.return %result : vector<4xf32>
+}
+
+// The same scale-preserving contraction serves both halves of a gate/up
+// pair. Down uses only %weight and publishes one channel per subgroup.
+func.def public inline @linear_floating_products4(%fp8: i1, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) {
+  %first = func.call @linear_floating_expert_rows4(%fp8, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+  %second = scf.if %gated -> (vector<4xf32>) {
+    %value = func.call @linear_floating_expert_rows4(%fp8, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %up) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+    scf.yield %value : vector<4xf32>
+  } else {
+    %v0 = vector.splatf 0.0 : vector<4xf32>
+    scf.yield %v0 : vector<4xf32>
+  }
+  func.return %first, %second : vector<4xf32>, vector<4xf32>
+}

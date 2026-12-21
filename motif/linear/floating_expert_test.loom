@@ -1,0 +1,176 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+func.decl @linear_floating_expert_rows4(%fp8: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %stride: index, %input: buffer, %weight: buffer) -> (vector<4xf32>)
+
+// A 256 x 384 matrix has six 128 x 128 tiles. Only the second
+// expert contains weights. Its FP8 predecessor ends with eight pad bytes.
+func.def @populate(%fp8: buffer, %bf16: buffer) {
+  %second = index.constant 98336 : offset
+  %metadata = index.constant 196640 : offset
+  %wide_second = index.constant 196608 : offset
+  %bytes = buffer.view %fp8[%second] : buffer -> view<256x384xi8>
+  %wide = buffer.view %bf16[%wide_second] : buffer -> view<256x384xbf16>
+  %scales = buffer.view %fp8[%metadata] : buffer -> view<6xf32>
+  %values = vector.constantf [1.000244140625, 2.0, 4.0, 0.125, 8.0, 0.5] : vector<6xf32>
+  vector.store %values, %scales[0] : vector<6xf32>, view<6xf32>
+  %maximum = scalar.constant 126 : i8
+  %negative = scalar.constant -68 : i8
+  %subnormal = scalar.constant 1 : i8
+  %a = scalar.constant 448.0 : bf16
+  %b = scalar.constant -1.5 : bf16
+  %c = scalar.constant 0.001953125 : bf16
+  %first = index.constant 127 : index
+  %end = index.constant 129 : index
+  %c1 = index.constant 1 : index
+  scf.for %row = [%first to %end step %c1] {
+    view.store %maximum, %bytes[%row, 0] : i8, view<256x384xi8>
+    view.store %negative, %bytes[%row, 128] : i8, view<256x384xi8>
+    view.store %subnormal, %bytes[%row, 383] : i8, view<256x384xi8>
+    view.store %a, %wide[%row, 0] : bf16, view<256x384xbf16>
+    view.store %b, %wide[%row, 128] : bf16, view<256x384xbf16>
+    view.store %c, %wide[%row, 383] : bf16, view<256x384xbf16>
+  }
+  func.return
+}
+
+kernel.def @project() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wave = target.subgroup.size : index
+  kernel.launch.config workgroups(%c2, %c1, %c1) workgroup_size(%wave, %c1, %c1) : index
+} launch(%input: buffer, %fp8: buffer, %bf16: buffer, %output: buffer) {
+  %lane = kernel.subgroup.lane.id : index
+  %stride = target.subgroup.size : index
+  %tile = kernel.workgroup.id<x> : index
+  %first = index.constant 127 : index
+  %channel = index.add %tile, %first : index
+  %slot = index.constant 1 : index
+  %inputs = index.constant 384 : index
+  %outputs = index.constant 256 : index
+  %capacity = index.constant 2 : index
+  %rows = vector.constanti [1, 0, 1, -1] : vector<4xi32>
+  %live = index.constant 3 : index
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %narrow = func.call @linear_floating_expert_rows4(%yes, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %stride, %input, %fp8) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+  %wide = func.call @linear_floating_expert_rows4(%no, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %stride, %input, %bf16) : (i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer) -> (vector<4xf32>)
+  %a = kernel.subgroup.reduce<addf> %narrow : vector<4xf32>
+  %b = kernel.subgroup.reduce<addf> %wide : vector<4xf32>
+  %c0 = index.constant 0 : index
+  %leader = index.cmp eq, %lane, %c0 : index
+  scf.if %leader {
+    %origin = index.constant 0 : offset
+    %result = buffer.view %output[%origin] : buffer -> view<2x2x4xf32>
+    vector.store %a, %result[0, %tile, 0] : vector<4xf32>, view<2x2x4xf32>
+    vector.store %b, %result[1, %tile, 0] : vector<4xf32>, view<2x2x4xf32>
+  }
+  kernel.return
+}
+
+// At the three nonzero columns the activation rows contain (1,4,4)
+// and (5,3,3). Dot each with (448,-1.5,1/512) scaled by the tile
+// row. All products and sums are exact. Rounding scale 0 to BF16
+// or dropping the E4M3 subnormal changes the answer.
+func.def @expected(%input: buffer, %fp8: buffer, %bf16: buffer, %output: buffer) {
+  %origin = index.constant 0 : offset
+  %result = buffer.view %output[%origin] : buffer -> view<16xf32>
+  %a = vector.constantf [2231.5703125, 436.140625, 2231.5703125, 0.0] : vector<4xf32>
+  %b = vector.constantf [244.0029296875, 8.00390625, 244.0029296875, 0.0] : vector<4xf32>
+  %unit = vector.constantf [2235.505859375, 442.0078125, 2235.505859375, 0.0] : vector<4xf32>
+  vector.store %a, %result[0] : vector<4xf32>, view<16xf32>
+  vector.store %b, %result[4] : vector<4xf32>, view<16xf32>
+  vector.store %unit, %result[8] : vector<4xf32>, view<16xf32>
+  vector.store %unit, %result[12] : vector<4xf32>, view<16xf32>
+  func.return
+}
+
+check.scenario public @original_coefficients_and_scales {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %input = check.generate.iota offset(1.0) step(1.0) period(5) : tensor<2x384xbf16>
+    %fp8 = check.generate.fill value(0) : tensor<196672xi8>
+    %bf16 = check.generate.fill value(0.0) : tensor<196608xbf16>
+    check.generate<@populate>(%fp8, %bf16) : (tensor<196672xi8>, tensor<196608xbf16>) -> ()
+    %output = check.generate.fill value(-1.0) : tensor<16xf32>
+    check.compare<@project, @expected>(%input, %fp8, %bf16, %output) : (tensor<2x384xbf16>, tensor<196672xi8>, tensor<196608xbf16>, tensor<16xf32>) -> () {
+      check.expect.bitwise actual(%output) expected(%output) : tensor<16xf32>
+    }
+  }
+  check.return
+}
+
+func.decl @linear_expert_routed4(%format: index, %per_wave: index, %gated: i1, %tokens: index, %selected: index, %experts: index, %slots: index, %inputs: index, %outputs: index, %tasks: buffer, %input: buffer, %weight: buffer, %up: buffer, %output: buffer)
+
+func.decl @linear_floating_products4(%fp8: i1, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>)
+
+template.decl @linear.expert.products4(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>)
+
+template.def<@linear.expert.products4> device @cohort_products(%format: index, %gated: i1, %inputs: index, %outputs: index, %slot: index, %channel: index, %capacity: index, %rows: vector<4xi32>, %live: index, %lane: index, %lanes: index, %input: buffer, %weight: buffer, %up: buffer) -> (vector<4xf32>, vector<4xf32>) {
+  %fp8 = scalar.constant false : i1
+  %first, %second = func.call @linear_floating_products4(%fp8, %gated, %inputs, %outputs, %slot, %channel, %capacity, %rows, %live, %lane, %lanes, %input, %weight, %up) : (i1, i1, index, index, index, index, index, vector<4xi32>, index, index, index, buffer, buffer, buffer) -> (vector<4xf32>, vector<4xf32>)
+  template.return %first, %second : vector<4xf32>, vector<4xf32>
+}
+
+// Two tokens choose the same two experts in opposite orders. The first
+// expert is in slot 2 outside the logical expert domain. Only its two
+// leading coefficients are nonzero. Unused lanes cannot form addresses.
+func.def @prepare_cohort(%tasks: buffer, %bank: buffer) {
+  %origin = index.constant 0 : offset
+  %table = buffer.view %tasks[%origin] : buffer -> view<19xi32>
+  %records = vector.constanti [2, 2, 2, 3, 0, -1, -1, 0, 2, 1, 2, -1, -1] : vector<13xi32>
+  vector.store %records, %table[0] : vector<13xi32>, view<19xi32>
+  %weights = buffer.view %bank[%origin] : buffer -> view<3x2x32xbf16>
+  %a = scalar.constant 32.0 : bf16
+  %b = scalar.constant 64.0 : bf16
+  view.store %a, %weights[2, 0, 0] : bf16, view<3x2x32xbf16>
+  view.store %b, %weights[2, 1, 0] : bf16, view<3x2x32xbf16>
+  func.return
+}
+
+kernel.def @project_cohort() {
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %wave = target.subgroup.size : index
+  %threads = index.mul %wave, %c2 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%threads, %c1, %c1) : index
+} launch(%tasks: buffer, %input: buffer, %weight: buffer, %gate: buffer, %down: buffer) {
+  %yes = scalar.constant true : i1
+  %no = scalar.constant false : i1
+  %c2 = index.constant 2 : index
+  %format = index.constant 0 : index
+  %channels = index.constant 1 : index
+  %slots = index.constant 3 : index
+  %width = index.constant 32 : index
+  func.call @linear_expert_routed4(%format, %channels, %yes, %c2, %c2, %c2, %slots, %width, %c2, %tasks, %input, %weight, %weight, %gate) : (index, index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  func.call @linear_expert_routed4(%format, %channels, %no, %c2, %c2, %c2, %slots, %width, %c2, %tasks, %input, %weight, %weight, %down) : (index, index, i1, index, index, index, index, index, index, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// Gate and up use token rows 0 and 1 (first elements 1 and 3). Down
+// uses route rows 0 and 3 (1 and 2). SiLU rounds to the input above 31.
+func.def @cohort_expected(%tasks: buffer, %input: buffer, %weight: buffer, %gate: buffer, %down: buffer) {
+  %origin = index.constant 0 : offset
+  %g = buffer.view %gate[%origin] : buffer -> view<8xbf16>
+  %d = buffer.view %down[%origin] : buffer -> view<8xbf16>
+  %products = vector.constantf [1024.0, 4096.0, 0.0, 0.0, 0.0, 0.0, 9216.0, 36864.0] : vector<8xbf16>
+  %sums = vector.constantf [32.0, 64.0, 0.0, 0.0, 0.0, 0.0, 64.0, 128.0] : vector<8xbf16>
+  vector.store %products, %g[0] : vector<8xbf16>, view<8xbf16>
+  vector.store %sums, %d[0] : vector<8xbf16>, view<8xbf16>
+  func.return
+}
+
+check.scenario public @bank_slot_and_route_rank {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %tasks = check.generate.fill value(-1) : tensor<19xi32>
+    %bank = check.generate.fill value(0.0) : tensor<3x2x32xbf16>
+    check.generate<@prepare_cohort>(%tasks, %bank) : (tensor<19xi32>, tensor<3x2x32xbf16>) -> ()
+    %input = check.generate.iota offset(1.0) step(1.0) period(5) : tensor<4x32xbf16>
+    %gate = check.generate.fill value(-1.0) : tensor<4x2xbf16>
+    %down = check.generate.fill value(-1.0) : tensor<4x2xbf16>
+    check.compare<@project_cohort, @cohort_expected>(%tasks, %input, %bank, %gate, %down) : (tensor<19xi32>, tensor<4x32xbf16>, tensor<3x2x32xbf16>, tensor<4x2xbf16>, tensor<4x2xbf16>) -> () {
+      check.expect.bitwise actual(%gate) expected(%gate) : tensor<4x2xbf16>
+      check.expect.bitwise actual(%down) expected(%down) : tensor<4x2xbf16>
+    }
+  }
+  check.return
+}

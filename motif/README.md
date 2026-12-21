@@ -9,6 +9,7 @@ and specialize them with the value facts available at their composition roots.
 
 | Path | Contents |
 | --- | --- |
+| [`audio/`](audio/) | PCM mixing and resampling, causal filters and their history, and streaming PCM16 output. |
 | [`cache/`](cache/) | Immutable payload reservation and publication across ordered cohorts. |
 | [`format/`](format/) | Physical tensor representations and their reusable operations. |
 | [`linear/`](linear/) | Packed-weight contractions and reusable row schedules. |
@@ -16,7 +17,7 @@ and specialize them with the value facts available at their composition roots.
 | [`tensor/`](tensor/) | Sampling, ordered selection, normalization, matrix tiles, convolution, BF16 activations, and diffusion updates. |
 | [`sequence/`](sequence/) | Model-family sequence records and retained-state coordinates. |
 | `quantize/` | Representation-independent quantization algorithms once concrete formats establish a shared contract. |
-| `attention/` | Reusable attention algorithms and schedules. |
+| [`attention/qsa/`](attention/qsa/) | Panel selection and shared histories for Qwen sparse attention. |
 | `target/` | Target-specific realizations of otherwise shared motifs. |
 
 Only namespaces with an implemented owner are created. Their scoped READMEs

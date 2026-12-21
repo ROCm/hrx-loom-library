@@ -1,0 +1,149 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Two neighboring column tiles have opposite signs. The 229 live rows cross multiple row tiles
+// and leave a partial tail. Across 96 contraction coordinates we exercise
+// a complete K64 tile and its final K32, including the last coefficient.
+kernel.decl @fish_matrix_q8(%packed_rows: i32, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
+
+kernel.decl @fish_matrix_f16(%packed_rows: i32, %outputs: i32) launch(%input: buffer, %weight: buffer, %output: buffer, %dimensions: buffer, %width: i32, %columns: i32)
+
+command.def @project() launch(%cohort: buffer, %input: buffer, %q8: buffer, %f16: buffer, %from_q8: buffer, %from_f16: buffer) {
+  %c0 = index.constant 0 : offset
+  %rows = buffer.view %cohort[%c0] : buffer -> view<4xi32>
+  %width = scalar.constant 96 : i32
+  %columns = scalar.constant 128 : i32
+  %packed_rows = view.load %rows[0] : view<4xi32> -> i32
+  kernel.launch @fish_matrix_q8[%packed_rows, %columns](%input, %q8, %from_q8, %cohort, %width, %columns) : [i32, i32](buffer, buffer, buffer, buffer, i32, i32)
+  kernel.launch @fish_matrix_f16[%packed_rows, %columns](%input, %f16, %from_f16, %cohort, %width, %columns) : [i32, i32](buffer, buffer, buffer, buffer, i32, i32)
+  command.return
+}
+
+func.def @fill_projection_weights(%plain: buffer, %packed: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 96 : index
+  %tile = index.constant 64 : index
+  %columns = index.constant 128 : index
+  %record_width = index.constant 32 : index
+  %record = index.constant 34 : offset
+  %row_bytes = index.constant 102 : offset
+  %scale_bytes = index.constant 2 : offset
+  %scale = scalar.constant 0.5 : f16
+  %low = scalar.constant -4 : i8
+  %high = scalar.constant 2 : i8
+  %negative = scalar.constant -2.0 : f16
+  %positive = scalar.constant 1.0 : f16
+  %coefficients = buffer.view %plain[%origin] : buffer -> view<128x96xf16>
+  scf.for %channel = [%c0 to %columns step %c1] {
+    %coordinate = index.rem %channel, %width : index
+    %record_index = index.div %coordinate, %record_width : index
+    %in_record = index.rem %coordinate, %record_width : index
+    %row_origin = index.scale %channel, %row_bytes : index, offset -> offset
+    %record_delta = index.scale %record_index, %record : index, offset -> offset
+    %block = index.add %row_origin, %record_delta : offset
+    %payload = index.add %block, %scale_bytes : offset
+    %scales = buffer.view %packed[%block] : buffer -> view<1xf16>
+    %codes = buffer.view %packed[%payload] : buffer -> view<32xi8>
+    %first = index.cmp ult, %channel, %tile : index
+    %code = scf.select %first, %low, %high : i8
+    %value = scf.select %first, %negative, %positive : f16
+    view.store %scale, %scales[0] : f16, view<1xf16>
+    view.store %code, %codes[%in_record] : i8, view<32xi8>
+    view.store %value, %coefficients[%channel, %coordinate] : f16, view<128x96xf16>
+  }
+  func.return
+}
+
+func.def @select_coordinates(%cohort: buffer, %input: buffer, %q8: buffer, %f16: buffer, %from_q8: buffer, %from_f16: buffer) {
+  %origin = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 96 : index
+  %rows = index.constant 256 : index
+  %tile = index.constant 64 : index
+  %columns = index.constant 128 : index
+  %live = index.constant 229 : index
+  %negative = scalar.constant -2.0 : f32
+  %positive = scalar.constant 1.0 : f32
+  %quiet = scalar.constant 0.0 : f32
+  %input_view = buffer.view %input[%origin] : buffer -> view<256x96xf32>
+  %q8_output = buffer.view %from_q8[%origin] : buffer -> view<256x128xf32>
+  %f16_output = buffer.view %from_f16[%origin] : buffer -> view<256x128xf32>
+  scf.for %row = [%c0 to %rows step %c1] {
+    %active = index.cmp ult, %row, %live : index
+    scf.for %column = [%c0 to %columns step %c1] {
+      %coordinate = index.rem %column, %width : index
+      %first = index.cmp ult, %column, %tile : index
+      %coefficient = scf.select %first, %negative, %positive : f32
+      %source = view.load %input_view[%row, %coordinate] : view<256x96xf32> -> f32
+      %half = scalar.fptrunc %source : f32 to f16
+      %rounded = scalar.extf %half : f16 to f32
+      %value = scalar.mulf %rounded, %coefficient : f32
+      %result = scf.select %active, %value, %quiet : f32
+      view.store %result, %q8_output[%row, %column] : f32, view<256x128xf32>
+      view.store %result, %f16_output[%row, %column] : f32, view<256x128xf32>
+    }
+  }
+  func.return
+}
+
+check.scenario public @partially_filled_prompt {
+  check.trial[1](%trial: index, %entropy: check.entropy) {
+    %cohort = check.generate.fill value(229) : tensor<4xi32>
+    %input = check.generate.iota offset(1.0) step(1.0) : tensor<256x96xf32>
+    %q8 = check.generate.fill value(0) : tensor<128x102xi8>
+    %f16 = check.generate.fill value(0.0) : tensor<128x96xf16>
+    check.generate<@fill_projection_weights>(%f16, %q8) : (tensor<128x96xf16>, tensor<128x102xi8>) -> ()
+    %from_q8 = check.generate.fill value(11.0) : tensor<256x128xf32>
+    %from_f16 = check.generate.fill value(11.0) : tensor<256x128xf32>
+    check.compare<@project, @select_coordinates>(%cohort, %input, %q8, %f16, %from_q8, %from_f16) : (tensor<4xi32>, tensor<256x96xf32>, tensor<128x102xi8>, tensor<128x96xf16>, tensor<256x128xf32>, tensor<256x128xf32>) -> () {
+      check.expect.approximate actual(%from_q8) expected(%from_q8) atol(0.0) rtol(0.0) nan(different) : tensor<256x128xf32>, tensor<256x128xf32>
+      check.expect.approximate actual(%from_f16) expected(%from_f16) atol(0.0) rtol(0.0) nan(different) : tensor<256x128xf32>, tensor<256x128xf32>
+    }
+  }
+  check.return
+}
+
+kernel.decl @fish_gdn_project_inputs(%row_bound: i32) launch(%cohort: buffer, %input: buffer, %qkv_weight: buffer, %z_weight: buffer, %alpha_weight: buffer, %beta_weight: buffer, %qkv_output: buffer, %z_output: buffer, %alpha_output: buffer, %beta_output: buffer)
+
+// Each weight byte fixes both its Q8 code and the two bytes of the F16 block
+// scale. Distinct constants give the four projections distinct exact results.
+// Three live rows exercise the partial four-row panel and every grid stride.
+check.case public @gated_delta_projection_outputs {
+  %bound = check.literal value(4) : i32
+  %empty = check.generate.fill value(0) : tensor<1xi32>
+  %cohort = check.generate.fill value(3) : tensor<1xi32>
+  %input = check.generate.fill value(1.0) : tensor<3x2048xf32>
+  %qkv_weight = check.generate.fill value(48) : tensor<8192x64x34xi8>
+  %qkv_output = check.generate.fill value(-1.0) : tensor<3x8192xf32>
+  %z_weight = check.generate.fill value(52) : tensor<4096x64x34xi8>
+  %z_output = check.generate.fill value(-1.0) : tensor<3x4096xf32>
+  %alpha_weight = check.generate.fill value(56) : tensor<32x64x34xi8>
+  %alpha_output = check.generate.fill value(-1.0) : tensor<3x32xf32>
+  %beta_weight = check.generate.fill value(60) : tensor<32x64x34xi8>
+  %beta_output = check.generate.fill value(-1.0) : tensor<3x32xf32>
+  %empty_qkv = check.generate.fill value(-1.0) : tensor<3x8192xf32>
+  %empty_z = check.generate.fill value(-1.0) : tensor<3x4096xf32>
+  %empty_alpha = check.generate.fill value(-1.0) : tensor<3x32xf32>
+  %empty_beta = check.generate.fill value(-1.0) : tensor<3x32xf32>
+  kernel.launch @fish_gdn_project_inputs[%bound](%empty, %input, %qkv_weight, %z_weight, %alpha_weight, %beta_weight, %empty_qkv, %empty_z, %empty_alpha, %empty_beta) : [i32](tensor<1xi32>, tensor<3x2048xf32>, tensor<8192x64x34xi8>, tensor<4096x64x34xi8>, tensor<32x64x34xi8>, tensor<32x64x34xi8>, tensor<3x8192xf32>, tensor<3x4096xf32>, tensor<3x32xf32>, tensor<3x32xf32>)
+  %guard_qkv = check.generate.fill value(-1.0) : tensor<3x8192xf32>
+  %guard_z = check.generate.fill value(-1.0) : tensor<3x4096xf32>
+  %guard_gate = check.generate.fill value(-1.0) : tensor<3x32xf32>
+  check.expect.bitwise actual(%empty_qkv) expected(%guard_qkv) : tensor<3x8192xf32>
+  check.expect.bitwise actual(%empty_z) expected(%guard_z) : tensor<3x4096xf32>
+  check.expect.bitwise actual(%empty_alpha) expected(%guard_gate) : tensor<3x32xf32>
+  check.expect.bitwise actual(%empty_beta) expected(%guard_gate) : tensor<3x32xf32>
+  kernel.launch @fish_gdn_project_inputs[%bound](%cohort, %input, %qkv_weight, %z_weight, %alpha_weight, %beta_weight, %qkv_output, %z_output, %alpha_output, %beta_output) : [i32](tensor<1xi32>, tensor<3x2048xf32>, tensor<8192x64x34xi8>, tensor<4096x64x34xi8>, tensor<32x64x34xi8>, tensor<32x64x34xi8>, tensor<3x8192xf32>, tensor<3x4096xf32>, tensor<3x32xf32>, tensor<3x32xf32>)
+  %expected_qkv = check.generate.fill value(12864.0) : tensor<3x8192xf32>
+  check.expect.bitwise actual(%qkv_output) expected(%expected_qkv) : tensor<3x8192xf32>
+  %expected_z = check.generate.fill value(27976.0) : tensor<3x4096xf32>
+  check.expect.bitwise actual(%z_output) expected(%expected_z) : tensor<3x4096xf32>
+  %expected_alpha = check.generate.fill value(60480.0) : tensor<3x32xf32>
+  check.expect.bitwise actual(%alpha_output) expected(%expected_alpha) : tensor<3x32xf32>
+  %expected_beta = check.generate.fill value(130080.0) : tensor<3x32xf32>
+  check.expect.bitwise actual(%beta_output) expected(%expected_beta) : tensor<3x32xf32>
+  check.return
+}

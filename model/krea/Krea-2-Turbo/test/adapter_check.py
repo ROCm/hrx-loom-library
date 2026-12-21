@@ -88,20 +88,26 @@ def check(address, model, variant, reference, output):
     before = wait_counters(address, lambda _: True, model=model)
     selector = json.dumps({"model": model})
     headers = {"Content-Type": "application/json"}
-    control(address, "POST", "/v1/models/drain", 200, body=selector, headers=headers)
-    wait_status(address, admission="drained", phase="idle", active_requests=0)
     # Public admission holds synchronize all clients before releasing their
     # requests. Different selection lengths share one geometry/precision tag.
     group = ["three", "two", "seven", "single", "four", "half", "two", "three"]
     with ThreadPoolExecutor(max_workers=len(group)) as clients:
-        futures = [
-            clients.submit(
-                generate, f"cohort-{index}-{name}", cases[name], observed[name]
-            )
-            for index, name in enumerate(group)
-        ]
+        control(address, "POST", "/v1/models/drain", 200, body=selector, headers=headers)
         try:
-            wait_status(address, held_requests=len(group))
+            wait_status(address, admission="drained", phase="idle", active_requests=0)
+            futures = [
+                clients.submit(
+                    generate, f"cohort-{index}-{name}", cases[name], observed[name]
+                )
+                for index, name in enumerate(group)
+            ]
+            # A client that exits before admission can never join the hold.
+            # Release its peers before executor shutdown waits for them.
+            while wait_status(address)["held_requests"] != len(group):
+                for future in futures:
+                    if future.done():
+                        future.result()
+                        raise AssertionError("image request completed while drained")
         finally:
             control(
                 address,

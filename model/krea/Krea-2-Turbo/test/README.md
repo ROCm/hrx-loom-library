@@ -22,12 +22,18 @@ test action.
 
 The checker launches and joins a native server, requests real images, decodes
 the RGBA8 PNG response, verifies opaque alpha, and compares whole RGB digests
-from `reference.json`.
-The fixed requests cover 384×384 and 1024×1024, with both 128- and 512-token text
-stages for both checkpoint variants. The same INT8 reference checks ordinary and bounded-workspace
-presets, so tiling must preserve every pixel. These references establish port
-and representation equivalence for the pinned checkpoints; they are not a
-perceptual-quality evaluation or a performance measurement.
+from `reference.json`. The seeded requests cover 384×384 and
+1024×1024 images at both 128- and 512-token text stages. The ordinary
+and bounded-workspace INT8 presets share the same references.
+
+The hashes catch changes in a fixed checkpoint, compiler, and device
+configuration, including differences between source and archive, replay
+after eviction, and variation across requests in a cohort. Checkpoint
+identity and seed alone cannot guarantee identical pixels across
+runtimes. A rounding change in a denoising step can change the final
+composition. Before updating a reference, compare the previous and new
+programs with the same compiler and weights, check the independent
+tensor oracles, and inspect the generated images.
 
 The decoder is test-only and uses the Python standard library. Independent
 filtered rows test its five PNG predictors, checksum handling, geometry,
@@ -63,12 +69,10 @@ Public drain/undrain operations hold concurrent requests until all clients
 have arrived. Native execution counters establish that the requests actually
 share cohorts, while per-image digests check differing selection counts and
 reused scratch. An abortive client disconnect is followed by a deterministic
-adapted replay and joined shutdown. The separate tensor family corpus owns
-independent numerical error bounds; these image references record complete
-model regression behavior for the pinned original files. Each ordered list
-has its own reference: changing reduction order can change BF16 rounding and
-the resulting image. The arithmetic bounds do not establish a final-image
-error tolerance.
+adapted replay and joined shutdown. Each ordered list has its own
+reference because changing reduction order can change BF16 rounding.
+The independent tensor error bounds apply to the arithmetic. They do
+not define a perceptual threshold for a final image.
 
 `adapter_binding_test.loom` separately executes the real source-selected callback
 through the VM. Complete byte expectations check two cohort members with

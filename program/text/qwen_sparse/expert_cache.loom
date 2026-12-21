@@ -1,0 +1,171 @@
+// Copyright 2026 AMD ROCm™ Software
+// SPDX-License-Identifier: MIT
+
+// Logical route IDs are token * selections + rank. Both contractions
+// share those IDs and the corresponding physical expert. A cached layer
+// binds a window starting at its own retained rows. Overflow begins
+// distance * quota rows into the window. A separate overflow binding
+// immediately follows the current layer, so its distance is one.
+config.decl @flash_next.token_count : %value: index where [range(%value, 1, 32768)]
+
+config.decl @flash_next.verification_width : %value: index where [range(%value, 0, 16)]
+
+func.decl readonly @flash_next_token_count(%epoch: buffer, %capacity: index) -> (index)
+
+func.decl pure @flash_next_token_workers(%capacity: index, %groups_per_token: index, %units: index) -> (index)
+
+template.decl pure @qsa.dimensions() -> (index, index)
+
+template.decl pure @qwen_sparse.experts() -> (index, index, index)
+
+template.decl pure @qwen_sparse.expert.bounds() -> (index, index)
+
+template.decl pure @qwen_sparse.expert.records(%tokens: index, %verification: index) -> (i1, index)
+
+template.decl pure @qwen_sparse.expert.strides(%gate_bytes: index, %down_bytes: index) -> (offset, offset)
+
+func.decl @expert_cache_commit(%state: buffer)
+
+func.decl @expert_cache_routes(%capacity: index, %tokens: index, %routes_per_token: index, %keys: index, %record_rows: index, %layer: index, %layers: index, %retained: index, %state: buffer, %ids: buffer, %grouped: i1, %ranks: buffer, %tasks: buffer)
+
+func.decl @expert_cache_fill(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer)
+
+func.decl @expert_cache_fill_split(%keys: index, %slots: index, %gate_bytes: offset, %up_bytes: offset, %down_bytes: offset, %state: buffer, %src_g: buffer, %src_u: buffer, %src_d: buffer, %dst_g: buffer, %dst_u: buffer, %dst_d: buffer, %split: index, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer)
+
+func.decl pure @expert_routes_extent(%capacity: index, %routes_per_token: index, %experts: index, %record_rows: index) -> (index, index, offset)
+
+func.decl @expert_routes_group(%capacity: index, %tokens: index, %routes_per_token: index, %expert_count: index, %record_rows: index, %ids: buffer, %ranks: buffer, %tasks: buffer)
+
+func.def public pure inline @expert_record_extent(%capacity: index, %record_rows: index) -> (index, index, offset) {
+  %experts, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %records, %fields, %bytes = func.call pure @expert_routes_extent(%capacity, %selected, %experts, %record_rows) : (index, index, index, index) -> (index, index, offset)
+  func.return %records, %fields, %bytes : index, index, offset
+}
+
+kernel.def @expert_routes(%neural_enabled: i1) {
+  %c1_index = index.constant 1 : index
+  %threads, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %c0_index = index.constant 0 : index
+  %active_groups = scf.select %neural_enabled, %c1_index, %c0_index : index
+  kernel.launch.config workgroups(%active_groups, %c1_index, %c1_index) workgroup_size(%threads, %c1_index, %c1_index) : index
+} launch(%record_rows_arg: index, %epoch_arg: buffer, %ids_arg: buffer, %ranks_arg: buffer, %tasks_arg: buffer) {
+  %record_rows = index.assume %record_rows_arg [range(%record_rows_arg, 4, 256)] : index
+  %epoch, %ids, %ranks, %tasks = buffer.assume.noalias %epoch_arg, %ids_arg, %ranks_arg, %tasks_arg : buffer, buffer, buffer, buffer
+  %capacity = config.get @flash_next.token_count : index
+  %tokens = func.call @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %experts, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  func.call @expert_routes_group(%capacity, %tokens, %selected, %experts, %record_rows, %ids, %ranks, %tasks) : (index, index, index, index, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+kernel.def @flash_next_cache_routes(%enabled: i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %groups = scf.select %enabled, %c1, %c0 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%keys, %c1, %c1) : index
+} launch(%distance: index, %state: buffer, %epoch: buffer, %ids: buffer, %ranks: buffer, %tasks: buffer) {
+  %capacity = config.get @flash_next.token_count : index
+  %tokens = func.call readonly @flash_next_token_count(%epoch, %capacity) : (buffer, index) -> (index)
+  %verification = config.get @flash_next.verification_width : index
+  %grouped, %rows = template.apply<@qwen_sparse.expert.records>(%tokens, %verification) pure : (index, index) -> (i1, index)
+  %retained, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %c0 = index.constant 0 : index
+  func.call @expert_cache_routes(%capacity, %tokens, %selected, %keys, %rows, %c0, %distance, %retained, %state, %ids, %grouped, %ranks, %tasks) : (index, index, index, index, index, index, index, index, buffer, buffer, i1, buffer, buffer)
+  kernel.return
+}
+
+// The command binds the exact packed size of each projection. One
+// transfer kernel handles all layers without decoding or repacking.
+kernel.def @flash_next_cache_fill(%enabled: i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 256 : index
+  %workers = scf.select %enabled, %width, %c0 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%width, %c1, %c1) : index
+} launch(%gate_bytes: index, %down_bytes: index, %state: buffer, %src_gate: buffer, %src_up: buffer, %src_down: buffer, %gate: buffer, %up: buffer, %down: buffer) {
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %retained, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %gs, %ds = template.apply<@qwen_sparse.expert.strides>(%gate_bytes, %down_bytes) pure : (index, index) -> (offset, offset)
+  func.call @expert_cache_fill(%keys, %slots, %gs, %gs, %ds, %state, %src_gate, %src_up, %src_down, %gate, %up, %down) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer)
+  kernel.return
+}
+
+// With a separately bound overflow, cache_routes receives distance one.
+// Each kernel sees just this layer's prefix followed by the temporary slots.
+kernel.def @flash_next_cache_fill_split(%enabled: i1) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %width = index.constant 256 : index
+  %workers = scf.select %enabled, %width, %c0 : index
+  kernel.launch.config workgroups(%workers, %c1, %c1) workgroup_size(%width, %c1, %c1) : index
+} launch(%gate_bytes: index, %down_bytes: index, %state: buffer, %src_gate: buffer, %src_up: buffer, %src_down: buffer, %gate: buffer, %up: buffer, %down: buffer, %spill_g: buffer, %spill_u: buffer, %spill_d: buffer) {
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %retained, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %gs, %ds = template.apply<@qwen_sparse.expert.strides>(%gate_bytes, %down_bytes) pure : (index, index) -> (offset, offset)
+  func.call @expert_cache_fill_split(%keys, %slots, %gs, %gs, %ds, %state, %src_gate, %src_up, %src_down, %gate, %up, %down, %retained, %spill_g, %spill_u, %spill_d) : (index, index, offset, offset, offset, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, buffer, buffer, buffer)
+  kernel.return
+}
+
+// A workgroup owns every eight-channel block of one output row. Traversal
+// reuses that ownership across live tokens without splitting rows across groups.
+kernel.def @experts_combine(%workload_count: index) {
+  %groups = index.constant 1 : index
+  %units = target.execution.unit.count : index
+  %workers = func.call pure @flash_next_token_workers(%workload_count, %groups, %units) : (index, index, index) -> (index)
+  %hidden, %query_heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %c8 = index.constant 8 : index
+  %features = index.div %hidden, %c8 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%groups, %workers, %c1) workgroup_size(%features, %c1, %c1) : index
+} launch(%directory: buffer, %publish: i32, %span_arg: buffer, %experts_arg: buffer, %weights_arg: buffer, %shared_arg: buffer, %gate_arg: buffer, %output_arg: buffer) {
+  // Publishing from the consumer keeps interrupted refills cold. A
+  // deployment with no cache specializes away even the flag test.
+  %retained, %slots = template.apply<@qwen_sparse.expert.bounds>() pure : () -> (index, index)
+  %none = index.constant 0 : index
+  %has_cache = index.cmp ne, %retained, %none : index
+  %c0_flag = scalar.constant 0 : i32
+  %placed = scalar.cmpi ne, %publish, %c0_flag : i32
+  %commit = scalar.andi %has_cache, %placed : i1
+  scf.if %commit {
+    func.call @expert_cache_commit(%directory) : (buffer)
+  }
+  %span, %experts, %weights, %shared, %gate, %output = buffer.assume.noalias %span_arg, %experts_arg, %weights_arg, %shared_arg, %gate_arg, %output_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %keys, %selected, %channels = template.apply<@qwen_sparse.experts>() pure : () -> (index, index, index)
+  %hidden, %query_heads = template.apply<@qsa.dimensions>() pure : () -> (index, index)
+  %c8 = index.constant 8 : index
+  %features = index.div %hidden, %c8 : index
+  %tokens = config.get @flash_next.token_count : index
+  %end = func.call @flash_next_token_count(%span, %tokens) : (buffer, index) -> (index)
+  %worker = kernel.workgroup.id<y> : index
+  %workers = kernel.workgroup.count<y> : index
+  scf.for %token = [%worker to %end step %workers] {
+    %feature = kernel.workitem.id<x> : index
+    %c0 = index.constant 0 : index
+    %c1 = index.constant 1 : index
+    %origin = index.constant 0 : offset
+    %experts_view = buffer.view %experts[%origin] : buffer -> view<[%tokens]x[%selected]x[%features]x8xbf16>
+    %weights_view = buffer.view %weights[%origin] : buffer -> view<[%tokens]x[%selected]xf32>
+    %shared_view = buffer.view %shared[%origin] : buffer -> view<[%tokens]x[%features]x8xbf16>
+    %gate_view = buffer.view %gate[%origin] : buffer -> view<[%tokens]xf32>
+    %output_view = buffer.view %output[%origin] : buffer -> view<[%tokens]x[%features]x8xbf16>
+    %c0v = vector.splatf 0.0 : vector<8xf32>
+    %routed = scf.for %slot = [%c0 to %selected step %c1](%accumulator = %c0v : vector<8xf32>) -> (vector<8xf32>) {
+      %stored = vector.load %experts_view[%token, %slot, %feature, %c0] : view<[%tokens]x[%selected]x[%features]x8xbf16> -> vector<8xbf16>
+      %values = vector.extf %stored : vector<8xbf16> to vector<8xf32>
+      %weight = view.load %weights_view[%token, %slot] : view<[%tokens]x[%selected]xf32> -> f32
+      %weight_vector = vector.splat %weight : vector<8xf32>
+      %next = vector.fmaf %values, %weight_vector, %accumulator : vector<8xf32>
+      scf.yield %next : vector<8xf32>
+    }
+    %shared_stored = vector.load %shared_view[%token, %feature, %c0] : view<[%tokens]x[%features]x8xbf16> -> vector<8xbf16>
+    %shared_values = vector.extf %shared_stored : vector<8xbf16> to vector<8xf32>
+    %gate_value = view.load %gate_view[%token] : view<[%tokens]xf32> -> f32
+    %gate_vector = vector.splat %gate_value : vector<8xf32>
+    %sum = vector.fmaf %shared_values, %gate_vector, %routed : vector<8xf32>
+    %packed = vector.fptrunc %sum : vector<8xf32> to vector<8xbf16>
+    vector.store %packed, %output_view[%token, %feature, %c0] : vector<8xbf16>, view<[%tokens]x[%features]x8xbf16>
+  }
+  kernel.return
+}
